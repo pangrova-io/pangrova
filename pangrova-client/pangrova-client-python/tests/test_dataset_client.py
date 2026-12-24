@@ -22,9 +22,11 @@ from pangrova.client import Client, QueryBatchStream
 from pangrova.errors import ProtocolError, RequestError, QueryError
 from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest,
                               DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
+from pangrova.dataset_tensor import DatasetVariableTensorLayout
 from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
                                      get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
                                      get_dataset_manifest, iter_dataset_batches, next_dataset_page, iter_dataset_pages,
+                                     iter_dataset_tensor_batches, iter_dataset_variable_tensor_batches,
                                      export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc,
                                      export_logical_dataset_range_arrow_ipc)
 
@@ -41,6 +43,8 @@ class FixtureFlight(flight.FlightServerBase):
         self.rows = [0, 1, 2]
         self.extra_rows = []
         self.label_bytes = 0
+        self.tensor_values = None
+        self.variable_tensors = None
         self.label_metadata = None
         self.schema_metadata = None
 
@@ -50,6 +54,17 @@ class FixtureFlight(flight.FlightServerBase):
         if prefix != "fixture-range-ticket":
             raise ValueError("unexpected fixture ticket")
         values = self.rows[int(start):int(stop)] + self.extra_rows
+        if self.variable_tensors is not None:
+            data = [self.variable_tensors[index] for index in values]
+            batch = pa.table({"tensor": pa.array([row[0] for row in data], type=pa.binary()),
+                              "shape": pa.array([row[1] for row in data], type=pa.list_(pa.int32()))})
+            return flight.RecordBatchStream(batch)
+        if self.tensor_values is not None:
+            schema = pa.schema([("id", pa.int64()), ("tensor", pa.binary()), ("empty", pa.binary())])
+            data = [pa.array(values, pa.int64()),
+                    pa.array([self.tensor_values[index] for index in values], pa.binary()),
+                    pa.array([b"" if index != 1 else None for index in values], pa.binary())]
+            return flight.RecordBatchStream(pa.Table.from_arrays(data, schema=schema))
         if self.label_bytes:
             # Generate one genuinely large variable-width Arrow batch at a time.
             schema = pa.schema([pa.field("id", pa.int64()),
@@ -257,6 +272,13 @@ class FixtureRest:
                       ca_file=cert, flight_ca_file=cert)
 
 
+_integration_rest = None
+
+
+def integration_client_factory():
+    return _integration_rest.client()
+
+
 class DatasetClientTest(unittest.TestCase):
     def setUp(self):
         self.flight_server = FixtureFlight()
@@ -274,6 +296,59 @@ class DatasetClientTest(unittest.TestCase):
         with self.rest.client() as client:
             manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
         return DatasetRangeRequest(manifest, 0, manifest.row_count, ("id",))
+
+    def test_integration_bounded_original_reader_through_actual_http_flight(self):
+        from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova.integrations._reader import open_shard_batches
+        import pickle
+        global _integration_rest
+        _integration_rest = self.rest
+        try:
+            mib = 1024 * 1024
+            self._configure_segments(5, [(0, 2, 40 * mib), (2, 5, 40 * mib)])
+            request = self._request()
+            selection = InputSelection(request.manifest, "MATERIALIZED", request.columns,
+                                       ReadBudget(5, 1024, 2, 1, 10), request.start, request.stop)
+            shard = selection.shard(0, 1)
+            factory = pickle.loads(pickle.dumps(WorkerClientFactory(__name__, "integration_client_factory")))
+            with open_shard_batches(factory, shard) as stream:
+                self.assertEqual([x for _, _, b in stream for x in b.column("id").to_pylist()], list(range(5)))
+            self.assertEqual(self.flight_server.calls, 2)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 2)
+            page_limited = replace(selection, budget=ReadBudget(5, 1024, 1, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "page budget"):
+                with open_shard_batches(factory, page_limited.shard(0, 1)) as stream:
+                    list(stream)
+            self.assertEqual(self.flight_server.calls, 3)
+            limited = replace(selection, budget=ReadBudget(5, 1, 2, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "byte budget"):
+                with open_shard_batches(factory, limited.shard(0, 1)) as stream:
+                    next(stream)
+            self.assertEqual(self.flight_server.calls, 4)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 4)
+            row_limited = replace(selection, budget=ReadBudget(4, 1024, 2, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "row budget"):
+                with open_shard_batches(factory, row_limited.shard(0, 1)):
+                    self.fail("oversized shard opened")
+            self.assertEqual(self.flight_server.calls, 4)
+            forged = replace(selection, manifest=replace(selection.manifest, schema_sha256="f" * 64))
+            with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                with open_shard_batches(factory, forged.shard(0, 1)):
+                    self.fail("forged manifest opened")
+            self.assertEqual(self.flight_server.calls, 4)
+            with open_shard_batches(factory, shard) as stream:
+                next(stream)
+            self.assertEqual(self.flight_server.calls, 5)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 5)
+            confirmed = DatasetRangeCheckpoint.begin(shard.request).advance(0, 2)
+            with open_shard_batches(factory, shard, checkpoint=confirmed) as stream:
+                self.assertEqual([x for _, _, b in stream for x in b.column("id").to_pylist()], [2, 3, 4])
+            self.assertEqual(self.flight_server.calls, 6)
+            with open_shard_batches(factory, shard, checkpoint=confirmed.advance(2, 5)) as stream:
+                self.assertEqual(list(stream), [])
+            self.assertEqual(self.flight_server.calls, 6)
+        finally:
+            _integration_rest = None
 
     def test_exact_manifest_read_and_close_intent_via_real_http_flight(self):
         request = self._request()
@@ -1030,6 +1105,89 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
         self.assertEqual([event[1] for event in self.rest.events if event[0] == "POST"],
                          ["/v1/training-datasets/lake/training/samples/versions/7/open-snapshot"])
+
+    def test_variable_tensor_borrows_original_arrow_values_over_snapshot_flight(self):
+        import struct
+
+        with self.rest.client() as client:
+            self._snapshot(client)
+            self.rest.manifest.update(columns=["tensor", "shape"], variableTensorColumns=[{
+                "column": "tensor", "shapeColumn": "shape", "dtype": "int16", "axes": ["height", "width"],
+                "byteOrder": "big", "unit": "mm",
+            }])
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        layout = DatasetVariableTensorLayout("tensor", "shape", "int16", ("height", "width"), "big", "mm")
+        self.flight_server.variable_tensors = [(struct.pack(">hh", 12, -5), [1, 2]), (None, None), (b"", [0, 3])]
+        with iter_dataset_variable_tensor_batches(self.rest.client, snapshot) as stream:
+            arrays = next(stream)["tensor"]
+            self.assertEqual(arrays[0].shape, (1, 2))
+            self.assertEqual(arrays[0].tolist(), [[12, -5]])
+            self.assertFalse(arrays[0].flags.writeable)
+            self.assertIsNone(arrays[1])
+            self.assertEqual(arrays[2].shape, (0, 3))
+            self.assertEqual(list(stream), [])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+
+        for invalid in ((None, [0, 3]), (b"", None), (b"", [3]), (b"", [0, -3]), (b"", [1, 2])):
+            self.flight_server.variable_tensors[0] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ProtocolError):
+                with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (layout,)) as stream:
+                    next(stream)
+            self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+
+    def test_variable_tensor_rejects_caller_override_and_changed_publication_before_open(self):
+        with self.rest.client() as client:
+            self._snapshot(client)
+            self.rest.manifest.update(columns=["tensor", "shape"], variableTensorColumns=[{
+                "column": "tensor", "shapeColumn": "shape", "dtype": "int16", "axes": ["height", "width"],
+                "byteOrder": "big", "unit": "mm",
+            }])
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        alternate = DatasetVariableTensorLayout("tensor", "shape", "int16", ("height", "width"), "big", "cm")
+        with self.assertRaisesRegex(ValueError, "differ from the original"):
+            with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (alternate,)):
+                self.fail("Unexpected variable tensor grant")
+        self.rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"
+        with self.assertRaisesRegex(ProtocolError, "differs from the exact published"):
+            with iter_dataset_variable_tensor_batches(self.rest.client, snapshot):
+                self.fail("Unexpected variable tensor grant")
+        self.assertFalse(any(method == "POST" for method, _ in self.rest.events))
+
+    def test_fixed_tensor_uses_original_rest_and_flight_and_rejects_bad_lengths(self):
+        import struct
+
+        with self.rest.client() as client:
+            self._snapshot(client)
+            self.rest.manifest.update(columns=["id", "tensor", "empty"], tensorColumns=[
+                {"column": "tensor", "dtype": "float32", "shape": [2, 2], "axes": ["height", "width"],
+                 "byteOrder": "big", "unit": "mm", "byteLength": 16},
+                {"column": "empty", "dtype": "uint8", "shape": [0], "axes": ["points"],
+                 "byteOrder": "little", "unit": "1", "byteLength": 0},
+            ])
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.flight_server.tensor_values = [struct.pack(">ffff", 0.0, 1.0, -2.5, 3.25), None,
+                                            struct.pack(">ffff", 9.0, 0.0, 8.0, 7.0)]
+        with iter_dataset_tensor_batches(self.rest.client, snapshot) as stream:
+            start, stop, columns = next(stream)
+            self.assertEqual((start, stop), (None, None))
+            self.assertEqual(columns["tensor"][0].tolist(), [[0.0, 1.0], [-2.5, 3.25]])
+            self.assertFalse(columns["tensor"][0].flags.writeable)
+            self.assertEqual(columns["empty"][0].shape, (0,))
+            self.assertIsNone(columns["tensor"][1])
+            self.assertIsNone(columns["empty"][1])
+            self.assertEqual(list(stream), [])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.flight_server.tensor_values[0] = b"short"
+        with self.assertRaisesRegex(ProtocolError, "immutable byte length"):
+            with iter_dataset_tensor_batches(self.rest.client, snapshot) as stream:
+                next(stream)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        before = self.flight_server.calls
+        self.rest.manifest["tensorColumns"][0]["byteOrder"] = "little"
+        with self.assertRaisesRegex(ProtocolError, "exact published Dataset manifest"):
+            with iter_dataset_tensor_batches(self.rest.client, snapshot):
+                self.fail("changed metadata must not open a stream")
+        self.assertEqual(self.flight_server.calls, before)
 
     def test_format_neutral_ordered_batches_checkpoint_preserves_source_vector(self):
         self.rest.manifest["sourceVersions"] = [

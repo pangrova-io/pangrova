@@ -1,6 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,21 +57,30 @@ final class IndependentStageStorage implements AutoCloseable {
     private URI endpoint;
     private String backend;
     private FrozenStageS3Route exact;
+    private FrozenStageS3Route retainedMedia;
 
     IndependentStageStorage() throws Exception {
-        this(false);
+        this(false, false, false);
     }
 
     static IndependentStageStorage frozenStage() throws Exception {
-        return new IndependentStageStorage(true);
+        return new IndependentStageStorage(true, false, false);
     }
 
-    private IndependentStageStorage(boolean frozen) throws Exception {
+    static IndependentStageStorage retainedMedia() throws Exception {
+        return new IndependentStageStorage(false, true, false);
+    }
+
+    static IndependentStageStorage frozenManagedDataset() throws Exception {
+        return new IndependentStageStorage(true, false, true);
+    }
+
+    private IndependentStageStorage(boolean frozen, boolean media, boolean managedObjectLock) throws Exception {
         directory = Files.createTempDirectory("pangrova-stage-storage-");
         certificate = directory.resolve("minio.pem");
         truststore = directory.resolve("minio.p12");
         try {
-            start(frozen);
+            start(frozen, media, managedObjectLock);
         } catch (Exception | Error failure) {
             try {
                 close();
@@ -83,7 +91,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
     }
 
-    private void start(boolean frozen) throws Exception {
+    private void start(boolean frozen, boolean media, boolean managedObjectLock) throws Exception {
         // Trust an issuer, not a self-signed server leaf. The JVM and the scoped
         // Native exact-version reader both verify this same HTTPS endpoint.
         Path server = directory.resolve("server.pem");
@@ -115,19 +123,29 @@ final class IndependentStageStorage implements AutoCloseable {
             throw new IllegalStateException("Stage TLS fixture requires a local Docker host");
         }
         endpoint = URI.create("https://localhost:" + minio.getMappedPort(9000));
-        objects = S3Client.builder().region(Region.US_EAST_1).endpointOverride(endpoint)
+        var clientBuilder = S3Client.builder().region(Region.US_EAST_1).endpointOverride(endpoint)
                 .credentialsProvider(credentials())
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
-                .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers))
-                .build();
+                .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers));
+        if (media || managedObjectLock) clientBuilder.addPlugin(software.amazon.awssdk.services.s3.LegacyMd5Plugin.create());
+        objects = clientBuilder.build();
         for (String bucket : List.of(source, managed)) {
-            objects.createBucket(request -> request.bucket(bucket));
+            objects.createBucket(request -> {
+                request.bucket(bucket);
+                if ((media && bucket.equals(source)) || (managedObjectLock && bucket.equals(managed))) {
+                    request.objectLockEnabledForBucket(true);
+                }
+            });
             objects.putBucketVersioning(request -> request.bucket(bucket)
                     .versioningConfiguration(value -> value.status(BucketVersioningStatus.ENABLED)));
             if (objects.getBucketVersioning(request -> request.bucket(bucket)).status()
                     != BucketVersioningStatus.ENABLED) {
                 throw new IllegalStateException("Fixture bucket did not enable immutable object versions");
             }
+        }
+        if (media) {
+            retainedMedia = new FrozenStageS3Route(directory, endpoint, source, "input");
+            trust("stage-owner", directory.resolve("stage-owner.pem"));
         }
         if (frozen) {
             exact = new FrozenStageS3Route(directory, endpoint, managed, PREFIX);
@@ -188,8 +206,8 @@ final class IndependentStageStorage implements AutoCloseable {
         exact.requireOriginalTraffic();
     }
 
-    void allowRetirement(String key, String version) {
-        exact.allowRetirement(key, version);
+    void allowRetirement(String objectKey, String version) {
+        exact.allowRetirement(objectKey, version);
     }
 
     void requireExactTraffic() {
@@ -208,9 +226,27 @@ final class IndependentStageStorage implements AutoCloseable {
     Path certificate() { return certificate; }
     String stageLocation() { return "s3://" + source + "/input"; }
 
+    int retainedMediaRequests() { return retainedMedia.retainedMediaRequests(); }
+
+    int managedQualificationRequests() { return exact.retainedMediaRequests(); }
+
+    void requireRetainedMediaTraffic() {
+        retainedMedia.requireRetainedMediaTraffic();
+    }
+
     StorageProfile sourceProfile() {
+        if (retainedMedia != null) {
+            return new StorageProfile(PROFILE, StorageType.S3, source, "input",
+                    FrozenStageS3Route.ENDPOINT.toString(), "us-east-1", Map.of(),
+                    Map.of("path-style-access", "true", StorageProfile.EXPECTED_BUCKET_OWNER, FrozenStageS3Route.OWNER));
+        }
         return new StorageProfile(PROFILE, StorageType.S3, source, "input", endpoint.toString(),
                 "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+    }
+
+    /** Trust an additional isolated test-only OSS issuer in the same process truststore. */
+    void trustGeneratedFixture(Path root) throws Exception {
+        trust("generated-oss", root);
     }
 
     void trustCoordinator(Path root) throws Exception {
@@ -235,6 +271,7 @@ final class IndependentStageStorage implements AutoCloseable {
         var options = new ArrayList<>(List.of("-Djavax.net.ssl.trustStore=" + truststore,
                 "-Djavax.net.ssl.trustStoreType=PKCS12", "-Djavax.net.ssl.trustStorePassword=" + trustPassword));
         if (exact != null) options.addAll(exact.options());
+        if (retainedMedia != null) options.addAll(retainedMedia.options());
         return List.copyOf(options);
     }
 
@@ -261,6 +298,9 @@ final class IndependentStageStorage implements AutoCloseable {
         return Map.copyOf(config);
     }
 
+    /** Direct actual TLS MinIO endpoint, separate from the Stage retained read proxy. */
+    URI directEndpoint() { return endpoint; }
+
     S3Client objects() { return objects; }
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }
@@ -275,7 +315,7 @@ final class IndependentStageStorage implements AutoCloseable {
     public void close() throws Exception {
         try (AutoCloseable container = () -> { if (minio != null) minio.stop(); };
                 AutoCloseable sdk = () -> { if (objects != null) objects.close(); };
-                var route = exact) {
+                var route = exact; var mediaRoute = retainedMedia) {
             // The entire disposable MinIO volume is owned by this fixture; never delete external keys.
         } finally {
             try (var paths = Files.walk(directory)) {

@@ -311,9 +311,11 @@ are not admitted.
   Native/Flight execution. One retained source supports deterministic scan,
   filter and projection. A multi-source definition may declare two to sixteen
   supported retained sources. List every source in both `source_snapshots`
-  and `lineage` and give joined outputs distinct names. For example,
+  and `lineage`, supply [producer consistency evidence](../architecture/training-dataset-read-adr.md)
+  for the exact vector, and give joined outputs distinct names. For example,
   `{"prod.analytics.events":"42","prod.analytics.customers":"71"}` selects
-  those two snapshots independently. Publishing and reopening check every
+  those two snapshots independently, not as one distributed transaction.
+  Publishing and reopening check every
   source's current SELECT permission and exact retained owner. A later commit
   to either table leaves both published selections intact. Snapshot reads
   provide no global row count, order or resume cursor.

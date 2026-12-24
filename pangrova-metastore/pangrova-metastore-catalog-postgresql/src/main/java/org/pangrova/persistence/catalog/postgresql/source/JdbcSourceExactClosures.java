@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -60,6 +62,97 @@ final class JdbcSourceExactClosures {
             insert.setInt(4, SourceExactClosureAck.PROTOCOL);
             // ON CONFLICT is insufficient for replay: the BEFORE INSERT pre-issuance guard must not be bypassed.
             if (!enrolled(connection, reservation)) insert.executeUpdate();
+        }
+    }
+
+    /** Original owner enrollment for a controlled first extent conversion, before any stage issuance. */
+    static void enrollExtent(Connection connection, SourceCatalogDeployment deployment,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, deployment, reservation);
+        if (inheritance.isEmpty() || !sameMembership(inheritance, baseMembership(reservation))) {
+            throw new IllegalArgumentException("Original extent enrollment requires its exact APPEND ancestry");
+        }
+        if (JdbcLanceBlobExtentParents.originalIsExtent(connection, reservation)) {
+            JdbcLanceBlobExtentParents.original(connection, reservation);
+        } else {
+            JdbcLanceBlobExtentParents.originalLegacyOrigins(connection, reservation);
+        }
+        insertExtentEnrollment(connection, reservation);
+    }
+
+    /** Explicit first CREATE, with no inherited source or accepted parent. */
+    static void enrollExtentCreation(Connection connection, SourceCatalogDeployment deployment,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, deployment, reservation);
+        if (!isExtentGenesis(reservation, inheritance)) {
+            throw new IllegalArgumentException("Original extent CREATE requires its empty initial source");
+        }
+        insertExtentEnrollment(connection, reservation);
+    }
+
+    private static boolean isExtentGenesis(SourcePublicationReservation reservation, String inheritance) {
+        return reservation.base().version() == 0 && reservation.base().rows() == 0
+                && reservation.baseSnapshot().isEmpty() && inheritance.isEmpty()
+                && reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3;
+    }
+
+    private static void insertExtentEnrollment(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        if (enrolledExtent(connection, reservation)) return;
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_exact_closure_intents
+                    (fingerprint,scope_sha256,base_membership,protocol) VALUES(?,?,?,2)
+                """)) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, reservation.exactRevisionScopeSha256());
+            insert.setString(3, reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(null));
+            if (insert.executeUpdate() != 1) {
+                throw new IllegalStateException("Original extent enrollment lost its owner");
+            }
+        }
+    }
+
+    static int originalClosureEnrollment(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        requireTransaction(connection);
+        try (var query = connection.prepareStatement("""
+                SELECT protocol,scope_sha256,base_membership FROM managed_source_exact_closure_intents
+                WHERE fingerprint=?
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return 0;
+                int protocol = row.getInt("protocol");
+                if ((protocol != 1 && protocol != 2)
+                        || !reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
+                        || !sameMembership(baseMembership(reservation),
+                                java.util.Objects.toString(row.getString("base_membership"), ""))) {
+                    throw new IllegalArgumentException("Original closure enrollment differs from its reservation");
+                }
+                return protocol;
+            }
+        }
+    }
+
+    private static boolean enrolledExtent(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT protocol,scope_sha256,base_membership FROM managed_source_exact_closure_intents
+                WHERE fingerprint=?
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return false;
+                if (row.getInt("protocol") != 2
+                        || !reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
+                        || !sameMembership(baseMembership(reservation),
+                                java.util.Objects.toString(row.getString("base_membership"), ""))) {
+                    throw new IllegalArgumentException("Original extent enrollment differs");
+                }
+                return true;
+            }
         }
     }
 
@@ -562,6 +655,10 @@ final class JdbcSourceExactClosures {
         String digest = complete.digest(scope);
         if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
             requireReplayedManifest(connection, reservation, receipts.manifest());
+            if (!blobSegmentManifest(connection, reservation.fingerprint(), scope.tableRoot())
+                    .equals(receipts.segmentManifest())) {
+                throw new IllegalStateException("Original Blob segment manifest replay differs");
+            }
             try (var query = connection.prepareStatement("SELECT data_count,data_sha256,candidate_observation_sha256 "
                     + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
                 query.setString(1, reservation.fingerprint());
@@ -578,6 +675,11 @@ final class JdbcSourceExactClosures {
         }
         insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
                 receipts.manifest());
+        if (receipts.segmentManifest().isPresent()) {
+            var segment = receipts.segmentManifest().orElseThrow();
+            insertOwnedReceipt(connection, reservation.fingerprint(), relativePath(scope.tableRoot(), segment),
+                    segment);
+        }
         // Each old physical object is retained under its already accepted
         // exact receipt owner, including every managed MEDIA dependency.
         for (var member : inherited) {
@@ -594,6 +696,68 @@ final class JdbcSourceExactClosures {
             registerMember(connection, reservation, "", member);
         }
         insertSeal(connection, reservation, invocation, retirementDigest, count, digest, observationDigest);
+    }
+
+    /** Adopt only current original receipts for the typed extent closure, never mirror historical members. */
+    static void adoptExtentBlobClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation,
+            JdbcLanceBlobStages.ExtentPublicationEvidence evidence) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolledExtent(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
+                || !inheritance.equals(baseMembership(reservation))
+                || (inheritance.isEmpty() && !isExtentGenesis(reservation, inheritance))) {
+            throw new IllegalStateException("Original extent closure requires its enrolled exact parent");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        var retirementDigest = Sha256Digests.sha256().digest(evidence.retirement());
+        var observationDigest = Sha256Digests.sha256().digest(evidence.observation().toByteArray());
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, retirementDigest);
+        var inventory = evidence.inventory();
+        var root = inventory.getProducerExtentRoot();
+        org.pangrova.protocol.catalog.LanceBlobExtentProfile.requireRoot(root, prepared.candidate());
+        if (isExtentGenesis(reservation, inheritance)
+                && (root.getVersion() != 1 || !root.getParentPackSha256().isEmpty())) {
+            throw new IllegalArgumentException("Original extent CREATE cannot inherit a pack");
+        }
+        String packDigest = HexFormat.of().formatHex(root.getPackSha256().toByteArray());
+        if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
+            try (var query = connection.prepareStatement("""
+                    SELECT data_count,data_bytes,data_sha256,candidate_observation_sha256
+                    FROM managed_source_exact_closure_seals WHERE fingerprint=?
+                    """)) {
+                query.setString(1, reservation.fingerprint());
+                try (var row = query.executeQuery()) {
+                    if (!row.next() || row.getLong(1) != root.getDataObjects() || row.getLong(2) != root.getDataBytes()
+                            || !Sha256Digests.equalSha256(packDigest, row.getString(3))
+                            || !MessageDigest.isEqual(observationDigest, row.getBytes(4))) {
+                        throw new IllegalStateException("Original extent closure changed on replay");
+                    }
+                }
+            }
+            return;
+        }
+        for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+            var member = inventory.getMembers(ordinal);
+            var receipt = evidence.receipts().get(ordinal);
+            if (member.getRole() == org.pangrova.protocol.v2.LanceBlobStageInventory.Member.Role.TRANSACTION) continue;
+            insertOwnedReceipt(connection, reservation.fingerprint(), member.getRelativePath(), receipt);
+        }
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_exact_closure_seals
+                    (fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256,
+                    candidate_observation_sha256,data_bytes) VALUES(?,?,?,?,?,?,?,?)
+                """)) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, reservation.manifestRelativePath());
+            insert.setLong(3, root.getDataObjects());
+            insert.setString(4, packDigest);
+            insert.setString(5, invocation.invocationId());
+            insert.setBytes(6, retirementDigest);
+            insert.setBytes(7, observationDigest);
+            insert.setLong(8, root.getDataBytes());
+            insert.executeUpdate();
+        }
     }
 
     /** Retain the complete original DATA plus newly independently observed INDEX exact membership. */
@@ -807,6 +971,37 @@ final class JdbcSourceExactClosures {
         if (enrolled(connection, reservation)) {
             throw new IllegalStateException("Exact closure cohort requires a qualified Native producer");
         }
+        if (reservation.baseSnapshot().isPresent()) {
+            requireLegacySourceProfile(connection, reservation.baseSnapshot().orElseThrow(), true);
+        }
+    }
+
+    /** An absent historical closure remains absent; a known newer profile is never absent. */
+    static void requireLegacySourceProfile(Connection connection, AcceptedSourceSnapshot reference,
+            boolean requireAccepted) throws SQLException {
+        requireTransaction(connection);
+        try (var query = connection.prepareStatement("""
+                SELECT p.*,i.protocol AS closure_protocol
+                FROM managed_source_publications p JOIN managed_source_exact_closure_intents i USING(fingerprint)
+                WHERE p.fingerprint=? AND p.state IN ('PREPARED','ACCEPTED')
+                    AND (NOT ? OR p.state='ACCEPTED') FOR SHARE OF p
+                """)) {
+            query.setString(1, reference.membershipId());
+            query.setBoolean(2, requireAccepted);
+            try (var row = query.executeQuery()) {
+                if (row.next()) {
+                    requireAcceptedIdentity(reference, row);
+                    requireLegacyClosureProtocol(row.getInt("closure_protocol"));
+                }
+            }
+        }
+    }
+
+    private static void requireLegacyClosureProtocol(int protocol) {
+        if (protocol != SourceExactClosureAck.PROTOCOL) {
+            throw new IllegalStateException(
+                    "Extent-pack source requires its typed accepted closure reader or producer");
+        }
     }
 
     private static boolean enrolled(Connection connection, SourcePublicationReservation reservation)
@@ -816,8 +1011,8 @@ final class JdbcSourceExactClosures {
             query.setString(1, reservation.fingerprint());
             try (var row = query.executeQuery()) {
                 if (!row.next()) return false;
+                requireLegacyClosureProtocol(row.getInt("protocol"));
                 if (!reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
-                        || row.getInt("protocol") != SourceExactClosureAck.PROTOCOL
                         || !sameMembership(baseMembership(reservation), java.util.Objects.toString(
                                 row.getString("base_membership"), ""))) {
                     throw new IllegalArgumentException("Exact closure enrollment replay differs");
@@ -891,6 +1086,8 @@ final class JdbcSourceExactClosures {
     private static void insertOwnedReceipt(Connection connection, String owner, String path, ExactReceipt receipt)
             throws SQLException {
         var revision = receipt.revision();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection,
+                revision.provider().name(), revision.objectKey(), revision.versionId());
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_receipts "
                 + "(fingerprint,relative_path," + RECEIPT_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?)")) {
             int parameter = 1;
@@ -949,9 +1146,11 @@ final class JdbcSourceExactClosures {
     static Optional<AcceptedSourceClosure> accepted(Connection connection, AcceptedSourceSnapshot reference)
             throws SQLException {
         requireTransaction(connection);
-        try (var query = connection.prepareStatement("SELECT p.*,s.data_count,s.data_sha256,r.relative_path,"
+        try (var query = connection.prepareStatement("SELECT p.*,i.protocol AS closure_protocol,"
+                + "s.data_count,s.data_sha256,r.relative_path,"
                 + "r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.content_sha256 "
                 + "FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint) "
+                + "JOIN managed_source_exact_closure_intents i USING(fingerprint) "
                 + "JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint "
                 + "AND r.relative_path=s.manifest_relative_path WHERE p.fingerprint=? "
                 + "AND p.state='ACCEPTED' FOR SHARE OF p")) {
@@ -959,6 +1158,7 @@ final class JdbcSourceExactClosures {
             try (var row = query.executeQuery()) {
                 if (!row.next()) return Optional.empty();
                 requireAcceptedIdentity(reference, row);
+                requireLegacyClosureProtocol(row.getInt("closure_protocol"));
                 JdbcLanceBlobRetention.requireReadable(connection, reference.membershipId());
                 var receipt = readReceipt(row, reference.datasetUri());
                 receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),
@@ -1074,6 +1274,25 @@ final class JdbcSourceExactClosures {
     private static String relativePath(String root, ExactReceipt receipt) {
         if (!receipt.uri().startsWith(root + "/")) throw new IllegalArgumentException("Object outside exact root");
         return receipt.uri().substring(root.length() + 1);
+    }
+
+    /** Exact original version-level metadata receipt; not part of the SDK DATA membership. */
+    static Optional<ExactReceipt> blobSegmentManifest(Connection connection, String fingerprint, String root)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT r.relative_path,r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.content_sha256
+                FROM managed_lance_blob_stage_members m JOIN managed_source_exact_closure_receipts r
+                    USING(fingerprint,relative_path)
+                WHERE m.fingerprint=? AND m.role='SEGMENT_MANIFEST' AND m.state='VERIFIED'
+                """)) {
+            query.setString(1, fingerprint);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var receipt = readReceipt(row, root);
+                if (row.next()) throw new IllegalStateException("Repeated original Blob segment manifest");
+                return Optional.of(receipt);
+            }
+        }
     }
 
     private static ExactReceipt readReceipt(ResultSet row, String root) throws SQLException {

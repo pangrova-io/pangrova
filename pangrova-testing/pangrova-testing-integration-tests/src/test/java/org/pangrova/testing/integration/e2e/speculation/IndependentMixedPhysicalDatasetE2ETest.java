@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
@@ -71,28 +72,32 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     @TempDir Path drafts;
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
         qualify(Map.of("lake", "iceberg"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
         qualify(Map.of("lake", "paimon"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void threeFormatMaterializationRetainsTheOriginalSelections() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.TERMINAL);
     }
 
-    @Test
     @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+    @Test
     void threeFormatGroupedMaterializationUsesRetainedShuffleProducers() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.COMPUTE);
     }
@@ -134,6 +139,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
                 if (scenario == Scenario.PHYSICAL) processes.enablePhysicalDatasetQualification();
+                if (scenario == Scenario.PHYSICAL && wholeCatalogs.size() == 2) {
+                    processes.enableRetainedExternalMediaQualification();
+                    processes.enableInsertOnlyWriter("spec_catalog", "multi_external_media");
+                }
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
                 processes.reports().mapWorkerHttpPorts(worker -> {
                     if (!observeReads.get()) return worker.httpPort();
@@ -211,6 +220,9 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                         processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan, expected.size());
                     }
                     assertSealed(db, manifest, allocated);
+                    if (wholeCatalogs.size() == 2 && python != null) {
+                        IndependentMultiSourceMediaAssertion.verify(processes, snapshots, expected);
+                    }
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 org.awaitility.Awaitility.await("periodic observer sees all current source heads")
@@ -332,10 +344,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         var sources = List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE);
         String sql = sources.stream().map(table -> "SELECT id FROM " + table)
                 .collect(java.util.stream.Collectors.joining(" UNION ALL "));
-        String definition = mapper.writeValueAsString(Map.of("source_snapshots", snapshots,
+        String definition = mapper.writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of("source_snapshots", snapshots,
                 "source_query", sql, "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
-                "read_strategy", "MATERIALIZED"));
+                "read_strategy", "MATERIALIZED")));
         processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
         processes.query("ALTER TRAINING DATASET " + name + " PUBLISH VERSION 1", FLIGHT);
@@ -372,6 +384,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 .info("Public mixed export job={} generation={} manifest={} sources={} rows={}", status.jobId(),
                         status.generation(), status.manifestSha256(), status.sourceVersions(), rows);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
+        if (python != null) {
+            org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                    .info("event=three_format_grouped_materialized_installed_verified");
+        }
     }
 
     private static void verifyJdbcResume(IndependentLocalProcesses processes, DatasetVersionStatus status,
@@ -456,7 +472,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return values;
     }
 
-    private static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
+    static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
             DataSource db, String job, String execution, Map<String, String> digests) throws Exception {
         var attempts = new HashMap<String, org.pangrova.protocol.v2.TaskAttemptId>();
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
@@ -563,14 +579,14 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return snapshot;
     }
 
-    private static String storage(String prefix, URI endpoint) {
+    static String storage(String prefix, URI endpoint) {
         return "'warehouse'='s3://fixture-bucket/" + prefix + "','native.storage.s3.endpoint'='" + endpoint
                 + "','native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
                 + "'native.storage.s3.tls-enabled'='false','native.storage.s3.access-key'='minioadmin',"
                 + "'native.storage.s3.secret-key'='minioadmin'";
     }
 
-    private static long acceptedLanceVersion(DataSource db) throws Exception {
+    static long acceptedLanceVersion(DataSource db) throws Exception {
         try (var c = db.getConnection(); var q = c.prepareStatement("""
                 SELECT visible_version FROM managed_source_heads
                 WHERE catalog_name='lance_physical' AND schema_name='default' AND table_name='records'
@@ -587,13 +603,13 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             throws Exception {
         var sources = snapshots.containsKey(ARCHIVE)
                 ? List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE) : List.of(WHOLE_SOURCE, PARTITION_SOURCE);
-        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+        String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                 "source_snapshots", snapshots,
                 "source_query", sources.stream().map(source -> "SELECT id FROM " + source)
                         .collect(java.util.stream.Collectors.joining(" UNION ALL ")),
                 "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
-                "read_strategy", "SNAPSHOT"));
+                "read_strategy", "SNAPSHOT")));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
         processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);

@@ -76,10 +76,11 @@ public record GenerationStageGraph(int formatVersion, GenerationGraphPurpose pur
                 throw new IllegalArgumentException("Invalid durable stage coordinates");
             }
             if (exactSourceReadBytesPerTask < 0 || (exactSourceReadBytesPerTask > 0
-                    && (pageKind != GenerationPageKind.RELATIONAL_COMPUTE || sourceKeys.isEmpty()
-                            || publicationOutput))) {
+                    && pageKind != GenerationPageKind.SOURCE_MAP
+                    && (sourceKeys.isEmpty() || (pageKind != GenerationPageKind.RELATIONAL_COMPUTE
+                            && pageKind != GenerationPageKind.RELATIONAL_PARTITION)))) {
                 throw new IllegalArgumentException(
-                        "Exact source read budget belongs to a retained local compute stage");
+                        "Exact source read budget requires a local source-map or retained relational stage");
             }
             if (coalescibleHashInputs && (pageKind != GenerationPageKind.RELATIONAL_COMPUTE
                     || parallelism < 2 || !sourceKeys.isEmpty())) {

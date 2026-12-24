@@ -464,7 +464,8 @@ ExactObjectRoute requireExternalLanceReadRoute(const protocol::v2::ExternalLance
       || storage.has_qualified_paimon_oss_logical_read() || storage.has_qualified_lance_scalar_read()
       || storage.has_qualified_lance_official_index_read() || storage.has_qualified_lance_realtime_history_read()
       || storage.has_qualified_external_paimon_read() || storage.has_qualified_iceberg_equality_read()
-      || storage.has_qualified_native_index_output() || storage.qualified_native_index_reads_size() != 0
+      || storage.has_qualified_generated_value_output() || storage.has_qualified_native_index_output()
+      || storage.qualified_native_index_reads_size() != 0 || storage.qualified_generated_values_reads_size() != 0
       || storage.has_qualified_lance_retained_blob_result() || !storage.oss().tls_enabled()
       || !known(marker) || !known(observed) || admission.size() != 32 || marker.task_sha256() != admission
       || !observed.has_catalog() || !known(observed.catalog()) || observed.catalog().connector_provider() != "lance"
@@ -501,6 +502,8 @@ ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionR
   const auto& admitted = metadataRequest ? policy.metadata_request_sha256() : policy.task_sha256();
   if (!known(policy) || admissionSha256.size() != 32 || admitted != admissionSha256
       || (metadataRequest ? !policy.has_metadata_request_sha256() : !policy.has_task_sha256())
+      || (metadataRequest && !policy.tensor_acceptance_sha256().empty())
+      || (!policy.tensor_acceptance_sha256().empty() && policy.tensor_acceptance_sha256().size() != 32)
       || policy.scope_sha256() != original.scope_sha256()) {
     throw std::invalid_argument("Original OSS Dataset storage does not match its immutable read request");
   }

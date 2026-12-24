@@ -40,7 +40,8 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
+        return GeneratedInputWitnessReadContract.directLeaf(task).isPresent()
+                || task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
                 || IcebergEqualityReadContract.containsCandidate(task)
                 || PaimonOssLogicalReadContract.containsCandidate(task)
@@ -183,7 +184,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("TaskRequest must not be null");
         }
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
-                || request.hasWorkerLocalRetainedFile()) {
+                || request.hasWorkerLocalRetainedFile() || request.hasWorkerLocalGeneratedInputWitnessRead()) {
             throw new IllegalArgumentException("Network tasks must not contain Worker-local storage bindings");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());
@@ -198,6 +199,10 @@ public final class CanonicalTaskRequests {
             OriginalArrowInputTaskPlan.require(request);
         }
         validateHistorySourceManifest(request);
+        if (request.hasLanceOssTensorSnapshot()) {
+            LanceOssSelectedPartitionContract.requireTensorStage(request);
+        }
+        org.pangrova.protocol.substrait.TemporalResourceAdmission.requireTask(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
         if (request.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)) {
@@ -508,6 +513,7 @@ public final class CanonicalTaskRequests {
     private static void validateUniqueBindings(TaskRequest request) {
         HashSet<String> planNodeIds = new HashSet<>();
         for (OperatorBinding binding : request.getOperatorBindingsList()) {
+            org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(binding);
             if (binding.getPlanNodeId().isBlank()
                     || !planNodeIds.add(binding.getPlanNodeId())) {
                 throw new IllegalArgumentException(
@@ -698,10 +704,81 @@ public final class CanonicalTaskRequests {
         }
     }
 
+    /** Structural only; the installed signed provider-pair Worker remains the execution authority. */
+    public static void requireTypedManagedOssExport(TaskRequest request) {
+        if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT || request.getSplitsCount() == 0
+                || request.getOperatorBindingsCount() == 0 || request.getExchangeInputsCount() != 0
+                || request.getExecutionOptions().hasWrite() || request.getExecutionOptions().getDirectResultOutput()
+                || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
+                || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()
+                || request.hasCdcIngest() || request.hasCompactionStage()
+                || request.getSecurity().getTenantId().isBlank() || request.getSecurity().getPrincipal().isBlank()
+                || request.getResourceGrant().getObjectStoreWriteBytes() <= 0) {
+            throw new IllegalArgumentException("Managed Iceberg OSS typed export requires its original ordered task");
+        }
+        var sinks = request.getOperatorBindingsList().stream().filter(OperatorBinding::hasOutputArtifact).toList();
+        if (sinks.size() != 1) throw new IllegalArgumentException("Typed OSS source requires one original sink");
+        var binding = sinks.get(0);
+        var output = binding.getOutputArtifact();
+        var nodes = new java.util.HashSet<String>();
+        nodes.add(binding.getPlanNodeId());
+        for (var overlay : request.getOperatorBindingsList()) {
+            if (overlay.equals(binding)) continue;
+            if (!nodes.add(overlay.getPlanNodeId()) || overlay.hasModel() || overlay.hasOutputArtifact()
+                    || overlay.getArtifactsCount() != 1 || overlay.getResources().getObjectStoreWriteBytes() != 0
+                    || !overlay.getCapability().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                                    .generatedValuesBackgroundOverlayPlanRef())) {
+                throw new IllegalArgumentException("Typed OSS source requires its original local generated overlay");
+            }
+            var input = overlay.getArtifacts(0);
+            if (!input.getArtifactType().equals("GENERATED_COLUMN_VALUES") || input.hasOriginalGeneratedValuesStorage()
+                    || input.hasOriginalIndexStorage() || !input.getFormat().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                    || !input.getRowLocator().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                    || !input.getSourceId().equals(request.getSplits(0).getSourceId())
+                    || !input.getSourceSnapshot().equals(request.getSplits(0).getSourceSnapshot())) {
+                throw new IllegalArgumentException("Typed OSS source requires its exact original local v3 publication");
+            }
+        }
+        var authority = output.getStorageAuthority();
+        var first = request.getSplits(0);
+        if (!binding.getCapability().equals(
+                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef())
+                || !output.getArtifactType().equals("TABULAR_EXPORT")
+                || output.getTabularOutputLogicalTypesCount() == 0
+                || !output.hasStorageAuthority() || !authority.getRequireS3Version()
+                || authority.getExactRevisionScopeSha256().size() != 32
+                || authority.getCatalog().getCatalogName().equals(first.getCatalog().getCatalogName())
+                || request.getSplitsList().stream().anyMatch(split -> !split.hasIcebergExactTableRoot()
+                        || split.hasExternalIcebergRead() || split.getFileDetail().getIndexEvalHintsCount() != 0
+                        || !split.getFileDetail().getIceberg().getDeleteFilesList().isEmpty())) {
+            throw new IllegalArgumentException(
+                    "Typed OSS physical source requires one exact Iceberg input and S3 target");
+        }
+        org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.validate(authority);
+        ExactSourceReadContract.requireManagedOssReadCohort(request.getSplitsList());
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
+    }
+
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (request.getSplitsList().stream().anyMatch(NativeLanceExtentPartitionCodec::isCandidate)) {
+            NativeLanceExtentPartitionCodec.requireTask(request);
+            return;
+        }
         if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD) {
+                IcebergOssGeneratedSourceQualification.requireTask(request);
+                return;
+            }
+            if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT) {
+                requireTypedManagedOssExport(request);
+                return;
+            }
             if (request.getTaskKind() != TaskKind.TASK_KIND_READ || request.getExecutionOptions().hasWrite()
                     || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
                     || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()

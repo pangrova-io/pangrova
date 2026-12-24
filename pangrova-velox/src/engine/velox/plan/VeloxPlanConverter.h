@@ -74,6 +74,8 @@ namespace pangrova::capability { class FunctionCatalogPublication; }
 namespace pangrova::resource { class OwnerMemoryResource; }
 namespace pangrova::lance { struct RetainedBlobResultContext; }
 
+#include "capabilities/temporal/TemporalResourceAdmission.h"
+
 namespace pangrova::velox {
 
 class RetrievalCandidateGrant;
@@ -118,6 +120,11 @@ class VeloxPlanConverter {
           std::string, std::vector<split::SplitConfig>>& retrieval_split_overrides,
       int32_t shuffle_partition_count,
       std::shared_ptr<const TrainingReadTaskContext> training_read_context = nullptr);
+
+  void bindTemporalTaskResources(temporal::TemporalTaskResources resources) {
+    if (temporal_task_resources_) throw std::logic_error("Temporal task resources already bound");
+    temporal_task_resources_ = resources;
+  }
 
   const std::optional<ShuffleOutputSpec>& shuffleOutputSpec() const {
     return shuffle_output_spec_;
@@ -222,6 +229,8 @@ class VeloxPlanConverter {
       operator_bindings_;
   std::unordered_set<std::string> consumed_operator_bindings_;
   std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context_;
+  std::optional<temporal::TemporalTaskResources> temporal_task_resources_;
+  bool temporal_v2_consumed_{false};
   std::shared_ptr<const TrainingReadTaskContext> training_read_context_;
   const std::shared_ptr<const lance::RetainedBlobResultContext> retained_blob_context_;
 

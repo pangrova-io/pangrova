@@ -4,6 +4,7 @@ import org.pangrova.config.ConfigOption;
 import org.pangrova.config.ConfigOptions;
 
 import org.pangrova.config.enums.ShuffleMode;
+import org.pangrova.config.enums.DatasetMediaCacheMode;
 
 import java.time.Duration;
 
@@ -309,6 +310,18 @@ public final class CoordinatorOptions {
                     .defaultValue(0L)
                     .withDescription("Exact retained source read bytes per compute task; zero is unavailable. "
                             + "Requires independent same-release Native qualification.")
+                    .build();
+
+    public static final ConfigOption<DatasetMediaCacheMode> DATASET_MEDIA_CACHE_MODE =
+            ConfigOptions.key("coordinator.training-dataset.media-cache.mode")
+                    .enumType(DatasetMediaCacheMode.class).defaultValue(DatasetMediaCacheMode.MEMORY)
+                    .withDescription("Byte-only retained Stage media acceleration; MEMORY, JUICEFS or ALLUXIO.")
+                    .build();
+
+    public static final ConfigOption<String> DATASET_MEDIA_CACHE_PRIVATE_ROOT =
+            ConfigOptions.key("coordinator.training-dataset.media-cache.private-root")
+                    .stringType().defaultValue("")
+                    .withDescription("Absolute private kernel read-only preseeded replica mount; no source authority.")
                     .build();
 
     // ---- Worker Management ----

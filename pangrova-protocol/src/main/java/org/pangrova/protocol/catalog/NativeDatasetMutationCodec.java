@@ -56,6 +56,7 @@ public final class NativeDatasetMutationCodec {
             SourceExactClosureAuthority authority) {
         var closure = authority.acceptedExactClosure(snapshot).orElseThrow(() ->
                 new IllegalStateException("Mutation requires its original durable source receipt inventory"));
+        closure.requireLegacy();
         if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))
                 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
             throw new IllegalArgumentException("Mutation requires a complete bounded accepted source");

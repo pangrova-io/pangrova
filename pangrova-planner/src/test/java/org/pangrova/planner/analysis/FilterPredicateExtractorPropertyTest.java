@@ -9,8 +9,6 @@ import org.pangrova.connector.api.index.predicate.IsNotNull;
 import org.pangrova.connector.api.index.predicate.IsNull;
 import org.pangrova.connector.api.index.predicate.LikePattern;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
-import org.pangrova.connector.api.enums.SpatialOp;
-import org.pangrova.connector.api.index.predicate.SpatialQuery;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.plan.RelOptCluster;
@@ -311,70 +309,35 @@ class FilterPredicateExtractorPropertyTest {
     }
 
     @Test
-    void spatialQuery_intersects() {
-        RelDataType spatialRow = TYPE_FACTORY.builder()
-                .add("geo", SqlTypeName.VARCHAR, 255)
-                .build();
-        LogicalTableScan spatialScan = LogicalTableScan.create(
-                CLUSTER, new MinimalTable("spatial_table", spatialRow), List.of());
-
-        SqlFunction stIntersects = customFunction("ST_INTERSECTS");
-        RexNode condition = REX.makeCall(stIntersects,
-                REX.makeInputRef(spatialRow.getFieldList().get(0).getType(), 0),
-                REX.makeApproxLiteral(BigDecimal.valueOf(1.0)),
-                REX.makeApproxLiteral(BigDecimal.valueOf(2.0)),
-                REX.makeApproxLiteral(BigDecimal.valueOf(3.0)),
-                REX.makeApproxLiteral(BigDecimal.valueOf(4.0)));
-        List<IndexPredicate> result = extractWith(condition, spatialScan);
-
-        assertThat(result).hasSize(1);
-        SpatialQuery sq = (SpatialQuery) result.get(0);
-        assertThat(sq.column()).isEqualTo("geo");
-        assertThat(sq.minX()).isEqualTo(1.0);
-        assertThat(sq.minY()).isEqualTo(2.0);
-        assertThat(sq.maxX()).isEqualTo(3.0);
-        assertThat(sq.maxY()).isEqualTo(4.0);
-        assertThat(sq.op()).isEqualTo(SpatialOp.INTERSECTS);
+    void realGeometrySqlCannotUseNumericPointIndexHints() {
+        var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        schema.add("footprints", new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override
+            public RelDataType getRowType(RelDataTypeFactory types) {
+                return types.builder().add("outline", SqlTypeName.VARBINARY).build();
+            }
+        });
+        var sql = new PangrovaPlanner(schema).plan("""
+                SELECT outline FROM footprints
+                WHERE ST_INTERSECTS(ST_GEOMFROMTEXT('POINT(0 0)'), outline)
+                """).plan();
+        assertThat(FilterPredicateExtractor.extract(sql)).isEmpty();
     }
 
     @Test
-    void spatialQuery_withinAndContains() {
-        RelDataType spatialRow = TYPE_FACTORY.builder()
-                .add("loc", SqlTypeName.VARCHAR, 255).build();
-        LogicalTableScan spatialScan = LogicalTableScan.create(
-                CLUSTER, new MinimalTable("t", spatialRow), List.of());
-        RexNode ref = REX.makeInputRef(spatialRow.getFieldList().get(0).getType(), 0);
-
-        for (var entry : List.of(
-                new Object[]{"ST_WITHIN", SpatialOp.WITHIN},
-                new Object[]{"ST_CONTAINS", SpatialOp.CONTAINS})) {
-            String fname = (String) entry[0];
-            SpatialOp expectedOp = (SpatialOp) entry[1];
-            RexNode cond = REX.makeCall(customFunction(fname), ref,
-                    REX.makeApproxLiteral(BigDecimal.ONE),
-                    REX.makeApproxLiteral(BigDecimal.valueOf(2)),
-                    REX.makeApproxLiteral(BigDecimal.valueOf(3)),
-                    REX.makeApproxLiteral(BigDecimal.valueOf(4)));
-            List<IndexPredicate> result = extractWith(cond, spatialScan);
-            assertThat(result).hasSize(1);
-            assertThat(((SpatialQuery) result.get(0)).op()).isEqualTo(expectedOp);
-        }
-    }
-
-    @Test
-    void spatialQuery_nonNumericCoordinate_producesNoPredicate() {
-        RelDataType spatialRow = TYPE_FACTORY.builder()
-                .add("geo", SqlTypeName.VARCHAR, 255).build();
-        LogicalTableScan spatialScan = LogicalTableScan.create(
-                CLUSTER, new MinimalTable("t", spatialRow), List.of());
-        RexNode condition = REX.makeCall(customFunction("ST_INTERSECTS"),
-                REX.makeInputRef(spatialRow.getFieldList().get(0).getType(), 0),
-                REX.makeLiteral("not_a_number"),
-                REX.makeApproxLiteral(BigDecimal.valueOf(2.0)),
-                REX.makeApproxLiteral(BigDecimal.valueOf(3.0)),
-                REX.makeApproxLiteral(BigDecimal.valueOf(4.0)));
-        List<IndexPredicate> result = extractWith(condition, spatialScan);
-        assertThat(result).isEmpty();
+    void numericBoxSqlRetainsFourIndependentBoundsForIndexSelection() {
+        var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        schema.add("points", new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override
+            public RelDataType getRowType(RelDataTypeFactory types) {
+                return types.builder().add("x", SqlTypeName.DOUBLE).add("y", SqlTypeName.DOUBLE).build();
+            }
+        });
+        var sql = new PangrovaPlanner(schema).plan("""
+                SELECT x FROM points WHERE x BETWEEN -1.0 AND 2.0 AND y BETWEEN 3.0 AND 5.0
+                """).plan();
+        assertThat(FilterPredicateExtractor.extract(sql)).as(sql.explain()).hasSize(4)
+                .allSatisfy(predicate -> assertThat(predicate).isInstanceOf(RangeQuery.class));
     }
 
     @Test

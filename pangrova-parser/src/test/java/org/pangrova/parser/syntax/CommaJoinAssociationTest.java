@@ -125,6 +125,16 @@ class CommaJoinAssociationTest {
     }
 
     @Test
+    void optionalJoinConditionsStayWithTheirOwnTail() {
+        var query = (Query) parser.parse("SELECT * FROM a CROSS JOIN b JOIN c ON b.id = c.id");
+        assertThat(query.joins()).hasSize(2);
+        assertThat(query.joins().get(0).joinType()).isEqualTo(SqlJoinType.CROSS);
+        assertThat(query.joins().get(0).condition()).isEmpty();
+        assertThat(query.joins().get(1).joinType()).isEqualTo(SqlJoinType.INNER);
+        assertThat(query.joins().get(1).condition()).isPresent();
+    }
+
+    @Test
     void leftJoinInCommaGroup() {
         // FROM a, b LEFT JOIN c ON b.id = c.id
         Statement stmt = parser.parse("SELECT * FROM a, b LEFT JOIN c ON b.id = c.id");

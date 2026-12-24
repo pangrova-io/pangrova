@@ -22,6 +22,9 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.LancePartitionObjectRequirement;
+import org.pangrova.protocol.v2.LanceBlobExtentRoot;
+import org.pangrova.protocol.v2.LanceBlobMemberProof;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.SecurityContext;
 
@@ -30,6 +33,7 @@ import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NativeDatasetReadReceiptCodecTest {
     @Test
@@ -114,8 +118,95 @@ class NativeDatasetReadReceiptCodecTest {
         assertThat(decoded.completeDataObjects()).isEqualTo(2);
         assertThat(decoded.completeMembershipSha256()).isEqualTo(complete).isNotEqualTo(selected);
         assertThat(decoded).isEqualTo(original);
+        // V1 wire bytes use the absent/default-zero profile. Even a complete, valid V1 subset
+        // must reject unknown or P2 profiles and every extra extent field on the ordinary route.
+        var legacyWire = wire.getExactReadReceipts();
+        assertThat(legacyWire.getClosureProfileValue()).isZero();
+        assertThat(legacyWire.toByteArray()).isEqualTo(legacyWire.toBuilder()
+                .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_LEGACY)
+                .build().toByteArray());
+        for (var invalid : List.of(legacyWire.toBuilder().setClosureProfileValue(1),
+                legacyWire.toBuilder().setClosureProfile(
+                        LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK),
+                legacyWire.toBuilder().setExtentRoot(LanceBlobExtentRoot.getDefaultInstance()),
+                legacyWire.toBuilder().setExtentPack(legacyWire.getManifest()),
+                legacyWire.toBuilder().addMemberProofs(LanceBlobMemberProof.getDefaultInstance()))) {
+            var altered = wire.toBuilder().setExactReadReceipts(invalid).build();
+            assertThatThrownBy(() -> NativeDatasetReadReceiptCodec.decodeOriginalSelection(altered))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> NativeDatasetReadReceiptCodec.decode(altered, requirements))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
         var manifestOnly = manifestPlan(snapshot, partition, closure, scope, requirements);
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(manifestOnly, wire);
+    }
+
+    @Test
+    void extentPackRequiresExactOriginalRouteAndNeverBecomesLegacyMembership() {
+        String route = Sha256Digests.sha256Hex("route");
+        String dataset = "s3://bucket/db/t";
+        String intent = Sha256Digests.sha256Hex("intent");
+        String manifestPath = "_pangrova/prepared/" + intent + ".manifest";
+        var deployment = new SourceCatalogDeployment("lake", "catalog-incarnation", 2);
+        var reference = new AcceptedSourceSnapshot(deployment, "tenant", "table", 1, dataset, 3, manifestPath,
+                hash("manifest").toByteArray(), hash("schema").toByteArray(), 8, "V2", intent, 2, route);
+        var scope = new CatalogObjectMembership.Scope(route, dataset);
+        var manifest = receipt(scope, manifestPath, "manifest-v1", "manifest");
+        String packSha = Sha256Digests.sha256Hex("extent pack");
+        String packPath = "_pangrova/blob-extents/" + intent + "/" + packSha + ".bin";
+        var pack = receipt(scope, packPath, "pack-v1", "extent pack");
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1)
+                .setSourceScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        LanceBlobExtentProfile.sourceScope(reference)))
+                .setPublicationIntentSha256(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(intent)))
+                .setVersion(3).setRows(2).setDataObjects(1).setDataBytes(4).setBlobFieldId(0)
+                .setRowRootSha256(hash("row root")).setMemberRootSha256(hash("member root"))
+                .setPackIndexSha256(hash("pack index")).setPackIndexBytes(4)
+                .setPackSha256(hash("extent pack")).setPackBytes(11).build();
+        var original = AcceptedSourceClosure.extentPack(reference, manifest, root, pack);
+        assertThat(original.profile()).isEqualTo(AcceptedSourceClosure.Profile.EXTENT_PACK);
+        assertThat(original.extentPack().root()).isEqualTo(root);
+        assertThat(original.extentPack().pack()).isEqualTo(pack);
+        assertThat(original.publication()).isEqualTo(SourceRetentionIdentity.from(reference));
+        assertThat(original).isEqualTo(AcceptedSourceClosure.extentPack(reference, manifest, root, pack));
+        assertThatThrownBy(original::dataMembershipSha256).isInstanceOf(IllegalArgumentException.class);
+        // An old mutation must stop immediately, without asking the catalog to enumerate this root.
+        var authority = (SourceExactClosureAuthority) java.lang.reflect.Proxy.newProxyInstance(
+                SourceExactClosureAuthority.class.getClassLoader(), new Class<?>[] {SourceExactClosureAuthority.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("acceptedExactClosure")) return java.util.Optional.of(original);
+                    throw new AssertionError("Unexpected legacy catalog call " + method.getName());
+                });
+        assertThatThrownBy(() -> NativeDatasetMutationCodec.completeReceipts(reference, authority))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Legacy complete membership");
+
+        assertThatThrownBy(() -> new SelectedMembers(original, List.of(), Sha256Digests.sha256Hex("empty")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.attach(
+                org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder(), reference, original, 1024))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Legacy complete membership");
+        for (var invalid : List.of(root.toBuilder().setVersion(4), root.toBuilder().setPackBytes(12),
+                root.toBuilder().setPackSha256(hash("different pack")),
+                root.toBuilder().setSourceScopeSha256(hash("different source")),
+                root.toBuilder().setPublicationIntentSha256(hash("different intent")))) {
+            assertThatThrownBy(() -> AcceptedSourceClosure.extentPack(reference, manifest, invalid.build(), pack))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> AcceptedSourceClosure.extentPack(reference, manifest, root,
+                receipt(scope, "unrelated/extent.bin", "pack-v1", "extent pack")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AcceptedSourceClosure.extentPack(reference, manifest, root, manifest))
+                .isInstanceOf(IllegalArgumentException.class);
+        var legacy = new AcceptedSourceClosure(SourceRetentionIdentity.from(reference), manifest, 1, packSha);
+        assertThat(legacy.profile()).isEqualTo(AcceptedSourceClosure.Profile.LEGACY);
+        assertThat(legacy.dataMembershipSha256()).isEqualTo(packSha);
+        assertThat(legacy).isNotEqualTo(original);
+        assertThatThrownBy(legacy::extentPack).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static com.google.protobuf.ByteString hash(String text) {
+        return com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(Sha256Digests.sha256Hex(text)));
     }
 
     @Test

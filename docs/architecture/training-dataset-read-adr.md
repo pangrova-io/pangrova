@@ -117,6 +117,353 @@ is available. Public and private materialized data readers share this normal
 lifecycle; metadata-only qualification remains separate. Expiry is not a
 physical drain receipt and cannot release a retained source or generation.
 
+The same bounded local reconciliation sweep rechecks current tenant,
+privilege, row-filter and column-mask authority for active public reads.
+It uses the original durable publication scope and PostgreSQL authorization
+gate. A definitive denial records CLOSING before issuing cancellation.
+A policy denial is not a physical drain receipt, and a process restart can
+replay the recorded close. This is periodic revocation observation, not
+retroactive revocation of bytes delivered before cancellation.
+
+For external Stage media, the internal FILE retention proof binds the
+authenticated original Stage and profile revisions, exact S3 object version,
+extent, content SHA-256, and fixed retain-until horizon in one signed
+operation. The Worker verifies provider-enforced compliance retention and
+streams the bounded exact revision to verify its bytes. The response contains
+metadata only. Ordinary FILE grant endpoints cannot issue this operation.
+With the independently qualified Coordinator setting
+`pangrova.dataset.external-stage-media-qualification` enabled, a single-source
+SNAPSHOT definition can declare up to eight `external_media.members` within
+the bounded inline proof work budget. Every member records its original Stage
+and profile revisions, exact object version, whole-object SHA-256, and half-open
+interval. The original Dataset publication stores a checksummed proof root
+in the same transaction as its `PUBLISHED` decision. Exact replay reopens the
+original root and does not refresh its object version. Provider proof by
+itself does not grant consumer access or allow the engine to delete an
+external object. The separately admitted REST window (at most 64 KiB) checks
+the original Dataset manifest, media root and member interval. It evaluates
+current Dataset and Stage permissions again after exact-version Worker I/O
+and before delivery. Nonempty row filters or column masks prevent raw media
+delivery. The Python `pangrova.dataset_external_media` entry points verify
+the server's exact window digest and do not fall back to a current version.
+These checks cannot revoke previously delivered bytes. Large paged manifests,
+native external-media Flight delivery and managed-copy retirement remain
+separate capabilities.
+
+An ordinary public multi-source SNAPSHOT may additionally declare the exact
+`external_media_sources` JSON object: each inline media member ID maps to one
+original qualified source ID present in `source_snapshots`. All declared
+members must appear exactly once; no extra or foreign source is allowed.
+The existing `source_consistency` version-vector evidence remains mandatory.
+Publication uses the original Dataset transaction and all exact source holds
+and Stage version/retention proofs. Every source, even a label-only source
+without media, must have current independent untransformed SELECT authority.
+Metadata exposes the mapped `sourceId` per member for this multi-source
+contract, and the SDK rejects missing or foreign IDs. The association is
+producer-declared, not independent physical row provenance, global atomicity,
+or a substitute for per-source retention or Stage authorization. Managed-copy
+and derived media still require their original narrower contracts: an inline
+multi-source cohort cannot be used as a derivation ancestor.
+The original singleton wire and historical definition identity are unchanged.
+
+For the ordinary paged multi-source SNAPSHOT variant, the same immutable
+`external_media` header commits the original ordered Merkle declaration.
+Instead of a large inline `external_media_sources` map, each declaration
+page includes `sourceAssociations` (one exact qualified source ID for every
+member on that page). The original leaf digest includes this map; changing
+the source assignment, replaying a different version, or omitting one
+mapped member cannot preserve that leaf. Both admission and the original
+database membership/proof owner check the exact frozen source vector.
+The server reopens only the original retained page, revalidates all source
+holds and independent current permissions, and returns each member's
+`sourceId` on discovery. The existing bounded SDK page/window API applies.
+The optional field is absent from the legacy singleton wire, preserving
+its original byte-level commitments. Managed-copy declarations are excluded
+from this multi-source cohort. A raw paged multi-source original may be a
+data ancestor of an independently retained singleton Iceberg paged derived
+output only under the current complete authority contract below.
+
+For an existing qualified publisher session and a nonempty member, the
+SDK reads the first bounded interval without receiving a storage locator:
+
+```python
+from pangrova.dataset_client import get_snapshot_dataset_manifest
+from pangrova.dataset_external_media import discover_external_media, read_external_media_window
+
+dataset = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+retained = discover_external_media(client, dataset)
+member = next(item for item in retained.members if item.length)
+data = read_external_media_window(
+    client, retained, member.member_id, offset=member.offset, length=min(member.length, 64 * 1024)
+)
+```
+
+For multiple intervals of the **same** retained member, issue one bounded
+request instead of multiple round trips. Results follow request order, and no
+partial response is returned if an interval, original receipt, or current
+authorization fails. Only overlapping or consecutive intervals are combined;
+a batch never reads an unrequested gap, crosses a member, or changes original
+storage identity.
+
+```python
+from pangrova.dataset_external_media import ExternalMediaWindowRequest, read_external_media_windows
+
+member = next(item for item in retained.members if item.length >= 2)
+left, right = read_external_media_windows(
+    client, retained, member.member_id,
+    (ExternalMediaWindowRequest("left", member.offset, 1),
+     ExternalMediaWindowRequest("right", member.offset + 1, 1)),
+)
+```
+
+The API permits at most 32 intervals, 64 KiB per interval or coalesced Worker
+read, and 256 KiB of returned bytes (overlapping requests count separately).
+The single and batched HTTP routes share per-Coordinator in-flight response
+limits: 2 MiB per authenticated tenant and 16 MiB total, charging requested
+payload bytes plus 1 KiB per interval. Admission counts pending Worker
+operations and bodies still being delivered, independent of the media cache.
+Requests over budget receive HTTP 429 with `Retry-After: 1`. A charge is
+released only after the read has settled and HTTP delivery has completed or
+disconnected. Once the HTTP layer observes a disconnect, the read starts no
+new Worker windows and does not deliver the reply or cache a window returning
+after that signal. An already issued, bounded Worker window stays charged
+until it returns or reaches its existing deadline.
+These are logical response-byte limits, not JVM heap estimates.
+For up to 32 intervals across independently authorized members of this same
+frozen Dataset root, pass ordered `(member_id, ExternalMediaWindowRequest)`
+pairs to `read_external_media_members`. Request IDs are unique across the
+whole batch. The Coordinator verifies every requested member, range and Stage
+before opening any Worker stream, rechecks current authorization before
+delivery, and never merges requests across members. Neither API exposes
+provider paths or speculatively prefetches across members. The batch
+response is `application/vnd.pangrova.dataset-media-windows`: the eight
+ASCII version bytes `PGMW0001`, a four-byte unsigned big-endian metadata
+length, UTF-8 JSON receipts (at most 40 KiB), and raw slices in receipt order.
+Each receipt has its member ID, request ID, absolute byte offset, length, SHA-256 and
+completion status. The SDK exposes no partial results if a header, byte
+extent, checksum or terminal receipt differs.
+
+Repeated explicit reads may reuse an exact original Worker window for up to
+30 seconds. Cache keys bind tenant, authenticated principal, frozen Dataset
+manifest and media root, Stage and storage profile revision, immutable
+object receipt, member, and exact interval. Every hit still obtains the
+original signed authorization and rechecks the current Stage and Dataset
+owner before delivery. The Coordinator limits charged payload and entry costs
+to 512 KiB per tenant and 4 MiB total; this is an accounting budget, not an
+assertion about total JVM allocations. A different root, subject, version,
+or interval misses. The cache does not discover or prefetch additional data.
+For a managed Stage copy, discovery and delivery also rejoin the original exact
+Stage winner to this Dataset version's still-held accepted source pin. A pin
+held only by another Dataset version cannot keep the first version readable.
+Releasing one version has no effect on a separate current pin. The read guard
+does not authorize object deletion or treat a released Dataset pin as evidence
+that older ordinary table snapshots no longer refer to the winner.
+
+A retained external-media Dataset can add an immutable
+`external_media_quality` policy to its definition. The policy must name every
+original member exactly once, with an explicit business group and split:
+
+```json
+{
+  "revision": "episode-split-v1",
+  "allowedUses": ["TRAINING", "EVALUATION"],
+  "minimumCounts": {"TRAIN": 1, "TEST": 1},
+  "assignments": [
+    {"memberId": "camera-train", "groupId": "journey-1", "split": "TRAIN"},
+    {"memberId": "camera-test", "groupId": "journey-2", "split": "TEST"}
+  ]
+}
+```
+
+Before the original SNAPSHOT publication is committed, Governance evaluates
+the **Worker-proved** roster. Duplicate exact content/range, a business group
+shared between splits, overlapping intervals of the same proved content across
+splits, empty media, and missing minimum split coverage all reject publication.
+Changing the assignment changes the frozen definition; it does not amend a
+published version. New quality-enabled publications also compare the digest of
+each member's exact selected bytes, including clips copied into different
+outer objects. Whole-object members reuse their original proved content digest.
+Partial members reopen only the admitted retained ranges through the existing
+Stage authority in ordered 64 KiB windows and stream SHA-256 over the actual
+bytes. The sum of partial-range verification bytes is capped at 64 MiB per
+quality publication; over-budget verification fails before any of these range
+requests. This bound is additional to the original whole-object proof work
+bound and does not restrict ordinary large-object Dataset reads. The quality
+decision seals the resulting ordered member digest roster against the original
+media root as `sliceDigestsSha256`. Historical decisions without this evidence
+are not upgraded; replay retains their original meaning and receipt. The original proof-root transaction stores passing
+metadata with the immutable definition, proof and policy digests, the
+declared usage and measured split counts. An absent or mismatched decision
+cannot publish a quality-enabled version, and retries cannot replace
+an accepted decision. Old non-quality roots remain read-only and no approval
+is synthesized for them. Allowed-use entries are policy metadata, not a substitute for authorization.
+
+A policy may also declare overlapping `cohorts` in addition to each member's
+primary business group. Each cohort has an `id`, a `kind` (document, episode,
+drive, or reviewed near-duplicate), an `evidenceSha256` covering the external
+review, and the exact original `members`. Supply the reviewed candidate groups
+from your independent workflow; this does not run a similarity model or replace
+its quality evaluation. Every member of each cohort must belong to the same
+split. The Coordinator and the original PostgreSQL proof-root transaction
+reject cross-split or foreign membership even when byte digests differ. Missing
+cohorts leave previous canonical policy bytes unchanged.
+
+An executable small-image qualification is available in
+`examples/python/multimodal_near_duplicate_review.py`.
+Run it with Pillow installed and a private, frozen input directory:
+
+```bash
+python examples/python/multimodal_near_duplicate_review.py \
+  --source-dir ./frozen-images --review ./review.json --report ./report.json
+```
+
+The input declares `generation`, an integer Hamming `threshold`, `members`
+(`id`, simple PNG/JPEG `name`, and the exact original `sha256`), and
+independently annotated `reviews` (`members`: exactly two IDs; `duplicate`:
+Boolean). Review a sample independently of the candidate output so the labels
+include misses. The report records all candidate pairs, model and decoder
+versions, metric, generation, and precision and recall measured only on the
+labeled pairs. Unreviewed candidates do not become cohorts, and a human-confirmed
+miss must still be grouped. After review, copy its `cohorts` and
+`similarityEvidence` into the existing quality policy for the same original
+roster. The source binding commits all selected-byte digests and the
+model/report identity, and the Coordinator compares it against independently
+verified retained byte evidence before publication. The original proof root
+still owns source versions and coordinates. The digest is not a signature or
+proof of an independently run model. Do not reuse the report after changing
+the reviewed bytes.
+
+This reference dHash is limited to small still images. Its re-encoding example
+also intentionally demonstrates a collision and a transformation it misses.
+Its measured precision and recall are neither vector-index recall nor a
+production qualification of the model. Decoder quality and independent release
+sign-off remain separate checks.
+
+The existing authorized retained Dataset reader can retrieve the exact
+metadata-only passing decision with
+`get_external_media_quality(client, retained_media_manifest)`. It returns
+the bound definition/root/policy digests, allowed usage and split counts.
+This is not a byte grant or a general quality report for failed candidates.
+A version without an original passing decision returns a missing response;
+an inaccessible, expired, or changed original Dataset does not return metadata.
+
+A successful ordinary external-media read records one source identity through
+the existing query lineage owner: its logical Dataset name, exact Dataset
+manifest, exact media root and a digest of the ordered proved slices. The
+lineage contains no raw bytes, client correlation IDs, raw member names or
+storage coordinates. It records what was actually read, not other declared
+members or an uncompleted candidate.
+
+An external-media version can attach an immutable
+`external_media_derivation` recipe to its definition. It names a different
+already published original input in the same authenticated tenant by
+catalog/schema/Dataset, version, Dataset manifest SHA-256 and media root
+SHA-256. The recipe also fixes the processing program version/digest,
+parameter digest, optional model digest, output schema digest and the
+complete map of original output member IDs to expected SHA-256. A new
+derived release exposes each entire non-empty output object (offset 0 and
+length equal to its original proved object size); an output digest cannot
+qualify another slice of that object. The public CREATE and independent
+Worker-proof publication checks enforce the same extent. Original input
+members may still be bounded slices; existing historical definitions and
+receipts retain their original canonical identity.
+
+Before publication, Pangrova authorizes the original input independently,
+rejects an output retention horizon beyond the input's, checks the original
+root, and compares the observed output schema and Worker-proved digests with
+the recipe. Inputs are checked again before the original publication commits.
+This records which program/version and inputs the submitter declares; it does
+not execute an external program or independently certify an external review.
+
+For an already-published native ASYNC embedding column, a recipe can also
+name its exact generated-value receipt with `nativeGeneratedValue`:
+`artifactId`, `generation`, `sourceId`, `sourceSnapshot`,
+`manifestSha256`, `targetColumn` and `modelSignatureSha256`.
+The existing generated-value owner must resolve the single primary source
+and its retained direct-projection VECTOR column, complete source split
+coverage, original dispatch model deployment digest and signature, ordered
+input columns and physical row-locator contract. Admission, fresh publication
+and data delivery fail closed on a missing or unauthorized original receipt.
+Recipes without this optional contract retain their earlier external
+derivation semantics and are not upgraded to native model evidence.
+The native-generated derivation form is denied by default. A valid original
+generation is necessary but insufficient: only an explicitly enrolled,
+independently signed private witness role can authorize the same original
+fenced Worker read. The actual immutable per-row input witnesses must be
+returned and reconciled with the independently observed Stage selected-byte
+roster at creation, publication and data delivery. No provider call, ordinary
+generated read role or submitter-provided digest substitutes for this proof.
+
+The frozen deployment version and model signature authenticate Pangrova's
+declared execution contract; the OpenAI-compatible HTTP provider does not
+independently observe model weight bytes. In the hosted Ollama qualification
+fixture, the separately prepared immutable image is verified against the
+actual manifest and every referenced blob before the model is invoked.
+That test-only evidence does not qualify third-party or mutable production
+endpoints. A production deployment must supply its own independently trusted
+provider artifact/serving identity before claiming exact model weights. Local
+MinIO and OSS SDK wire fixtures exercise versioned paths; neither establishes
+a production cloud deployment or a completed hosted acceptance by itself.
+The existing annotation controls can restrict a derived release to specific
+approved revisions. Subsequent withdrawal blocks further protected media
+delivery along that data lineage without mutating or deleting its immutable receipts.
+
+Set the recipe's `supersedes` to `null` for an initial derived version. For a
+revision, set it to the same logical Dataset's earlier published version
+and its exact manifest and media root. The original proof-root transaction
+permits one initial derived revision and one direct successor per
+predecessor. Concurrent successors cannot overwrite each other or replace
+previous proofs. The recipe may still refer separately to a different
+immutable Dataset as its input.
+
+For a trusted local example with the already prepared derived definition and
+exact predecessor receipt, the original SQL admission and publication are
+used without any special write route:
+
+```python
+import json
+
+version = 2
+payload = json.dumps(derived_definition, ensure_ascii=False).replace("'", "''")
+client.execute_update(f"CREATE TRAINING DATASET lake.training.labels VERSION {version} AS '{payload}'")
+client.execute_update(f"PUBLISH TRAINING DATASET lake.training.labels VERSION {version}")
+```
+
+Use the authorized catalog, schema and original proof receipts in place of
+the example names. A successful revision preserves older retained versions;
+it does not independently approve labels or store their payload in the
+Metastore.
+
+For a bounded incremental example, use `examples/python/multimodal_derivation_plan.py`.
+It uses one exact DAG for planning and execution. Each source supplies its
+pinned Dataset manifest, calibration, annotation, purpose-policy identity and
+the SHA-256 of its exact input bytes. `RetainedMediaInputs` uses the original
+Python Dataset media endpoints and rechecks the authority before returning an
+execution. Its application-owned policy check is additional, not a replacement
+for Dataset and Stage permissions.
+
+Run `execute` with previously verified immutable receipts to reuse only exact
+transcripts, then run an independent full pass without prior receipts. The
+example validates every retained input or reused output it actually reads,
+compares the two complete results, and refuses mismatched candidate, transcript,
+schema/recipe evidence, or output bytes. Supply an authorized registered
+computation, not a caller-provided executable. The local regression changes
+calibration and annotation separately, runs incremental SQL against a distinct
+full recomputation, and checks that unaffected outputs stay reusable.
+
+After staging outputs through the original authorized write workflow, use
+`publish_verified_outputs` with the prepared Dataset definition. Set
+`parametersSha256` to the execution's pinned candidate digest, which includes
+the source and job identities. The recipe's original Dataset manifest must be
+an actual input referenced by the verified computation, not an unrelated or
+unused release. The helper checks the complete qualified output
+roster, including its full object sizes and extents, before issuing the original
+CREATE / PUBLISH SQL with stable request identities. A hash that matches the
+object is insufficient if the member exposes only part of the verified output. The Coordinator still independently verifies source authority,
+approved annotation receipts, output schema and Worker proofs. On an ambiguous
+reply, inspect the same version before making a new submission. This example is
+bounded to 64 MiB of measured work per run and is not a production-scale result.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page
@@ -302,10 +649,22 @@ Ordered split reads require separate execution and replay evidence.
 
 The version vector is explicit per-source, for example `A@old` and `B@new`.
 Independent later commits and mutable tags cannot replace either retained
-numeric snapshot or its physical identity. Dataset retention is not a
-globally simultaneous snapshot, distributed transaction or atomic cut;
-applications needing cross-source consistency supply an already consistent
-version set.
+numeric snapshot or its physical identity. New public multi-source Dataset
+definitions require a `source_consistency` object containing:
+
+- `kind`: `PRODUCER_ATTESTED_VERSION_VECTOR_V1`.
+- `source_vector_sha256`: SHA-256 of the canonical `source_snapshots` JSON
+  object (sorted keys, compact JSON, UTF-8, snapshot tokens remain strings).
+- `producer_evidence_sha256`: SHA-256 of the producer's external evidence
+  artifact documenting why these particular versions belong together.
+
+The server checks that the reference covers this exact vector and freezes
+both digests into the same Dataset definition and publication identity. It
+does not fetch or independently verify the artifact or establish a globally
+simultaneous snapshot, distributed transaction or atomic cut. All original
+per-source authorization, publication and retention checks still apply. A
+previously published root without the new field remains readable without
+being rewritten or acquiring a retroactive attestation.
 
 ### Stable physical locator page qualification
 
@@ -806,6 +1165,37 @@ order: source revision, original catalog deployment and read identity, retained 
 scope and protected one-branch plan hash. The existing durable manifest root commits this complete
 vector, including empty sources. V312 qualifies staging uniqueness by occurrence ID while retaining the
 real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
+The qualified external-media proof root stores up to 128 declared members in
+immutable PostgreSQL metadata pages of eight members, with a fixed 64 MiB
+total proof-work ceiling. Several clips share a whole-object proof only
+within one publication, with the exact same immutable Stage, profile revision,
+path, version, content digest, and requested horizon. Each clip still checks
+its own range and current access. The 64 KiB read-window limit is independent.
+A signed proof/window has a 25-second Worker budget before the caller's
+30-second transport limit. Exact-version HEAD, GET opening, streamed bytes
+and final delivery share the same remaining deadline. Unrelated FILE and
+object-store operations retain their existing timeouts.
+The original Dataset transaction seals every page
+before publication; reopening verifies ordinal, cardinality, the page byte
+checksum, and the unchanged canonical manifest root. Discovery returns one
+page at a time; continuation requests bind the original media root and page
+ordinal, and the SDK refuses a root change, duplicate member or unexpected
+successor. The original root durably commits each ordinal checksum; metadata
+and byte-window admission look up only the selected indexed page, rather
+than reading the whole roster on each request. Neither this bounded
+qualification nor metadata paging confers deletion rights. Larger manifest
+intake and live object-storage qualification remain separate.
+
+An optional `external_media.managedPublications` map associates a declared
+member ID with the publication UUID returned by an already accepted Stage
+FILE import. It does not import data or grant access by itself. The original
+Dataset publication transaction requires the exact Stage winner, provider
+scope and object version/digest, that same accepted Lance snapshot, and its
+active original Dataset connector pin. Unqualified sources or invented UUIDs
+fail. The same external Stage permissions and immutable media proof still
+apply. This records managed-copy provenance; it does not make a selected
+Stage winner eligible for deletion.
+
 The existing bounded member index and application-confirmed checkpoint select exactly one original
 occurrence; the real Native whole-object or selected partition path forms its result task under the
 original retained read lease.
@@ -816,3 +1206,202 @@ two grants `ICEBERG:LANCE` and `LANCE:PAIMON` cannot authorize a three-source re
 For example, if the selected Iceberg and Paimon snapshots each contribute the value `7`, the reader
 receives both occurrences even if their table names and projected columns match. Use the member
 identity and confirmed position to track progress. Deduplicating by the projected value loses data.
+
+### Large, original external-media declarations
+
+The paged declaration format `dataset-media-declarations-v2` keeps declaration
+intake, independent Worker retention verification, proof commitments and
+publication under the **same Dataset version and original retained source
+owner**. Each request carries up to eight members and a bounded Merkle
+membership path. The SQL owner processes one verified page per publication
+call; a version remains `PUBLISHING` until its complete original proof tree
+is atomically sealed. Restart resumes the durable next page rather than
+reopening or substituting earlier source versions.
+
+For an authorized producer, provide globally ordered, exact Stage member
+declarations (the same member objects as the existing inline syntax), then
+prepare the root and upload only bounded metadata pages. The local producer
+stores its temporary commitment nodes on disk and never loads the entire
+member roster into memory.
+
+```python
+import json
+from pangrova.dataset_media_declaration import (
+    build_media_declaration, append_media_declaration, publish_paged_media,
+)
+from pangrova.dataset_client import get_snapshot_dataset_manifest
+from pangrova.dataset_external_media import iter_external_media_selections, read_external_media_window
+
+with build_media_declaration(ordered_declaration_pages, scratch_directory=local_scratch) as prepared:
+    definition["external_media"] = prepared.header
+    payload = json.dumps(definition, ensure_ascii=False).replace("'", "''")
+    client.execute_update(f"CREATE TRAINING DATASET lake.training.media VERSION 1 AS '{payload}'")
+    for ordinal, declaration, siblings in prepared.pages():
+        append_media_declaration(client, "lake", "training", "media", 1,
+                                 prepared.header, ordinal, declaration, siblings)
+    status = publish_paged_media(client, "lake", "training", "media", 1, prepared.header)
+
+manifest = get_snapshot_dataset_manifest(client, "lake", "training", "media", 1)
+for selection in iter_external_media_selections(client, manifest):
+    member = selection.members[0]
+    if member.length:
+        data = read_external_media_window(client, selection, member.member_id,
+                                          offset=member.offset, length=min(member.length, 64 * 1024))
+        # Consume the independently authorized interval here.
+```
+
+The owner-only declaration progress endpoint reports the immutable header,
+declared page count, verified page count and lifecycle state; no provider
+credentials, media bytes or access capabilities are returned. The SDK
+validates those counts and does not silently retry an unchanged proof
+position. Resume with the exact saved header and Dataset version.
+
+Paged publication retains a distinct domain-separated proof root and
+immutable page-tree commitments, while previously published inline v1 roots
+retain their original bytes and response shape. A random page or member
+lookup reads only its original indexed metadata and bounded tree path; raw
+window reads and review actions still reauthorize the original source and
+Stage, and managed copies still require original accepted FILE custody.
+The eager full-roster SDK discovery remains bounded; use the page iterator
+for large media.
+
+The declared maximum is a metadata admission limit, not a measured production
+throughput or storage-scale qualification. A paged derived-media recipe commits
+the exact original declaration header in `outputDeclaration`, not an inline
+`outputMembers` roster. Every output member must cover its complete retained
+object; publication checks the admitted output pages, bounded current source
+and predecessor authority, ancestor approval, and the independently verified
+original quality receipt when declared. These exact owner and resume contracts
+are tested internally. The public source contract accepts a raw paged
+multi-source original or a retained singleton Iceberg, Paimon or Lance
+original and an independent singleton Iceberg paged derived output. Every
+source owner, current Stage authority, exact immutable page and original
+approval chain must qualify before publication. A bounded recursive data chain
+may end in either ordinary raw shape; every intermediate paged derived input
+must have its own independent Iceberg hold and complete current Stage witness
+for the same authenticated subject and authorization revision. A managed
+singleton is permitted only when its actual managed declaration has exact
+accepted Lance FILE/Stage custody under the original retained pin. The
+database acknowledgement derives the managed marker from the immutable
+declaration page; an ordinary marker is never a substitute for that proof,
+including at a recursive terminal input.
+
+A direct ordinary (non-managed) raw input may also reference the exact earlier
+published paged output of the same logical Dataset as its audit predecessor
+(supersedes). Its retained independent Iceberg hold, root and current
+PREDECESSOR page authority are checked separately from data INPUT authority.
+The predecessor's earlier audit history is not traversed as data ancestry.
+The supersedes combination with managed or recursively derived data inputs
+remains unsupported; no fallback is allowed. Native-generated paged outputs,
+other output formats and specialized Blob/tensor/physical delivery are also
+outside this contract. Existing inline derivations and the separate original
+Native-generated witness path retain their behavior.
+
+Subsequent reads bind the exact authenticated subject, authorization revision
+and generation to the existing read lease. Bounded media requests recheck the
+same witness before and after delivery; original authority changes, source
+retirement and approval withdrawal prevent new delivery and revoke affected
+active leases through their original drain owner. Withdrawal does not delete
+or revoke an otherwise authorized original raw version; the original Stage
+and snapshot readability and retention owner remain independent. Real PostgreSQL
+transition tests cover synthetic original source owners, current ancestor/lease checks,
+audit revisions and missing managed evidence. The corresponding formal
+MinIO/Worker/Flight fixture sources compile; actual linked Native execution,
+managed provider-positive acceptance and deployed Native/Flight qualification
+remain required and are not implied by those local database tests.
+
+The private generated-input witness is an explicit signed deployment, separate
+from both the generated-value producer and its ordinary overlay reader. A
+Coordinator or Worker process configures **at most one** private witness mode:
+the original local reader, or the versioned remote reader. Mixed local/remote
+private witness cohorts in one Coordinator are not admitted. The remote mode
+uses the same original held child query, authenticated Worker callback, Native
+digest-only read and retention owner, with immutable typed S3/OSS object
+versions on the exact original generated values and row-locator pair. The
+signed configuration binds the Worker, tenant, original root, routing,
+credential reference and maximum (at most 64 MiB). The exact credential is
+resolved only by the Worker after the held task and artifact are authorized.
+Normal startup grants neither mode by default; ordinary generated overlays
+cannot supply this private proof. Actual release qualification must verify the
+matching Coordinator, Worker, Native and inventory, not just a test fixture.
+
+
+Retired, never-published declaration intake shares the existing bounded retired-manifest
+maintenance budget. Only an unverified declaration row without proof is reclaimable, after
+the original snapshot owner is terminal, all enrolled source holds were never acquired or
+carry exact release acknowledgements, and no active read lease/root exists. Verified pages,
+their proof nodes, historical roots and provider objects are never reclaimed by this step.
+The original owner retains declared/proved/discarded counts and the discard audit timestamp.
+This is metadata-only reclamation; it does not authorize storage object deletion.
+
+
+The final paged publication witness also covers current original Stage authorization,
+not just the immutable media proof. The existing PostgreSQL authorization revision and
+shared/exclusive publication gate already order all local Stage/profile/ACL mutations.
+The original owner captures that actual revision and canonical authenticated
+principal/group/attribute claims. Every verified page advances independent current
+Stage metadata coverage. On a changed revision or subject, only authority coverage
+resets; previously verified physical bytes and their Merkle commitments remain
+untouched. A resumed PUBLISH checks at most one previously verified page's Stage
+and managed custody without retransferring media, until full current coverage is
+restored. The terminal original transaction verifies both the proof and current
+authorization coverage under the same shared gate and records the admission receipt.
+Published historical roots without this newer receipt are not retroactively qualified;
+their exact media reads still independently authorize the selected Stage.
+
+The progress DTO exposes bounded verified pages, authorization generation and checked
+pages. A newer authority generation may legitimately restart metadata coverage while
+verified pages remain monotonic. An unchanged generation and unchanged progress does
+not authorize blind retries. A globally unrelated authority mutation may conservatively
+require metadata rechecks; it does not authorize retransferring or altering proof bytes.
+Production-scale mutation rate and recheck cost require separate measurement.
+
+
+### Bounded frozen quality assignment declarations
+
+A paged media definition may admit an independently committed
+`dataset-media-quality-declarations-v2` header with equal member count, explicit
+revision, allowed uses, split minima and a separate ordered assignment Merkle
+root. The original media declaration PUT atomically stores the corresponding
+quality assignment page on the same original Dataset page; every member identity
+and ordinal must match. The commitment has separate hash domains from media,
+and an exact replay cannot change any group, split or sibling. The SDK prepares
+both commitments using the same bounded disk-backed builder. These records
+contain metadata only and do not declare any passing quality decision.
+
+Declarations do not qualify publication. The original Worker independently
+hashes each retained byte slice; the original Dataset owner stores only exact
+digest/interval/assignment metadata, rejects duplicate slices and cross-split
+groups, and scans at most 128 immutable rows per step for cross-split overlaps
+using a durable keyset cursor. The same original root transaction requires the
+complete verified scan, split minima and currently valid Stage authority before
+sealing `dataset-media-exact-v2`. Published quality reads use the original
+authorization revision and subject, returning bounded metadata-only recheck
+progress (HTTP 202) until every original Stage page has been reauthorized;
+nothing changes the frozen proof or retransfers business bytes.
+
+An assignment can additionally commit up to 16 overlapping typed DOCUMENT,
+EPISODE, DRIVE or REVIEWED_NEAR_DUPLICATE cohort memberships. Every cohort
+requires at least two independently proved members with the same split, kind
+and immutable review digest. A typed reviewed near-duplicate group is not an
+ANN calculation; its producer-supplied digest is a review identity only. An
+optional application-attested similarity review may now bind the exact original
+selected-byte digest roster, using a streaming source commitment separate from
+the physical proof hash. The original owner recomputes this commitment from
+every independently verified retained slice; altered source, report/model,
+index generation, metric or threshold cannot pass against the same binding.
+The receipt binds the reviewed metadata, not server-side ANN execution or a
+proof that the retained model/index generation is itself authoritative.
+
+An optional frozen producer-attested validator plan commits the authenticated
+original producer, validator artifact and explicit member/aggregate/coverage
+thresholds. Each exact assignment commits one observation; the original
+retained slice digest must agree with independently observed bytes. The
+original owner evaluates each member and weighted totals, with distinct
+coverage capped at the requested minimum (at most 256 per dimension). The
+policy commitment binds the validator plan and observation Merkle root. The
+producer attests media validity, source permission, label consistency and
+other observations; this receipt does not imply that Pangrova independently
+executed an industry decoder, model or ANN, nor does it prove production
+scale/throughput. Old inline and already published non-validator commitments
+preserve their original bytes and retain their prior evidence semantics.

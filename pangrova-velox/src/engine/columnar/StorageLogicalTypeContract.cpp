@@ -1,6 +1,9 @@
 #include "engine/columnar/StorageLogicalTypeContract.h"
 
 #include <arrow/type.h>
+#include <openssl/evp.h>
+#include <array>
+#include "capabilities/capability/FunctionContractEncoding.h"
 #include <arrow/extension/uuid.h>
 #include <arrow/array.h>
 #include <google/protobuf/descriptor.h>
@@ -260,6 +263,65 @@ void validateVectorResultArray(const protocol::v2::LogicalType& logical_type, co
   };
   if (array.type_id() == arrow::Type::LIST) check(static_cast<const arrow::ListArray&>(array));
   else check(static_cast<const arrow::FixedSizeListArray&>(array));
+}
+
+std::string tabularVectorSchemaCommitment(const substrait::NamedStruct& schema,
+    const google::protobuf::RepeatedPtrField<protocol::v2::ResultColumnLogicalType>& columns) {
+  if (columns.empty()) return {};
+  if (!schema.has_struct_() || columns.size() > 256 ||
+      columns.size() > schema.struct_().types_size() ||
+      !schema.GetReflection()->GetUnknownFields(schema).empty()) mismatch();
+  std::string wire;
+  auto number = [&](uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      wire.push_back(static_cast<char>((value >> shift) & 0xff));
+    }
+  };
+  auto frame = [&](std::string_view value) {
+    if (value.size() > std::numeric_limits<uint32_t>::max()) mismatch();
+    number(static_cast<uint32_t>(value.size()));
+    wire.append(value);
+  };
+  frame("pangrova.tabular-vector-logical-types-v1");
+  frame(encodeFunctionContract(schema));
+  number(static_cast<uint32_t>(columns.size()));
+  int64_t previous = -1;
+  for (const auto& column : columns) {
+    if (column.column_index() >= static_cast<uint32_t>(schema.struct_().types_size()) ||
+        static_cast<int64_t>(column.column_index()) <= previous || !column.has_logical_type() ||
+        !column.GetReflection()->GetUnknownFields(column).empty()) mismatch();
+    const auto& logical = column.logical_type();
+    const auto dimension = requireStorageVectorDimension(logical);
+    const auto& list = logical.substrait_type().list();
+    const auto& child = list.type();
+    const bool fp32 = child.has_fp32();
+    protocol::v2::LogicalType canonical;
+    canonical.set_canonical_sql("VECTOR(" + std::to_string(dimension) + (fp32 ? ")" : ",DOUBLE)"));
+    auto* expectedList = canonical.mutable_substrait_type()->mutable_list();
+    expectedList->set_nullability(list.nullability());
+    if (fp32) {
+      expectedList->mutable_type()->mutable_fp32()->set_nullability(child.fp32().nullability());
+    } else {
+      expectedList->mutable_type()->mutable_fp64()->set_nullability(child.fp64().nullability());
+    }
+    auto* dim = canonical.add_constraints();
+    dim->set_name("dimension");
+    dim->set_integer_value(dimension);
+    auto* element = canonical.add_constraints();
+    element->set_name("element_type");
+    element->set_string_value(fp32 ? "FLOAT32" : "FLOAT64");
+    if (encodeFunctionContract(canonical) != encodeFunctionContract(logical) ||
+        encodeFunctionContract(logical.substrait_type()) !=
+            encodeFunctionContract(schema.struct_().types(column.column_index()))) mismatch();
+    number(column.column_index());
+    frame(encodeFunctionContract(logical));
+    previous = column.column_index();
+  }
+  std::array<unsigned char, 32> digest{};
+  unsigned int length = 0;
+  if (EVP_Digest(wire.data(), wire.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1 ||
+      length != digest.size()) mismatch();
+  return std::string(reinterpret_cast<const char*>(digest.data()), digest.size());
 }
 
 }  // namespace pangrova::capability

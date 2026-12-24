@@ -1133,6 +1133,13 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       }
       resp = NativeDatasetControl::observeExternalManifest(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF:
+      if (executor_handle != 0) {
+        resp = errorResponse("Original extent proof is not a generic task executor command");
+        break;
+      }
+      resp = NativeDatasetControl::proveBlobExtent(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
       resp = NativeDatasetControl::planBlob(cmd);
       break;
@@ -1141,6 +1148,8 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE:
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT:
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE:
       resp = NativeDatasetControl::controlBlobStage(cmd, globalVeloxMemoryGovernor());
       break;

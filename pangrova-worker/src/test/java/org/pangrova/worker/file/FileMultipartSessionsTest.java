@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -13,7 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.filesystem.api.object.MultipartUpload;
+import org.pangrova.common.file.FileAccessSignature;
 import org.pangrova.filesystem.local.object.LocalObjectStoreAccessorProvider;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -27,15 +28,15 @@ class FileMultipartSessionsTest {
     void idleMultipartMaintenanceProcessesBoundedExpiredSessionsAndKeepsFreshOne() throws IOException {
         var now = new AtomicLong(1_000L);
         try (FileSpaceFileResource clocked = clocked(now)) {
-            var stale = new java.util.ArrayList<MultipartUpload>();
+            var stale = new java.util.ArrayList<FileSpaceFileResource.MultipartSession>();
             int count = FileMultipartSessions.MAX_ABORTS_PER_TICK + 2;
             for (int i = 0; i < count; i++) {
-                var upload = clocked.beginMultipart(writeGrant(EXPIRY), null);
+                var upload = begin(clocked);
                 clocked.uploadPart(writeGrant(EXPIRY), upload.uploadId(), 1, 1, stream("x"));
                 stale.add(upload);
             }
             now.set(1_001L);
-            MultipartUpload fresh = clocked.beginMultipart(writeGrant(EXPIRY), null);
+            var fresh = begin(clocked);
             now.set(1_000L + FileSpaceFileResource.MULTIPART_SESSION_MILLIS);
 
             var first = clocked.cleanupExpiredMultipartUploads();
@@ -46,12 +47,12 @@ class FileMultipartSessionsTest {
             assertThat(second.attempted()).isEqualTo(2);
             assertThat(second.settled()).isEqualTo(2);
             Path parts = root.resolve(".pangrova-multipart");
-            for (var retired : stale) assertThat(parts.resolve(retired.uploadId())).doesNotExist();
-            assertThat(parts.resolve(fresh.uploadId())).exists();
+            for (var retired : stale) assertThat(parts.resolve(providerId(retired))).doesNotExist();
+            assertThat(parts.resolve(providerId(fresh))).exists();
             var empty = clocked.cleanupExpiredMultipartUploads();
             assertThat(empty.attempted()).isZero();
             clocked.close();
-            assertThat(parts.resolve(fresh.uploadId())).exists();
+            assertThat(parts.resolve(providerId(fresh))).exists();
         }
     }
 
@@ -59,7 +60,7 @@ class FileMultipartSessionsTest {
     void ordinaryClosePreservesCallerInterruptAndDoesNotRetireFreshUpload() throws Exception {
         var now = new AtomicLong(1_000L);
         try (FileSpaceFileResource clocked = clocked(now)) {
-            var fresh = clocked.beginMultipart(writeGrant(EXPIRY), null);
+            var fresh = begin(clocked);
             var outcome = new java.util.concurrent.CompletableFuture<Boolean>();
             var closer = new Thread(() -> {
                 Thread.currentThread().interrupt();
@@ -73,7 +74,7 @@ class FileMultipartSessionsTest {
             closer.start();
             assertThat(outcome.get(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             closer.join();
-            assertThat(root.resolve(".pangrova-multipart").resolve(fresh.uploadId())).exists();
+            assertThat(root.resolve(".pangrova-multipart").resolve(providerId(fresh))).exists();
         }
     }
 
@@ -81,9 +82,9 @@ class FileMultipartSessionsTest {
     void failedExpiredCleanupRetainsOwnershipForRetry() throws IOException {
         AtomicLong now = new AtomicLong(1_000L);
         try (FileSpaceFileResource origin = clocked(now)) {
-            MultipartUpload stale = origin.beginMultipart(writeGrant(EXPIRY), null);
+            var stale = begin(origin);
             origin.uploadPart(writeGrant(EXPIRY), stale.uploadId(), 1, 1, stream("x"));
-            Path parts = root.resolve(".pangrova-multipart").resolve(stale.uploadId());
+            Path parts = root.resolve(".pangrova-multipart").resolve(providerId(stale));
             Path saved = root.resolve("saved-parts");
             Files.move(parts, saved);
             Files.createSymbolicLink(parts, saved);
@@ -98,6 +99,18 @@ class FileMultipartSessionsTest {
             assertThat(retry.settled()).isEqualTo(1);
             assertThat(parts).doesNotExist();
         }
+    }
+
+    private FileSpaceFileResource.MultipartSession begin(FileSpaceFileResource worker) throws IOException {
+        String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                JsonMapperFactory.create().writeValueAsBytes(writeGrant(EXPIRY)));
+        return worker.beginMultipart(new FileSpaceFileResource.BeginMultipartRequest(encoded,
+                FileAccessSignature.sign("file-plane-test-secret", encoded), null));
+    }
+
+    private static String providerId(FileSpaceFileResource.MultipartSession session) {
+        return new String(Base64.getUrlDecoder().decode(session.uploadId().split("\\.", -1)[0]),
+                StandardCharsets.UTF_8);
     }
 
     private FileSpaceFileResource clocked(AtomicLong now) {

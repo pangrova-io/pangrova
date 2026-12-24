@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
+from rgbd_metadata import nonnegative_i64, require_intrinsics, require_telemetry
 
 
 CAMERAS = ("front", "wrist")
@@ -89,8 +90,14 @@ def _index(reader, manifest_sha256, fps):
         if (min(width, height) <= 0 or shape != (height, width) or width * height * 5 > MAX_FRAME_BYTES
                 or len(row["rgb"]) != width * height * 3 or len(row["depth"]) != width * height * 2):
             raise ValueError("Inconsistent RGB-D layout")
-        if not row["episode"] or row["time_ns"] < 0 or row["id"] < 0 or not row["label"].strip():
+        if (not row["episode"] or not nonnegative_i64(row["time_ns"])
+                or not nonnegative_i64(row["id"]) or not row["label"].strip()):
             raise ValueError("Incomplete observation identity")
+        # Nested Arrow lists can contain null elements even when their outer
+        # list validity is non-null. Validate the same source metadata as the
+        # online RGB-D reader before constructing any external Dataset.
+        require_telemetry(row["action"], row["joint"], row["imu"])
+        require_intrinsics(width, height, row["intrinsics"])
         key = (row["episode"], row["time_ns"])
         camera = row["camera"]
         if camera not in CAMERAS or camera in groups[key] or row["id"] in ids:

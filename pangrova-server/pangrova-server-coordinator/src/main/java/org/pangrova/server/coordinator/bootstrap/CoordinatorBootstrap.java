@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
@@ -147,6 +149,12 @@ public final class CoordinatorBootstrap {
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
+    private CoordinatorBlobExtentDeployment blobExtent;
+    private volatile CoordinatorNativeIndexReadDeployment generatedAnnIndexReader;
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+    private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
+    private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
     private HighAvailabilityBootstrap ha;
     private org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection maintenanceLeaderElection;
@@ -348,7 +356,16 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
+        if (generatedAnnModel != null) query.configureGeneratedAnnRead(this::requireGeneratedAnnQueryModel);
+        var generatedOutput = snapshotGeneratedValuesOutput();
+        if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
+        var generatedRead = snapshotGeneratedValuesRead();
+        if (generatedRead != null) query.configureGeneratedValuesRead(generatedRead.enrollment());
+        var ossGeneratedSource = snapshotIcebergOssGeneratedSource();
+        if (ossGeneratedSource != null) query.configureIcebergOssGeneratedSource(ossGeneratedSource);
         query.start(processStore == null ? null : processStore.identity());
+        var witnessRole = snapshotGeneratedInputWitnessRole();
+        if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
         var originalRead = snapshotOriginalReadRelease();
         if (originalRead.result() != null) {
             query.installOrdinaryQueryContinuation(originalRead.result(), originalRead.compute());
@@ -467,6 +484,13 @@ public final class CoordinatorBootstrap {
         }
         if (blobRoles.ossFlight() != null) {
             result.configureOssBlobFlight(blobRoles.ossFlight());
+        }
+        var tensorRole = snapshotOssTensorRole();
+        if (tensorRole != null) {
+            if (metadataDataSource == null || ha.haService() == null) {
+                throw new IllegalStateException("Public OSS tensor requires the durable Dataset query owner");
+            }
+            result.configureOssTensor(tensorRole);
         }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
@@ -697,6 +721,8 @@ public final class CoordinatorBootstrap {
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
+            var extent = snapshotBlobExtent();
+            if (extent != null) nativeDatasetControl.installBlobExtent(extent);
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }
@@ -851,6 +877,15 @@ public final class CoordinatorBootstrap {
         indexing.wireExecutionAuthority(executionAuthority);
         if (nativeIndexOutput != null) {
             indexing.installNativeIndexOutput(nativeIndexOutput.proof(), nativeIndexOutput.geometry());
+        }
+        if (generatedAnnModel != null) {
+            if (nativeIndexOutput == null || !config.role().isQuery()) {
+                throw new IllegalStateException(
+                        "Generated ANN requires a combined Coordinator and signed Native writer");
+            }
+            indexing.installGeneratedAnnInput(artifactStores.generatedPublications(metadataDataSource),
+                    this::measureGeneratedAnnModel, java.util.Optional.ofNullable(snapshotGeneratedValuesRead())
+                            .map(CoordinatorGeneratedValuesReadDeployment::enrollment));
         }
         if (nativeIndexRetirement != null) {
             indexing.installNativeIndexRetirement(nativeIndexRetirement.proof(), nativeIndexRetirement.geometry(),
@@ -1131,6 +1166,18 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
+    private org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole generatedInputWitnessRole;
+
+    synchronized void configureGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
+        if (generatedInputWitnessRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalStateException("Generated witness requires authenticated durable query ownership");
+        }
+        config.requireAuthenticatedTenancy();
+        generatedInputWitnessRole = java.util.Objects.requireNonNull(role);
+    }
+
     private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
 
     synchronized void configureBlobFlight(TrustedReleaseEvidence.VerifiedRole verified) {
@@ -1178,6 +1225,29 @@ public final class CoordinatorBootstrap {
         }
         ossBlobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
                 worker, acceptance, inventory);
+    }
+
+    private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
+
+    synchronized void configureOssTensor(org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (ossTensorRole != null || !lifecycle.canConfigureStartup()
+                || releasePolicies.selectedOssPartition().filter(role.selected()::equals).isEmpty()) {
+            throw new IllegalStateException("Public OSS tensor requires the same installed original selected proof");
+        }
+        requireSelectedOssDeployment(config);
+        if (config.transport().fileCustodyPeerRoster().isEmpty()) {
+            throw new IllegalStateException("Public OSS tensor requires the original custody peer roster");
+        }
+        ossTensorRole = java.util.Objects.requireNonNull(role);
+    }
+
+    private synchronized org.pangrova.protocol.catalog.LanceOssTensorReadQualification snapshotOssTensorRole() {
+        return ossTensorRole;
+    }
+
+    private synchronized org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole
+            snapshotGeneratedInputWitnessRole() {
+        return generatedInputWitnessRole;
     }
 
     private record BlobReadRoles(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole flight,
@@ -1331,7 +1401,114 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
+    private synchronized IcebergOssGeneratedSourceQualification snapshotIcebergOssGeneratedSource() {
+        return icebergOssGeneratedSource;
+    }
+
+    private synchronized CoordinatorBlobExtentDeployment snapshotBlobExtent() {
+        return blobExtent;
+    }
+
+    private synchronized CoordinatorGeneratedValuesReadDeployment snapshotGeneratedValuesRead() {
+        return generatedValuesRead;
+    }
+
+    private synchronized CoordinatorGeneratedValuesOutputDeployment snapshotGeneratedValuesOutput() {
+        return generatedValuesOutput;
+    }
+
+    /** Independent signed generated storage before any original durable query owner can start. */
+    synchronized void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
+        if (generatedValuesOutput != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.indexingEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || !installed.geometry().root().equals(config.baseIndexPath())) {
+            throw new IllegalStateException("Generated values output requires exact authenticated durable query root");
+        }
+        config.requireAuthenticatedTenancy();
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
+    }
+
     /** Install the exact writer beside the original producer and durable dispatch owner. */
+    private void requireGeneratedAnnQueryModel(org.pangrova.generation.api.publication.GenerationManifest index,
+            org.pangrova.generation.api.job.GenerationDispatchSpec indexDispatch,
+            org.pangrova.generation.api.job.GenerationDispatchSpec inputDispatch, String deployment) {
+        var reader = generatedAnnIndexReader;
+        var writer = nativeIndexOutput;
+        var workers = getWorkerManager();
+        if (reader == null || writer == null || workers == null || !reader.geometry().tenant().equals(index.tenantId())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(reader.proof().observedArtifacts()
+                        .inventorySha256(), writer.proof().observedArtifacts().inventorySha256())
+                || workers.getActiveWorkers().stream().noneMatch(worker -> reader.workerId().equals(worker.workerId())
+                        && reader.executionIdentity().equals(worker.workerExecutionIdentity())
+                        && worker.copyTaskTlsPort() > 0
+                        && org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                                worker.capabilityInventory().toByteArray(),
+                                reader.proof().observedArtifacts().inventorySha256()))) {
+            throw new IllegalStateException("Generated ANN query needs its original independent Native index reader");
+        }
+        var identity = index.dependencySet().nativeGeneratedVectorIdentity(index.sourceId(), index.sourceSnapshot())
+                .orElseThrow();
+        var input = identity.publication();
+        var table = inputDispatch.authorizationScope().definitionSnapshot().orElseThrow().declaration().table();
+        var graph = indexDispatch.stageGraph();
+        var models = graph.modelSnapshots();
+        var outputs = org.pangrova.generation.execution.template.GenerationStageTemplateCodec
+                .read(graph.requireStage(0), models).operatorBindings().stream()
+                .filter(org.pangrova.protocol.v2.OperatorBinding::hasOutputArtifact).toList();
+        if (models.size() != 1 || outputs.size() != 1) {
+            throw new IllegalStateException("Generated ANN query has no exact original model or Native build");
+        }
+        var measured = measureGeneratedAnnModel(
+                new org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.Measurement(
+                        index.tenantId(), table.catalog(), deployment, index.sourceId(), index.sourceSnapshot(),
+                        input.targetColumn(), input.artifactId(), input.generation(), input.manifestSha256(),
+                        models.get(0), org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver
+                                .requireOriginalRemoteInput(inputDispatch, indexDispatch, index.sourceId(),
+                                        index.sourceSnapshot(), input)), outputs.get(0).getCapability());
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(input.modelArtifactSha256(), measured)) {
+            throw new IllegalStateException("Generated ANN query model changed after original publication");
+        }
+    }
+
+    synchronized void configureBlobExtent(CoordinatorBlobExtentDeployment installed) {
+        if (blobExtent != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Original Blob extent release must be installed before startup");
+        }
+        blobExtent = java.util.Objects.requireNonNull(installed);
+    }
+
+    synchronized void configureGeneratedAnnModel(CoordinatorGeneratedAnnModelDeployment installed) {
+        if (generatedAnnModel != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Generated ANN measurement must be installed before startup");
+        }
+        generatedAnnModel = java.util.Objects.requireNonNull(installed);
+    }
+
+    private String measureGeneratedAnnModel(
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.Measurement request,
+            org.pangrova.protocol.v2.CapabilityRef build) {
+        var writer = nativeIndexOutput;
+        var workerManager = getWorkerManager();
+        if (writer == null || workerManager == null || !writer.geometry().tenant().equals(request.tenant())) {
+            throw new IllegalStateException("Generated ANN requires the original signed registered Native writer");
+        }
+        var remoteDeployment = request.remoteInput().isPresent() ? snapshotGeneratedValuesRead() : null;
+        var remoteReader = remoteDeployment == null ? null : remoteDeployment.enrollment();
+        var writers = workerManager.getActiveWorkers().stream().filter(worker -> writer.enrolledWriters().stream()
+                .anyMatch(entry -> entry.workerId().equals(worker.workerId())
+                        && entry.executionIdentity().equals(worker.workerExecutionIdentity())))
+                .filter(worker -> request.remoteInput().map(input -> remoteReader != null
+                        && remoteReader.supportsDurableTemplate(request.tenant(), input, worker))
+                        .orElse(true)).toList();
+        var model = request.model();
+        var scope = new org.pangrova.server.bootstrap.GeneratedAnnModelMeasurement.Scope(request.tenant(),
+                request.catalog(), request.catalogDeploymentSha256(), request.source(), request.snapshot(),
+                request.target(), request.artifact(), request.generation(), request.manifestSha256(),
+                model.logicalName(), model.incarnation(), model.configurationVersion(), model.deploymentVersion(),
+                model.signature());
+        return generatedAnnModel.require(scope, build, writers).loadedModelArtifactSha256();
+    }
+
     synchronized void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
         if (nativeIndexOutput != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Native index output must be configured once before startup");
@@ -1344,6 +1521,30 @@ public final class CoordinatorBootstrap {
         nativeIndexOutput = java.util.Objects.requireNonNull(installed);
     }
 
+    synchronized void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.indexingEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Generated OSS source requires authenticated durable indexing");
+        }
+        config.requireAuthenticatedTenancy();
+        IcebergOssGeneratedSourceQualification.requireLogicalReadAllowance(
+                config.trainingDatasetSourceReadBytesPerTask());
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
+    }
+
+    /** Independent generated ordinary reader for both original query and durable artifact dispatch. */
+    synchronized void configureGeneratedValuesRead(CoordinatorGeneratedValuesReadDeployment installed) {
+        if (generatedValuesRead != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Generated values read requires authenticated query startup");
+        }
+        config.requireAuthenticatedTenancy();
+        var candidate = java.util.Objects.requireNonNull(installed);
+        nativeReadReceiptPorts.bindPrivateGeneratedValuesRead(candidate.enrollment());
+        generatedValuesRead = candidate;
+    }
+
     /** Bind exact Native index serving before the scheduler can admit live work. */
     synchronized void configureNativeIndexRead(CoordinatorNativeIndexReadDeployment installed) {
         if (!lifecycle.canConfigureStartup() || !config.role().isQuery() || !config.metadataEnabled()
@@ -1352,6 +1553,7 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         nativeReadReceiptPorts.bindPrivateNativeIndexRead(installed);
+        generatedAnnIndexReader = installed;
     }
 
     /** Configure the single exact index retirement path before the maintenance scheduler can start. */
@@ -1543,9 +1745,11 @@ public final class CoordinatorBootstrap {
                         metadataDataSource)::retain, events,
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
-                        query::proveOriginalHistoryRead,
-                        blobReads.flight() == null && blobReads.ossFlight() == null
-                                ? null : query::proveOriginalRetainedBlobResult,
+                        new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange.IndependentReadProofs(
+                                query::proveOriginalHistoryRead,
+                                blobReads.flight() == null && blobReads.ossFlight() == null
+                                        ? null : query::proveOriginalRetainedBlobResult,
+                                snapshotGeneratedInputWitnessRole() == null ? null : query::proveGeneratedInputWitness),
                         nativeDatasetControl::requireJointOfficialIndexReceipt);
     }
 

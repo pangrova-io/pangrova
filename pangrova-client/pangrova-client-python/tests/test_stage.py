@@ -11,6 +11,44 @@ from test_client import CoordinatorFixture, coordinator
 
 
 class StageClientTest(unittest.TestCase):
+    def test_request_sha256_cross_language_and_exact_get_recovery(self):
+        request = StageImportRequest.expected_exact(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            "33333333-3333-3333-3333-333333333333",
+            (StageSource("\ue000.txt", "ver-private", 0),
+             StageSource("\U0001f600.jpg", "ver-emoji", 9007199254740993)))
+        self.assertEqual(request.request_sha256(),
+                         "b3cfa6e34fbc20f931565b6aeebc9810c907a5429c9a92885544b43ac607bd90")
+        self.assertEqual(StageImportRequest.discover_current(
+            request.import_id, request.stage_id, request.destination_table_id, ("z", "a")
+        ).request_sha256(), "5d5164fab7c1840afe13b14fcd6e3a17be28bd88d1890190af5d20f91fe76c59")
+        self.assertNotEqual(StageImportRequest.expected_exact(
+            request.import_id, request.stage_id, str(uuid4()), request.selection.sources
+        ).request_sha256(), request.request_sha256())
+
+        fixture = CoordinatorFixture()
+        status = {"importId": request.import_id, "state": "DISCOVERING",
+                  "requestedSources": 2, "discoveredSources": 0, "manifestSha256": None}
+        reply = dict(status, requestSha256=request.request_sha256())
+        calls = []
+        def response(method, path, body):
+            calls.append(method)
+            self.assertEqual(path, "/v1/stage-imports/" + request.import_id)
+            self.assertIsNone(body)
+            return 200, dict(reply)
+        fixture.override = response
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            stage = StageClient(client)
+            self.assertEqual(stage.status_for(request).request_sha256, request.request_sha256())
+            for wrong in ("b" * 64, "G" * 64, None):
+                reply["requestSha256"] = wrong
+                with self.assertRaises(ProtocolError):
+                    stage.status_for(request)
+            # Old status remains readable; it cannot prove a lost submission.
+            self.assertIsNone(stage.status(request.import_id).request_sha256)
+        self.assertEqual(calls, ["GET"] * 5)
+
     def test_exact_request_and_status_and_cancel(self):
         request = StageImportRequest.discover_current(str(uuid4()), str(uuid4()), str(uuid4()), ("a.png", "folder/b.pdf"))
         fixture = CoordinatorFixture()

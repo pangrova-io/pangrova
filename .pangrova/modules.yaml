@@ -148,7 +148,7 @@ artifacts:
     moduleName: org.pangrova.generation.workflow
     packageRoots: [org.pangrova.generation.execution, org.pangrova.generation.submission, org.pangrova.generation.publication, org.pangrova.generation.publication.read]
     exports: [org.pangrova.generation.execution, org.pangrova.generation.submission, org.pangrova.generation.publication, org.pangrova.generation.publication.read]
-    allowedImports: [pangrova-common, pangrova-metastore-generation-api, pangrova-generation-codec, pangrova-protocol, pangrova-security-api, pangrova-generation-api]
+    allowedImports: [pangrova-common, pangrova-execution-api, pangrova-metastore-generation-api, pangrova-generation-codec, pangrova-protocol, pangrova-security-api, pangrova-generation-api]
     forbiddenImports: [pangrova-metastore-generation-postgresql, pangrova-security-access, pangrova-metadata-catalog, pangrova-query, pangrova-ai-control, pangrova-metastore-ai-postgresql, pangrova-indexing-lifecycle, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-file-postgresql]
     providers: {}
 
@@ -389,8 +389,8 @@ artifacts:
     moduleName: org.pangrova.ai.control
     packageRoots: [org.pangrova.ai.control]
     exports: [org.pangrova.ai.control]
-    allowedImports: [pangrova-protocol, pangrova-common, pangrova-ai-api, pangrova-security-api, pangrova-generation-api]
-    forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-ai-postgresql]
+    allowedImports: [pangrova-protocol, pangrova-common, pangrova-ai-api, pangrova-security-api, pangrova-generation-api, pangrova-governance-api]
+    forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-ai-postgresql, pangrova-governance-runtime]
     providers: {}
 
   pangrova-metastore-ai-postgresql:
@@ -398,7 +398,7 @@ artifacts:
     moduleName: org.pangrova.persistence.ai.postgresql
     packageRoots: [org.pangrova.persistence.ai.postgresql]
     exports: [org.pangrova.persistence.ai.postgresql]
-    allowedImports: [pangrova-ai-control, pangrova-ai-api, pangrova-generation-api, pangrova-generation-codec, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-security-postgresql, pangrova-security-api, pangrova-security-codec, pangrova-common]
+    allowedImports: [pangrova-ai-control, pangrova-ai-api, pangrova-execution-api, pangrova-generation-api, pangrova-generation-codec, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-security-postgresql, pangrova-security-api, pangrova-security-codec, pangrova-common]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner]
     providers: {}
 

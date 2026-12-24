@@ -9,6 +9,7 @@ import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.InputRange;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
+import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
 import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 
 import java.sql.Connection;
@@ -30,7 +31,8 @@ final class PostgresGenerationInputRanges {
     private PostgresGenerationInputRanges() {}
 
     static List<InputRange> freeze(Connection connection, PostgresCurrentGenerationAuthority authority,
-            GenerationJobKey job, int stageId, List<InputRange> proposed) throws SQLException {
+            GenerationExecutionTransactionFence executionFence, GenerationJobKey job, int stageId,
+            List<InputRange> proposed) throws SQLException {
         var graph = authority.dispatchSpec().stageGraph();
         var stage = graph.requireStage(stageId);
         var inputs = graph.exchanges().stream().filter(edge -> edge.downstreamStageId() == stageId).toList();
@@ -70,6 +72,7 @@ final class PostgresGenerationInputRanges {
             throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
         }
         requireFinalizedLayout(connection, authority, stage, inputs, proposed);
+        executionFence.requireAnchor(connection, job.tenantId(), job.jobId(), authority.executionAnchor());
         if (!setPhysicalCount(connection, job, exchange, proposed.size())) return List.of();
         freezePages(connection, job, stageId, stage.parallelism(), proposed);
         try (var statement = connection.prepareStatement("""
@@ -88,6 +91,8 @@ final class PostgresGenerationInputRanges {
                 throw new IllegalStateException("Durable layout cannot complete its job before execution");
             }
         }
+        // The layout and job barrier are one immutable mutation, not an expired owner's election.
+        executionFence.requireAnchor(connection, job.tenantId(), job.jobId(), authority.executionAnchor());
         return proposed;
     }
 

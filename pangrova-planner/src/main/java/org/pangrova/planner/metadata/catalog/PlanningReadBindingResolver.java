@@ -401,6 +401,14 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         }
     }
 
+    /** Uses the same authenticated table scope as the planner's snapshot selection. */
+    public Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> snapshotAwareMetadata(
+            QualifiedTableName table) {
+        return withSession(table, session -> catalogs.metadataForQuery(table.catalog(), session)
+                .getScopedIndexSupport(session)
+                .flatMap(support -> support.getSnapshotAwareMetadata(table.schema(), table.table())));
+    }
+
     private <T> T withSession(QualifiedTableName key, Function<ConnectorSession, T> action) {
         return withSession(key.catalog(), key.schema(), action);
     }

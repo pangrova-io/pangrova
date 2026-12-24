@@ -35,12 +35,53 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises the registered index accessors against real Paimon files. */
 class PaimonIndexAccessorTest extends PaimonDeleteFixture {
+    private static final org.pangrova.connector.api.session.ConnectorSession INDEX_SESSION =
+            indexSession("index_catalog", DATABASE);
+
+    static org.pangrova.connector.api.session.ConnectorSession indexSession(String catalog, String schema) {
+        return new org.pangrova.connector.api.session.ConnectorSession() {
+            @Override public String getUser() { return "index-test"; }
+            @Override public java.util.Optional<String> getCatalog() { return java.util.Optional.of(catalog); }
+            @Override public java.util.Optional<String> getSchema() { return java.util.Optional.of(schema); }
+            @Override public java.util.Map<String, String> getProperties() {
+                return java.util.Map.of("tenant_id", "test-tenant");
+            }
+            @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority>
+                    getQueryAuthority() { return java.util.Optional.empty(); }
+        };
+    }
+
+    @Test
+    void scopedIndexRequiresOriginalCatalogAndSchema() throws Exception {
+        createTable(false, true);
+        writeRows(new StoredRow(1, "east", "first", "one"));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var caller = INDEX_SESSION;
+        var support = metadata.getScopedIndexSupport(caller).orElseThrow();
+        var selected = metadata.bindRead(caller, metadata.getPhysicalTableHandle(caller,
+                new SchemaTableName(DATABASE, TABLE_NAME)));
+        assertThat(support.selectedScalarFiles(selected)).hasValueSatisfying(files -> assertThat(files).hasSize(1));
+        assertThatThrownBy(() -> metadata.getScopedIndexSupport(null)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> metadata.getScopedIndexSupport(indexSession("another", DATABASE)))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.getSnapshotAwareMetadata("another", TABLE_NAME))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.listDataFiles("another", DATABASE, TABLE_NAME))
+                .isInstanceOf(SecurityException.class);
+        var otherSchema = metadata.getScopedIndexSupport(indexSession("index_catalog", "another")).orElseThrow();
+        assertThatThrownBy(() -> otherSchema.selectedScalarFiles(selected)).isInstanceOf(SecurityException.class);
+        var pins = support.getSnapshotPinProvider().orElseThrow();
+        assertThatThrownBy(() -> pins.getPinnedSnapshots("another", DATABASE, TABLE_NAME))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> pins.getPinnedSnapshots("index_catalog", "another", TABLE_NAME))
+                .isInstanceOf(SecurityException.class);
+    }
 
     @Test
     void registeredFileSystemAccessorReadsWritesAndDeletesIndexFiles() throws Exception {
         createTable(false, true);
         var metadata = new PaimonMetadata(catalog, "index_catalog", new org.pangrova.connector.paimon.PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var accessor = support.getFileSystemAccessor().orElseThrow();
         String path = warehouse.resolve("accessor-index.bin").toUri().toString();
         byte[] bytes = "durable-index".getBytes(StandardCharsets.UTF_8);
@@ -64,7 +105,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         writeRows(new StoredRow(1, "east", "first", "one"),
                 new StoredRow(2, "west", "first", "two"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var snapshot = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         String first = snapshot.currentSnapshotId().orElseThrow();
         writeRows(new StoredRow(3, "east", "second", "three"));
@@ -104,11 +145,18 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         long snapshot = snapshotId();
         var metadata = new PaimonMetadata(catalog, "index_catalog",
                 new org.pangrova.connector.paimon.PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         String file = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow()
                 .listFilesAtSnapshot(Long.toString(snapshot)).get(0).path();
 
-        var statistics = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, List.of(file));
+        var statistics = support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                Long.toString(snapshot), List.of(file));
+        assertThatThrownBy(() -> support.getFileStatistics("another", DATABASE, TABLE_NAME,
+                Long.toString(snapshot), List.of(file))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.getFileStatistics("index_catalog", "another", TABLE_NAME,
+                Long.toString(snapshot), List.of(file))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                null, List.of(file))).isInstanceOf(NullPointerException.class);
 
         assertThat(statistics).hasSize(1);
         assertThat(statistics.get(0).snapshotId()).isEqualTo(Long.toString(snapshot));
@@ -126,7 +174,8 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
         writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
+        var snapshots = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         String first = Long.toString(snapshotId());
         var firstFile = snapshots.listFilesAtSnapshot(first).get(0).path();
 
@@ -137,7 +186,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         assertThat(second).isNotEqualTo(first);
         var secondFile = snapshots.diffFiles(first, second).added().get(0).path();
 
-        var observedFirst = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+        var observedFirst = support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
                 first, List.of(firstFile, secondFile));
         assertThat(observedFirst).singleElement().satisfies(file -> {
             assertThat(file.snapshotId()).isEqualTo(first);
@@ -148,14 +197,14 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
             assertThat(payload.maxValue()).isEqualTo("first");
             assertThat(payload.nullCount()).isZero();
         });
-        var observedSecond = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+        var observedSecond = support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
                 second, List.of(secondFile));
         assertThat(observedSecond).singleElement().satisfies(file -> {
             assertThat(file.snapshotId()).isEqualTo(second);
             assertThat(file.dataFilePath()).isEqualTo(secondFile);
             assertThat(statistic(file.columnStatistics(), "renamed").minValue()).isEqualTo("second");
         });
-        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+        assertThat(support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
                 Long.toString(Long.MAX_VALUE), List.of(firstFile))).isEmpty();
     }
 
@@ -164,12 +213,13 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
         writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
+        var snapshots = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         long oldSnapshot = snapshotId();
         String exact = Long.toString(oldSnapshot);
         var file = snapshots.listFilesAtSnapshot(exact).get(0).path();
         var owner = new org.pangrova.connector.api.index.SnapshotPinOwner("index", 0, "attempt");
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = support.getSnapshotPinProvider().orElseThrow();
         pins.pinSnapshot("index_catalog", DATABASE, TABLE_NAME, exact, owner);
         writeRows(new StoredRow(13L, "south", "2026-12-05", "second"));
         String current = Long.toString(snapshotId());
@@ -178,15 +228,15 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         new PaimonProcedureExecutor(catalog, warehouse.resolve("expiration-spill").toString())
                 .execute("expire_snapshots", Map.of("arg0", DATABASE + "." + TABLE_NAME, "retain_max", "1"));
         assertThat(((FileStoreTable) freshTable()).snapshotManager().snapshotExists(oldSnapshot)).isFalse();
-        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file)))
+        assertThat(support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file)))
                 .singleElement().satisfies(stats -> {
                     assertThat(stats.snapshotId()).isEqualTo(exact);
                     assertThat(stats.dataFilePath()).isEqualTo(file);
                     assertThat(statistic(stats.columnStatistics(), "payload").minValue()).isEqualTo("first");
                 });
         pins.unpinSnapshot("index_catalog", DATABASE, TABLE_NAME, exact, owner);
-        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file))).isEmpty();
-        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, current, List.of(file)))
+        assertThat(support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file))).isEmpty();
+        assertThat(support.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, current, List.of(file)))
                 .singleElement().satisfies(stats -> assertThat(stats.snapshotId()).isEqualTo(current));
     }
 
@@ -282,12 +332,12 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
 
     private List<FileColumnStatistics> currentColumnStatistics() throws Exception {
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
-        var files = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow()
-                .listFilesAtSnapshot(Long.toString(snapshotId()));
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
+        var source = metadata.bindRead(INDEX_SESSION, metadata.getPhysicalTableHandle(INDEX_SESSION,
+                new SchemaTableName(DATABASE, TABLE_NAME)));
+        var files = support.selectedScalarFiles(source).orElseThrow();
         assertThat(files).hasSize(1);
-        var statistics = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
-                List.of(files.get(0).path()));
+        var statistics = support.getSelectedFileStatistics(source, List.of(files.get(0).path()));
         assertThat(statistics).hasSize(1);
         return statistics.get(0).columnStatistics();
     }
@@ -303,7 +353,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         var metadata = new PaimonMetadata(catalog, "index_catalog", new org.pangrova.connector.paimon.PaimonSplitRegistry());
         var source = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION,
                 new SchemaTableName(DATABASE, TABLE_NAME)));
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var files = support.selectedScalarFiles(source).orElseThrow();
         assertThat(files).hasSize(1);
         var real = files.get(0);
@@ -328,7 +378,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         writeRows(new StoredRow(2, "west", "first", "two"));
         writeRows(new StoredRow(3, "east", "second", "three"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var snapshotMetadata = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         String historicalSnapshot = snapshotMetadata.currentSnapshotId().orElseThrow();
         var historicalFiles = snapshotMetadata.listFilesAtSnapshot(historicalSnapshot);
@@ -390,7 +440,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         writeRows(new StoredRow(17, "east", "first", "old"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
         var name = new SchemaTableName(DATABASE, TABLE_NAME);
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var prior = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION, name));
         var priorFiles = support.selectedScalarFiles(prior).orElseThrow();
         writeRows(new StoredRow(17, "east", "first", "updated"));
@@ -419,7 +469,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
                 GenericRow.of(3L, Decimal.fromBigDecimal(c, 38, 10), new byte[] {5, 6}),
                 GenericRow.of(4L, null, null));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var support = metadata.getIndexSupport().orElseThrow();
+        var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
         var snapshot = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         var selected = metadata.bindRead(SESSION,
                 metadata.getPhysicalTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
@@ -459,7 +509,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
             var metadata = new PaimonMetadata(tracked, "index_catalog", registry);
             var selected = metadata.bindRead(SESSION,
                     metadata.getPhysicalTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow();
             var files = support.selectedScalarFiles(selected).orElseThrow();
             assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.rowCount()).isEqualTo(128));
             String path = files.get(0).path();

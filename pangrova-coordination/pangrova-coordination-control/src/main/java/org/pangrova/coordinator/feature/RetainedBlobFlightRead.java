@@ -13,6 +13,7 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.RetainedBlobReadDetail;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -53,7 +54,10 @@ record RetainedBlobFlightRead(TrainingDatasetSourceRetention.RetainedBlobSource 
         // Recreate the original complete deployment through the same factory
         // as the Native metadata port, never copy a fingerprint from the task.
         var catalog = CatalogExecutionBindingFactory.from(deployment);
-        if (!SourceSnapshotCodec.encode(source, catalog).equals(prepared)) {
+        var expected = prepared.getClosureProfile()
+                == LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK
+                ? SourceSnapshotCodec.encodeExtent(source, catalog) : SourceSnapshotCodec.encode(source, catalog);
+        if (!expected.equals(prepared)) {
             throw new IllegalStateException("Original Blob result differs from its prepared retained source");
         }
         return catalog;

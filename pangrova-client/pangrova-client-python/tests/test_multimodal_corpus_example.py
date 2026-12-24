@@ -36,6 +36,7 @@ class CorpusHttpFixture:
         self.upload_counter = 0
         self.ranges = 0
         self.read_intervals = []
+        self.before_range = None
         self.part_count = 0
         self.list_calls = 0
         self.auth_forwarded = False
@@ -206,6 +207,8 @@ class CorpusHttpFixture:
                     return
                 owner.ranges += 1
                 owner.read_intervals.append((path, start, stop))
+                if owner.before_range is not None:
+                    owner.before_range(start, stop)
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{stop-1}/{metadata['size']}")
                 self.send_header("Content-Length", str(stop-start))
@@ -394,6 +397,29 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
                     self.assertIn("Verified 4 current-version FILE objects", complete.stdout)
                     self.assertTrue(all(request[2].get("Authorization") == "Bearer fixture-token"
                                         for request in coord.requests))
+                    restore = [sys.executable, str(example), "--catalog", "lake", "--schema", "media",
+                               "--stage", "landing", "--prefix", "isolated-corpus", "--report", str(report),
+                               "--worker-origin", worker, "--restore-to"]
+                    for replay in ("restored", "replayed"):
+                        output = directory / replay
+                        reopened = subprocess.run(restore + [str(output)], env=env, capture_output=True,
+                                                  text=True, timeout=20)
+                        self.assertEqual(reopened.returncode, 0, (reopened.stdout, reopened.stderr))
+                        self.assertIn("Reopened 4 current-version FILE objects", reopened.stdout)
+                        self.assertEqual({name: (output / name).read_bytes() for name in data},
+                                         {name: content for name, (_, content) in data.items()})
+
+                    # A fresh client must reject an overwritten version and leave no exposed release.
+                    changed = fixture.objects["isolated-corpus/text/description.txt"]["metadata"]
+                    previous = changed["providerVersion"]
+                    changed["providerVersion"] = "overwritten"
+                    failed_target = directory / "incomplete"
+                    failure = subprocess.run(restore + [str(failed_target)], env=env, capture_output=True,
+                                             text=True, timeout=20)
+                    self.assertNotEqual(failure.returncode, 0)
+                    self.assertFalse(failed_target.exists())
+                    self.assertFalse(list(directory.glob(".corpus-verify-*")))
+                    changed["providerVersion"] = previous
                     # An otherwise verified current conditional identity is not immutable HEAD evidence.
                     sys.path.insert(0, str(example.parent))
                     try:

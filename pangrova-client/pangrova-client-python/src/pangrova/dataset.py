@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from re import fullmatch
 from typing import Any, Protocol
 
+from .dataset_tensor import DatasetTensorLayout, DatasetVariableTensorLayout
 from .errors import PangrovaError
 
 
@@ -133,9 +134,19 @@ class DatasetVersionStatus:
     generation: str | None = None
     job_id: str | None = None
     physical_read: DatasetPhysicalRead | None = None
+    tensor_columns: tuple[DatasetTensorLayout, ...] = ()
+    variable_tensor_columns: tuple[DatasetVariableTensorLayout, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+        _validate_variable_tensors(self.columns, self.tensor_columns, self.variable_tensor_columns)
+        if (type(self.tensor_columns) is not tuple or len(self.tensor_columns) > 32
+                or any(not isinstance(layout, DatasetTensorLayout) or layout.column not in self.columns
+                       for layout in self.tensor_columns)
+                or len({layout.column for layout in self.tensor_columns}) != len(self.tensor_columns)):
+            raise ValueError("Tensor columns must belong to the exact Dataset projection")
+        if (self.tensor_columns or self.variable_tensor_columns) and (self.state != "PUBLISHED" or self.read_strategy != "SNAPSHOT"):
+            raise ValueError("Tensor columns require a published snapshot")
         if self.physical_read is not None and (
             not isinstance(self.physical_read, DatasetPhysicalRead) or self.state != "PUBLISHED"
             or self.read_strategy != "SNAPSHOT"
@@ -161,6 +172,8 @@ class SnapshotDatasetManifest:
     retention_until_epoch_ms: int
     source_versions: tuple[DatasetSourceVersion, ...]
     physical_read: DatasetPhysicalRead | None = None
+    tensor_columns: tuple[DatasetTensorLayout, ...] = ()
+    variable_tensor_columns: tuple[DatasetVariableTensorLayout, ...] = ()
 
     def __post_init__(self) -> None:
         for label in ("catalog", "schema", "name"):
@@ -172,6 +185,12 @@ class SnapshotDatasetManifest:
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
         object.__setattr__(self, "columns", _projection(self.columns))
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+        _validate_variable_tensors(self.columns, self.tensor_columns, self.variable_tensor_columns)
+        if (type(self.tensor_columns) is not tuple or len(self.tensor_columns) > 32
+                or any(not isinstance(layout, DatasetTensorLayout) or layout.column not in self.columns
+                       for layout in self.tensor_columns)
+                or len({layout.column for layout in self.tensor_columns}) != len(self.tensor_columns)):
+            raise ValueError("Tensor columns must belong to the exact Dataset projection")
         if self.physical_read is not None and not isinstance(self.physical_read, DatasetPhysicalRead):
             raise ValueError("Physical read requires a qualified snapshot descriptor")
         _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
@@ -374,3 +393,13 @@ class DatasetRangeSession:
     request: DatasetRangeRequest
     expires_at: datetime
     batches: Iterator[RecordBatch]
+
+
+
+def _validate_variable_tensors(columns, fixed, variable):
+    if (type(fixed) is not tuple or type(variable) is not tuple or len(fixed) + len(variable) > 32
+            or any(not isinstance(layout, DatasetTensorLayout) for layout in fixed)
+            or any(not isinstance(layout, DatasetVariableTensorLayout)
+                   or layout.column not in columns or layout.shape_column not in columns for layout in variable)
+            or len({layout.column for layout in (*fixed, *variable)}) != len(fixed) + len(variable)):
+        raise ValueError("Variable tensor layout requires its original immutable Dataset projection")

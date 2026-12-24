@@ -380,7 +380,8 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
             return false;
         }
         if (fingerprint.equals(index.sourceSchemaFingerprint())) {
-            return true;
+            return source.readBinding().filter(selected ->
+                    PhysicalIndexColumnAuthority.supports(selected, index.columnNames())).isPresent();
         }
         logSelectedSchemaMismatch(index, source, "source_schema_mismatch");
         return false;
@@ -427,6 +428,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
         return supportsSnapshotRead(other) && first.snapshotId().equals(other.snapshotId())
                 && first.sourceIdentity().equals(other.sourceIdentity())
                 && first.schemaIdentity().equals(other.schemaIdentity())
-                && first.physicalOwner().equals(other.physicalOwner());
+                && first.physicalOwner().equals(other.physicalOwner())
+                && PhysicalIndexColumnAuthority.sameGeneratedDeclaration(first, other);
     }
 }

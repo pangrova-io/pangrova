@@ -59,13 +59,8 @@ final class ReadBlobProcedure {
                     .or(selected.handle()::tableIdentity).orElseThrow();
             var port = dispatcher.nativeReadReceipts(catalog.handle().getDescriptor()).orElseThrow();
             var key = new SourceTableKey(session.tenantId(), table);
-            java.util.Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage> page;
-            if (original.isPresent()) {
-                page = port.readOriginalBlobWindow(connector, key, snapshot, window, identity);
-            } else {
-                page = RetainedBlobReads.readPinnedS3(port, metadata, connector, target, key, snapshot, window,
-                        identity, java.util.Optional.empty());
-            }
+            var page = RetainedBlobReads.readOriginalSelected(port, metadata, connector, target, key, snapshot,
+                    window, identity, original.isPresent());
             var joined = window.response(java.util.HexFormat.of().formatHex(snapshot.manifestSha256()), page);
             var result = TypedRow.builder().putRaw("is_null", joined.isNull())
                     .putRaw("size_bytes", joined.sizeBytes().orElse(null))

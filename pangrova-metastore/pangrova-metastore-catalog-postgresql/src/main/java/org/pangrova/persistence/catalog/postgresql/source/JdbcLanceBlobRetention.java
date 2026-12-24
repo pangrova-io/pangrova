@@ -3,6 +3,8 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Claim;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Member;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Request;
@@ -83,6 +85,12 @@ final class JdbcLanceBlobRetention {
         if (eligible.isEmpty()) return Optional.empty();
         var selected = eligible.orElseThrow();
         var claim = roster(c, request, selected);
+        if (!lockExtentAndRecheck(c, request, claim)) return Optional.empty();
+        if (activeDatasetMedia(c, request.current().reference().datasetUri(),
+                claim.members().stream().map(Member::revision).toList())) {
+            return Optional.empty();
+        }
+        requireExtentIfSelected(c, request, claim);
         if (!request.dryRun() && !selected.retired()) {
             // Admission triggers take a SHARE lock on this same row. Recheck the
             // roots after waiting for that lock before making the claim durable.
@@ -106,7 +114,44 @@ final class JdbcLanceBlobRetention {
         if (!selected.retired() || !original.equals(roster(c, request, selected))) {
             throw new SecurityException("Blob retirement differs from the original roster");
         }
+        if (!lockExtentAndRecheck(c, request, original)) {
+            throw new SecurityException("Original extent pack acquired another owner");
+        }
+        if (activeDatasetMedia(c, request.current().reference().datasetUri(),
+                original.members().stream().map(Member::revision).toList())) {
+            throw new SecurityException("Blob retirement object is retained by an original Dataset media root");
+        }
+        requireExtentIfSelected(c, request, original);
         requireAdmission(c, request);
+    }
+
+    private static boolean lockExtentAndRecheck(Connection c, Request request, Claim claim) throws SQLException {
+        var packs = claim.members().stream().map(Member::revision).map(revision -> new PackRegistration(
+                revision.provider().name(), revision.objectKey(), revision.versionId()))
+                .filter(PackRegistration::reservedExtentPath).toList();
+        if (packs.isEmpty()) return true;
+        JdbcObjectVersionCustodyFence.lockExtentPackPaths(c, packs, true);
+        var fresh = select(c, request, Optional.of(claim.fingerprint()));
+        return fresh.isPresent() && claim.equals(roster(c, request, fresh.orElseThrow()));
+    }
+
+    private static void requireExtentIfSelected(Connection c, Request request, Claim claim) throws SQLException {
+        if (claim.members().stream().anyMatch(member -> member.path().startsWith("_pangrova/blob-extents/"))) {
+            if (!request.extentRetirementQualified()) {
+                throw new SecurityException("Original extent pack retirement is disabled");
+            }
+            JdbcLanceBlobExtentRetirement.requireOriginal(c, request.current().reference(), claim);
+        }
+    }
+
+    /** Same physical-version fence and owner check as the typed source cleanup route. */
+    static boolean activeDatasetMedia(Connection c, String datasetUri, List<ExactObjectRevision> revisions)
+            throws SQLException {
+        var uri = org.pangrova.common.file.StorageObjectScope.canonical("s3", datasetUri);
+        JdbcObjectVersionCustodyFence.lock(c, revisions.stream().map(revision ->
+                new JdbcObjectVersionCustodyFence.ObjectVersion(revision.provider().name(),
+                        revision.objectKey(), revision.versionId())).toList(), true);
+        return JdbcDatasetMediaCleanupProtection.active(c, StorageType.S3.name(), uri.getRawAuthority(), revisions);
     }
 
     static void confirm(Connection c, Request request, Claim claim, List<ExactObjectReclaimEvidence> evidence)
@@ -157,14 +202,16 @@ final class JdbcLanceBlobRetention {
                 JOIN managed_lance_blob_retention t USING(fingerprint)
                 JOIN managed_source_publications p USING(fingerprint)
                 WHERE a.run_id=? AND a.live_fingerprint=? AND a.dry_run=?
+                    AND (? OR NOT managed_lance_blob_has_extent_lineage(p.fingerprint))
                     AND (CAST(? AS text) IS NULL OR t.fingerprint=?)
                 ORDER BY t.retired_at NULLS LAST,t.terminal_at,t.fingerprint LIMIT 1 FOR UPDATE OF p,t
                 """)) {
             query.setObject(1, request.run().runId());
             query.setString(2, source.membershipId());
             query.setString(3, Boolean.toString(request.dryRun()));
-            query.setString(4, fingerprint.orElse(null));
+            query.setBoolean(4, request.extentRetirementQualified());
             query.setString(5, fingerprint.orElse(null));
+            query.setString(6, fingerprint.orElse(null));
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 return Optional.of(new Selection(rows.getString(1), rows.getInt(3), rows.getBoolean(2)));

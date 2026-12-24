@@ -1,5 +1,6 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/NativeScalarIndexControl.h"
+#include "lance/LanceClosureProfile.h"
 
 #include <array>
 #include <atomic>
@@ -148,6 +149,9 @@ void withOssScalarOwners(const proto::LanceScalarIndexPrepareRequest& request,
     const proto::LanceScalarIndexObserveRequest* observation, const std::string& binding, Call&& call) {
   const auto& accepted = request.accepted_source();
   const auto& receipts = request.exact_receipts();
+  if (!pangrova::lance::closure_profile::legacy(accepted) || !pangrova::lance::closure_profile::legacy(receipts)) {
+    throw std::invalid_argument("Extent-pack closure cannot describe a legacy scalar index");
+  }
   proto::ObjectStoreExecutionBinding local;
   if (!local.ParseFromString(binding) || !local.GetReflection()->GetUnknownFields(local).empty() ||
       !local.has_oss() || local.has_s3() || !local.has_ordinary_oss_write_policy() ||

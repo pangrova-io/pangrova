@@ -4,9 +4,11 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 
 /** Canonical source membership encoding shared by write allocation, metadata RPC and physical split readers. */
@@ -36,6 +38,28 @@ public final class SourceSnapshotCodec {
 
     /** Decodes the canonical membership proof and rejects another deployment or unknown fields. */
     public static AcceptedSourceSnapshot decode(AcceptedSourceSnapshotRef reference, CatalogExecutionBinding catalog) {
+        LanceBlobExtentProfile.requireLegacySnapshot(reference);
+        return decodeOriginal(reference, catalog);
+    }
+
+    /** Typed extent header only; the original retained closure root and receipt are validated separately. */
+    public static AcceptedSourceSnapshotRef encodeExtent(AcceptedSourceSnapshot reference,
+            CatalogExecutionBinding catalog) {
+        return encode(reference, catalog).toBuilder()
+                .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK).build();
+    }
+
+    /** Explicit typed source header. Ordinary callers must never silently downgrade it to legacy. */
+    public static AcceptedSourceSnapshot decodeExtent(AcceptedSourceSnapshotRef reference,
+            CatalogExecutionBinding catalog) {
+        if (reference.getClosureProfile() != LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK) {
+            throw new IllegalArgumentException("Typed Blob extent requires its exact source profile");
+        }
+        return decodeOriginal(reference, catalog);
+    }
+
+    private static AcceptedSourceSnapshot decodeOriginal(AcceptedSourceSnapshotRef reference,
+            CatalogExecutionBinding catalog) {
         requireCatalog(catalog);
         if (!reference.getUnknownFields().asMap().isEmpty() || !reference.hasCatalog()
                 || !reference.getCatalog().equals(catalog)) {

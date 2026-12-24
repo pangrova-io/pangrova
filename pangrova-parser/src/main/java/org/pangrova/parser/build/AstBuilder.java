@@ -810,24 +810,46 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         List<TableRef> tables = new java.util.ArrayList<>();
         List<JoinClause> joins = new java.util.ArrayList<>();
         for (PangrovaSqlParser.JoinedTableContext joinedTable : joinedTables) {
-            List<PangrovaSqlParser.TableRefContext> tableRefs = joinedTable.tableRef();
-            List<PangrovaSqlParser.JoinTypeContext> joinTypes = joinedTable.joinType();
-            List<PangrovaSqlParser.JoinConditionContext> joinConditions = joinedTable.joinCondition();
-            tables.add((TableRef) visit(tableRefs.get(0)));
-            int condIdx = 0;
-            for (int i = 1; i < tableRefs.size(); i++) {
-                SqlJoinType jt = resolveJoinType(joinTypes.get(i - 1));
-                TableRef right = (TableRef) visit(tableRefs.get(i));
-                if (condIdx < joinConditions.size()) {
-                    var cond = joinConditions.get(condIdx);
-                    condIdx++;
-                    if (cond instanceof PangrovaSqlParser.JoinUsingConditionContext usingCtx) {
-                        List<String> cols = usingCtx.columnNameList().identifier().stream()
-                                .map(this::extractIdentifierText).toList();
-                        joins.add(JoinClause.withUsing(jt, right, cols));
-                    } else if (cond instanceof PangrovaSqlParser.JoinOnConditionContext onCtx) {
-                        joins.add(new JoinClause(jt, right, Optional.of((Expression) visit(onCtx.expression()))));
+            tables.add((TableRef) visit(joinedTable.tableRef()));
+            for (var tail : joinedTable.joinTail()) {
+                if (tail instanceof PangrovaSqlParser.TemporalJoinTailContext temporal) {
+                    long tolerance;
+                    try {
+                        tolerance = Long.parseLong(temporal.tolerance.getText());
+                    } catch (NumberFormatException overflow) {
+                        throw new IllegalArgumentException("ASOF tolerance must fit a nonnegative BIGINT", overflow);
                     }
+                    Optional<JoinClause.TemporalInputBudget> resourceBudget = Optional.empty();
+                    if (temporal.budgetRows != null) {
+                        try {
+                            resourceBudget = Optional.of(new JoinClause.TemporalInputBudget(
+                                    Long.parseLong(temporal.budgetRows.getText()),
+                                    Long.parseLong(temporal.budgetBytes.getText()),
+                                    temporal.bucketWidth == null ? java.util.OptionalLong.empty()
+                                            : java.util.OptionalLong.of(
+                                                    Long.parseLong(temporal.bucketWidth.getText()))));
+                        } catch (NumberFormatException overflow) {
+                            throw new IllegalArgumentException(
+                                    "ASOF resource budgets must fit positive BIGINT", overflow);
+                        }
+                    }
+                    var contract = new JoinClause.TemporalMatch((Expression) visit(temporal.matchTime),
+                            visitQualifiedName(temporal.tieSequence), visitQualifiedName(temporal.tieId),
+                            tolerance, temporal.NEAREST() != null, resourceBudget);
+                    joins.add(new JoinClause(temporal.LEFT() == null ? SqlJoinType.INNER : SqlJoinType.LEFT,
+                            (TableRef) visit(temporal.tableRef()), Optional.of((Expression) visit(temporal.groupKeys)),
+                            List.of(), Optional.of(contract)));
+                    continue;
+                }
+                var ordinary = (PangrovaSqlParser.OrdinaryJoinTailContext) tail;
+                SqlJoinType jt = resolveJoinType(ordinary.joinType());
+                TableRef right = (TableRef) visit(ordinary.tableRef());
+                if (ordinary.joinCondition() instanceof PangrovaSqlParser.JoinUsingConditionContext usingCtx) {
+                    List<String> cols = usingCtx.columnNameList().identifier().stream()
+                            .map(this::extractIdentifierText).toList();
+                    joins.add(JoinClause.withUsing(jt, right, cols));
+                } else if (ordinary.joinCondition() instanceof PangrovaSqlParser.JoinOnConditionContext onCtx) {
+                    joins.add(new JoinClause(jt, right, Optional.of((Expression) visit(onCtx.expression()))));
                 } else {
                     joins.add(new JoinClause(jt, right, Optional.empty()));
                 }

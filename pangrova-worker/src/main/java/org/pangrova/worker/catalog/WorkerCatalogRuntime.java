@@ -1,5 +1,7 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -50,6 +52,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final Optional<ConfiguredIcebergRole> configuredIceberg;
     private volatile Optional<IcebergIssuedTaskRuntime> issuedIceberg = Optional.empty();
     private final boolean trainingArtifactQualification;
+    private volatile Optional<TypedOssTargetRole> typedOssTarget = Optional.empty();
     private final boolean ordinaryFileTransport;
     private volatile RealtimeStageFactory realtimeStageFactory;
     private org.pangrova.worker.file.ObjectStoreAccessorFactory realtimeStores;
@@ -195,6 +198,46 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
                 plugins -> Optional.empty(), true, false);
+    }
+
+    /** Installed from the existing verified Dataset release before any task can be admitted. */
+    @Internal
+    public synchronized void installTypedOssTarget(TypedOssTargetRole role) {
+        if (trainingArtifactQualification || typedOssTarget.isPresent() || !taskBindings.isEmpty()) {
+            throw new IllegalStateException(
+                    "Typed OSS target cannot borrow private qualification or change a live role");
+        }
+        typedOssTarget = Optional.of(java.util.Objects.requireNonNull(role));
+    }
+
+    @Internal
+    public void requireTypedOssTargetInventory(String workerId, String inventory) {
+        typedOssTarget.ifPresent(role -> role.requireInventory(workerId, inventory));
+    }
+
+    Optional<TypedOssTargetRole> typedOssTarget() { return typedOssTarget; }
+
+    private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    /** Install only the independently verified original source role before admitting any task. */
+    @Internal
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification qualification) {
+        if (trainingArtifactQualification || icebergOssGeneratedSource != null || !taskBindings.isEmpty()) {
+            throw new IllegalStateException("Original generated source must be installed at authenticated startup");
+        }
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(qualification);
+    }
+
+    @Internal
+    public void requireIcebergOssGeneratedSourceInventory(String workerId, String inventory) {
+        if (icebergOssGeneratedSource != null) icebergOssGeneratedSource.requireInventory(workerId, inventory);
+    }
+
+    IcebergOssGeneratedSourceQualification requireIcebergOssGeneratedSource() {
+        if (icebergOssGeneratedSource == null) {
+            throw new SecurityException("No independently qualified original Iceberg OSS generated source");
+        }
+        return icebergOssGeneratedSource;
     }
 
     boolean trainingArtifactQualification() {
@@ -914,20 +957,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT) {
             throw new IllegalArgumentException("Original OSS Blob stage requires its private original owner");
         }
-        if (stage.getInput().hasAppendBase()) {
-            var parent = org.pangrova.protocol.catalog.LanceBlobAppendParent.decode(stage.getInput().getAppendBase(),
-                    stage.getCatalog(), stage.getDatasetUri(),
-                    java.util.HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
-            if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())) {
-                throw new IllegalArgumentException("Original OSS Blob stage differs from its accepted parent");
-            }
-            if (stage.getInput().getAllocation().hasRetainedMedia()) {
-                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalStageInput(stage.getInput(),
-                        stage.getCatalog(), stage.getExecutionId(), parent);
-            }
-        } else if (stage.getInput().getAllocation().hasRetainedMedia()) {
-            throw new IllegalArgumentException("Original retained OSS media requires its exact APPEND parent");
-        }
+        requireOriginalOssBlobStageParent(stage);
         var lease = catalogs.acquirePrivateDeclaration(stage.getCatalog(), stage.getSecurity().getTenantId());
         try {
             var actual = lease.declaration();
@@ -945,13 +975,52 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Preserve the original parent verification before the same private provider declaration is acquired. */
+    static void requireOriginalOssBlobStageParent(org.pangrova.protocol.v2.LanceBlobStageControlRequest stage) {
+        if (stage.getClosureProfileValue() == 2) {
+            if (stage.hasInput()) {
+                org.pangrova.protocol.catalog.LanceBlobStageControlCodec.requireRequest(
+                        org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                        stage);
+            }
+            return;
+        }
+        if (stage.getClosureProfileValue() != 0) {
+            throw new IllegalArgumentException("Unknown original OSS Blob closure profile");
+        }
+        if (stage.getInput().hasAppendBase()) {
+            var parent = org.pangrova.protocol.catalog.LanceBlobAppendParent.decode(stage.getInput().getAppendBase(),
+                    stage.getCatalog(), stage.getDatasetUri(),
+                    java.util.HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+            if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())) {
+                throw new IllegalArgumentException("Original OSS Blob stage differs from its accepted parent");
+            }
+            if (stage.getInput().getAllocation().hasRetainedMedia()) {
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalStageInput(stage.getInput(),
+                        stage.getCatalog(), stage.getExecutionId(), parent);
+            }
+        } else if (stage.getInput().getAllocation().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Original retained OSS media requires its exact APPEND parent");
+        }
+    }
+
     /** Resolve only the original route already admitted by the independently installed index writer. */
     CatalogControlLease leaseNativeIndexOutput(ArtifactStorageAuthority authority, SecurityContext security) {
+        return leaseVersionedArtifactOutput(authority, security);
+    }
+
+    /** Resolve only the route authorized by the independently installed generated value writer. */
+    CatalogControlLease leaseGeneratedValueOutput(ArtifactStorageAuthority authority, SecurityContext security) {
+        return leaseVersionedArtifactOutput(authority, security);
+    }
+
+    private CatalogControlLease leaseVersionedArtifactOutput(ArtifactStorageAuthority authority,
+            SecurityContext security) {
         var tenant = security.getTenantId();
         var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)
-                .orElseThrow(() -> new IllegalArgumentException("Native index needs its versioned object store"));
+                .orElseThrow(() -> new IllegalArgumentException("Artifact output needs its versioned object store"));
         if (tenant.isBlank() || security.getPrincipal().isBlank()) {
-            throw new IllegalArgumentException("Native index output requires the original authenticated tenant");
+            throw new IllegalArgumentException("Artifact output requires the original authenticated tenant");
         }
         var lease = catalogs.acquirePrivateDeclaration(authority.getCatalog(), tenant);
         try {
@@ -959,7 +1028,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             var storage = provider == org.pangrova.common.enums.StorageType.OSS
                     ? NativeStorageScopeResolver.createOssCandidate(authority.getCatalog(), tenant, resolved)
                     : NativeStorageScopeResolver.create(authority.getCatalog(), tenant, resolved);
-            WorkerStorageRevisionScope.requireNativeIndexStorage(tenant, authority, storage);
+            WorkerStorageRevisionScope.requireVersionedArtifactOutput(tenant, authority, storage);
             return new CatalogControlLease(lease::close, storage);
         } catch (RuntimeException | Error failure) {
             lease.close();
@@ -987,7 +1056,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
-        if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
+        if ((!trainingArtifactQualification && typedOssTarget.isEmpty())
+                || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
                 || security.getTenantId().isBlank() || security.getPrincipal().isBlank()) {
             throw new IllegalArgumentException("Private materialized artifact qualification is not installed");
         }

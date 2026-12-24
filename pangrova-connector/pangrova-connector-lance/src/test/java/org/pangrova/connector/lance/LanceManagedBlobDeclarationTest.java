@@ -32,6 +32,7 @@ import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.OriginalBlobCreateScope;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
@@ -163,10 +164,19 @@ class LanceManagedBlobDeclarationTest {
         var scope = new OriginalInputDefinitionScope("fixture-write", table.tenantId(),
                 new QualifiedTableName(table.catalog(), table.table().schema(), table.table().table()));
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(
-                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class, LanceBlobStageAuthority.class},
+                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class, LanceBlobStageAuthority.class,
+                        org.pangrova.protocol.catalog.SourceExactClosureAuthority.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "deployment" -> new SourceCatalogDeployment("lance", "incarnation", 1);
                     case "load" -> Optional.of(durableState);
+                    case "originalBlobCreateScope" -> {
+                        assertThat(arguments[0]).isEqualTo(scope);
+                        var selected = (org.pangrova.connector.api.metadata.SourceTableState) arguments[1];
+                        var expected = selected.datasetUri().startsWith("oss://") ? created.get() : durableState;
+                        assertThat(selected.payload()).isEqualTo(expected.payload());
+                        yield new OriginalBlobCreateScope(expected,
+                                new SourceCatalogDeployment("lance", "incarnation", 1), "ab".repeat(32));
+                    }
                     case "createInitialOssBlobDefinition" -> {
                         assertThat(arguments[0]).isEqualTo(scope);
                         created.set((org.pangrova.connector.api.metadata.SourceTableState) arguments[1]);
@@ -181,9 +191,16 @@ class LanceManagedBlobDeclarationTest {
                     default -> throw new AssertionError("Unexpected metadata operation " + method.getName());
                 });
         var nativeSchemaRequests = new java.util.concurrent.atomic.AtomicInteger();
+        var qualification = new java.util.concurrent.atomic.AtomicBoolean(false);
         var nativePort = (NativeDatasetControlPlane) Proxy.newProxyInstance(
                 NativeDatasetControlPlane.class.getClassLoader(), new Class<?>[] {NativeDatasetControlPlane.class},
                 (proxy, method, arguments) -> {
+                    if (method.getName().equals("supportsOriginalBlobExtentCreate")) {
+                        var selected = ((OriginalBlobCreateScope) arguments[1]).table();
+                        var expected = selected.datasetUri().startsWith("oss://") ? created.get() : durableState;
+                        assertThat(selected.payload()).isEqualTo(expected.payload());
+                        return qualification.get();
+                    }
                     nativeSchemaRequests.incrementAndGet();
                     assertThat(method.getName()).isEqualTo("managedBlobInputSchema");
                     assertThat(arguments[1]).isEqualTo(columns.stream().map(LanceColumn::metadata).toList());
@@ -192,8 +209,27 @@ class LanceManagedBlobDeclarationTest {
                 });
         var metadata = new LanceMetadata("lance", "s3://warehouse",
                 () -> new LanceCatalogStore(authority), Optional.of(nativePort));
-        var managed = metadata.originalBlobInputAllocation(session(),
-                new LanceOutputHandle(stored, output, "INSERT", null), 1, 8192, 16384, 2);
+        var privateScope = (ConnectorMetadataScope) Proxy.newProxyInstance(
+                ConnectorMetadataScope.class.getClassLoader(), new Class<?>[] {ConnectorMetadataScope.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "isClosed" -> false;
+                    case "queryId" -> scope.executionId();
+                    case "originalInputDefinition" -> Optional.of(scope);
+                    default -> throw new AssertionError("Unexpected definition scope operation " + method.getName());
+                });
+        var limits = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1, 8192, 16384, 2);
+        var connector = session(Optional.of(privateScope));
+        assertThatThrownBy(() -> metadata.beginOriginalInputInsert(connector, stored, limits))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("qualified P2");
+        assertThatThrownBy(() -> metadata.sqlOriginalInputLimits(connector, stored))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("qualified P2");
+        assertThat(nativeSchemaRequests).hasValue(0);
+        qualification.set(true);
+        assertThatThrownBy(() -> metadata.requireOriginalInputWriteQualification(connector, stored, true))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("accepted P2 parent");
+        assertThat(nativeSchemaRequests).hasValue(0);
+        var privateOutput = (LanceOutputHandle) metadata.beginOriginalInputInsert(connector, stored, limits);
+        var managed = privateOutput.nativeOriginalArrowInputAllocation().orElseThrow();
         assertThatThrownBy(() -> metadata.createTable(session(), new ConnectorTableMetadata(table.table(),
                 List.of("id", "payload"), columns.stream().map(LanceColumn::metadata).toList(), properties)))
                 .isInstanceOf(UnsupportedOperationException.class);
@@ -204,8 +240,8 @@ class LanceManagedBlobDeclarationTest {
         assertThat(logical.getFields().get(1).getMetadata())
                 .containsEntry("ARROW:extension:name", "lance.blob.v2");
         assertThat(logical.getCustomMetadata()).containsEntry("lance.blob.managed", "true");
-        assertThat(OriginalArrowInputAllocationCodec.encode(managed).getWriteId()).isEqualTo(output.writeId());
-        var privateOutput = new LanceOutputHandle(stored, output, "INSERT", null).withOriginalInput(managed);
+        assertThat(OriginalArrowInputAllocationCodec.encode(managed).getWriteId())
+                .isEqualTo(privateOutput.allocation().writeId());
         var codec = new LanceOutputHandleCodec();
         var encodedOutput = codec.serialize(privateOutput);
         var decodedOutput = (LanceOutputHandle) codec.deserialize(codec.codecVersion(), encodedOutput);
@@ -230,28 +266,224 @@ class LanceManagedBlobDeclarationTest {
         assertThatThrownBy(() -> ossMetadata.createPrivateBlobDefinition(session(), declaration, 1, 8192, 16384, 2))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("original definition scope");
         assertThat(nativeSchemaRequests).hasValue(before);
-        var privateScope = (ConnectorMetadataScope) Proxy.newProxyInstance(
-                ConnectorMetadataScope.class.getClassLoader(), new Class<?>[] {ConnectorMetadataScope.class},
-                (proxy, method, arguments) -> switch (method.getName()) {
-                    case "isClosed" -> false;
-                    case "queryId" -> scope.executionId();
-                    case "originalInputDefinition" -> Optional.of(scope);
-                    default -> throw new AssertionError("Unexpected definition scope operation " + method.getName());
-                });
         var ossPrivate = ossMetadata.createPrivateBlobDefinition(session(Optional.of(privateScope)),
                 declaration, 1, 8192, 16384, 2);
         assertThat(created.get().tableId()).isEqualTo(ossPrivate.table().tableId());
         assertThat(ossPrivate.nativeOriginalArrowInputAllocation()).isPresent();
         assertThat(ossPrivate.nativeDatasetFileLimits()).isEmpty();
         assertThat(ossPrivate.table().datasetUri()).startsWith("oss://warehouse/");
-        var limits = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1, 8192, 16384, 2);
-        var schedulerOutput = (LanceOutputHandle) metadata.beginOriginalInputInsert(session(), stored, limits);
+        requireOssCreateQualification(ossMetadata, connector, ossPrivate, limits, qualification, nativeSchemaRequests);
+        var schedulerOutput = (LanceOutputHandle) metadata.beginOriginalInputInsert(connector, stored, limits);
         assertThat(schedulerOutput.nativeOriginalArrowInputAllocation().orElseThrow().limits()).isEqualTo(limits);
         assertThat(schedulerOutput.table()).isEqualTo(stored);
         assertThat(OriginalArrowInputAllocationCodec.openSchema(
                 privateCreated.nativeOriginalArrowInputAllocation().orElseThrow().logicalSchemaIpc()))
                 .isEqualTo(officialLogical);
         assertThat(LanceManagedBlobDeclaration.declared(Map.of())).isFalse();
+    }
+
+    @Test
+    void exactTypedCurrentConnectorOwnerAndNativeQualificationSelectOnlyTheDeltaBudget() throws Exception {
+        var old = unpublishedMedia();
+        var table = new LanceTableHandle(old.catalog(), old.tenantId(), old.table(), old.tableId(), old.datasetUri(),
+                old.columns(), old.properties(), old.schemaFence(), 3, 3, 4098);
+        var current = new java.util.concurrent.atomic.AtomicReference<>(table);
+        var deployment = new SourceCatalogDeployment("lance", "incarnation", 1);
+        String intent = "ab".repeat(32);
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment, table.tenantId(),
+                table.tableId(), 1, table.datasetUri(), table.version(),
+                "_pangrova/prepared/" + intent + ".manifest", table.schemaFence(), table.schemaFence(), 10,
+                "V2", intent, deployment.revision(), "cd".repeat(32));
+        var scope = new OriginalInputDefinitionScope("fixture-write", table.tenantId(),
+                new QualifiedTableName(table.catalog(), table.table().schema(), table.table().table()));
+        var profile = new java.util.concurrent.atomic.AtomicReference<>(
+                org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.EXTENT_PACK);
+        var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
+                new Class<?>[]{ManagedSourceCatalog.class, org.pangrova.protocol.catalog.SourceExactClosureAuthority.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "deployment" -> deployment;
+                    case "originalBlobAppendBase" -> {
+                        assertThat(arguments[0]).isEqualTo(scope);
+                        assertThat(((org.pangrova.connector.api.metadata.SourceTableState) arguments[1]).payload())
+                                .isEqualTo(LanceCatalogStore.state(current.get()).payload());
+                        yield new org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase(
+                                new org.pangrova.connector.api.metadata.SourceSnapshot(
+                                        LanceCatalogStore.state(current.get()), accepted), profile.get());
+                    }
+                    default -> throw new AssertionError("Unexpected original accepted owner " + method.getName());
+                });
+        var owner = (ConnectorMetadataScope) Proxy.newProxyInstance(ConnectorMetadataScope.class.getClassLoader(),
+                new Class<?>[]{ConnectorMetadataScope.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "isClosed" -> false;
+                    case "queryId" -> scope.executionId();
+                    default -> throw new AssertionError("Unexpected Query owner " + method.getName());
+                });
+        var observed = new Schema(List.of(
+                new Field("id", FieldType.notNullable(new ArrowType.Int(64, true)), List.of()),
+                new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
+                        Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
+                            new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                            new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                Map.of("lance.blob.managed", "true"));
+        var frozen = OriginalArrowInputAllocationCodec.freeze(new NativeWriteAllocation(table.datasetUri(),
+                NativeWriteOperation.APPEND, table.version(), table.schemaFence(), "fixture", "_pangrova/write-staging/fixture",
+                "generation", List.of("id", "payload")), observed, 1, 8192, 16384, 2);
+        var qualification = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var schemaRequests = new java.util.concurrent.atomic.AtomicInteger();
+        var nativePort = (NativeDatasetControlPlane) Proxy.newProxyInstance(NativeDatasetControlPlane.class.getClassLoader(),
+                new Class<?>[]{NativeDatasetControlPlane.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "supportsOriginalBlobExtentAppend" -> {
+                        assertThat(arguments[1]).isSameAs(accepted);
+                        yield qualification.get();
+                    }
+                    case "managedBlobInputSchema" -> {
+                        schemaRequests.incrementAndGet();
+                        yield new NativeDatasetInputSchema(table.schemaFence(), frozen.logicalSchemaIpc());
+                    }
+                    default -> throw new AssertionError("Unexpected Native operation " + method.getName());
+                });
+        var metadata = new LanceMetadata("lance", "s3://warehouse", () -> new LanceCatalogStore(authority),
+                Optional.of(nativePort));
+        var connector = session(Optional.of(owner));
+        // A current positive typed parent alone must never activate the larger path.
+        assertThatThrownBy(() -> metadata.sqlOriginalInputLimits(connector, table))
+                .isInstanceOf(UnsupportedOperationException.class);
+        qualification.set(true);
+        var limits = metadata.sqlOriginalInputLimits(connector, table).orElseThrow();
+        assertThat(limits.maximumRows()).isEqualTo(4096);
+        metadata.requireOriginalInputWriteQualification(connector, table, true);
+        assertThat(schemaRequests).hasValue(0);
+        var typed = (LanceOutputHandle) metadata.beginOriginalInputInsert(connector, table, limits);
+        assertThat(typed.acceptedWriteBaseExtent()).isTrue();
+        assertThat(schemaRequests).hasValue(1);
+        requireCodecRetainsProfile(typed, table, accepted);
+        profile.set(org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.LEGACY);
+        assertThatThrownBy(() -> metadata.sqlOriginalInputLimits(connector, table))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("row budget");
+        requireLegacyConversion(metadata, connector, table, limits, current, qualification, schemaRequests);
+    }
+
+    @Test
+    void originalOssRetainedMediaSelectsOnlyItsExactAcceptedTypedCurrentParent() {
+        var old = unpublishedMedia();
+        var table = new LanceTableHandle(old.catalog(), old.tenantId(), old.table(), old.tableId(),
+                "oss://warehouse/table.lance", old.columns(), old.properties(), old.schemaFence(), 3, 3, 42);
+        var state = LanceCatalogStore.state(table);
+        var deployment = new SourceCatalogDeployment("lance", "incarnation", 1);
+        String intent = "ab".repeat(32);
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment, table.tenantId(),
+                table.tableId(), 1, table.datasetUri(), table.version(),
+                "_pangrova/prepared/" + intent + ".manifest", table.schemaFence(), table.schemaFence(), 10,
+                "V2", intent, deployment.revision(), "cd".repeat(32));
+        var scope = new OriginalInputDefinitionScope("fixture-write", table.tenantId(),
+                new QualifiedTableName(table.catalog(), table.table().schema(), table.table().table()));
+        var profile = new java.util.concurrent.atomic.AtomicReference<>(
+                org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.EXTENT_PACK);
+        var authorityCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
+                new Class<?>[]{ManagedSourceCatalog.class, org.pangrova.protocol.catalog.SourceExactClosureAuthority.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "deployment" -> deployment;
+                    case "originalBlobAppendBase" -> {
+                        authorityCalls.incrementAndGet();
+                        assertThat(arguments[0]).isEqualTo(scope);
+                        assertThat(((org.pangrova.connector.api.metadata.SourceTableState) arguments[1]).payload())
+                                .isEqualTo(state.payload());
+                        yield new org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase(
+                                new org.pangrova.connector.api.metadata.SourceSnapshot(state, accepted), profile.get());
+                    }
+                    default -> throw new AssertionError("Unexpected original accepted owner " + method.getName());
+                });
+        var owner = (ConnectorMetadataScope) Proxy.newProxyInstance(ConnectorMetadataScope.class.getClassLoader(),
+                new Class<?>[]{ConnectorMetadataScope.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "isClosed" -> false;
+                    case "queryId" -> scope.executionId();
+                    case "originalInputDefinition" -> Optional.of(scope);
+                    default -> throw new AssertionError("Unexpected Query owner " + method.getName());
+                });
+        var metadata = new LanceMetadata("lance", "oss://warehouse", () -> new LanceCatalogStore(authority),
+                Optional.empty());
+        assertThatThrownBy(() -> metadata.originalRetainedMediaSelection(session(), table))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("original definition scope");
+        assertThat(authorityCalls).hasValue(0);
+        var connector = session(Optional.of(owner));
+        var selected = metadata.originalRetainedMediaSelection(connector, table).orElseThrow();
+        assertThat(selected.snapshot()).isSameAs(accepted);
+        assertThat(selected.selection().handle()).isEqualTo(table);
+        assertThat(selected.selection().snapshotId()).hasValue(3);
+        assertThat(authorityCalls).hasValue(1);
+        profile.set(org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.LEGACY);
+        assertThatThrownBy(() -> metadata.originalRetainedMediaSelection(connector, table))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("accepted P2 parent");
+        assertThat(authorityCalls).hasValue(2);
+    }
+
+    private static void requireLegacyConversion(LanceMetadata metadata, ConnectorSession connector,
+            LanceTableHandle table, org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+            java.util.concurrent.atomic.AtomicReference<LanceTableHandle> current,
+            java.util.concurrent.atomic.AtomicBoolean qualification,
+            java.util.concurrent.atomic.AtomicInteger schemaRequests) {
+        var fullLegacy = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(), table.tableId(),
+                table.datasetUri(), table.columns(), table.properties(), table.schemaFence(), table.version(),
+                table.revision(), org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS);
+        current.set(fullLegacy);
+        assertThatThrownBy(() -> metadata.beginOriginalInputInsert(connector, fullLegacy, limits))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("row budget");
+        assertThat(schemaRequests).hasValue(1);
+        var boundedLegacy = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(), table.tableId(),
+                table.datasetUri(), table.columns(), table.properties(), table.schemaFence(), table.version(),
+                table.revision(), org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS - 1);
+        current.set(boundedLegacy);
+        qualification.set(false);
+        assertThatThrownBy(() -> metadata.beginOriginalInputInsert(connector, boundedLegacy, limits))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("qualified P2");
+        assertThat(schemaRequests).hasValue(1);
+        qualification.set(true);
+        assertThatThrownBy(() -> metadata.requireOriginalInputWriteQualification(connector, boundedLegacy, true))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("accepted P2 parent");
+        assertThat(schemaRequests).hasValue(1);
+        var conversionLimits = metadata.sqlOriginalInputLimits(connector, boundedLegacy).orElseThrow();
+        assertThat(conversionLimits.maximumRows()).isOne();
+        assertThatThrownBy(() -> metadata.beginOriginalInputInsert(connector, boundedLegacy, limits))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("bounded current definition");
+        assertThat(schemaRequests).hasValue(1);
+        var converted = (LanceOutputHandle) metadata.beginOriginalInputInsert(connector, boundedLegacy,
+                conversionLimits);
+        assertThat(converted.acceptedWriteBaseExtent()).isFalse();
+        assertThat(converted.nativeOriginalArrowInputAllocation().orElseThrow().limits().maximumRows()).isOne();
+        assertThat(schemaRequests).hasValue(2);
+    }
+
+    private static void requireOssCreateQualification(LanceMetadata metadata, ConnectorSession connector,
+            LanceOutputHandle definition, org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+            java.util.concurrent.atomic.AtomicBoolean qualification,
+            java.util.concurrent.atomic.AtomicInteger schemaRequests) {
+        int before = schemaRequests.get();
+        qualification.set(false);
+        assertThatThrownBy(() -> metadata.beginOriginalInputInsert(connector, definition.table(), limits))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("qualified P2");
+        assertThat(metadata.sqlOriginalInputLimits(connector, definition.table())).isEmpty();
+        assertThat(schemaRequests).hasValue(before);
+        qualification.set(true);
+        var allocated = (LanceOutputHandle) metadata.beginOriginalInputInsert(connector, definition.table(), limits);
+        assertThat(allocated.table()).isEqualTo(definition.table());
+        assertThat(allocated.nativeOriginalArrowInputAllocation().orElseThrow().limits()).isEqualTo(limits);
+        assertThat(schemaRequests).hasValue(before + 1);
+    }
+
+    private static void requireCodecRetainsProfile(LanceOutputHandle typed, LanceTableHandle table,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted) {
+        var codec = new LanceOutputHandleCodec();
+        byte[] encoded = codec.serialize(typed);
+        assertThat(new String(encoded, java.nio.charset.StandardCharsets.UTF_8)).contains("\"extentBase\":true");
+        assertThat(codec.deserialize(codec.codecVersion(), encoded).acceptedWriteBaseExtent()).isTrue();
+        var legacy = new LanceOutputHandle(table, typed.allocation(), "INSERT", accepted)
+                .withOriginalInput(typed.originalInput());
+        var legacyWire = codec.serialize(legacy);
+        assertThat(new String(legacyWire, java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("extentBase");
+        assertThat(codec.deserialize(codec.codecVersion(), legacyWire).acceptedWriteBaseExtent()).isFalse();
+        assertThatThrownBy(() -> typed.withOriginalInput(typed.originalInput(), false))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void requireOriginalCommit(LanceOutputHandle output) {

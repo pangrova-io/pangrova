@@ -17,6 +17,7 @@ import org.pangrova.generation.api.graph.template.GenerationStageTemplate.Public
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
@@ -33,6 +34,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -52,6 +55,30 @@ public final class PublishedGenerationBindingResolver {
         this.store = Objects.requireNonNull(store, "store must not be null");
     }
 
+    private volatile GenerationJobStore.GeneratedAnnModelCheck generatedAnnModels;
+
+    /** Startup installs the same independent model proof used by the original generated ANN build. */
+    public synchronized void installGeneratedAnnRead(GenerationJobStore.GeneratedAnnModelCheck models) {
+        if (generatedAnnModels != null) throw new IllegalStateException("Generated ANN read is already configured");
+        generatedAnnModels = Objects.requireNonNull(models);
+    }
+
+    /** Exact scope issued by query scheduling, never a session property or SQL hint. */
+    public record LiveRead(ExecutionAnchor anchor, String principal) {
+        public LiveRead {
+            Objects.requireNonNull(anchor);
+            requireText(principal, "principal");
+        }
+    }
+
+    /** Selects a generated overlay index only when it still has its measured original publication and owners. */
+    public Optional<ResolvedTemplate> resolveGeneratedAnn(GenerationResolutionIntent intent, List<DataSplit> splits,
+            LiveRead reader, org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity source,
+            String column) {
+        if (generatedAnnModels == null || !"VECTOR_INDEX".equals(intent.artifactType())) return Optional.empty();
+        return resolveTemplate(intent, splits, Optional.of(reader), source, column);
+    }
+
     /**
      * Resolves an object-free binding for any published immutable artifact.
      * Feature planners attach the returned generic binding to their own exact
@@ -59,6 +86,12 @@ public final class PublishedGenerationBindingResolver {
      */
     public Optional<ResolvedTemplate> resolveTemplate(
             GenerationResolutionIntent intent, List<DataSplit> splits) {
+        return resolveTemplate(intent, splits, Optional.empty(), null, null);
+    }
+
+    private Optional<ResolvedTemplate> resolveTemplate(GenerationResolutionIntent intent, List<DataSplit> splits,
+            Optional<LiveRead> reader,
+            org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity source, String column) {
         Objects.requireNonNull(intent, "intent must not be null");
         splits.forEach(GenerationSourceSplitValidator::validateSplit);
         if (splits.isEmpty() || splits.stream().anyMatch(split ->
@@ -83,6 +116,16 @@ public final class PublishedGenerationBindingResolver {
         if (intent.expectedDependencies().filter(expected -> !expected.equals(manifest.dependencySet())).isPresent()) {
             return Optional.empty();
         }
+        var generated = manifest.dependencySet().nativeGeneratedVectorIdentity(manifest.sourceId(),
+                manifest.sourceSnapshot());
+        if (generated.isPresent()) {
+            if (reader.isEmpty() || !generated.orElseThrow().source().equals(source)
+                    || !generated.orElseThrow().publication().targetColumn().equals(column)) {
+                return Optional.empty();
+            }
+        } else if (reader.isPresent()) {
+            return Optional.empty();
+        }
         GenerationOutputFormat contract = PublishedGenerationBindingValidator.requireFormatContract(
                 manifest.formatId(), manifest.artifactType());
         long publishedSourceRoles = contract.sourceMapRoles().values().stream()
@@ -93,8 +136,14 @@ public final class PublishedGenerationBindingResolver {
                         publishedSourceRoles),
                 contract.generationFinalizeRoles().size());
         if (!matchesCoverage(intent.coverage(), manifest.objectCount(), expectedObjects)
-                || !matchesPublishedSourceRanges(manifest, splitIdentities.orElseThrow())) {
+                || !matchesPublishedSourceRanges(manifest, splitIdentities.orElseThrow(), reader.isPresent())) {
             return Optional.empty();
+        }
+        if (reader.isPresent()) {
+            // The query template contains no physical outputs. Verify every original
+            // bounded transaction without retaining a query-wide output roster here.
+            forEachGeneratedAnnWindow(manifest, reader.orElseThrow(),
+                    queryWindowSplits(manifest.sourceId(), List.of(splits)), ignored -> {});
         }
         var dispatch = store.findDispatchSpec(manifest.tenantId(), manifest.jobId()).orElseThrow(() ->
                 new IllegalStateException("published artifact has no immutable dispatch specification"));
@@ -111,6 +160,30 @@ public final class PublishedGenerationBindingResolver {
     private static boolean matchesCoverage(GenerationSourceCoverage coverage, long published, long requested) {
         return coverage == GenerationSourceCoverage.COMPLETE_GENERATION ? published == requested
                 : published >= requested;
+    }
+
+    private boolean matchesPublishedSourceRanges(
+            GenerationManifest manifest, Map<String, String> requested, boolean generatedAnn) {
+        if (!generatedAnn) {
+            return matchesPublishedSourceRanges(manifest, requested);
+        }
+        // Generated ANN's original authorized reads use bounded source
+        // windows. Do not accumulate the entire persisted canonical split
+        // byte roster during its preceding immutable range check.
+        var ordered = requested.keySet().stream().sorted().toList();
+        for (int first = 0; first < ordered.size();) {
+            int last = first + Math.min(GenerationJobStore.GENERATED_ANN_SOURCE_WINDOW, ordered.size() - first);
+            var window = new LinkedHashMap<String, String>();
+            for (int i = first; i < last; i++) {
+                String key = ordered.get(i);
+                window.put(key, requested.get(key));
+            }
+            if (!matchesPublishedSourceRanges(manifest, window)) {
+                return false;
+            }
+            first = last;
+        }
+        return true;
     }
 
     private boolean matchesPublishedSourceRanges(
@@ -146,7 +219,7 @@ public final class PublishedGenerationBindingResolver {
         return Optional.of(Map.copyOf(identities));
     }
 
-    private static ArtifactBinding bindingTemplate(
+    static ArtifactBinding bindingTemplate(
             GenerationManifest manifest, ArtifactWriteBinding writeTemplate) {
         var builder = ArtifactBinding.newBuilder()
                 .setArtifactId(manifest.artifactId())
@@ -178,6 +251,12 @@ public final class PublishedGenerationBindingResolver {
             }
             builder.setOriginalIndexStorage(authority);
         }
+        if (isGenerated(manifest.artifactType()) && writeTemplate.hasStorageAuthority()) {
+            // Reconstruct the exact typed original writer scope, never borrow another artifact role.
+            var original = GeneratedValueOutputStorageContract.freezeOriginalTemplate(manifest.tenantId(),
+                    writeTemplate.getStorageAuthority(), writeTemplate.toBuilder().clearStorageAuthority().build());
+            builder.setOriginalGeneratedValuesStorage(original.getStorageAuthority());
+        }
         return builder.build();
     }
 
@@ -188,6 +267,8 @@ public final class PublishedGenerationBindingResolver {
         requireText(executionId, "executionId");
         bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
                 .filter(artifact -> isIndex(artifact.getArtifactType()))
+                .filter(artifact -> artifact.getDependenciesList().stream()
+                        .noneMatch(dependency -> dependency.getKind().startsWith("GENERATED_VECTOR_")))
                 .map(artifact -> new PublicationRead(artifact.getArtifactId(), artifact.getGeneration(),
                         artifact.getSourceId(), artifact.getSourceSnapshot(), artifact.getReadEpoch()))
                 .distinct()
@@ -198,7 +279,14 @@ public final class PublishedGenerationBindingResolver {
     /** Reads each publication once for the assigned sources in an exact live dispatch window. */
     public List<List<OperatorBinding>> materializeForTasks(
             String tenantId, List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
+        return materializeForTasks(tenantId, Optional.empty(), bindings, taskSplits);
+    }
+
+    /** Dispatch carries the original backend-issued anchor, never just a query identifier from a client. */
+    public List<List<OperatorBinding>> materializeForTasks(String tenantId, Optional<LiveRead> liveAnchor,
+            List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
         requireText(tenantId, "tenantId");
+        Objects.requireNonNull(liveAnchor, "liveAnchor");
         if (taskSplits.isEmpty()) return List.of();
 
         Map<PublicationRead, ArtifactBinding> templates = new LinkedHashMap<>();
@@ -214,15 +302,17 @@ public final class PublishedGenerationBindingResolver {
             splits.forEach(GenerationSourceSplitValidator::validateSplit);
             prepared.add(new HashMap<>());
         }
-        templates.forEach((read, template) -> loadWindow(tenantId, read, template, taskSplits, prepared));
+        templates.forEach((read, template) -> loadWindow(tenantId, liveAnchor, read, template, taskSplits, prepared));
         List<List<OperatorBinding>> result = new ArrayList<>(taskSplits.size());
         for (int partition = 0; partition < taskSplits.size(); partition++) {
-            result.add(materializeValidated(bindings, taskSplits.get(partition), prepared.get(partition)));
+            result.add(materializeValidated(bindings, taskSplits.get(partition), prepared.get(partition),
+                    liveAnchor.map(LiveRead::anchor)));
         }
         return List.copyOf(result);
     }
 
-    private void loadWindow(String tenantId, PublicationRead read, ArtifactBinding template,
+    private void loadWindow(String tenantId, Optional<LiveRead> liveAnchor, PublicationRead read,
+            ArtifactBinding template,
             List<List<DataSplit>> taskSplits, List<Map<PublicationRead, PublishedInput>> prepared) {
         var taskSources = taskSplits.stream().map(splits -> matchingSourceObjects(template, splits)).toList();
         Set<String> windowSources = new HashSet<>();
@@ -230,9 +320,28 @@ public final class PublishedGenerationBindingResolver {
         GenerationManifest manifest = store.findPublishedGeneration(
                 tenantId, read.artifactId(), read.generation(), read.sourceSnapshot())
                 .orElseThrow(() -> new IllegalStateException("pinned artifact generation is no longer published"));
+        List<GenerationJobStore.GeneratedAnnRead> generatedAnn = List.of();
+        List<GenerationOutput> scopedOutputs;
+        if (requiresQualifiedGeneratedVectorInput(manifest)) {
+            var receipts = new ArrayList<GenerationJobStore.GeneratedAnnRead>();
+            forEachGeneratedAnnWindow(manifest, liveAnchor.orElseThrow(() ->
+                    new IllegalStateException(
+                            "Published index lacks its independently qualified generated VECTOR input")),
+                    queryWindowSplits(template.getSourceId(), taskSplits), receipts::add);
+            // Keep the genuine transaction receipts. Never synthesize a receipt which
+            // claims a larger roster was verified on one original query transaction.
+            generatedAnn = List.copyOf(receipts);
+            scopedOutputs = exactGeneratedAnnOutputs(generatedAnn);
+        } else {
+            scopedOutputs = store.loadPublishedOutputs(manifest.tenantId(), manifest.jobId(), windowSources);
+        }
+        var originalDispatch = isGenerated(manifest.artifactType())
+                ? Optional.of(store.findDispatchSpec(tenantId, manifest.jobId()).orElseThrow(() ->
+                        new IllegalStateException("Generated publication lacks its original durable graph")))
+                : Optional.<GenerationDispatchSpec>empty();
         List<GenerationOutput> generationOutputs = new ArrayList<>();
         Map<String, List<GenerationOutput>> sourceOutputs = new HashMap<>();
-        for (var output : store.loadPublishedOutputs(manifest.tenantId(), manifest.jobId(), windowSources)) {
+        for (var output : scopedOutputs) {
             if (output.scope() == GenerationOutputScope.GENERATION) {
                 generationOutputs.add(output);
             } else if (output.scope() == GenerationOutputScope.SOURCE_OBJECT
@@ -248,7 +357,14 @@ public final class PublishedGenerationBindingResolver {
             for (String sourceId : sourceIds) {
                 outputs.addAll(sourceOutputs.getOrDefault(sourceId, List.of()));
             }
-            prepared.get(partition).put(read, new PublishedInput(manifest, outputs, sourceIds));
+            var partitionReceipts = generatedAnn.stream().filter(receipt ->
+                    !java.util.Collections.disjoint(receipt.sourceObjects(), sourceIds)).toList();
+            if (partitionReceipts.isEmpty() && !generatedAnn.isEmpty()) {
+                // A task without this source may still need the shared generation outputs.
+                partitionReceipts = List.of(generatedAnn.get(0));
+            }
+            prepared.get(partition).put(read,
+                    new PublishedInput(manifest, outputs, sourceIds, originalDispatch, partitionReceipts));
         }
     }
 
@@ -256,13 +372,19 @@ public final class PublishedGenerationBindingResolver {
     public static List<OperatorBinding> materializePrepared(
             List<OperatorBinding> bindings, List<DataSplit> splits,
             Map<PublicationRead, PublishedInput> publications) {
+        return materializePrepared(bindings, splits, publications, Optional.empty());
+    }
+
+    /** Preserves the original prepared owner when validating its transaction-issued publication evidence. */
+    public static List<OperatorBinding> materializePrepared(List<OperatorBinding> bindings, List<DataSplit> splits,
+            Map<PublicationRead, PublishedInput> publications, Optional<ExecutionAnchor> owner) {
         splits.forEach(GenerationSourceSplitValidator::validateSplit);
-        return materializeValidated(bindings, splits, publications);
+        return materializeValidated(bindings, splits, publications, owner);
     }
 
     private static List<OperatorBinding> materializeValidated(
             List<OperatorBinding> bindings, List<DataSplit> splits,
-            Map<PublicationRead, PublishedInput> publications) {
+            Map<PublicationRead, PublishedInput> publications, Optional<ExecutionAnchor> owner) {
         Set<PublicationRead> required = bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
                 .map(PublishedGenerationBindingResolver::publicationRead).collect(java.util.stream.Collectors.toSet());
         if (!required.equals(publications.keySet())) {
@@ -273,7 +395,8 @@ public final class PublishedGenerationBindingResolver {
             if (binding.getArtifactsCount() == 0) return binding;
             var result = binding.toBuilder().clearArtifacts();
             for (var artifact : binding.getArtifactsList()) {
-                result.addArtifacts(materializePrepared(artifact, splits, publications.get(publicationRead(artifact))));
+                result.addArtifacts(materializePrepared(
+                        artifact, splits, publications.get(publicationRead(artifact)), owner));
             }
             return result.build();
         }).toList();
@@ -302,20 +425,159 @@ public final class PublishedGenerationBindingResolver {
         return Set.copyOf(result);
     }
 
+    private static Map<String, GenerationJobStore.GeneratedAnnQuerySource> queryWindowSplits(
+            String source, List<List<DataSplit>> tasks) {
+        var selected = new HashMap<String, GenerationJobStore.GeneratedAnnQuerySource>();
+        for (var splits : tasks) {
+            for (var split : splits) {
+                if (!source.equals(split.getSourceId())) continue;
+                if (!split.hasCatalog()) throw new IllegalStateException("Generated ANN has no exact query catalog");
+                var identity = new GenerationJobStore.GeneratedAnnQuerySource(
+                        org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(split.getCatalog().toByteArray()));
+                var earlier = selected.putIfAbsent(split.getDataObjectId(), identity);
+                if (earlier != null && !earlier.equals(identity)) {
+                    throw new IllegalStateException("Generated ANN read repeats a source with conflicting splits");
+                }
+            }
+        }
+        return Map.copyOf(selected);
+    }
+
+    private void forEachGeneratedAnnWindow(GenerationManifest manifest, LiveRead reader,
+            Map<String, GenerationJobStore.GeneratedAnnQuerySource> sources,
+            Consumer<GenerationJobStore.GeneratedAnnRead> completed) {
+        var check = generatedAnnModels;
+        if (check == null) {
+            throw new IllegalStateException("Published index lacks its independently qualified generated VECTOR input");
+        }
+        if (sources.isEmpty()) {
+            throw new IllegalStateException("Generated ANN has no exact selected source window");
+        }
+        var ordered = sources.keySet().stream().sorted().toList();
+        for (int first = 0; first < ordered.size();) {
+            int last = first + Math.min(GenerationJobStore.GENERATED_ANN_SOURCE_WINDOW, ordered.size() - first);
+            var selected = new LinkedHashMap<String, GenerationJobStore.GeneratedAnnQuerySource>();
+            for (int i = first; i < last; i++) {
+                var key = ordered.get(i);
+                selected.put(key, sources.get(key));
+            }
+            var receipt = store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(),
+                    Map.copyOf(selected), check);
+            if (!manifest.equals(receipt.manifest()) || !reader.anchor().equals(receipt.anchor())
+                    || !selected.equals(receipt.sources())) {
+                throw new IllegalStateException(
+                        "Generated ANN transaction differs from its exact fenced source window");
+            }
+            completed.accept(receipt);
+            first = last;
+        }
+    }
+
+    private static List<GenerationOutput> exactGeneratedAnnOutputs(List<GenerationJobStore.GeneratedAnnRead> receipts) {
+        var byId = new LinkedHashMap<String, GenerationOutput>();
+        Set<GenerationOutput> common = null;
+        for (var receipt : receipts) {
+            var generation = new HashSet<GenerationOutput>();
+            var localIds = new HashSet<String>();
+            for (var output : receipt.outputs()) {
+                if (!localIds.add(output.objectId())
+                        || (output.scope() != GenerationOutputScope.GENERATION
+                            && (output.scope() != GenerationOutputScope.SOURCE_OBJECT
+                                || !receipt.sourceObjects().contains(output.sourceObjectId())))) {
+                    throw new IllegalStateException("Generated ANN transaction returned an unexpected output scope");
+                }
+                if (output.scope() == GenerationOutputScope.GENERATION) {
+                    generation.add(output);
+                }
+                var previous = byId.putIfAbsent(output.objectId(), output);
+                if (previous != null && (output.scope() != GenerationOutputScope.GENERATION
+                        || !previous.equals(output))) {
+                    throw new IllegalStateException("Generated ANN transaction outputs disagree across source windows");
+                }
+            }
+            if (common != null && !common.equals(generation)) {
+                throw new IllegalStateException(
+                        "Generated ANN transaction shared outputs differ across source windows");
+            }
+            common = generation;
+        }
+        return List.copyOf(byId.values());
+    }
+
+    private static boolean requiresQualifiedGeneratedVectorInput(GenerationManifest manifest) {
+        return manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).isPresent();
+    }
+
+    private static void requireGeneratedAnnEvidence(PublishedInput evidence, Optional<ExecutionAnchor> owner,
+            List<DataSplit> splits) {
+        if (!requiresQualifiedGeneratedVectorInput(evidence.manifest())) return;
+        var receipts = evidence.generatedAnnReads();
+        if (receipts.isEmpty()) {
+            throw new IllegalStateException("Published index lacks its independently qualified generated VECTOR input");
+        }
+        var allSources = new HashMap<String, GenerationJobStore.GeneratedAnnQuerySource>();
+        for (var original : receipts) {
+            if (owner.filter(original.anchor()::equals).isEmpty() || !original.manifest().equals(evidence.manifest())) {
+                throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
+            }
+            original.sources().forEach((key, source) -> {
+                if (allSources.putIfAbsent(key, source) != null) {
+                    throw new IllegalStateException(
+                            "Generated ANN prepared evidence repeats an original source window");
+                }
+            });
+        }
+        var selected = queryWindowSplits(evidence.manifest().sourceId(), List.of(splits));
+        if (!selected.keySet().equals(evidence.sourceObjectIds())
+                || !allSources.entrySet().containsAll(selected.entrySet())) {
+            throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
+        }
+        var expected = exactGeneratedAnnOutputs(receipts).stream()
+                .filter(output -> output.scope() == GenerationOutputScope.GENERATION
+                        || evidence.sourceObjectIds().contains(output.sourceObjectId())).toList();
+        if (expected.size() != evidence.outputs().size()
+                || !new HashSet<>(expected).equals(new HashSet<>(evidence.outputs()))) {
+            throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
+        }
+    }
+
     private static ArtifactBinding materializePrepared(ArtifactBinding template, List<DataSplit> splits,
-            PublishedInput evidence) {
+            PublishedInput evidence, Optional<ExecutionAnchor> owner) {
         publicationRead(template);
         Set<String> sourceObjectIds = matchingSourceObjects(template, splits);
         if (!sourceObjectIds.equals(evidence.sourceObjectIds())) {
             throw new IllegalStateException("Prepared publication source coverage differs from exact task inputs");
         }
         PublishedGenerationBindingValidator.validateTemplateAgainstManifest(template, evidence.manifest());
+        requireGeneratedAnnEvidence(evidence, owner, splits);
         List<GenerationOutput> outputs = evidence.outputs();
         PublishedGenerationBindingValidator.validateObjectCoverage(
                 template, sourceObjectIds, outputs);
 
         if (isIndex(template.getArtifactType()) && !template.hasOriginalIndexStorage()) {
             throw new IllegalStateException("Published index lacks its original read authority; rebuild the index");
+        }
+        if (isGenerated(template.getArtifactType())) {
+            var originalDispatch = evidence.originalDispatch().orElseThrow(() ->
+                    new IllegalStateException("Prepared generated publication lacks its original durable graph"));
+            if (!originalDispatch.tenantId().equals(evidence.manifest().tenantId())
+                    || !originalDispatch.jobId().equals(evidence.manifest().jobId())) {
+                throw new IllegalStateException("Generated publication differs from original durable graph owner");
+            }
+            var originalWrite = loadWriteTemplate(originalDispatch);
+            PublishedGenerationBindingValidator.validateWriteTemplate(evidence.manifest(), originalWrite);
+            var originalBinding = bindingTemplate(evidence.manifest(), originalWrite);
+            if (template.hasOriginalIndexStorage()
+                    || template.hasOriginalGeneratedValuesStorage()
+                        != originalBinding.hasOriginalGeneratedValuesStorage()
+                    || !template.getOriginalGeneratedValuesStorage().equals(
+                            originalBinding.getOriginalGeneratedValuesStorage())) {
+                throw new IllegalStateException("Generated publication differs from original versioned authority");
+            }
+        } else if (template.hasOriginalGeneratedValuesStorage()) {
+            throw new IllegalStateException("Generated storage authority cannot supply another artifact role");
         }
         ArtifactBinding.Builder builder = template.toBuilder();
         outputs.stream()
@@ -333,7 +595,17 @@ public final class PublishedGenerationBindingResolver {
                     }
                     builder.addSplitObjects(object);
                 });
+        if (template.hasOriginalGeneratedValuesStorage()) {
+            builder.getSplitObjectsList().stream().collect(java.util.stream.Collectors.groupingBy(
+                    org.pangrova.protocol.v2.ArtifactObject::getSourceObjectId)).values().forEach(members ->
+                    GeneratedValueOutputStorageContract.requirePublishedPair(
+                            template.getOriginalGeneratedValuesStorage(), members));
+        }
         return PublishedGenerationBindingChecksum.sign(builder.build());
+    }
+
+    private static boolean isGenerated(String artifactType) {
+        return GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(artifactType);
     }
 
     private static boolean isIndex(String artifactType) {

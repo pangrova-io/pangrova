@@ -84,11 +84,14 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         // Names in a definition cannot resolve to an ambient/live catalog relation.
         var catalog = new CalciteCatalogReader(root, List.of(), cluster.getTypeFactory(), outerCatalog.getConfig());
         var validator = PlannerComponentFactory.buildValidator(operators, catalog, cluster.getTypeFactory());
+        var temporal = TemporalMatchPlanning.capture(parsed);
         var validated = validator.validate(parsed);
         var converter = new SqlToRelConverter(
                 new PlannerViewExpander(parser, catalog, cluster, operators), validator, catalog, cluster,
-                StandardConvertletTable.INSTANCE, PlannerViewExpander.converterConfig());
+                StandardConvertletTable.INSTANCE,
+                PlannerViewExpander.converterConfig(validated, temporal.isPresent()));
         RelNode expanded = converter.convertQuery(validated, false, false).project();
+        expanded = TemporalMatchPlanning.bind(expanded, temporal);
         expanded = PlannerDecorrelator.safeDecorrelate(expanded);
         expanded = SubqueryRelationalExpansion.expand(expanded);
         if (!containsFrozenInput(expanded)) {

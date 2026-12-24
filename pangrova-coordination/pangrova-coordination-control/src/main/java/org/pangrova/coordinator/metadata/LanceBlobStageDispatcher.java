@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness;
+import java.util.function.Supplier;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -11,6 +13,10 @@ import org.pangrova.protocol.catalog.LanceBlobRetirementProgress;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
 import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -94,6 +100,38 @@ final class LanceBlobStageDispatcher {
         return Optional.of(authority.prepareBlobPublication(reservation));
     }
 
+    /** Controlled caller only: original typed extent stage, durable independent observer,
+     * then existing prepared owner. */
+    Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completeExtentPublication(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
+            Execution execution, LongFunction<URI> worker, Function<URI, ObserverTarget> observer,
+            Runnable requireCurrent) {
+        return completeExtentPublication(reservation, expected, execution, worker, observer, requireCurrent,
+                Optional::empty);
+    }
+
+    Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completeExtentPublication(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
+            Execution execution, LongFunction<URI> worker, Function<URI, ObserverTarget> observer,
+            Runnable requireCurrent, Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
+        requireExtentTenant(reservation, execution, requireCurrent);
+        if (authority.reopenExtentBlobCandidate(reservation).isEmpty()) {
+            var stage = authority.reopenExtentBlobStage(reservation);
+            boolean retired = stage.isPresent() && authority.reopenExtentBlobRetirement(reservation).isPresent();
+            if (!retired && (prepareExtent(reservation, expected, execution, worker, requireCurrent, witness).isEmpty()
+                    || transferExtentMembers(reservation, execution, producer -> observer.apply(producer).endpoint(),
+                            requireCurrent).isEmpty())) {
+                return Optional.empty();
+            }
+            if ((!retired && retireExtent(reservation, execution, requireCurrent).isEmpty())
+                    || observeExtentCandidate(reservation, execution, observer, requireCurrent, witness).isEmpty()) {
+                return Optional.empty();
+            }
+        }
+        requireCurrent.run();
+        return Optional.of(authority.prepareExtentBlobPublication(reservation));
+    }
+
     Optional<Prepared> prepare(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             Execution execution, LongFunction<URI> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();
@@ -136,6 +174,173 @@ final class LanceBlobStageDispatcher {
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob stage response is unconfirmed", malformed);
         }
+    }
+
+    /**
+     * Explicit signed CREATE or retained APPEND. The original independent typed observer
+     * and acceptance authority must still join before any publication becomes visible.
+     */
+    Optional<ExtentPrepared> prepareExtent(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> selectWorker,
+            Runnable requireCurrent) {
+        return prepareExtent(reservation, expected, execution, selectWorker, requireCurrent, Optional::empty);
+    }
+
+    private Optional<ExtentPrepared> prepareExtent(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> selectWorker,
+            Runnable requireCurrent, Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
+        requireExtentTenant(reservation, execution, requireCurrent);
+        var existing = authority.reopenExtentBlobStage(reservation);
+        var admitted = authority.originalExtentBlobInputRequest(reservation,
+                existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected));
+        requireExactExtentOrigin(reservation, execution, admitted.origin());
+        var original = admitted.request();
+        byte[] digest = original.sha256();
+        var parentWitness = existing.isEmpty() ? witness.get() : Optional.<LanceBlobExtentSuccessorWitness>empty();
+        var issued = existing.orElseGet(() -> authority.issueExtentBlobStage(reservation, expected,
+                selectWorker.apply(original.wireRequest().getInputObjectBytes()).toString(), digest));
+        var invocation = issued.invocation();
+        if (!invocation.executionId().equals(reservation.executionId())
+                || !invocation.fingerprint().equals(reservation.fingerprint())
+                || !MessageDigest.isEqual(digest, invocation.requestSha256())) {
+            throw new IllegalStateException("Original extent stage issuance differs from elected input");
+        }
+        var durable = authority.reopenExtentBlobInventory(reservation);
+        if (durable.isPresent()) return durable.map(wire -> new ExtentPrepared(issued, wire));
+        var request = extentRequest(reservation, issued, execution);
+        var type = issued.firstDispatch() ? RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
+                : RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE;
+        if (issued.firstDispatch()) {
+            request.setInput(original.wireRequest());
+            parentWitness.ifPresent(request::setExtentSuccessorWitness);
+        }
+        requireCurrent.run();
+        try {
+            var result = call(issued, type, request.build(), execution.deadline());
+            if (result.getState() != LanceBlobStageControlResult.State.PRESENT) return Optional.empty();
+            requireCurrent.run();
+            var initial = authority.observeExtentBlobInitial(reservation, invocation,
+                    result.getInventory().toByteArray());
+            return Optional.of(new ExtentPrepared(issued, initial.inventory()));
+        } catch (NativeDatasetControlRpcException uncertain) {
+            deferredExtent(reservation, "extent-prepare", uncertain);
+            return Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original extent initial response is unconfirmed", malformed);
+        }
+    }
+
+    record ExtentPrepared(LanceBlobStageAuthority.StageGrant grant, LanceBlobStageInventory inventory) {}
+
+    /**
+     * Join every verified original prefix receipt, then one local-only extent finalization on the
+     * same original stage. Actual pack PUT and ACK use the existing member state machine, never a new owner.
+     */
+    Optional<LanceBlobStageInventory> transferExtentMembers(SourcePublicationReservation reservation,
+            Execution execution, Function<URI, URI> verifyWorker, Runnable requireCurrent) {
+        requireExtentTenant(reservation, execution, requireCurrent);
+        var issued = authority.reopenExtentBlobStage(reservation).orElseThrow();
+        var wire = authority.reopenExtentBlobInventory(reservation).orElseThrow();
+        try {
+            // A persisted terminal already proves the complete original prefix; do not reopen or PUT it again.
+            if (!wire.hasProducerExtentRoot()) {
+                for (int ordinal = 0; ordinal < wire.getMembersCount(); ordinal++) {
+                    if (!transferExtentMember(reservation, issued, execution, wire, ordinal,
+                            verifyWorker, requireCurrent)) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            var prefix = authority.verifiedExtentBlobPrefix(reservation, issued.invocation());
+            var terminal = prefix.terminal();
+            if (terminal.isEmpty()) {
+                terminal = finalizeExtent(reservation, issued, execution, prefix, requireCurrent);
+            }
+            if (terminal.isEmpty()) return Optional.empty();
+            var finalWire = terminal.orElseThrow();
+            int packOrdinal = finalWire.getMembersCount() - 1;
+            if (!transferExtentMember(reservation, issued, execution, finalWire, packOrdinal,
+                    verifyWorker, requireCurrent)) {
+                return Optional.empty();
+            }
+            // Re-open the terminal proof and last durable exact ACK after the independently verified PUT.
+            requireCurrent.run();
+            var verified = authority.verifiedExtentBlobPrefix(reservation, issued.invocation())
+                    .terminal().orElseThrow();
+            var pack = authority.reopenBlobMember(reservation, packOrdinal);
+            if (!verified.equals(finalWire) || pack.state() != CatalogWriteObjectState.VERIFIED) {
+                throw new IllegalStateException("Original terminal extent pack is not independently verified");
+            }
+            return Optional.of(verified);
+        } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException uncertain) {
+            deferredExtent(reservation, "extent-members", uncertain);
+            return Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original extent member outcome is unconfirmed", malformed);
+        }
+    }
+
+    private Optional<LanceBlobStageInventory> finalizeExtent(SourcePublicationReservation reservation,
+            LanceBlobStageAuthority.StageGrant issued, Execution execution, LanceBlobStageAuthority.ExtentPrefix prefix,
+            Runnable requireCurrent) throws InvalidProtocolBufferException {
+        var input = LanceBlobExtentStageSeal.request(reservation, prefix.initial(), prefix.verified());
+        var request = extentRequest(reservation, issued, execution).setExtentFinalize(input).build();
+        requireCurrent.run();
+        var result = call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT,
+                request, execution.deadline());
+        if (result.getState() == LanceBlobStageControlResult.State.ABSENT) {
+            // Local canonical generation only, with its original exact input frozen at first entry.
+            // A lost response never retries a provider PUT or elects a replacement stage.
+            requireCurrent.run();
+            result = call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT,
+                    request, execution.deadline());
+        }
+        if (result.getState() != LanceBlobStageControlResult.State.PRESENT) return Optional.empty();
+        requireCurrent.run();
+        return Optional.of(authority.finalizeExtentBlobStage(reservation, issued.invocation(),
+                result.getInventory().toByteArray()));
+    }
+
+    private boolean transferExtentMember(SourcePublicationReservation reservation,
+            LanceBlobStageAuthority.StageGrant issued, Execution execution, LanceBlobStageInventory wire, int ordinal,
+            Function<URI, URI> verifyWorker, Runnable requireCurrent) throws InvalidProtocolBufferException {
+        var request = LanceBlobStageMemberRequest.newBuilder()
+                .setStage(extentRequest(reservation, issued, execution)).setOrdinal(ordinal)
+                .setMember(wire.getMembers(ordinal)).setInventorySha256(wire.getInventorySha256()).build();
+        return transferMember(reservation, issued, request, execution, verifyWorker, requireCurrent);
+    }
+
+    private static LanceBlobStageControlRequest.Builder extentRequest(SourcePublicationReservation reservation,
+            LanceBlobStageAuthority.StageGrant issued, Execution execution) {
+        return request(reservation, issued, execution)
+                .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+    }
+
+    private static void requireExtentTenant(SourcePublicationReservation reservation, Execution execution,
+            Runnable requireCurrent) {
+        requireCurrent.run();
+        if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
+            throw new IllegalArgumentException("Extent stage differs from its original publication tenant");
+        }
+        if (reservation.base().version() == 0) {
+            LanceBlobExtentProfile.genesis(reservation, execution.catalog());
+        }
+    }
+
+    /** Both typed origins are independently reopened by the same existing write owner. */
+    private static void requireExactExtentOrigin(SourcePublicationReservation reservation, Execution execution,
+            LanceBlobExtentStageSeal.Origin origin) {
+        if (!origin.binds(reservation)
+                || (reservation.base().version() == 0
+                        ? !LanceBlobExtentProfile.genesis(reservation, execution.catalog()).equals(origin)
+                        : !(origin instanceof LanceBlobExtentStageSeal.PriorExtent))) {
+            throw new IllegalStateException("Original extent input differs from its allocated CREATE or APPEND");
+        }
+    }
+
+    private static void deferredExtent(SourcePublicationReservation reservation, String phase, Exception uncertain) {
+        LOG.warn("event=blob_stage_unconfirmed phase={} queryId={} fingerprint={}", phase,
+                reservation.executionId(), reservation.fingerprint(), uncertain);
     }
 
     /** Original one-shot member PUTs, followed by durable ACK and exact-version independent verification. */
@@ -217,6 +422,100 @@ final class LanceBlobStageDispatcher {
         @Override public byte[] receipt() { return receipt.clone(); }
     }
 
+    /** Same original retirement path for the independently verified extent terminal. */
+    Optional<LanceBlobRetirementProgress> retireExtent(SourcePublicationReservation reservation, Execution execution,
+            Runnable requireCurrent) {
+        requireExtentTenant(reservation, execution, requireCurrent);
+        var issued = authority.reopenExtentBlobStage(reservation).orElseThrow();
+        var existing = authority.reopenExtentBlobRetirement(reservation);
+        byte[] proof;
+        try {
+            if (existing.isPresent()) {
+                proof = existing.orElseThrow();
+            } else {
+                var inventory = authority.reopenExtentBlobInventory(reservation).orElseThrow();
+                if (!inventory.hasProducerExtentRoot()) return Optional.empty();
+                for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+                    if (authority.reopenBlobMember(reservation, ordinal).state() != CatalogWriteObjectState.VERIFIED) {
+                        return Optional.empty();
+                    }
+                }
+                requireCurrent.run();
+                var result = call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
+                        extentRequest(reservation, issued, execution).build(), execution.deadline());
+                if (result.getState() != LanceBlobStageControlResult.State.RETIRED) return Optional.empty();
+                requireCurrent.run();
+                proof = authority.retireExtentBlobStage(reservation, issued.invocation(), result.toByteArray());
+            }
+            LanceBlobStageRetirement.verify(issued.invocation(), proof);
+        } catch (NativeDatasetControlRpcException uncertain) {
+            return Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original extent retirement response is unconfirmed", malformed);
+        }
+        return Optional.of(acknowledgeRetirement(reservation, issued, proof, execution, requireCurrent, true));
+    }
+
+    /** Independently observe the same retired original extent through one existing observer issuance. */
+    Optional<LanceBlobCandidateObserveResult> observeExtentCandidate(SourcePublicationReservation reservation,
+            Execution execution, Function<URI, ObserverTarget> selectWorker, Runnable requireCurrent) {
+        return observeExtentCandidate(reservation, execution, selectWorker, requireCurrent, Optional::empty);
+    }
+
+    private Optional<LanceBlobCandidateObserveResult> observeExtentCandidate(SourcePublicationReservation reservation,
+            Execution execution, Function<URI, ObserverTarget> selectWorker, Runnable requireCurrent,
+            Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
+        requireExtentTenant(reservation, execution, requireCurrent);
+        var durable = authority.reopenExtentBlobCandidate(reservation);
+        if (durable.isPresent()) return durable;
+        if (authority.reopenExtentBlobCandidateObserver(reservation).isPresent()) return Optional.empty();
+        var issued = authority.reopenExtentBlobStage(reservation).orElseThrow();
+        var proof = authority.reopenExtentBlobRetirement(reservation);
+        if (proof.isEmpty()) return Optional.empty();
+        LanceBlobStageRetirement.verify(issued.invocation(), proof.orElseThrow());
+        var selection = authority.originalExtentCandidateSelection(reservation);
+        var selected = selection.wireSelection();
+        if (reservation.base().version() == 0) {
+            var creation = LanceBlobExtentProfile.genesis(reservation, execution.catalog());
+            if (!selected.hasCreateReservation() || selected.hasAppendBase()
+                    || !selected.getCreateReservation().equals(creation.reservation())) {
+                throw new IllegalStateException("Original extent observation differs from its CREATE reservation");
+            }
+        } else if (selected.hasCreateReservation() || !selected.hasAppendBase()) {
+            throw new IllegalStateException("Original extent observation differs from its accepted APPEND parent");
+        }
+        var stage = extentRequest(reservation, issued, execution);
+        witness.get().ifPresent(stage::setExtentSuccessorWitness);
+        var candidate = LanceBlobCandidateObserveRequest.newBuilder().setStage(stage)
+                .setSelection(selection.wireSelection()).build();
+        LanceBlobCandidateCodec.requireRequest(candidate);
+        try {
+            var producer = URI.create(issued.invocation().workerEndpoint());
+            var target = selectWorker.apply(producer);
+            if (target == null || target.endpoint().equals(producer)) {
+                throw new NativeDatasetWorkerUnavailableException();
+            }
+            var call = LanceBlobCandidateCodec.observerCall(candidate, target.identity());
+            var grant = authority.issueExtentBlobCandidateObserver(reservation, call, target.endpoint().toString());
+            if (!grant.firstDispatch()) return Optional.empty();
+            var request = call.issue(grant.invocation());
+            requireCurrent.run();
+            var response = client.call(target.endpoint(), RuntimeCommand.newBuilder()
+                    .setProtocol(CanonicalProtocolIdentity.current())
+                    .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE)
+                    .setPayload(Any.pack(request)).build(), execution.deadline());
+            LanceBlobCandidateCodec.requireResult(request,
+                    response.getPayload().unpack(LanceBlobCandidateObserveResult.class));
+            requireCurrent.run();
+            return Optional.of(authority.observeExtentBlobCandidate(reservation, grant.invocation(), call,
+                    response.getPayload().getValue().toByteArray()));
+        } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
+            return Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original extent observation unconfirmed", malformed);
+        }
+    }
+
     /** The complete verified cohort precedes local retirement; the exact result precedes receipt ACK. */
     Optional<Retirement> retire(SourcePublicationReservation reservation, Execution execution,
             Runnable requireCurrent) {
@@ -276,8 +575,14 @@ final class LanceBlobStageDispatcher {
 
     private LanceBlobRetirementProgress acknowledgeRetirement(SourcePublicationReservation reservation,
             LanceBlobStageAuthority.StageGrant issued, byte[] proof, Execution execution, Runnable requireCurrent) {
+        return acknowledgeRetirement(reservation, issued, proof, execution, requireCurrent, false);
+    }
+
+    private LanceBlobRetirementProgress acknowledgeRetirement(SourcePublicationReservation reservation,
+            LanceBlobStageAuthority.StageGrant issued, byte[] proof, Execution execution, Runnable requireCurrent,
+            boolean extent) {
         LanceBlobStageRetirement.verify(issued.invocation(), proof);
-        var request = request(reservation, issued, execution)
+        var request = (extent ? extentRequest(reservation, issued, execution) : request(reservation, issued, execution))
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(proof).getDigest()).build();
         long started = System.currentTimeMillis();
         long window = Math.min(MAX_RETIREMENT_ACK_WINDOW_MS, (execution.deadline() - started) / 4);

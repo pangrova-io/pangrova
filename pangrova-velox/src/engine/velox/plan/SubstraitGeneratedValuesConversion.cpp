@@ -55,7 +55,7 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   if (!input || !input_type || detail.plan_node_id().empty() ||
       detail.invocation().arguments_size() != 2 ||
       detail.invocation().options_size() != 0 || !detail.has_output_schema() ||
-      !pangrova::capability::isGeneratedValuesOverlay(
+      !pangrova::capability::isAnyGeneratedValuesOverlay(
           detail.invocation().capability())) {
     throw std::runtime_error(
         "VeloxPlanConverter: invalid generated-values overlay relation");
@@ -133,11 +133,17 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   const auto& artifact_binding = binding.artifacts(0);
   const auto expected_format =
       pangrova::capability::generatedValuesArtifactFormat();
+  const auto historical_format = pangrova::capability::historicalGeneratedValuesArtifactFormat();
+  const bool witnessed = artifact_binding.format().SerializeAsString() == expected_format.SerializeAsString();
+  if (pangrova::capability::isGeneratedValuesBackgroundOverlay(detail.invocation().capability()) && !witnessed) {
+    throw std::runtime_error("Background generated overlay requires its exact current original v3 artifact");
+  }
+  const uint32_t segment_version = witnessed ? artifact::GeneratedValueSegment::kInputWitnessSchemaVersion
+      : artifact::GeneratedValueSegment::kSchemaVersion;
   const auto expected_locator =
       pangrova::capability::physicalRowLocatorContract();
   if (artifact_binding.artifact_type() != "GENERATED_COLUMN_VALUES" ||
-      artifact_binding.format().SerializeAsString() !=
-          expected_format.SerializeAsString() ||
+      (!witnessed && artifact_binding.format().SerializeAsString() != historical_format.SerializeAsString()) ||
       artifact_binding.row_locator().SerializeAsString() !=
           expected_locator.SerializeAsString() ||
       artifact_binding.generation().empty() ||
@@ -302,16 +308,29 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   }
 
   GeneratedValuesOverlayConfig config;
-  config.open_values = [](const resource::MaterializedArtifact& values, uint64_t rows, uint32_t dimension)
+  config.open_values = [segment_version](const resource::MaterializedArtifact& values, uint64_t rows, uint32_t dimension)
       -> std::unique_ptr<resource::SelectedFloatVectorReader> {
     return std::make_unique<artifact::GeneratedValueSegmentReader>(
-        values.local_path, rows, dimension, values.size_bytes);
+        values.local_path, rows, dimension, values.size_bytes, segment_version);
   };
   config.source_object_channel = channels.at("source_object_id");
   config.row_position_channel = channels.at("row_position");
   config.max_fill_keys = binding.resources().fill_keys();
   config.deadline_epoch_ms = artifact_build_context_->deadline_epoch_ms;
   config.read_budget = artifact_build_context_->read_budget;
+  if (artifact_build_context_->generated_ann_consumption) {
+    if (bundles.size() != 1 ||
+        bundles.begin()->first != artifact_build_context_->generated_ann_source_object ||
+        artifact_binding.artifact_id() != artifact_build_context_->generated_ann_artifact ||
+        artifact_binding.generation() != artifact_build_context_->generated_ann_generation ||
+        artifact_binding.read_epoch() != artifact_build_context_->generated_ann_manifest) {
+      throw std::runtime_error("Generated ANN overlay differs from its exact frozen publication");
+    }
+    config.ann_consumption = artifact_build_context_->generated_ann_consumption;
+    artifact_build_context_->generated_ann_input_binding = artifact_binding.binding_checksum().digest();
+    config.ann_consumption->configure(bundles.begin()->first, artifact_binding.binding_checksum().digest(),
+        total_rows, dimension);
+  }
   const auto checkpoint = [&] {
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -329,21 +348,34 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
     ordered_sources.push_back(source_id);
   }
   std::sort(ordered_sources.begin(), ordered_sources.end());
+  std::string read_storage;
+  std::string read_authority;
+  if (artifact_binding.has_original_generated_values_storage()) {
+    const auto route = artifact_build_context_->generated_read_storage_by_node.find(detail.plan_node_id());
+    if (route == artifact_build_context_->generated_read_storage_by_node.end() || route->second.empty()
+        || !artifact_build_context_->read_budget) {
+      throw std::runtime_error("Generated values overlay needs its independently qualified exact remote reader");
+    }
+    read_storage = route->second;
+    read_authority = artifact_binding.original_generated_values_storage().SerializeAsString();
+  }
   auto* scratchOwner = preparation_scratch_owner_ ? &preparation_scratch_owner_() : nullptr;
   for (const auto& source_id : ordered_sources) {
     checkpoint();
     const auto& bundle = bundles.at(source_id);
     auto values_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
+        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget,
+        read_storage, read_authority, {}, scratchOwner);
     remaining_read_bytes -= bundle.values->size_bytes();
     auto locator_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
+        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget,
+        read_storage, read_authority, {}, scratchOwner);
     remaining_read_bytes -= bundle.locators->size_bytes();
     // Preserve the original complete canonical payload validation, but
     // discard its bounded scratch before sharing the immutable source plan.
     // No driver retains the full generated-value matrix.
     artifact::GeneratedValueSegmentReader segment(values_object.local_path,
-        bundle.values->row_count(), dimension, bundle.values->size_bytes());
+        bundle.values->row_count(), dimension, bundle.values->size_bytes(), segment_version);
     segment.validateAll(checkpoint);
     auto locators = artifact::RowLocatorSidecar::readPhysicalRowPositions(
         locator_object.local_path, bundle.locators->row_count(), checkpoint);

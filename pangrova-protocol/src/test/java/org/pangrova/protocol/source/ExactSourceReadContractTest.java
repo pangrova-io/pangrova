@@ -288,6 +288,58 @@ class ExactSourceReadContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void managedSpatialHintsBindExactS3AndOssSourceAndRejectUnqualifiedBounds() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+            String root = scheme + "://bucket/warehouse";
+            String file = root + "/file.parquet";
+            var receipt = revision(provider, "old-data-version");
+            var exact = ExactSourceReadContract.attachIceberg(split(file), receipt, root);
+            var hint = acceptedIndex(provider, file, scheme + "://bucket/").toBuilder().setIndexType("R_TREE");
+            hint.setPredicate(org.pangrova.protocol.v2.IndexPredicate.newBuilder().setColumn("x")
+                    .setSpatialQuery(org.pangrova.protocol.v2.SpatialQueryPredicate.newBuilder()
+                            .setOp("INTERSECTS").setMinX(-1).setMinY(0).setMaxX(0).setMaxY(1)));
+            var selected = withIndex(exact, hint.build());
+            assertThat(ExactSourceReadContract.require(selected)).isEqualTo(receipt);
+            assertThat(DataSplitProtoCodec.requireStableSplitId(selected)).isEqualTo(exact.getSplitId());
+            var hints = IndexEvalHintProtoCodec.extractHints(selected);
+            assertThat(hints).singleElement().satisfies(value -> {
+                assertThat(value.indexType().name()).isEqualTo("R_TREE");
+                assertThat(value.originalRevision()).contains(ObjectRevisionCodec.decode(hint.getOriginalRevision()));
+            });
+            assertThat(IndexEvalHintProtoCodec.withHints(exact, new SplitIndexEvalResult(Map.of(), Map.of(file, hints))))
+                    .isEqualTo(selected);
+            var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1})
+                    .addSplits(selected).build();
+            var changedVersion = selected.toBuilder().setFileDetail(selected.getFileDetail().toBuilder()
+                    .setIndexEvalHints(0, hint.clone().setOriginalRevision(hint.getOriginalRevision().toBuilder()
+                            .setVersionId("replacement-index-version")))).build();
+            assertThat(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.digest(request.toBuilder()
+                    .setSplits(0, changedVersion).build()))
+                    .isNotEqualTo(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.digest(request));
+            assertThatThrownBy(() -> ExactSourceReadContract.require(selected.toBuilder()
+                    .setExactSourceRevision(selected.getExactSourceRevision().toBuilder().setVersionId("latest-data")).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            for (var badBox : List.of(hint.getPredicate().getSpatialQuery().toBuilder().setOp("WITHIN"),
+                    hint.getPredicate().getSpatialQuery().toBuilder().setMinX(Double.NaN),
+                    hint.getPredicate().getSpatialQuery().toBuilder().setMaxY(Double.POSITIVE_INFINITY),
+                    hint.getPredicate().getSpatialQuery().toBuilder().setMinX(3))) {
+                var invalid = hint.clone().setPredicate(hint.getPredicate().toBuilder().setSpatialQuery(badBox)).build();
+                assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact, invalid)))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact,
+                    hint.clone().setPredicate(acceptedIndex().getPredicate()).build())))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var stale = hint.clone().setIndexFilePath(hint.getIndexFilePath().replace("/g0/", "/g3/"))
+                    .setOriginalRevision(hint.getOriginalRevision().toBuilder().setObjectKey(
+                            hint.getOriginalRevision().getObjectKey().replace("/g0/", "/g3/"))).build();
+            assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact, stale)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private static IndexEvalHintDetail acceptedIndex() {
         return acceptedIndex(StorageType.S3, URI, "s3://bucket/");
     }
@@ -714,6 +766,44 @@ class ExactSourceReadContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> externalRole.requireOriginalExternalTask(combined.build(), worker))
                 .hasMessageContaining("original retained source");
+    }
+
+    @Test
+    void typedTerminalExactSourceCannotBorrowGeneratedOverlayOrSinkReadGrants() {
+        var exact = ExactSourceReadContract.attachIceberg(split(URI), revision(StorageType.S3, "version"),
+                "s3://bucket/warehouse");
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("id")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED))));
+        var read = io.substrait.proto.ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "db", "records")));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(io.substrait.proto.Rel.newBuilder().setRead(read)).addNames("id"))).build();
+        var projection = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalProjection(plan);
+        var task = org.pangrova.protocol.v2.TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .addSplits(exact).addOperatorBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                                .setObjectStoreReadBytes(100))
+                        .setOutputArtifact(org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                                .addTabularOutputLogicalTypes(org.pangrova.protocol.v2.ResultColumnLogicalType
+                                        .getDefaultInstance())))
+                .addOperatorBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                                .setObjectStoreReadBytes(70)));
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE + 170);
+        assertThatCode(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).doesNotThrowAnyException();
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE + 169);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).hasMessageContaining("bounded exact-read grant");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).hasMessageContaining("bounded exact-read grant");
     }
 
     private static DataSplit split(String location) {

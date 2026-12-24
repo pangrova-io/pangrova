@@ -7,6 +7,7 @@ import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
@@ -19,11 +20,17 @@ import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
@@ -32,6 +39,8 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
+import org.pangrova.coordinator.feature.TrainingDatasetTensorLayout;
+import org.pangrova.coordinator.feature.TrainingDatasetVariableTensorLayout;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
@@ -62,6 +71,7 @@ public final class TrainingDatasetsResource {
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
+    private final DatasetMediaResponseBudget mediaResponses;
 
     private final Optional<MergeReceipts> mergeReceipts;
     private final HistoryDirectory historySources;
@@ -73,22 +83,23 @@ public final class TrainingDatasetsResource {
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
         this(reads, tenants, traces, clock, physicalQualificationEnabled, historySources, historyProgress,
-                Optional.empty());
+                Optional.empty(), new DatasetMediaResponseBudget());
     }
 
     /** Attach the existing authenticated query routing owner when installing the HTTP resources. */
     public TrainingDatasetsResource withQueryReceipts(java.util.function.Supplier<QueryOwnerEndpoint> owner,
             QueryPeerRouting peers) {
         return new TrainingDatasetsResource(reads, tenants, traces, clock, physicalQualificationEnabled,
-                historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)));
+                historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)), mediaResponses);
     }
 
     private TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress,
-            Optional<MergeReceipts> mergeReceipts) {
+            Optional<MergeReceipts> mergeReceipts, DatasetMediaResponseBudget mediaResponses) {
         this.mergeReceipts = mergeReceipts;
+        this.mediaResponses = mediaResponses;
         this.historyProgress = java.util.Objects.requireNonNull(historyProgress);
         this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
@@ -104,7 +115,10 @@ public final class TrainingDatasetsResource {
             String jobId, String readStrategy, String readCapability,
             List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
             @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema,
-            @JsonInclude(JsonInclude.Include.NON_NULL) DatasetPhysicalRead physicalRead) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) DatasetPhysicalRead physicalRead,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<TrainingDatasetTensorLayout> tensorColumns,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY)
+            List<TrainingDatasetVariableTensorLayout> variableTensorColumns) {
         public VersionMetadata(String catalog, String schema, String name, long version, String state,
                 String generation, String manifestSha256, String schemaSha256, List<String> columns,
                 Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
@@ -113,10 +127,28 @@ public final class TrainingDatasetsResource {
                 TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
             this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
                     splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy, readCapability,
-                    sourceVersions, arrowSchema, null);
+                    sourceVersions, arrowSchema, null, List.of(), List.of());
         }
         public VersionMetadata {
             columns = List.copyOf(columns);
+            tensorColumns = List.copyOf(tensorColumns);
+            variableTensorColumns = List.copyOf(variableTensorColumns);
+            if (!tensorColumns.isEmpty() || !variableTensorColumns.isEmpty()) {
+                var tensorNames = java.util.stream.Stream.concat(
+                        tensorColumns.stream().map(TrainingDatasetTensorLayout::column),
+                        variableTensorColumns.stream().map(TrainingDatasetVariableTensorLayout::column)).toList();
+                for (var layout : variableTensorColumns) {
+                    if (!columns.contains(layout.shapeColumn())) {
+                        throw new IllegalArgumentException("Missing published variable tensor shape projection");
+                    }
+                }
+                if (!"PUBLISHED".equals(state) || !"SNAPSHOT".equals(readStrategy)
+                        || new java.util.HashSet<>(tensorNames).size() != tensorNames.size()
+                        || !columns.containsAll(tensorNames)) {
+                    throw new IllegalArgumentException(
+                            "Published tensor metadata requires its exact snapshot projection");
+                }
+            }
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
             sourceVersions = List.copyOf(sourceVersions);
             if (sourceVersions.isEmpty()) {
@@ -613,6 +645,272 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** Inspect the original owner's durable bounded intake and verification progress. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/declaration")
+    public void mediaDeclarationProgress(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        reads.mediaDeclarationProgress(key(caller, catalog, schema, name, version), caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** Upload exactly one immutable declaration page; a page is metadata, never a provider access grant. */
+    @PUT
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/declaration/{ordinal}")
+    public void appendMediaDeclaration(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, @PathParam("ordinal") int ordinal,
+            JsonNode request, @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var page = parseMediaDeclaration(ordinal, request);
+        var caller = session(context);
+        reads.appendMediaDeclaration(key(caller, catalog, schema, name, version), page, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        response.resume(noStore(Response.ok(result)).build());
+                    }
+                });
+    }
+
+    static DatasetMediaPageDeclaration.Page parseMediaDeclaration(int ordinal, JsonNode request) {
+        if (request == null || !request.isObject()
+                || !(request.size() == 2 || (request.size() == 3 && request.has("quality")))
+                || !request.path("declaration").isObject()
+                || !request.path("declaration").path("members").isArray()
+                || request.path("declaration").path("members").size() > DatasetExternalMediaManifest.MAX_PAGE_MEMBERS
+                || !request.path("siblings").isArray()
+                || request.path("siblings").size() > DatasetMediaPageDeclaration.MAX_PROOF_DEPTH) {
+            throw new IllegalArgumentException("Invalid bounded Dataset media declaration page request");
+        }
+        var siblings = new java.util.ArrayList<String>();
+        request.path("siblings").forEach(item -> {
+            if (!item.isTextual()) throw new IllegalArgumentException("Invalid declaration sibling digest");
+            siblings.add(item.textValue());
+        });
+        var declaration = DatasetExternalMediaManifest.Declaration.readExact(request.path("declaration").toString());
+        var quality = request.has("quality") ? DatasetPagedMediaQualityDeclaration.readPage(request.get("quality"))
+                : null;
+        return new DatasetMediaPageDeclaration.Page(ordinal, declaration, siblings, quality);
+    }
+
+    /** Discover authorized external Dataset members without storage coordinates or a bearer capability. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media")
+    public void externalMedia(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @QueryParam("manifestSha256") String manifestSha256, @QueryParam("page") Integer page,
+            @QueryParam("mediaRootSha256") String mediaRootSha256, @Context ContainerRequestContext context,
+            @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        if (!Sha256Digests.isSha256Hex(manifestSha256)) {
+            throw new IllegalArgumentException("Original Dataset manifest digest is required");
+        }
+        var caller = session(context);
+        reads.describeExternalMedia(key(caller, catalog, schema, name, version), manifestSha256,
+                        page == null ? 0 : page, mediaRootSha256, caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** Read one bounded response from the original immutable Stage member under live authorization. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/window")
+    public void externalMediaWindow(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var selected = parseExternalMediaWindow(request);
+        var caller = session(context);
+        mediaResponses.submit(caller.tenantId(), selected.window().length(), 1, response,
+                stopped -> reads.readExternalMedia(key(caller, catalog, schema, name, version),
+                        selected.manifestSha256(), selected.mediaRootSha256(), selected.memberId(),
+                        selected.window(), caller, stopped),
+                result -> noStore(Response.ok(result)).build());
+    }
+
+    /** Coalesces only overlapping or adjacent original ranges of the same protected Dataset member. */
+    @POST
+    @Produces(DatasetMediaWindowEnvelope.MEDIA_TYPE)
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/windows")
+    public void externalMediaWindows(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var selected = parseExternalMediaWindows(request);
+        var caller = session(context);
+        int bytes = selected.windows().stream().mapToInt(window -> window.request().window().length()).sum();
+        mediaResponses.submit(caller.tenantId(), bytes, selected.windows().size(), response,
+                stopped -> reads.readExternalMediaWindows(key(caller, catalog, schema, name, version),
+                        selected.manifestSha256(), selected.mediaRootSha256(), selected.windows(), caller, stopped),
+                TrainingDatasetsResource::encodeExternalMediaWindows);
+    }
+
+    private static Response encodeExternalMediaWindows(TrainingDatasetReadService.ExternalMediaWindows result) {
+        try {
+            var envelope = DatasetMediaWindowEnvelope.create(result);
+            return noStore(Response.ok(envelope.output(), DatasetMediaWindowEnvelope.MEDIA_TYPE))
+                    .header("Content-Length", envelope.length()).build();
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    record ExternalMediaWindowsRequest(String manifestSha256, String mediaRootSha256,
+            java.util.List<DatasetExternalMediaWindowBatch.SelectedRequest> windows) {}
+
+    static ExternalMediaWindowsRequest parseExternalMediaWindows(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 3
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").textValue())
+                || !request.path("mediaRootSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())) {
+            throw new IllegalArgumentException("Invalid external Dataset media window batch");
+        }
+        var windows = request.path("windows");
+        if (!windows.isArray() || windows.isEmpty() || windows.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
+            throw new IllegalArgumentException("Invalid external Dataset media window count");
+        }
+        var parsed = new java.util.ArrayList<DatasetExternalMediaWindowBatch.SelectedRequest>();
+        windows.forEach(window -> parsed.add(parseExternalMediaBatchWindow(window)));
+        return new ExternalMediaWindowsRequest(request.path("manifestSha256").textValue(),
+                request.path("mediaRootSha256").textValue(),
+                DatasetExternalMediaWindowBatch.validatedSelection(parsed));
+    }
+
+    private static DatasetExternalMediaWindowBatch.SelectedRequest parseExternalMediaBatchWindow(JsonNode window) {
+        if (!window.isObject() || window.size() != 4 || !window.path("memberId").isTextual()
+                || !window.path("requestId").isTextual()
+                || !window.path("offset").isIntegralNumber() || !window.path("offset").canConvertToLong()
+                || !window.path("length").isIntegralNumber() || !window.path("length").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid external Dataset media batch window");
+        }
+        var range = new DatasetExternalMediaWindowBatch.Request(window.path("requestId").textValue(),
+                new StageObjectRetention.Window(window.path("offset").longValue(), window.path("length").intValue()));
+        return new DatasetExternalMediaWindowBatch.SelectedRequest(window.path("memberId").textValue(), range);
+    }
+
+    /** Records one authenticated human review decision without storing any external label bytes. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/annotation-events")
+    public void appendExternalMediaAnnotation(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        var command = parseExternalMediaAnnotation(request);
+        reads.appendExternalMediaAnnotation(key(caller, catalog, schema, name, version), command, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        response.resume(noStore(Response.ok(result)).build());
+                    }
+                });
+    }
+
+    static DatasetExternalMediaAnnotation.Command parseExternalMediaAnnotation(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != (request.has("withdrawalOf") ? 7 : 6)
+                || !request.has("predecessor")) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation event");
+        }
+        var target = request.path("target");
+        if (!target.isObject() || target.size() != 6
+                || !target.path("offset").isIntegralNumber() || !target.path("offset").canConvertToLong()
+                || !target.path("length").isIntegralNumber() || !target.path("length").canConvertToLong()) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation target");
+        }
+        var prior = request.path("predecessor").isNull() ? null : annotationUuid(request, "predecessor");
+        var exactTarget = new DatasetExternalMediaAnnotation.Target(annotationText(target, "manifestSha256"),
+                annotationText(target, "mediaRootSha256"), annotationText(target, "memberId"),
+                target.path("offset").longValue(), target.path("length").longValue(),
+                annotationText(target, "taxonomySha256"));
+        return new DatasetExternalMediaAnnotation.Command(annotationUuid(request, "eventId"),
+                annotationUuid(request, "annotationId"), prior,
+                DatasetExternalMediaAnnotation.Action.valueOf(annotationText(request, "action")), exactTarget,
+                annotationText(request, "annotationSha256"),
+                request.has("withdrawalOf") ? annotationUuid(request, "withdrawalOf") : null);
+    }
+
+    private static UUID annotationUuid(JsonNode value, String field) {
+        var text = annotationText(value, field);
+        var id = UUID.fromString(text);
+        if (!id.toString().equals(text)) {
+            throw new IllegalArgumentException("External Dataset annotation IDs require canonical UUID");
+        }
+        return id;
+    }
+
+    private static String annotationText(JsonNode value, String field) {
+        if (!value.path(field).isTextual()) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation text field");
+        }
+        return value.path(field).textValue();
+    }
+
+    /** Describes only the immutable passing evidence for this exact retained Dataset. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/quality")
+    public void externalMediaQuality(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @QueryParam("manifestSha256") String manifestSha256, @QueryParam("mediaRootSha256") String mediaRootSha256,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        reads.externalMediaQuality(key(caller, catalog, schema, name, version), manifestSha256, mediaRootSha256, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        if (result.decision().isEmpty() && result.totalPages() > 0) {
+                            response.resume(noStore(Response.status(Response.Status.ACCEPTED).entity(java.util.Map.of(
+                                    "manifestSha256", manifestSha256, "authorizationGeneration", result.generation(),
+                                    "authorizationCheckedPages", result.checkedPages(),
+                                    "totalPages", result.totalPages()))).build());
+                        } else {
+                            response.resume(externalMediaQualityResponse(manifestSha256, result.decision()));
+                        }
+                    }
+                });
+    }
+
+    static Response externalMediaQualityResponse(String manifestSha256,
+            Optional<org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision> decision) {
+        if (decision.isEmpty()) {
+            return noStore(Response.status(Response.Status.NOT_FOUND)).build();
+        }
+        return noStore(Response.ok(java.util.Map.of(
+                "manifestSha256", manifestSha256, "decision", decision.orElseThrow()))).build();
+    }
+
+    private void requireExternalMedia() {
+        if (!reads.externalMediaEnabled()) {
+            throw new jakarta.ws.rs.NotFoundException("External retained Dataset media is unavailable");
+        }
+    }
+
+    record ExternalMediaRequest(String manifestSha256, String mediaRootSha256, String memberId,
+            StageObjectRetention.Window window) {}
+
+    static ExternalMediaRequest parseExternalMediaWindow(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 5
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").textValue())
+                || !request.path("mediaRootSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())
+                || !request.path("memberId").isTextual()
+                || !request.path("offset").isIntegralNumber() || !request.path("offset").canConvertToLong()
+                || !request.path("length").isIntegralNumber() || !request.path("length").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid external Dataset media window");
+        }
+        return new ExternalMediaRequest(request.path("manifestSha256").textValue(),
+                request.path("mediaRootSha256").textValue(), request.path("memberId").textValue(),
+                new StageObjectRetention.Window(request.path("offset").longValue(),
+                        request.path("length").intValue()));
+    }
+
     /** REST keeps its existing wire shape; the retained source returns joined binary, not JSON. */
     record BlobWindowResponse(String manifestSha256, String sourceManifestSha256, boolean isNull,
             Long sizeBytes, String dataBase64) {
@@ -900,7 +1198,8 @@ public final class TrainingDatasetsResource {
                 reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
                 def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
-                description.sourceVersions(), description.arrowSchema().orElse(null), physicalRead);
+                description.sourceVersions(), description.arrowSchema().orElse(null), physicalRead,
+                description.tensorColumns(), description.variableTensorColumns());
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

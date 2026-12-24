@@ -344,6 +344,15 @@ message BuildKeyRange {
 // Generic report produced by one fenced background work page. Outputs are
 // immutable artifact objects; no feature-specific status or vector payload is
 // allowed on the coordinator control channel.
+// Actual Native evidence: the original overlay and the ANN sink agreed on every physical row.
+message GeneratedAnnConsumptionProof {
+  string source_object_id = 1;
+  string input_manifest_sha256 = 2;
+  bytes input_binding_sha256 = 3;
+  bytes consumed_rows_sha256 = 4;
+  uint64 consumed_rows = 5;
+}
+
 message ArtifactWorkReport {
   string job_id = 1;
   string page_id = 2;
@@ -363,6 +372,10 @@ message ArtifactWorkReport {
   // terminal partition supplies the bounded schema + EOS bytes (no record batches).
   bytes tabular_arrow_schema_ipc_sha256 = 12;
   bytes tabular_arrow_schema_ipc = 13;
+  // Exact typed output commitment after every Native batch has been validated.
+  // Empty for the original physical-only output cohorts.
+  bytes tabular_output_logical_types_sha256 = 14;
+  GeneratedAnnConsumptionProof generated_ann_consumption = 15;
 }
 
 // Execution-owner evidence, not publication authority or result consumption.

@@ -107,9 +107,9 @@ final class IndexDdlValidation {
             throw new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR,
                     "Index type " + indexType + " supports single column only, got " + columns.size());
         }
-        if (indexType == IndexType.R_TREE && (columns.size() < 2 || columns.size() > 3)) {
+        if (indexType == IndexType.R_TREE && columns.size() != 2) {
             throw new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR,
-                    "R_TREE index requires 2 or 3 columns, got " + columns.size());
+                    "R_TREE index requires exactly two coordinate columns, got " + columns.size());
         }
     }
 

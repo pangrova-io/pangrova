@@ -180,6 +180,10 @@ message TrainingReadDetail {
   repeated TrainingReadObjectRange object_ranges = 12;
   ArtifactFormatRef format = 13;
   ArtifactStorageAuthority storage_authority = 14;
+  // Original typed output columns at source ordinals, never inferred from Arrow LIST.
+  repeated ResultColumnLogicalType source_logical_types = 15;
+  // Canonical typed commitment from the sealed original output dependency.
+  bytes source_logical_types_sha256 = 16;
 }
 
 // One bounded S3 cell from a retained Dataset. Only the Coordinator builds
@@ -194,6 +198,45 @@ message RetainedBlobReadDetail {
   uint64 range_offset = 6;
   uint32 range_length = 7;
   substrait.NamedStruct output_schema = 8;
+  LanceBlobMemberProof payload_member_proof = 9;
+  bytes extent_role_sha256 = 10;
+}
+
+// Exact signed-BIGINT nanosecond alignment; all fields refer to direct input ordinals.
+enum TemporalMatchMode {
+  TEMPORAL_MATCH_MODE_UNSPECIFIED = 0;
+  TEMPORAL_MATCH_MODE_AT_OR_BEFORE = 1;
+  TEMPORAL_MATCH_MODE_NEAREST = 2;
+}
+
+message TemporalMatchKey {
+  optional uint32 reference_ordinal = 1;
+  optional uint32 observation_ordinal = 2;
+}
+
+message TemporalMatchDetail {
+  string plan_node_id = 1;
+  repeated TemporalMatchKey group_keys = 2;
+  optional uint32 reference_time_ordinal = 3;
+  optional uint32 observation_time_ordinal = 4;
+  optional uint32 observation_sequence_ordinal = 5;
+  optional uint32 observation_id_ordinal = 6;
+  TemporalMatchMode mode = 7;
+  optional uint64 tolerance_ns = 8;
+  bool left_outer = 9;
+  uint64 max_input_rows = 10;
+  uint64 max_input_bytes = 11;
+}
+
+// Private, complete digest-only read of one original generated-value publication.
+// No SQL function, no application-supplied URI, and no model execution in this task.
+// The task owner must independently enroll its read scope before opening artifacts.
+message GeneratedInputWitnessReadDetail {
+  string plan_node_id = 1;
+  ArtifactBinding artifact = 2;
+  uint64 row_count = 3;
+  uint64 object_read_bytes = 4;
+  substrait.NamedStruct output_schema = 5;
 }
 
 message RelationDetailEnvelope {
@@ -210,5 +253,7 @@ message RelationDetailEnvelope {
     EnforceSingleRowDetail enforce_single_row = 18;
     TrainingReadDetail training_read = 19;
     RetainedBlobReadDetail retained_blob_read = 20;
+    TemporalMatchDetail temporal_match = 21;
+    GeneratedInputWitnessReadDetail generated_input_witness_read = 22;
   }
 }

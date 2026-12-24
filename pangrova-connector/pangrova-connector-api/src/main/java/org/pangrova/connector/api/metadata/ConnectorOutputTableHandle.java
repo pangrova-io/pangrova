@@ -117,6 +117,9 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Frozen original typed Blob APPEND base marker; only the accepted owner qualifies its profile. */
+    default boolean acceptedWriteBaseExtent() { return false; }
+
     /** Exact physical-file authority; mutually exclusive with a Native Dataset allocation. */
     default Optional<NativePhysicalWriteAllocation> nativePhysicalWriteAllocation() {
         return Optional.empty();

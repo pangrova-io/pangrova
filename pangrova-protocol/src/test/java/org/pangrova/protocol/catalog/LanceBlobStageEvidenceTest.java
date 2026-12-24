@@ -238,9 +238,165 @@ class LanceBlobStageEvidenceTest {
                 binding.toByteArray(), inventory.toByteArray(), observation.toByteArray());
         assertThat(parent.wire().getSnapshot()).isEqualTo(snapshot);
         assertThat(parent.wire().getFieldRowsSha256()).isEqualTo(observation.getFieldRows(0).getRowsSha256());
+        assertThat(parent.wire().hasFieldSegmentSeal()).isFalse();
+        var segments = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("1e".repeat(32))).build();
+        var withSegments = observation.toBuilder().setFieldRows(0,
+                observation.getFieldRows(0).toBuilder().setSegmentSeal(segments)).build();
+        var segmented = LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), withSegments.toByteArray());
+        assertThat(segmented.wire().getFieldSegmentSeal()).isEqualTo(segments);
+        assertThat(segmented.wire().getFieldRowsSha256()).isEqualTo(parent.wire().getFieldRowsSha256());
+        var wrongExtent = withSegments.toBuilder().setFieldRows(0, withSegments.getFieldRows(0).toBuilder()
+                .setSegmentSeal(segments.toBuilder().setSegmentCount(2))).build();
+        assertThatThrownBy(() -> LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), wrongExtent.toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+
         assertThat(parent.members()).containsExactlyElementsOf(retained.dataAndMedia());
         assertThat(parent.rows()).isEqualTo(4);
         assertThat(parent.memberBytes()).isEqualTo(21);
+        var unknown = com.google.protobuf.UnknownFieldSet.newBuilder()
+                .addField(100, com.google.protobuf.UnknownFieldSet.Field.newBuilder()
+                        .addLengthDelimited(ByteString.copyFromUtf8("unknown field-row proof")).build()).build();
+        var alteredField = observation.getFieldRows(0).toBuilder().setUnknownFields(unknown);
+        var altered = observation.toBuilder().setFieldRows(0, alteredField).build();
+        assertThatThrownBy(() -> LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), altered.toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void originalProducerRootMustBeReproducedByTheIndependentObservation() {
+        var seal = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("ab".repeat(32))).build();
+        var inventory = original().toBuilder().setProducerSegmentSeal(seal).build();
+        assertThat(verify(inventory).inventory()).isEqualTo(inventory);
+        var field = LanceBlobCandidateObserveResult.FieldRows.newBuilder().setFieldId(0)
+                .setRowsSha256(bytes("d1".repeat(32)));
+        var observation = LanceBlobCandidateObserveResult.newBuilder().setRows(inventory.getRows())
+                .addFieldRows(field).build();
+        LanceBlobCandidateCodec.requireOriginalFieldRows(original(), observation);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observation))
+                .hasMessageContaining("differs from its original producer");
+        field.setSegmentSeal(seal.toBuilder().setRootSha256(bytes("ac".repeat(32))));
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observation.toBuilder().setFieldRows(0, field).build()))
+                .hasMessageContaining("differs from its original producer");
+        LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observation.toBuilder().setFieldRows(0, field.setSegmentSeal(seal)).build());
+        assertThatThrownBy(() -> verify(inventory.toBuilder()
+                .setProducerSegmentSeal(seal.toBuilder().setSegmentCount(2)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void originalSegmentSealRejectsWrongVersionExtentDigestAndUnknownFields() {
+        var seal = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(2).setRootSha256(bytes("ab".repeat(32))).build();
+        LanceBlobCandidateCodec.requireSegmentSeal(257, seal);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireSegmentSeal(256, seal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireSegmentSeal(257,
+                seal.toBuilder().setFormatVersion(1).build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireSegmentSeal(257,
+                seal.toBuilder().setRootSha256(bytes("ab".repeat(31))).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireSegmentSeal(4097, seal))
+                .isInstanceOf(IllegalArgumentException.class);
+        var unknown = com.google.protobuf.UnknownFieldSet.newBuilder().addField(100,
+                com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireSegmentSeal(257,
+                seal.toBuilder().setUnknownFields(unknown).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rootOnlyTreeCorroboratesTheOriginalProducerAndRetainedField() {
+        var segment = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("ab".repeat(32))).build();
+        var tree = org.pangrova.protocol.v2.LanceBlobRowTreeSeal.newBuilder()
+                .setFormatVersion(3).setPeakCount(1).setRootSha256(bytes("cd".repeat(32))).build();
+        var inventory = original().toBuilder().setProducerSegmentSeal(segment).setProducerTreeSeal(tree).build();
+        var field = LanceBlobCandidateObserveResult.FieldRows.newBuilder().setFieldId(0)
+                .setRowsSha256(bytes("d1".repeat(32))).setSegmentSeal(segment).setTreeSeal(tree);
+        var observed = LanceBlobCandidateObserveResult.newBuilder().setRows(inventory.getRows())
+                .addFieldRows(field).build();
+        LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observed);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observed.toBuilder().setFieldRows(0, field.clone().clearTreeSeal()).build()))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observed.toBuilder().setFieldRows(0, field.clone().setTreeSeal(
+                        tree.toBuilder().setRootSha256(bytes("ce".repeat(32))))).build()))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(
+                inventory.toBuilder().clearProducerTreeSeal().build(), observed))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireProducerTree(
+                inventory.toBuilder().clearProducerSegmentSeal().build()))
+                .hasMessageContaining("cannot replace");
+        // New tree evidence alone never qualifies the original metadata roster.
+        assertThatThrownBy(() -> verify(inventory)).isInstanceOf(IllegalArgumentException.class);
+        LanceBlobCandidateCodec.requireTreeSeal(257, tree.toBuilder().setPeakCount(2).build());
+        LanceBlobCandidateCodec.requireTreeSeal(4095, tree.toBuilder().setPeakCount(5).build());
+        LanceBlobCandidateCodec.requireTreeSeal(4096, tree);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4097, tree))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(257, tree))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setFormatVersion(2).build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setRootSha256(bytes("ab".repeat(31))).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var unknown = com.google.protobuf.UnknownFieldSet.newBuilder().addField(100,
+                com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setUnknownFields(unknown).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void retainsOnlyOneExactSegmentMetadataReceiptWithoutChangingDataMembership() {
+        var original = original();
+        String text = "fixture-only manifest";
+        String sha = HexFormat.of().formatHex(Sha256Digests.sha256().digest(text.getBytes(StandardCharsets.UTF_8)));
+        var role = Member.Role.SEGMENT_MANIFEST;
+        var sidecar = member(role, LanceBlobStageEvidence.segmentManifestPath(ID, sha), text);
+        var with = original.toBuilder().setProducerSegmentSeal(
+                org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                        .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("1e".repeat(32))));
+        var members = new ArrayList<>(original.getMembersList());
+        members.add(sidecar);
+        members.sort(java.util.Comparator.comparing(Member::getRelativePath));
+        with.clearMembers().addAllMembers(members).setTotalBytes(original.getTotalBytes() + sidecar.getSizeBytes());
+        var digest = Sha256Digests.sha256();
+        digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(members.size()).array());
+        for (var member : members) {
+            var path = member.getRelativePathBytes();
+            digest.update(java.nio.ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(path.size()).array());
+            digest.update(path.asReadOnlyByteBuffer());
+            digest.update(java.nio.ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
+            digest.update(member.getSha256().asReadOnlyByteBuffer());
+        }
+        with.setInventorySha256(ByteString.copyFrom(digest.digest()));
+        var evidence = verify(with.build());
+        var retained = evidence.verifyReceipts(receipts(evidence).iterator());
+        assertThat(retained.segmentManifest()).isPresent();
+        assertThat(retained.dataAndMedia()).hasSize(2);
+        var candidate = evidence.candidate(retained);
+        assertThat(candidate.segmentManifest()).isPresent();
+        assertThat(LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {1})
+                .wireSelection().hasSegmentManifest()).isTrue();
+        assertThatThrownBy(() -> verify(with.clone().clearProducerSegmentSeal().build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var tree = org.pangrova.protocol.v2.LanceBlobRowTreeSeal.newBuilder()
+                .setFormatVersion(3).setPeakCount(1).setRootSha256(bytes("be".repeat(32))).build();
+        var corroborated = verify(with.clone().setProducerTreeSeal(tree).build());
+        assertThat(corroborated.inventory().getProducerTreeSeal()).isEqualTo(tree);
+        var corroboratedRetained = corroborated.verifyReceipts(receipts(corroborated).iterator());
+        assertThat(corroboratedRetained.dataAndMedia()).isEqualTo(retained.dataAndMedia());
+        assertThat(corroboratedRetained.segmentManifest()).isEqualTo(retained.segmentManifest());
     }
 
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {

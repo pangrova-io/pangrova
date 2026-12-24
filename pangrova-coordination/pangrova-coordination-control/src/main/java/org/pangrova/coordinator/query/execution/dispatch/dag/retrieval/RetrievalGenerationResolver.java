@@ -42,6 +42,13 @@ public final class RetrievalGenerationResolver {
             SerializedPlanFragment fragment,
             List<RetrievalGenerationIntent> artifacts, Optional<RetrievalMergeIntent> merge,
             List<QuerySplit> splits) {
+        return resolve(fragment, artifacts, merge, splits, Optional.empty());
+    }
+
+    /** Resolves exact published generations for the original task source. */
+    public Map<String, ResolvedRetrievalGeneration> resolve(SerializedPlanFragment fragment,
+            List<RetrievalGenerationIntent> artifacts, Optional<RetrievalMergeIntent> merge,
+            List<QuerySplit> splits, Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         if (!requiresResolution(fragment, splits)) {
             return Map.of();
         }
@@ -50,9 +57,9 @@ public final class RetrievalGenerationResolver {
                 .map(QuerySplit::data)
                 .toList();
         if (merge.isPresent()) {
-            return resolveMergeArtifacts(artifacts, merge, intents, sourceSplits);
+            return resolveMergeArtifacts(artifacts, merge, intents, sourceSplits, live);
         }
-        return resolveStageArtifacts(fragment, intents, sourceSplits);
+        return resolveStageArtifacts(fragment, intents, sourceSplits, live);
     }
 
     private static boolean requiresResolution(
@@ -79,7 +86,7 @@ public final class RetrievalGenerationResolver {
     private Map<String, ResolvedRetrievalGeneration> resolveMergeArtifacts(
             List<RetrievalGenerationIntent> artifacts, Optional<RetrievalMergeIntent> merge,
             Map<String, RetrievalGenerationIntent> intents,
-            List<DataSplit> sourceSplits) {
+            List<DataSplit> sourceSplits, Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         Set<String> mergeSources = merge.orElseThrow()
                 .sources().stream()
                 .map(RetrievalMergeIntent.Source::sourceId)
@@ -94,7 +101,7 @@ public final class RetrievalGenerationResolver {
         }
         Map<String, ResolvedRetrievalGeneration> resolved = new LinkedHashMap<>();
         for (RetrievalGenerationIntent intent : artifacts) {
-            resolveOne(intent, sourceSplits)
+            resolveOne(intent, sourceSplits, live)
                     .ifPresent(artifact -> resolved.put(
                             intent.planSourceKey(), artifact));
         }
@@ -104,11 +111,11 @@ public final class RetrievalGenerationResolver {
     private Map<String, ResolvedRetrievalGeneration> resolveStageArtifacts(
             SerializedPlanFragment fragment,
             Map<String, RetrievalGenerationIntent> intents,
-            List<DataSplit> sourceSplits) {
+            List<DataSplit> sourceSplits, Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         Map<String, ResolvedRetrievalGeneration> resolved = new LinkedHashMap<>();
         Set<String> consumed = new HashSet<>();
         for (RetrievalTopKPlanHint hint : fragment.retrievalTopKHints()) {
-            resolveHint(hint, intents, sourceSplits, consumed)
+            resolveHint(hint, intents, sourceSplits, consumed, live)
                     .ifPresent(artifact -> resolved.put(hint.sourceKey(), artifact));
         }
         List<String> unconsumed = intents.keySet().stream()
@@ -126,7 +133,7 @@ public final class RetrievalGenerationResolver {
             RetrievalTopKPlanHint hint,
             Map<String, RetrievalGenerationIntent> intents,
             List<DataSplit> sourceSplits,
-            Set<String> consumed) {
+            Set<String> consumed, Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         if (hint.kind() == RetrievalKind.EXACT) {
             return Optional.empty();
         }
@@ -136,16 +143,17 @@ public final class RetrievalGenerationResolver {
             return Optional.empty();
         }
         consumed.add(intent.planSourceKey());
-        return resolveOne(intent, sourceSplits);
+        return resolveOne(intent, sourceSplits, live);
     }
 
     private Optional<ResolvedRetrievalGeneration> resolveOne(
-            RetrievalGenerationIntent intent, List<DataSplit> sourceSplits) {
+            RetrievalGenerationIntent intent, List<DataSplit> sourceSplits,
+            Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         if (bindingResolver == null) {
             requireBm25Artifact(intent);
             return Optional.empty();
         }
-        Optional<ResolvedRetrievalGeneration> artifact = resolvePublished(intent, sourceSplits);
+        Optional<ResolvedRetrievalGeneration> artifact = resolvePublished(intent, sourceSplits, live);
         if (artifact.isEmpty()) {
             requireBm25Artifact(intent);
             LOG.info("event=retrieval_artifact_exact_fallback artifactId={}"
@@ -156,7 +164,8 @@ public final class RetrievalGenerationResolver {
     }
 
     private Optional<ResolvedRetrievalGeneration> resolvePublished(
-            RetrievalGenerationIntent intent, List<DataSplit> sourceSplits) {
+            RetrievalGenerationIntent intent, List<DataSplit> sourceSplits,
+            Optional<PublishedGenerationBindingResolver.LiveRead> live) {
         if (BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID.equals(intent.capability().getCapabilityId())) {
             sourceSplits.forEach(org.pangrova.generation.codec.source.GenerationSourceSplitValidator::validateSplit);
             if (!FilteredAnnSourceScope.supports(sourceSplits, intent.sourceId(), intent.sourceSnapshot())) {
@@ -166,13 +175,16 @@ public final class RetrievalGenerationResolver {
         if (!RetrievalWorkBudget.eligible(intent, sourceSplits.size())) {
             return Optional.empty(); // A qualified artifact may still exceed the task's bounded work contract.
         }
-        return bindingResolver.resolveTemplate(
-                new PublishedGenerationBindingResolver.GenerationResolutionIntent(
-                        intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
-                        intent.sourceId(), intent.sourceSnapshot(),
-                        GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(
-                                GenerationDependencySet.nativeSourceSnapshot(intent.sourceId(),
-                                        intent.sourceSnapshot(), intent.sourceProof()))), sourceSplits)
+        boolean generated = intent.generatedVectorColumn().isPresent();
+        var request = new PublishedGenerationBindingResolver.GenerationResolutionIntent(
+                intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
+                intent.sourceId(), intent.sourceSnapshot(), GenerationSourceCoverage.COMPLETE_GENERATION,
+                generated ? Optional.empty() : Optional.of(GenerationDependencySet.nativeSourceSnapshot(
+                        intent.sourceId(), intent.sourceSnapshot(), intent.sourceProof())));
+        var binding = generated ? live.flatMap(reader -> bindingResolver.resolveGeneratedAnn(
+                request, sourceSplits, reader, intent.sourceProof(), intent.generatedVectorColumn().orElseThrow()))
+                : bindingResolver.resolveTemplate(request, sourceSplits);
+        return binding
                 // A graph produced before the connectivity proof is optional.
                 // Reject its format before dispatch, preserving ordinary exact SQL.
                 .filter(resolved -> {

@@ -7,6 +7,8 @@ export LC_ALL=C
 canonical="$(realpath "$1")"
 linked="$(realpath "$2")"
 source_commit="$3"
+tested_python="${PANGROVA_TESTED_PYTHON:?installed canonical wheel required}"
+[[ -x "$tested_python" ]]
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 [[ "$source_commit" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$source_commit" ]]
@@ -45,18 +47,34 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'PANGROVA_LINKED_STAGE=%s\n' "$stage" >> "$GITHUB_ENV"
   run_identity=("-Dpangrova.acceptance.run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-linked")
 fi
+# The old process roles are independently verified against the pinned prior artifact.
+historical=(
+  "-Dpangrova.e2e.historical.lib-dir=${PANGROVA_HISTORICAL_STAGE:?}/lib"
+  "-Dpangrova.e2e.historical.native-lib=$PANGROVA_HISTORICAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so"
+  "-Dpangrova.e2e.historical.jar-manifest=$PANGROVA_HISTORICAL_STAGE/runtime.sha256"
+  "-Dpangrova.e2e.historical.image-provenance=$PANGROVA_HISTORICAL_STAGE/image-provenance.properties"
+  "-Dpangrova.e2e.historical.image-id=${PANGROVA_HISTORICAL_IMAGE_ID:?}"
+  "-Dpangrova.e2e.historical.source-commit=${PANGROVA_HISTORICAL_SOURCE:?}"
+  "-Dpangrova.e2e.historical.isolated-connector-candidate=true"
+  "-Dpangrova.e2e.historical.linked-lib-dir=${PANGROVA_HISTORICAL_LINKED_STAGE:?}/lib"
+  "-Dpangrova.e2e.historical.linked-native-lib=${PANGROVA_HISTORICAL_LINKED_NATIVE:?}"
+  "-Dpangrova.e2e.historical.linked-jar-manifest=$PANGROVA_HISTORICAL_LINKED_STAGE/runtime.sha256"
+  "-Dpangrova.e2e.historical.oss.fixture-dir=${PANGROVA_HISTORICAL_OSS_FIXTURE:?}"
+)
 # The test itself checks the actual linked native bytes against every staged
 # JNI resource. No image-provenance property is supplied to this local cohort.
 # Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
-for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest \
+for suite in IndependentOssMaterializedDatasetE2ETest IndependentOssTensorDatasetE2ETest \
+    IndependentOssLanceTensorDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest \
     IndependentOssManagedBlobPublicationE2ETest IndependentIcebergCompactionE2ETest \
     IndependentManagedIcebergOssE2ETest IndependentManagedPaimonOssE2ETest \
     IndependentExternalIcebergRegistrationE2ETest IndependentExternalLanceRegistrationE2ETest \
     IndependentExternalPaimonRegistrationE2ETest; do
   mvn -B -Pnative-runtime,full-regression \
     -pl pangrova-testing/pangrova-testing-integration-tests \
-    "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
+    "${run_identity[@]}" "${historical[@]}" -Dpangrova.e2e.excludedGroups=none \
     -Dpangrova.e2e.dataset.test-source="$source_commit" \
+    -Dpangrova.e2e.dataset.python="$tested_python" \
     -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
     -Dpangrova.e2e.local.isolated-connector-candidate=true \
     -Dpangrova.e2e.local.lib-dir="$stage/lib" \

@@ -1,5 +1,8 @@
 package org.pangrova.persistence.generation.postgresql.job;
 
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
 
 import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException;
@@ -49,7 +52,9 @@ final class PostgresGenerationCompletion {
         if (page == null) {
             return false;
         }
-        return applyCompletion(connection, completion, job, page);
+        // The execution anchor may expire while acquiring either job or page lock.
+        if (!ownsExecution(executionFence, connection, completion)) return false;
+        return applyCompletion(executionFence, connection, completion, job, page);
     }
 
     /** Producer authorization and the exact job and page locks are held by the caller's transaction. */
@@ -58,7 +63,7 @@ final class PostgresGenerationCompletion {
             PostgresGenerationJobStoreMappings.PageRow page) throws SQLException {
         // Recheck the execution deadline after the potentially blocking job, page and exchange locks.
         if (!ownsExecution(executionFence, connection, completion)) return false;
-        return applyCompletion(connection, completion, job, page);
+        return applyCompletion(executionFence, connection, completion, job, page);
     }
 
     private static boolean ownsExecution(GenerationExecutionTransactionFence executionFence,
@@ -72,8 +77,9 @@ final class PostgresGenerationCompletion {
         }
     }
 
-    private static boolean applyCompletion(Connection connection, GenerationPageCompletion completion,
-            GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page) throws SQLException {
+    private static boolean applyCompletion(GenerationExecutionTransactionFence executionFence,
+            Connection connection, GenerationPageCompletion completion, GenerationJob job,
+            PostgresGenerationJobStoreMappings.PageRow page) throws SQLException {
         if (!completion.executionOwner().equals(page.executionOwner())) {
             return false;
         }
@@ -84,13 +90,38 @@ final class PostgresGenerationCompletion {
             }
             return same;
         }
-        if (!hasLiveFence(page, completion)) {
+        if (!hasLiveFence(page, completion) || !hasLivePageLease(connection, page)) {
             return false;
         }
         validateAndInsertOutputs(connection, job, page, completion);
+        // Custody locks and output insertion may block. Throw on lost ownership rather
+        // than returning false, so the caller rolls back every inserted output.
+        requireLiveCompletion(executionFence, connection, completion, page);
         markSucceeded(connection, completion);
         PostgresGenerationJobStoreTransitions.advanceCompletionBarrier(connection, job, completion.completedAt());
+        requireLiveCompletion(executionFence, connection, completion, page);
         return true;
+    }
+
+    private static void requireLiveCompletion(GenerationExecutionTransactionFence executionFence,
+            Connection connection, GenerationPageCompletion completion,
+            PostgresGenerationJobStoreMappings.PageRow page) throws SQLException {
+        executionFence.requireCurrent(connection, completion.tenantId(),
+                completion.jobId(), completion.executionOwner());
+        if (!hasLivePageLease(connection, page)) {
+            throw new IllegalStateException("artifact completion page lease expired");
+        }
+    }
+
+    private static boolean hasLivePageLease(Connection connection,
+            PostgresGenerationJobStoreMappings.PageRow page) throws SQLException {
+        // Database wall time sampled AFTER obtaining the actual row or custody lock:
+        // transaction timestamps and the ingress report time cannot prove live ownership.
+        try (var statement = connection.prepareStatement("SELECT clock_timestamp()");
+             var row = statement.executeQuery()) {
+            if (!row.next()) throw new SQLException("artifact completion database clock returned no row");
+            return page.leaseExpiresAt().isAfter(row.getTimestamp(1).toInstant());
+        }
     }
 
     private static boolean sameReport(
@@ -130,7 +161,11 @@ final class PostgresGenerationCompletion {
         } else {
             PostgresGenerationJobStoreTransitions.validateOutputCoverage(
                     job, page, expectedSources, completion.outputs());
-            if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())
+            // Versioned generated pairs have their own original frozen writer verifier below.
+            // The verifier still rejects self-reported provider authority on a local/legacy generated job.
+            boolean generatedSource = page.kind() == GenerationPageKind.SOURCE_MAP
+                    && GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType());
+            if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType()) && !generatedSource
                     && completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
                 throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
             }
@@ -139,6 +174,12 @@ final class PostgresGenerationCompletion {
             }
             admitted = completion.outputs();
         }
+        var packs = admitted.stream().flatMap(output -> output.exactRevision()
+                .map(revision -> new PackRegistration(
+                        revision.provider().name(), revision.objectKey(), revision.versionId()))
+                .or(() -> PackRegistration.fromUri(output.opaqueUri(), output.s3VersionId(),
+                        uri -> StorageObjectScope.canonical("s3", uri))).stream()).toList();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, packs);
         for (GenerationOutput output : admitted) {
             PostgresGenerationJobStoreTransitions.insertOutput(
                     connection, completion.tenantId(),
@@ -168,6 +209,13 @@ final class PostgresGenerationCompletion {
                     new IllegalStateException("Native index completion requires its original frozen dispatch"))
                     .dispatchSpec();
             evidence = GenerationArtifactReportEvidence.verifyStoredIndexOutput(
+                    completion.reportBytes(), completion.reportSha256(), identity, job.artifactId(), job.artifactType(),
+                    dispatch.stageGraph().requireStage(page.stageId()).bindingSetBytes());
+        } else if (GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType())) {
+            var dispatch = INPUTS.findStoredDispatch(connection, job.tenantId(), job.jobId()).orElseThrow(() ->
+                    new IllegalStateException("Generated completion requires its original frozen dispatch"))
+                    .dispatchSpec();
+            evidence = GenerationArtifactReportEvidence.verifyStoredGeneratedOutput(
                     completion.reportBytes(), completion.reportSha256(), identity, job.artifactId(), job.artifactType(),
                     dispatch.stageGraph().requireStage(page.stageId()).bindingSetBytes());
         } else {

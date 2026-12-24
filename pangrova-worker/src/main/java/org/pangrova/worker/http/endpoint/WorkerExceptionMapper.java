@@ -84,6 +84,7 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
                 case FILE_PATH_INVALID -> 400;
                 case FILE_UPLOAD_STATE_INVALID -> 409;
                 case FILE_LIMIT_EXCEEDED -> 413;
+                case FILE_MULTIPART_PART_NOT_ADMITTED -> 429;
                 case FILE_STORAGE_UNAVAILABLE, FILE_STORAGE_NOT_CONFIGURED -> 503;
                 case ACCESS_DENIED -> 403;
                 default -> null;
@@ -135,6 +136,7 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
             case 412 -> "PRECONDITION_FAILED";
             case 416 -> "RANGE_NOT_SATISFIABLE";
             case 425 -> "CONTROL_EPOCH_AHEAD";
+            case 429 -> "TOO_MANY_REQUESTS";
             case 503 -> "SERVICE_UNAVAILABLE";
             default -> "INTERNAL_ERROR";
         };

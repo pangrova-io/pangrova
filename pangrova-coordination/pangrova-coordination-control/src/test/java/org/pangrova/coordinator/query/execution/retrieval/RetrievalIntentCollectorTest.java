@@ -32,6 +32,43 @@ class RetrievalIntentCollectorTest {
     private final RetrievalIntentCollector collector = new RetrievalIntentCollector(null);
 
     @Test
+    void originalPhysicalAnnCannotConsumeAnAsynchronousGeneratedOverlay() {
+        var node = new VectorSearchNode("catalog.sales.documents", "embedding", new float[]{1.0f, 0.0f},
+                2, DistanceMetric.L2, "index-1", BuiltInCapabilityCatalog.hnswRetrievalPlanRef(), 4, List.of(),
+                new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2), 7, "41", "41", 0);
+        var deferred = selectedSources(true, generatedMetadata(org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC));
+        var synchronous = selectedSources(true, generatedMetadata(org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_SYNC));
+        assertThat(collector.collectRetrievalArtifactIntents(Optional.of(node), Optional.empty(), "tenant", deferred))
+                .isEmpty();
+        assertThat(collector.collectRetrievalArtifactIntents(Optional.of(node), Optional.empty(), "tenant", synchronous))
+                .hasSize(1);
+        assertThat(collector.collectRetrievalArtifactIntents(Optional.of(node), Optional.empty(), "tenant",
+                selectedSources())).hasSize(1);
+        var unrelated = selectedSources(true, generatedMetadata("body",
+                org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC));
+        assertThat(collector.collectRetrievalArtifactIntents(Optional.of(node), Optional.empty(), "tenant", unrelated))
+                .hasSize(1);
+        var corrupt = selectedSources(true, Map.of(
+                org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY, "bad"));
+        assertThat(collector.collectRetrievalArtifactIntents(Optional.of(node), Optional.empty(), "tenant", corrupt))
+                .isEmpty();
+    }
+
+    private static Map<String, String> generatedMetadata(org.pangrova.protocol.v2.ExecutionMode executionMode) {
+        return generatedMetadata("embedding", executionMode);
+    }
+
+    private static Map<String, String> generatedMetadata(String target,
+            org.pangrova.protocol.v2.ExecutionMode executionMode) {
+        return org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.encode(
+                org.pangrova.protocol.v2.GeneratedColumnSet.newBuilder().setSchemaVersion(1)
+                        .addDefinitions(org.pangrova.protocol.v2.GeneratedColumnDefinition.newBuilder()
+                                .setTargetColumn(target).setCapability(BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
+                                .setLogicalModelName("model").addSourceColumns("title").setExecutionMode(executionMode)
+                                .setOutputType(org.pangrova.protocol.type.VectorLogicalType.create(768))).build());
+    }
+
+    @Test
     void bindsAllAnnMetricsToCanonicalNativeInvocation() {
         for (var capability : List.of(BuiltInCapabilityCatalog.hnswRetrievalPlanRef(),
                 BuiltInCapabilityCatalog.ivfPqRetrievalPlanRef())) {
@@ -109,7 +146,11 @@ class RetrievalIntentCollectorTest {
     }
 
     private static List<SplitSourceDescriptor> selectedSources(boolean withOwner) {
-        var connector = new GeneratedBuildTestConnectors.SnapshotConnector(Map.of(), "41", () -> {});
+        return selectedSources(withOwner, Map.of());
+    }
+
+    private static List<SplitSourceDescriptor> selectedSources(boolean withOwner, Map<String, String> properties) {
+        var connector = new GeneratedBuildTestConnectors.SnapshotConnector(properties, "41", () -> {});
         var metadata = connector.getMetadata(null);
         var handle = metadata.getTableHandle(null, new SchemaTableName("sales", "documents"));
         var selected = metadata.bindRead(null, handle);

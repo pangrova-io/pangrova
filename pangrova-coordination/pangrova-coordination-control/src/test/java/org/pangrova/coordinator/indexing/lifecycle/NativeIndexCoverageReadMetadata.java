@@ -54,7 +54,7 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
     }
 
     @Override
-    public Optional<ConnectorIndexCapabilities> getIndexSupport() {
+    public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
         return Optional.of(new ConnectorIndexCapabilities() {
             @Override
             public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
@@ -77,10 +77,6 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
         });
     }
 
-    @Override
-    public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
-        return Optional.of(snapshots);
-    }
 
     @Override
     public List<String> listSchemaNames(ConnectorSession session) {

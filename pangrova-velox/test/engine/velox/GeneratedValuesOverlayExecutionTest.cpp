@@ -173,14 +173,23 @@ proto::ArtifactObject artifactObject(
 
 proto::OperatorBinding overlayBinding(
     const std::filesystem::path& root,
-    const std::vector<uint8_t>& validity = std::vector<uint8_t>{1, 1}) {
+    const std::vector<uint8_t>& validity = std::vector<uint8_t>{1, 1}, bool witnessed = true) {
   const auto values_path = (root / "values.segment").string();
   const auto locators_path = (root / "values.locators").string();
   const std::vector<float> generated_values{
       validity[0] ? 1.0F : 0.0F, validity[0] ? 2.0F : 0.0F,
       validity[1] ? 3.0F : 0.0F, validity[1] ? 4.0F : 0.0F};
-  artifact::GeneratedValueSegment::write(values_path, generated_values,
-                                         validity, 2, 2);
+  if (witnessed) {
+    std::array<artifact::GeneratedValueInputWitness, 2> witnesses{};
+    for (size_t i = 0; i < witnesses.size(); ++i) {
+      witnesses[i].present = validity[i];
+      if (validity[i]) witnesses[i].sha256.fill(static_cast<uint8_t>(i + 1));
+    }
+    artifact::GeneratedValueSegment::writeWithInputWitnesses(values_path, generated_values,
+        validity, 2, 2, witnesses);
+  } else {
+    artifact::GeneratedValueSegment::write(values_path, generated_values, validity, 2, 2);
+  }
   artifact::RowLocatorSidecar::writePhysicalRowPositions(
       locators_path, std::vector<uint64_t>{3, 8});
   const auto values = artifact::ImmutableArtifactWriter::putFile(
@@ -214,7 +223,7 @@ proto::OperatorBinding overlayBinding(
   artifact_binding->mutable_manifest_checksum()->set_digest(
       std::string(32, '\x11'));
   *artifact_binding->mutable_format() =
-      capability::generatedValuesArtifactFormat();
+      witnessed ? capability::generatedValuesArtifactFormat() : capability::historicalGeneratedValuesArtifactFormat();
   *artifact_binding->mutable_row_locator() =
       capability::physicalRowLocatorContract();
   addStringProperty(artifact_binding->mutable_properties(), "target_column",
@@ -266,7 +275,8 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
         std::vector<uint8_t>{0, 0}}) {
     TestDirectory directory;
     ArtifactCacheGuard cache(directory.path() / "cache");
-    auto binding = overlayBinding(directory.path(), validity);
+    const bool witnessed = validity[0] != 0 || validity[1] != 0;
+    auto binding = overlayBinding(directory.path(), validity, witnessed);
     split::SplitConfig split;
     split.source_snapshot = "snapshot-9";
     split.data_object_id = "object-1";
@@ -294,7 +304,9 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
     // The exact cache leases, not a retained validity or vector matrix,
     // now own the source. Check the actual reopened physical rows.
     artifact::GeneratedValueSegmentReader proof(source.values.local_path,
-        source.row_count, source.dimension, source.values.size_bytes);
+        source.row_count, source.dimension, source.values.size_bytes, witnessed
+            ? artifact::GeneratedValueSegment::kInputWitnessSchemaVersion
+            : artifact::GeneratedValueSegment::kSchemaVersion);
     std::array<float, 2> observed{};
     for (size_t row = 0; row < validity.size(); ++row) {
       EXPECT_EQ(proof.readRow(row, observed), validity[row] != 0);

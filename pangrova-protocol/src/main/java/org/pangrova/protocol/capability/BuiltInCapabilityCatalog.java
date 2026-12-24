@@ -113,18 +113,24 @@ public final class BuiltInCapabilityCatalog {
 
     /*
      * ABI: SOURCE_MAP(row_position BIGINT, nullable generated_value VECTOR(FLOAT)) ->
-     * GENERATED_VALUES[0] segment v2, ROW_LOCATORS[1], report schema v2. NULL
-     * values retain their locator; the segment carries a canonical validity bitmap.
+     * GENERATED_VALUES[0] segment v3, ROW_LOCATORS[1], report schema v2. NULL
+     * values retain their locator; the segment carries validity and input witnesses.
      * This is a
      * generic generated-value materializer; model invocation remains a
      * separate OperatorBinding attached to the Project expression.
      */
     private static final byte[] GENERATED_VALUES_ARTIFACT_BUILD_SIGNATURE = signature(
-            "8b22e62d0a4a228c69b8edc3c9e8920481bd6b83c54d168aeb6e62b0fabcbd5f");
+            "a0b5cf59ab065ff9c0f5563d36928c8b174a69f84343bda9e01f04aef4e170be");
     private static final byte[] GENERATED_VALUES_ARTIFACT_FORMAT_SIGNATURE = signature(
+            "cae2784d466a07684eec1eb95117478bdc34bd44665676b4a4eab067cf6b0042");
+    private static final byte[] GENERATED_VALUES_HISTORICAL_FORMAT_SIGNATURE = signature(
             "396997d51c3a824e49bd93b12cad2711a114b94ff8a52ab957829f4aab081698");
     private static final byte[] GENERATED_VALUES_OVERLAY_SIGNATURE = signature(
-            "0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5");
+            "7f20074806bf6748fdaa727eb53ddefec467ee72784dcd92c46d0830c037f8f0");
+    private static final byte[] GENERATED_VALUES_BACKGROUND_OVERLAY_SIGNATURE = signature(
+            "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a");
+    private static final byte[] TABULAR_EXPORT_TYPED_VECTOR_SIGNATURE = signature(
+            "435d2bd8c98d24930d6353d0dea4abbba10aa4288f814b1f4b7d93d9673bca77");
     private static final byte[] TABULAR_EXPORT_SIGNATURE = signature(
             "214efe8e4aab98cd87519a901e8407f3bf4eb64bf8527a86458dd5556002a262");
     private static final byte[] TABULAR_EXPORT_FORMAT_SIGNATURE = signature(
@@ -379,6 +385,13 @@ public final class BuiltInCapabilityCatalog {
                 GENERATED_VALUES_ARTIFACT_FORMAT_SIGNATURE);
     }
 
+    /** Read-only historical v2 ABI, never accepted as a native input witness. */
+    public static ArtifactFormatRef historicalGeneratedValuesArtifactFormat() {
+        return artifactFormat(
+                BuiltInCapabilityIdentifiers.GENERATED_VALUES_ARTIFACT_FORMAT_ID, 2,
+                GENERATED_VALUES_HISTORICAL_FORMAT_SIGNATURE);
+    }
+
     /** Native scan overlay joining generated values by the physical row locator. */
     public static CapabilityRef generatedValuesOverlayPlanRef() {
         return capabilityRef(
@@ -387,11 +400,31 @@ public final class BuiltInCapabilityCatalog {
                 GENERATED_VALUES_OVERLAY_SIGNATURE);
     }
 
+    /** Separate exact capability for embedding the same overlay in durable background source stages. */
+    public static CapabilityRef generatedValuesBackgroundOverlayPlanRef() {
+        return capabilityRef(BuiltInCapabilityIdentifiers.GENERATED_VALUES_BACKGROUND_OVERLAY_ID,
+                BuiltInCapabilityIdentifiers.GENERATED_VALUES_BACKGROUND_OVERLAY_VERSION,
+                GENERATED_VALUES_BACKGROUND_OVERLAY_SIGNATURE);
+    }
+
+    /** Historical cache readiness only; new generated overlays still require the current capability. */
+    public static CapabilityRef historicalGeneratedValuesOverlayPlanRef() {
+        return capabilityRef(BuiltInCapabilityIdentifiers.GENERATED_VALUES_OVERLAY_ID, "2.0.0",
+                signature("0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5"));
+    }
+
     /** Native streaming export sink for an arbitrary tabular relation. */
     public static CapabilityRef tabularExportPlanRef() {
         return capabilityRef(
                 BuiltInCapabilityIdentifiers.TABULAR_EXPORT_ID, BuiltInCapabilityIdentifiers.TABULAR_EXPORT_VERSION,
                 TABULAR_EXPORT_SIGNATURE);
+    }
+
+    /** Exact opt-in typed writer/reader contract; no Worker advertises it until Native is qualified. */
+    public static CapabilityRef tabularExportTypedVectorPlanRef() {
+        return capabilityRef(BuiltInCapabilityIdentifiers.TABULAR_EXPORT_TYPED_VECTOR_ID,
+                BuiltInCapabilityIdentifiers.TABULAR_EXPORT_TYPED_VECTOR_VERSION,
+                TABULAR_EXPORT_TYPED_VECTOR_SIGNATURE);
     }
 
     /** Immutable Arrow IPC stream emitted by one source work page. */

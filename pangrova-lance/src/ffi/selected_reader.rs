@@ -258,6 +258,7 @@ struct Selection {
     manifest: OriginalObject,
     objects: Vec<OriginalObject>,
     projection: Vec<String>,
+    typed_extent: bool,
 }
 
 #[no_mangle]
@@ -316,6 +317,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
         let root = crate::table::managed_reference::exact_oss_root(&external.dataset_uri)?;
         let scope = external.exact_revision_scope_sha256.as_slice();
         let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing observed exact receipts")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
         let selected = digest32(receipts.selected_membership_sha256.as_ref())?;
         if provider != Provider::Oss || partition.accepted_snapshot.is_some()
             || external.tenant_id.is_empty() || external.registration_id.is_empty() || external.version == 0
@@ -343,15 +345,21 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
             membership: ReadMembership::Observed { id: external.registration_id.clone(),
                 version: external.version, schema_sha256: digest32(partition.physical_schema_sha256.as_ref())? },
             physical_rows: partition.physical_rows, partition_id: partition.partition_id,
-            objects: vec![object], projection: receipts.physical_projection.clone() });
+            objects: vec![object], projection: receipts.physical_projection.clone(), typed_extent:false });
     }
     let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
-    let root = match provider {
-        Provider::S3 => exact_managed_root(accepted)?,
-        Provider::Oss => exact_managed_oss_root(accepted)?,
-        _ => return Err("Selected partition requires an explicitly qualified provider".into()),
-    };
     let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original selected receipts")?;
+    let typed_extent=accepted.closure_profile==2;
+    let root=if typed_extent{
+        crate::ffi::partition_plan::require_extent_partition_receipts(accepted,receipts,provider,true)?
+    }else{
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
+        match provider{
+            Provider::S3=>exact_managed_root(accepted)?,
+            Provider::Oss=>exact_managed_oss_root(accepted)?,
+            _=>return Err("Selected partition requires an explicitly qualified provider".into()),
+        }
+    };
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     if scope.len() != 32 || accepted.size_bytes > task.metadata_bytes
         || partition.partition_id >= u64::from(u32::MAX)
@@ -359,8 +367,8 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
         || partition.manifest_sha256 != accepted.manifest_sha256
         || partition.physical_schema_sha256 != accepted.physical_schema_sha256
         || receipts.objects.len() > MAX_PARTITION_REQUIREMENTS
-        || receipts.complete_data_objects < receipts.objects.len() as u64
-        || receipts.complete_data_objects > MAX_COMPLETE_OBJECTS
+        || (!typed_extent && (receipts.complete_data_objects < receipts.objects.len() as u64
+            || receipts.complete_data_objects > MAX_COMPLETE_OBJECTS))
     {
         return Err("Selected partition differs from its original managed snapshot or bound".into());
     }
@@ -385,9 +393,10 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
         objects.push(object);
     }
     let selected_digest = digest32(receipts.selected_membership_sha256.as_ref())?;
-    let complete_digest = digest32(receipts.complete_membership_sha256.as_ref())?;
+    let complete_digest=if typed_extent{None}else{Some(digest32(receipts.complete_membership_sha256.as_ref())?)};
     if membership_digest(&accepted.dataset_uri, scope, &receipts.objects)? != selected_digest
-        || (receipts.complete_data_objects == objects.len() as u64 && complete_digest != selected_digest)
+        || (!typed_extent && receipts.complete_data_objects == objects.len() as u64
+            && complete_digest!=Some(selected_digest))
     {
         return Err("Selected membership differs from its original immutable object set".into());
     }
@@ -395,7 +404,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
             schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())? }, version: accepted.version,
         physical_rows: partition.physical_rows, partition_id: partition.partition_id, manifest,
         objects,
-        projection: receipts.physical_projection.clone() })
+        projection: receipts.physical_projection.clone(),typed_extent })
 }
 
 async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
@@ -408,7 +417,7 @@ async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
 async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, provider: Provider,
     owners: &mut [LanceCJoinedReadOwner]) -> Result<JoinedPartitionReader> {
     let Selection { root, membership, version, physical_rows, partition_id, manifest,
-        objects, projection } = selected;
+        objects, projection,typed_extent } = selected;
     let manifest_sha256 = manifest.sha256;
     let manifest = open_owned(task, manifest, &mut owners[0]).await?;
     let mut reader = SnapshotReadSession::open_projection(SnapshotReadInput {
@@ -418,6 +427,7 @@ async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, prov
     }, Some(&task.task), provider == Provider::S3, task.row_bound, task.metadata_bytes,
         task.decoded_bytes, partition_id, physical_rows).await.map_err(|error| error.to_string())?;
     let columns = projection.iter().map(String::as_str).collect::<Vec<_>>();
+    if typed_extent{crate::ffi::partition_plan::require_extent_scalar_projection(&reader,&columns)?;}
     reader.set_projection(&columns).map_err(|error| error.to_string())?;
     let required = reader.required_objects().map_err(|error| error.to_string())?;
     // Check the actual SDK-selected physical dependencies before any data
@@ -500,6 +510,7 @@ struct IndexedSelection {
 fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourceSnapshotRef,
     receipts: &LancePartitionReadReceipts, field: Option<i32>, projection: &[String],
     manifest_only: bool, provider: Provider) -> Result<IndexedSelection> {
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let root = match provider {
         Provider::S3 => exact_managed_root(accepted)?,
         Provider::Oss => exact_managed_oss_root(accepted)?,

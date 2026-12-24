@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
@@ -129,6 +131,15 @@ final class QueryBootstrap {
         ossBlobFlightRole = java.util.Objects.requireNonNull(role);
     }
 
+    private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
+
+    void configureOssTensor(org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (ossTensorRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Public OSS tensor must bind before Dataset query startup");
+        }
+        ossTensorRole = java.util.Objects.requireNonNull(role);
+    }
+
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
@@ -165,6 +176,43 @@ final class QueryBootstrap {
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnModelCheck generatedAnnRead;
+
+    void configureGeneratedAnnRead(
+            org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnModelCheck check) {
+        if (generatedAnnRead != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated ANN read must be configured by its original Coordinator");
+        }
+        generatedAnnRead = java.util.Objects.requireNonNull(check);
+    }
+
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment
+            generatedValuesRead;
+
+    void configureGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment installed) {
+        if (generatedValuesRead != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated value reader already installed");
+        }
+        generatedValuesRead = java.util.Objects.requireNonNull(installed);
+    }
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Original OSS generated source already configured");
+        }
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
+    }
+
+    private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
+
+    void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
+        if (generatedValuesOutput != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated values output is already configured");
+        }
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
+    }
 
     void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
         if (nativeIndexOutput != null || artifactBuildDispatcher != null) {
@@ -668,23 +716,35 @@ final class QueryBootstrap {
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
                         paimonSourceAuthority, releasePolicies),
-                java.util.Optional.ofNullable(ossBlobRestRole));
+                java.util.Optional.ofNullable(ossBlobRestRole), java.util.Optional.ofNullable(ossTensorRole));
+        if (generatedValuesOutput != null) {
+            materializationFactory.configureGeneratedValuesOutput(generatedValuesOutput.enrollment());
+        }
+        if (generatedValuesRead != null) materializationFactory.configureGeneratedValuesRead(generatedValuesRead);
+        if (icebergOssGeneratedSource != null) {
+            materializationFactory.configureIcebergOssGeneratedSource(icebergOssGeneratedSource);
+        }
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
         var publishedReads = artifactBuildStore == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         artifactBuildStore);
+        if (publishedReads != null && generatedAnnRead != null) {
+            publishedReads.installGeneratedAnnRead(generatedAnnRead);
+        }
         org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore =
                 metadataDataSource == null ? null
                         : new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(
                                 metadataDataSource);
         var featureViewService =
-                materializationFactory.createFeatureView(catalog);
+                materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
-                featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
+                featureViewService, materializationFactory.createTrainingDataset(
+                        catalog, auditEmitter(), this::validateArtifactSnapshot),
+                embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
@@ -816,6 +876,9 @@ final class QueryBootstrap {
         progress.step("control-buffer", () -> {
             if (controlPlaneResultBuffer != null) controlPlaneResultBuffer.close();
         });
+        progress.step("generated-witness-fetcher", () -> {
+            if (generatedInputWitnessFetcher != null) generatedInputWitnessFetcher.close();
+        });
         progress.step("transport-allocator", () ->
                 CoordinatorShutdownSequence.closeTransportAllocator(controlPlaneResultAllocator));
     }
@@ -858,7 +921,8 @@ final class QueryBootstrap {
                         artifactStores.exchanges(metadataDataSource),
                         artifactStores.multipart(metadataDataSource),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
-                        this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory),
+                        this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory,
+                        this::typedOssWorkers),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
@@ -866,6 +930,13 @@ final class QueryBootstrap {
         if (nativeIndexOutput != null) {
             artifactBuildDispatcher.installNativeIndexWorkers(
                     nativeIndexOutput.geometry().tenant(), nativeIndexOutput.enrolledWriters());
+        }
+        if (generatedValuesOutput != null) {
+            artifactBuildDispatcher.installGeneratedValuesWorker(generatedValuesOutput.enrollment());
+        }
+        if (generatedValuesRead != null) artifactBuildDispatcher.installGeneratedValuesReader(generatedValuesRead);
+        if (icebergOssGeneratedSource != null) {
+            artifactBuildDispatcher.installIcebergOssGeneratedSource(icebergOssGeneratedSource);
         }
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
@@ -908,6 +979,11 @@ final class QueryBootstrap {
         return training == null ? java.util.Optional.empty() : training.terminalExportInventory(job);
     }
 
+    private java.util.Set<String> typedOssWorkers(org.pangrova.generation.api.job.GenerationJob job) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        return training == null ? java.util.Set.of() : training.typedOssWorkers(job);
+    }
+
     private java.util.Optional<String> computeExportInventory(org.pangrova.generation.api.job.GenerationJob job) {
         var training = queryExecutionBootstrap.trainingDatasetService();
         return training == null ? java.util.Optional.empty() : training.computeExportInventory(job);
@@ -927,6 +1003,9 @@ final class QueryBootstrap {
         if (indexing != null) {
             indexing.validateSnapshotPin(job);
             return;
+        }
+        if (job.dependencySet().nativeGeneratedVectorIdentity(job.sourceId(), job.sourceSnapshot()).isPresent()) {
+            throw new IllegalStateException("Generated ANN requires the original live model measurement owner");
         }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
         if (queryIndexing != null) {
@@ -1481,6 +1560,60 @@ final class QueryBootstrap {
     QueryManager queryManager() { return queryManager; }
     QueryAuditServices queryAuditServices() { return queryAuditServices; }
     TaskStatusReceiver taskStatusReceiver() { return taskStatusReceiver; }
+    private org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner generatedInputWitness;
+    private org.pangrova.transport.client.FlightResultFetcher generatedInputWitnessFetcher;
+
+    void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
+        if (generatedInputWitness != null || trainingDatasetReads == null
+                || !(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal)) {
+            throw new IllegalStateException(
+                    "Generated witness requires the original durable Dataset and query journal");
+        }
+        var tls = config.shuffleTlsConfig();
+        if (tls == null) {
+            throw new IllegalStateException("Generated witness requires the authenticated Flight transport");
+        }
+        var fetcher = new org.pangrova.transport.client.FlightResultFetcher(
+                new org.pangrova.transport.client.security.ResultTransportSecurity(
+                        true, tls.rootCa(), tls.certificateChain(), tls.privateKey()));
+        try {
+            var owner = new org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner(
+                    queryDispatcher, taskTracker, stateJournal::appendTaskIssuancesSync, role,
+                    java.time.Clock.systemUTC());
+            queryExecutionBootstrap.trainingDatasetService().installNativeGeneratedWitness(owner,
+                    (parent, detail, dispatch, deadlineEpochMs, requireCurrent) -> {
+                        var state = queryManager.getStateMachine(parent.queryId());
+                        if (state == null || !state.hasJournalOwnership() || state.journalGrant() == null
+                                || state.isTerminal()) {
+                            throw new IllegalStateException("Generated witness requires its original active parent");
+                        }
+                        var grant = state.journalGrant();
+                        long deadline = Math.min(deadlineEpochMs, Math.min(grant.expiresAt().toEpochMilli(),
+                                System.currentTimeMillis() + java.time.Duration.ofSeconds(
+                                        config.effectiveTaskTimeoutSeconds()).toMillis()));
+                        return org.pangrova.server.coordinator.governance.GeneratedInputWitnessFlightReadback.execute(
+                                queryManager, fetcher, parent, grant, detail, deadline, dispatch, requireCurrent)
+                                .stream().map(row ->
+                                        new org.pangrova.coordinator.feature.TrainingDatasetStatementService
+                                                .NativeWitnessRow(
+                                                row.sourceObjectId(), row.ordinal(), row.physicalPosition(),
+                                                row.inputSha256())).toList();
+                    });
+            generatedInputWitnessFetcher = fetcher;
+            generatedInputWitness = owner;
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, fetcher::close);
+            throw failure;
+        }
+    }
+
+    org.pangrova.protocol.http.TaskFileCustodyReply proveGeneratedInputWitness(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof, org.pangrova.protocol.v2.TaskRequest retained) {
+        if (generatedInputWitness == null) throw new IllegalStateException("Generated witness is not enrolled");
+        return generatedInputWitness.prove(peer, proof, retained);
+    }
+
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
 
     ExternalIcebergIssuedReadVerifier externalIcebergVerifier(

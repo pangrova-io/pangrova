@@ -167,6 +167,11 @@ void GeneratedValuesOverlayOperator::addInput(
         raw_offsets[row] = row * dimension;
         raw_sizes[row] = valid ? dimension : 0;
         facebook::velox::bits::setNull(raw_nulls, row, !valid);
+        if (config_->ann_consumption) {
+          config_->ann_consumption->observe(
+              static_cast<uint64_t>(row_positions.valueAt<int64_t>(row)),
+              std::span<const float>(raw_elements + outputRow * dimension, dimension), valid);
+        }
       }, scratchOwner, [this] { checkpoint(); });
   checkpoint();
 

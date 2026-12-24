@@ -54,7 +54,9 @@ class GeneratedValuesOverlayPlanBinderTest {
         var physical = overlay.getInput().getRead();
         assertThat(physical.hasFilter()).isFalse();
         assertThat(physical.hasBestEffortFilter()).isFalse();
-        assertThat(physical.getCommon().getEmit().getOutputMappingList()).containsExactly(0, 1, 3, 4);
+        assertThat(physical.hasCommon() && physical.getCommon().hasEmit()).isFalse();
+        assertThat(physical.getBaseSchema().getNamesList()).containsExactly("id", "content",
+                "$pangrova$source_object_id", "$pangrova$row_position");
         assertThat(bound.operatorBindings()).containsExactly(intent(0, "overlay-0").binding());
     }
 
@@ -87,8 +89,9 @@ class GeneratedValuesOverlayPlanBinderTest {
                     .extracting(argument -> argument.getExpression().getSelection()
                             .getDirectReference().getStructField().getField()).containsExactly(2, 3);
         }
-        assertThat(title.getInput().getRead().getCommon().getEmit().getOutputMappingList())
-                .containsExactly(0, 1, 4, 5);
+        assertThat(title.getInput().getRead().getCommon().hasEmit()).isFalse();
+        assertThat(title.getInput().getRead().getBaseSchema().getNamesList()).containsExactly("id", "content",
+                "$pangrova$source_object_id", "$pangrova$row_position");
     }
 
     @Test
@@ -215,6 +218,61 @@ class GeneratedValuesOverlayPlanBinderTest {
                     plan(Rel.newBuilder().setRead(invalid).build()), List.of(intent(0, "invalid"))))
                     .isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test
+    void typedRetainedExportUsesActualNarrowPhysicalColumnsAndEveryExactBackgroundBinding() throws Exception {
+        var read = read().toBuilder().setBaseSchema(read().getBaseSchema().toBuilder().setStruct(
+                read().getBaseSchema().getStruct().toBuilder()
+                        .setNullability(Type.Nullability.NULLABILITY_REQUIRED))).build();
+        var source = Plan.newBuilder().addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
+                .setInput(Rel.newBuilder().setRead(read)).addAllNames(read.getBaseSchema().getNamesList())));
+        org.pangrova.protocol.substrait.SubstraitProtocolVersion.stamp(source);
+        var overlay = OperatorBinding.newBuilder().setPlanNodeId("background")
+                .setCapability(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())
+                .addArtifacts(ArtifactBinding.newBuilder().setArtifactId("generated")
+                        .setArtifactType("GENERATED_COLUMN_VALUES")
+                        .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                        .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())).build();
+        var plan = Plan.parseFrom(bind(source.build(), List.of(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
+                0, TABLE, "embedding", overlay))).planBytes());
+        var root = plan.getRelations(0).getRoot();
+        var schema = org.pangrova.protocol.substrait.SubstraitRelationLayout.rootSchema(root);
+        var type = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(2)
+                .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3)).build();
+        var capability = BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef();
+        var sink = OperatorBinding.newBuilder().setPlanNodeId("sink").setCapability(capability)
+                .setOutputArtifact(org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                        .setTabularOutputSchema(schema).addTabularOutputLogicalTypes(type)
+                        .setTabularOutputCohort(org.pangrova.protocol.v2.TabularOutputCohort
+                                .TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                        .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
+                        .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
+                        .setWorkKind(org.pangrova.protocol.v2.ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION))
+                .build();
+        var detail = RelationDetailEnvelope.newBuilder().setSchemaVersion(1)
+                .setArtifactBuild(org.pangrova.protocol.v2.ArtifactBuildDetail.newBuilder().setPlanNodeId("sink")
+                        .setInvocation(org.pangrova.protocol.v2.CapabilityInvocation.newBuilder()
+                                .setCapability(capability))).build();
+        var exported = plan.toBuilder().setRelations(0, plan.getRelations(0).toBuilder().setRoot(root.toBuilder()
+                .clearNames().setInput(Rel.newBuilder().setExtensionSingle(
+                        io.substrait.proto.ExtensionSingleRel.newBuilder().setInput(root.getInput())
+                                .setDetail(com.google.protobuf.Any.pack(detail)))))).build();
+        var projection = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalExportProjection(
+                exported, List.of(overlay, sink));
+        assertThat(projection.requireHistorySource(String.join(".", TABLE),
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lake").build()))
+                .containsExactly("id", "content", "$pangrova$row_position");
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalExportProjection(
+                exported, List.of(sink))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalExportProjection(
+                exported, List.of(overlay, sink, overlay.toBuilder().setPlanNodeId("unused").build())))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalExportProjection(
+                exported, List.of(overlay.toBuilder().setCapability(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                        .build(), sink))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalProjection(plan))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static BoundExecutionPlan bind(Plan plan, List<GeneratedValuesOverlayPlanBinder.ReadOverlay> overlays) {

@@ -275,6 +275,60 @@ public interface NativeDatasetReadReceiptPort {
         }
     }
 
+    /** Classify only the already authorized, exact held Dataset source under its original current query owner. */
+    default AcceptedSourceClosure.Profile retainedBlobProfile(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            SnapshotPinOwner heldSourceOwner) {
+        throw new UnsupportedOperationException("No exact retained Blob profile owner");
+    }
+
+    /** Exact direct SQL Query source profile, without a Dataset owner or provider read. */
+    default AcceptedSourceClosure.Profile originalRetainedBlobProfile(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("No exact original direct Blob profile owner");
+    }
+
+    /** Same original authorized Query uses one typed retained pin and its current signed Worker. */
+    default Optional<BlobPage> readOriginalExtentBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("No qualified original typed direct Blob reader");
+    }
+
+    /** Same original signed typed Worker, intersected with an independently selected provider Worker. */
+    default Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker>
+            retainedExtentDeclarationWorker(ConnectorSession session, SourceTableKey key,
+                    AcceptedSourceSnapshot snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity,
+                    Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker>
+                            desired) {
+        throw new UnsupportedOperationException("No original typed extent declaration Worker");
+    }
+
+    /** Current exact signed typed result role, rechecked on both sides of the existing entered task proof. */
+    default void requireCurrentRetainedExtentBlobResult(AcceptedSourceSnapshot snapshot,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker,
+            com.google.protobuf.ByteString expectedAcceptanceSha256) {
+        throw new UnsupportedOperationException("No current original typed Blob result qualification");
+    }
+
+    /** Freeze a typed selected extent under the original signed Worker and same existing Dataset hold. */
+    default org.pangrova.protocol.v2.RetainedBlobReadDetail planRetainedExtentBlobResult(ConnectorSession session,
+            SourceTableKey key, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target,
+            com.google.protobuf.ByteString datasetManifest, SnapshotPinOwner heldSourceOwner) {
+        throw new UnsupportedOperationException("No qualified typed retained Blob result planner");
+    }
+
+    /** Read a typed selected extent through the original independently qualified Worker and original query pin. */
+    default Optional<BlobPage> readRetainedExtentBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target,
+            SnapshotPinOwner heldSourceOwner) {
+        throw new UnsupportedOperationException("No qualified typed retained Blob window reader");
+    }
+
     /** Read one authorized window under the active query pin. An absent page means SQL NULL. */
     default Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
             SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window,
@@ -320,6 +374,13 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("Connector has no qualified retained media input");
     }
 
+    /** Typed same-parent retained media, under the original held source and exact selected payload proof. */
+    default OriginalArrowRetainedMediaInput originalRetainedExtentMedia(ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, MediaSelection requested,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Connector has no qualified original extent retained media owner");
+    }
+
     /** Private current original source, with the independent actual retained read owner. */
     @org.pangrova.common.api.annotation.Internal
     default OriginalArrowRetainedMediaInput originalPinnedOssRetainedMedia(ConnectorSession session,
@@ -333,6 +394,12 @@ public interface NativeDatasetReadReceiptPort {
     ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
             ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
             ReadPlanningLimits limits);
+
+    /** Worker eligibility only, checked against the exact current signed source and immutable selected role. */
+    default boolean supportsOriginalExtentPartitionWorker(DataSplit split,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker desired) {
+        return false;
+    }
 
     /** Plan one actual physical split from the already bound ordinary stage.
      * This is the private exact receipt path; it does not select a Worker or

@@ -116,6 +116,11 @@ final class NativeLanceStageControl implements AutoCloseable {
                 for (var member : parent.getObjectsList()) {
                     lease.requireDatasetLocation(request.getDatasetUri() + "/" + member.getRelativePath());
                 }
+                var segmentManifest = request.getInput().getAppendBase();
+                if (segmentManifest.hasSegmentManifest()) {
+                    lease.requireDatasetLocation(request.getDatasetUri() + "/"
+                            + segmentManifest.getSegmentManifest().getRelativePath());
+                }
             }
             requireCurrent(request);
             granted = allocation.reserve(requested);
@@ -227,6 +232,11 @@ final class NativeLanceStageControl implements AutoCloseable {
                 lease.requireDatasetLocation(stage.getDatasetUri() + "/" + parent.getManifest().getRelativePath());
                 for (var member : parent.getObjectsList()) {
                     lease.requireDatasetLocation(stage.getDatasetUri() + "/" + member.getRelativePath());
+                }
+                var segmentManifest = request.getSelection().getAppendBase();
+                if (segmentManifest.hasSegmentManifest()) {
+                    lease.requireDatasetLocation(stage.getDatasetUri() + "/"
+                            + segmentManifest.getSegmentManifest().getRelativePath());
                 }
             }
             long requested = Math.addExact(request.getSelection().getMetadataBudgetBytes(),
@@ -376,6 +386,7 @@ final class NativeLanceStageControl implements AutoCloseable {
                 || !original.getPublicationIntentSha256().equals(request.getPublicationIntentSha256())
                 || !original.getDatasetUri().equals(request.getDatasetUri())
                 || !original.getExactRevisionScopeSha256().equals(request.getExactRevisionScopeSha256())
+                || original.getClosureProfileValue() != request.getClosureProfileValue()
                 || !original.getCatalog().equals(request.getCatalog())
                 || !original.getSecurity().equals(request.getSecurity())) {
             throw new IllegalArgumentException("Blob stage command differs from its original local owner");

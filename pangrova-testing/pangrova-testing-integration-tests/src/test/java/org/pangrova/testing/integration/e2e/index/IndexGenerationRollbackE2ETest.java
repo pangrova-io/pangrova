@@ -358,9 +358,14 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
     }
 
     private SnapshotPinProvider snapshotPins() {
+        var current = authenticatedCatalogSession(CATALOG);
+        var scoped = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
+                new org.pangrova.metadata.api.session.MetadataSessionContext(current.getUser(), CATALOG, SCHEMA,
+                        "UTC", "en", current.getProperties(), current.getProperties().get("tenant_id"), "",
+                        "index-pin-test"));
         return metadataBootstrap.catalogRegistry().getCatalog(CATALOG)
-                .getMetadata(authenticatedCatalogSession(CATALOG))
-                .getIndexSupport().orElseThrow()
+                .getMetadata(scoped)
+                .getScopedIndexSupport(scoped).orElseThrow()
                 .getSnapshotPinProvider().orElseThrow();
     }
 

@@ -180,7 +180,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             var authority = PostgresCurrentGenerationAuthority.resolve(
                     transactionAuthority, executionFence, connection, key.tenantId(), key.jobId(),
                     GenerationExecutionOwner.from(anchor));
-            return PostgresGenerationInputRanges.freeze(connection, authority, key, stageId, ranges);
+            return PostgresGenerationInputRanges.freeze(connection, authority, executionFence, key, stageId, ranges);
         });
     }
 
@@ -252,22 +252,26 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
         };
     }
 
-    private static <T> List<T> preparePages(java.sql.Connection connection,
+    private <T> List<T> preparePages(java.sql.Connection connection,
             PostgresCurrentGenerationAuthority authority, GenerationJob job, StagePlan stage,
             List<ExchangeEvidence> exchanges, List<PageRow> pages, PartitionClaim claim,
             Function<PreparedPartition, T> prepare) throws java.sql.SQLException {
         var stageInputs = stageInputs(authority, stage.stageId(), exchanges);
         if (stageInputs == StageInputs.BLOCKED) return List.of();
+        var key = claim.job();
+        // The original job, exchange and page locks may have blocked past the anchor deadline.
+        executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), authority.executionAnchor());
         for (var page : pages) {
             if (page.kind() != stage.pageKind()) {
                 throw new IllegalStateException("Durable page kind differs from its graph");
             }
             if (PostgresGenerationPageClaim.stopReissue(connection, page, claim.now())) {
+                // stopReissue may durably fail the page and job, even though no lease is returned.
+                executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), authority.executionAnchor());
                 return List.of();
             }
         }
 
-        var key = claim.job();
         if (job.state() == GenerationJobState.QUEUED) {
             markJobRunning(connection, key.tenantId(), key.jobId(), claim.now());
         }
@@ -275,9 +279,11 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
                 ? java.util.Collections.nCopies(pages.size(), new PageInputs(List.of(), List.of()))
                 : INPUTS.loadPageInputs(connection, key.tenantId(), key.jobId(),
                         pages.stream().map(PageRow::pageId).toList(), stage.pageKind());
-        var publications = PostgresGenerationPublishedInputs.load(connection, key.tenantId(),
+        var publications = PostgresGenerationPublishedInputs.load(connection, transactionAuthority,
+                job, authority.dispatchSpec(),
                 authority.executionAnchor().executionId(), stage.template().publicationReads(),
                 inputs.stream().map(PageInputs::splits).toList());
+        executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), authority.executionAnchor());
         var result = new ArrayList<T>(pages.size());
         for (int i = 0; i < pages.size(); i++) {
             var lease = PostgresGenerationPageClaim.issue(connection, pages.get(i), inputs.get(i),
@@ -287,6 +293,8 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             result.add(Objects.requireNonNull(prepare.apply(evidence),
                     "partition preparation must return immutable metadata"));
         }
+        // The whole cohort and original source-retention mutations roll back on a lost owner.
+        executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), authority.executionAnchor());
         return List.copyOf(result);
     }
 
@@ -336,7 +344,8 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
                 throw new IllegalStateException("Issued durable partition inputs differ from immutable PG allocations");
             }
             var template = authority.dispatchSpec().stageGraph().requireStage(lease.stageId()).template();
-            var publications = PostgresGenerationPublishedInputs.load(connection, lease.tenantId(),
+            var publications = PostgresGenerationPublishedInputs.load(connection, transactionAuthority,
+                    job, authority.dispatchSpec(),
                     authority.executionAnchor().executionId(), template.publicationReads(), List.of(inputs.splits()));
             var evidence = prepareEvidence(connection, authority, job, lease, exchanges, publications.get(0), page);
             return Objects.requireNonNull(

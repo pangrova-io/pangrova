@@ -132,23 +132,38 @@ constexpr char kBm25FormatSignature[] =
     "\xBB\x30\x1A\x0B\x16\x81\x11\x06";
 
 constexpr char kGeneratedValuesBuildSignature[] =
-    "\x8B\x22\xE6\x2D\x0A\x4A\x22\x8C"
-    "\x69\xB8\xED\xC3\xC9\xE8\x92\x04"
-    "\x81\xBD\x6B\x83\xC5\x4D\x16\x8A"
-    "\xEB\x6E\x62\xB0\xFA\xBC\xBD\x5F";
+    "\xA0\xB5\xCF\x59\xAB\x06\x5F\xF9"
+    "\xC0\xF5\x56\x3D\x36\x92\x8C\x8B"
+    "\x17\x4A\x69\xF8\x43\x43\xBD\xA9"
+    "\xE0\x1F\x04\xAE\xF4\xE1\x70\xBE";
 
 constexpr char kGeneratedValuesFormatSignature[] =
+    "\xCA\xE2\x78\x4D\x46\x6A\x07\x68"
+    "\x4E\xEC\x1E\xB9\x51\x17\x47\x8B"
+    "\xDC\x34\xBD\x44\x66\x56\x76\xB4"
+    "\xA4\xEA\xB0\x67\xCF\x6B\x00\x42";
+
+constexpr char kGeneratedValuesHistoricalFormatSignature[] =
     "\x39\x69\x97\xD5\x1C\x3A\x82\x4E"
     "\x49\xBD\x93\xB1\x2C\xAD\x27\x11"
     "\xA1\x14\xB9\x4F\xF8\xA5\x2A\xB9"
     "\x57\x82\x9F\x4A\xAB\x08\x16\x98";
 
 constexpr char kGeneratedValuesOverlaySignature[] =
-    "\x02\x33\xB8\x1F\x55\xD5\xF5\x48"
-    "\xC0\xD4\x83\xB4\xDA\x2B\xC8\xC7"
-    "\x55\x7A\xE7\x42\xC1\x6D\xF1\x9E"
-    "\xF3\xBA\x73\x68\x4A\x19\x8F\xF5";
+    "\x7F\x20\x07\x48\x06\xBF\x67\x48"
+    "\xFD\xAA\x72\x7E\xB5\x3D\xDE\xFE"
+    "\xC4\x67\xEE\x72\x78\x4D\xCD\x92"
+    "\xC4\x6D\x08\x30\xC0\x37\xF8\xF0";
 
+constexpr char kGeneratedValuesBackgroundOverlaySignature[] =
+    "\xB4\xC7\xB1\xD6\x7F\x0C\x37\x8C"
+    "\xCE\xDD\x64\x1D\xB9\xCE\x16\x24"
+    "\x58\xEA\x65\xCE\x83\x8B\xDD\xD1"
+    "\xB7\x1E\x65\x01\xE0\x42\x22\x8A";
+
+constexpr char kTabularTypedVectorSignature[] =
+    "\x43\x5d\x2b\xd8\xc9\x8d\x24\x93\x0d\x63\x53\xd0\xde\xa4\xab\xbb"
+    "\xa1\x0a\xa4\x28\x8f\x81\x4b\x1f\x4b\x7d\x93\xd9\x67\x3b\xca\x77";
 constexpr char kTabularExportSignature[] =
     "\x21\x4E\xFE\x8E\x4A\xAB\x98\xCD"
     "\x87\x51\x9A\x90\x1E\x84\x07\xF3"
@@ -864,6 +879,11 @@ pangrova::protocol::v2::ArtifactFormatRef generatedValuesArtifactFormat() {
       generatedValuesArtifactFormatSignature());
 }
 
+pangrova::protocol::v2::ArtifactFormatRef historicalGeneratedValuesArtifactFormat() {
+  return annArtifactFormat(kGeneratedValuesArtifactFormatId, 2,
+      std::string(kGeneratedValuesHistoricalFormatSignature, 32));
+}
+
 pangrova::protocol::v2::CapabilityDescriptor
 generatedValuesArtifactBuildDescriptor() {
   using namespace pangrova::protocol::v2;
@@ -887,6 +907,7 @@ generatedValuesArtifactBuildDescriptor() {
       ->mutable_list()
       ->mutable_type()
       ->mutable_fp32();
+  setArgumentType(descriptor.add_arguments(), "model_input", "VARCHAR");
   descriptor.set_deterministic(true);
   descriptor.set_retry_class(RETRY_CLASS_IDEMPOTENT);
   descriptor.set_required_privilege("SELECT");
@@ -931,6 +952,29 @@ pangrova::protocol::v2::CapabilityDescriptor generatedValuesOverlayDescriptor() 
   descriptor.mutable_limits()->set_max_input_bytes(2ULL * 1024 * 1024 * 1024);
   descriptor.mutable_limits()->set_max_output_bytes(2ULL * 1024 * 1024 * 1024);
   *descriptor.add_supported_artifact_formats() = generatedValuesArtifactFormat();
+  *descriptor.add_supported_artifact_formats() = historicalGeneratedValuesArtifactFormat();
+  return descriptor;
+}
+
+bool isGeneratedValuesBackgroundOverlay(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return matchesCapability(capability, kGeneratedValuesBackgroundOverlayId, kGeneratedValuesBackgroundOverlayVersion,
+      std::string(kGeneratedValuesBackgroundOverlaySignature, 32), kExactTopKRetrievalBuildId);
+}
+
+bool isAnyGeneratedValuesOverlay(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return isGeneratedValuesOverlay(capability) || isGeneratedValuesBackgroundOverlay(capability);
+}
+
+pangrova::protocol::v2::CapabilityDescriptor generatedValuesBackgroundOverlayDescriptor() {
+  auto descriptor = generatedValuesOverlayDescriptor();
+  auto* ref = descriptor.mutable_ref();
+  ref->set_capability_id(kGeneratedValuesBackgroundOverlayId);
+  ref->set_semantic_version(kGeneratedValuesBackgroundOverlayVersion);
+  ref->set_signature_sha256(std::string(kGeneratedValuesBackgroundOverlaySignature, 32));
+  descriptor.clear_execution_modes();
+  descriptor.add_execution_modes(pangrova::protocol::v2::EXECUTION_MODE_BATCH);
+  descriptor.clear_supported_artifact_formats();
+  *descriptor.add_supported_artifact_formats() = generatedValuesArtifactFormat();
   return descriptor;
 }
 
@@ -947,6 +991,15 @@ bool isTabularExport(
   return matchesCapability(
       capability, kTabularExportId, kTabularExportVersion,
       tabularExportSignature(), kExactTopKRetrievalBuildId);
+}
+
+bool isTypedTabularExport(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return matchesCapability(capability, kTabularTypedVectorId, kTabularTypedVectorVersion,
+      std::string(kTabularTypedVectorSignature, 32), kExactTopKRetrievalBuildId);
+}
+
+bool isAnyTabularExport(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return isTabularExport(capability) || isTypedTabularExport(capability);
 }
 
 pangrova::protocol::v2::ArtifactFormatRef tabularExportFormat() {
@@ -975,6 +1028,15 @@ pangrova::protocol::v2::CapabilityDescriptor tabularExportDescriptor() {
   descriptor.mutable_limits()->set_max_input_bytes(8ULL * 1024 * 1024 * 1024);
   descriptor.mutable_limits()->set_max_output_bytes(8ULL * 1024 * 1024 * 1024);
   *descriptor.add_supported_artifact_formats() = tabularExportFormat();
+  return descriptor;
+}
+
+pangrova::protocol::v2::CapabilityDescriptor typedTabularExportDescriptor() {
+  auto descriptor = tabularExportDescriptor();
+  auto* ref = descriptor.mutable_ref();
+  ref->set_capability_id(kTabularTypedVectorId);
+  ref->set_semantic_version(kTabularTypedVectorVersion);
+  ref->set_signature_sha256(std::string(kTabularTypedVectorSignature, 32));
   return descriptor;
 }
 

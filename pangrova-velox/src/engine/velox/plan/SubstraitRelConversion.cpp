@@ -24,6 +24,7 @@
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 #include "lance/LanceRetainedBlobResultOperator.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
@@ -150,6 +151,21 @@ VeloxPlanConverter::convertExtensionLeafRel(
         physicalRowType(convertNamedStruct(detail.output_schema())),
         training_read_context_);
   }
+  if (envelope.has_generated_input_witness_read()) {
+    if (!artifact_build_context_ || artifact_build_context_->generated_input_witness_root.empty() ||
+        !artifact_build_context_->read_budget || ext_rel.has_common()) {
+      throw std::runtime_error("Generated input witness requires its independently admitted direct result task");
+    }
+    const auto& detail = envelope.generated_input_witness_read();
+    auto context = std::make_shared<artifact::GeneratedInputWitnessReadContext>();
+    context->root = artifact_build_context_->generated_input_witness_root;
+    context->storage_binding = artifact_build_context_->generated_input_witness_storage;
+    context->tenant = artifact_build_context_->tenant_id;
+    context->deadline_epoch_ms = artifact_build_context_->deadline_epoch_ms;
+    context->read_budget = artifact_build_context_->read_budget;
+    return std::make_shared<artifact::GeneratedInputWitnessReadNode>(detail,
+        physicalRowType(convertNamedStruct(detail.output_schema())), std::move(context));
+  }
   if (envelope.has_retained_blob_read()) {
     if (!retained_blob_context_ || ext_rel.has_common()) {
       throw std::runtime_error("Retained Blob read requires its independently admitted direct result task");
@@ -255,7 +271,7 @@ VeloxPlanConverter::convertExtensionSingleRel(
           relation_output_schemas_.at(&ext_rel.input()));
     }
     if (envelope.has_table_function() &&
-        pangrova::capability::isGeneratedValuesOverlay(
+        pangrova::capability::isAnyGeneratedValuesOverlay(
             envelope.table_function().invocation().capability())) {
       return convertGeneratedValuesOverlay(
           envelope.table_function(), input, input_type);

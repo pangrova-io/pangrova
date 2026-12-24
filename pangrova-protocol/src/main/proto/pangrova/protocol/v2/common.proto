@@ -274,3 +274,9 @@ enum BatchSerde {
   BATCH_SERDE_UNSPECIFIED = 0;
   BATCH_SERDE_ARROW_BATCH = 2;
 }
+
+// Shared immutable logical type at a canonical output/source column ordinal.
+message ResultColumnLogicalType {
+  uint32 column_index = 1;
+  LogicalType logical_type = 2;
+}

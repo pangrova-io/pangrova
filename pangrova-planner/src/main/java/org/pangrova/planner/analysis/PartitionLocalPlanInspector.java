@@ -80,6 +80,19 @@ final class PartitionLocalPlanInspector {
                 && sameHashTypes(join.getLeft(), join.getRight(), keys.leftKeys, keys.rightKeys);
     }
 
+    static boolean supportsTemporalHashPartitioning(
+            org.apache.calcite.rel.logical.LogicalAsofJoin join, JoinInfo keys) {
+        if (!keys.isEqui() || keys.leftKeys.isEmpty() || keys.leftKeys.size() != keys.rightKeys.size()
+                || !join.getVariablesSet().isEmpty() || !localExpressions(join)) {
+            return false;
+        }
+        var left = join.getLeft().getRowType().getFieldList();
+        var right = join.getRight().getRowType().getFieldList();
+        var bigint = org.apache.calcite.sql.type.SqlTypeName.BIGINT;
+        return keys.leftKeys.stream().allMatch(index -> left.get(index).getType().getSqlTypeName() == bigint)
+                && keys.rightKeys.stream().allMatch(index -> right.get(index).getType().getSqlTypeName() == bigint);
+    }
+
     private static boolean partitionLocalJoin(Join join) {
         return switch (join.getJoinType()) {
             case INNER, LEFT, RIGHT, FULL, SEMI -> join.getVariablesSet().isEmpty() && localExpressions(join);

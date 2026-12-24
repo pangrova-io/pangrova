@@ -102,6 +102,77 @@ void bindPublishedArtifact(pangrova::protocol::v2::IndexEvalHintDetail* hint,
   hint->set_index_sha256(digest, sizeof(digest));
 }
 
+TEST(IndexHintFilterTest, PublishedJavaSpatialTreePrunesOnlyProvenDisjointBoxes) {
+  facebook::velox::filesystems::registerLocalFileSystem();
+  // RTreeBuilder and RTreeSerializer: eight (0, 0) and eight (100, 100)
+  // points. The root intersects [40, 60] in both axes, but neither leaf does.
+  const auto spatial = fromHex(
+      "000000020000000300000000020000000000000000000000"
+      "000000000040590000000000004059000000000000000000"
+      "020000000100000002010000000200000000000000000000"
+      "000000000000000000000000000000000000000000000000"
+      "000001000000024059000000000000405900000000000040"
+      "59000000000000405900000000000000000000");
+  auto path = std::filesystem::temp_directory_path() /
+      ("pangrova-index-spatial-hint-" + std::to_string(::getpid()) + ".idx");
+  std::vector<protocol::v2::IndexEvalHintDetail> hints(1);
+  auto* hint = &hints.front();
+  hint->set_index_type("R_TREE");
+  hint->set_index_file_path(path.string());
+  hint->set_data_file_path("/data/points.parquet");
+  hint->mutable_predicate()->set_column("x");
+  auto* box = hint->mutable_predicate()->mutable_spatial_query();
+  box->set_op("INTERSECTS");
+  box->set_min_x(40.0);
+  box->set_min_y(40.0);
+  box->set_max_x(60.0);
+  box->set_max_y(60.0);
+  auto publish = [&](const std::string& payload) {
+    const auto artifact = indexArtifact(payload, 9);
+    std::ofstream out(path, std::ios::binary);
+    out.write(artifact.data(), artifact.size());
+    bindPublishedArtifact(hint, artifact);
+  };
+
+  bool evaluated = false;
+  publish(spatial);
+  EXPECT_FALSE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+  EXPECT_TRUE(evaluated);
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/other.parquet", &evaluated));
+  EXPECT_FALSE(evaluated);
+
+  box->set_max_x(100.0);
+  box->set_max_y(100.0);
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+  box->set_op("CONTAINS");
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+  EXPECT_FALSE(evaluated);
+
+  // The same real writer puts (0, 0) and (100, 100) into one leaf.
+  // The whole leaf is not within the query, but one original point can match.
+  const auto mixedLeaf = fromHex(
+      "000000010000000101000000020000000000000000000000"
+      "00000000004059000000000000405900000000000000000000");
+  publish(mixedLeaf);
+  box->set_op("INTERSECTS");
+  box->set_min_x(0.0);
+  box->set_min_y(0.0);
+  box->set_max_x(1.0);
+  box->set_max_y(1.0);
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+  publish(std::string(8, '\0'));
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+
+  box->set_min_x(40.0);
+  box->set_min_y(40.0);
+  box->set_max_x(60.0);
+  box->set_max_y(60.0);
+  // Verify the payload gate independently of the outer envelope and checksum.
+  publish(spatial.substr(0, spatial.size() - 1));
+  EXPECT_TRUE(IndexHintFilter::shouldKeepTypedSplit(&hints, "/data/points.parquet", &evaluated));
+  std::filesystem::remove(path);
+}
+
 TEST(IndexHintFilterTest, JavaStringBloomFixtureKeepsInsertedValues) {
   facebook::velox::filesystems::registerLocalFileSystem();
   // Produced by Java SplitBlockBloomFilter.builder(1, 0.01)

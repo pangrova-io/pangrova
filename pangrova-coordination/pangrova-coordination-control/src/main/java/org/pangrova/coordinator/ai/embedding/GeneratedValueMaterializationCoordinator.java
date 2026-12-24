@@ -155,7 +155,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
                     PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     operation + " has an unknown generated-column execution mode");
         }
-        buildService.requireExecutable(definitions, user);
+        buildService.requireExecutableForTable(table, definitions, user);
     }
 
     /** CREATE is compiled normally, with the same original owner qualifying the whole SYNC-only definition. */

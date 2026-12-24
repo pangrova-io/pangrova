@@ -168,6 +168,9 @@ substrait::Rel generatedValuesArtifactRelation() {
       ->mutable_list()
       ->mutable_type()
       ->mutable_fp32()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  read->mutable_base_schema()->add_names("model_input");
+  read->mutable_base_schema()->mutable_struct_()->add_types()->mutable_string()->set_nullability(
+      substrait::Type::NULLABILITY_NULLABLE);
   protocol::v2::RelationDetailEnvelope envelope;
   envelope.set_schema_version(1);
   auto* detail = envelope.mutable_artifact_build();
@@ -175,11 +178,12 @@ substrait::Rel generatedValuesArtifactRelation() {
   detail->set_report_schema_version(2);
   detail->add_input_fields(std::string(kPhysicalRowPositionColumnName));
   detail->add_input_fields("generated_value");
+  detail->add_input_fields("model_input");
   *detail->mutable_invocation()->mutable_capability() =
       capability::generatedValuesArtifactBuildDescriptor().ref();
   for (const auto& [name, field] :
        std::vector<std::pair<std::string, int>>{
-           {"row_position", 0}, {"generated_value", 1}}) {
+           {"row_position", 0}, {"generated_value", 1}, {"model_input", 2}}) {
     auto* argument = detail->mutable_invocation()->add_arguments();
     argument->set_name(name);
     argument->mutable_expression()->mutable_selection()->mutable_root_reference();
@@ -537,6 +541,7 @@ TEST(ArtifactBuildPlanConversionTest, BuildsTypedGeneratedValuesNativeSink) {
   EXPECT_EQ(artifact->config().kind, ArtifactBuildKind::GENERATED_VALUES);
   EXPECT_EQ(artifact->config().row_position_channel, 0);
   EXPECT_EQ(artifact->config().generated_value_channel, 1);
+  EXPECT_EQ(artifact->config().generated_input_channel, 2);
   EXPECT_EQ(artifact->config().generated_value_dimension, 2);
 
   protocol::v2::RelationDetailEnvelope envelope;

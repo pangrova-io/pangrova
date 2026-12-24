@@ -3,6 +3,7 @@
 #include "capabilities/artifact/TrainingReadOperator.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
 #include "pangrova/protocol/v2/task.pb.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
@@ -91,6 +92,38 @@ TEST_F(VeloxPlanConverterTest, TrainingReadRequiresExactDirectTaskAndProjection)
   EXPECT_THROW(converter.convert(serializePlan(emitted, {"text"}), {}, {}, nullptr, {}, 0, admission()),
       std::exception);
 }
+TEST_F(VeloxPlanConverterTest, TrainingReadRequiresOriginalTypedSchemaDigestAndProjection) {
+  VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture());
+  auto envelope = trainingReadEnvelope();
+  auto* read = envelope.mutable_training_read();
+  auto* column = read->add_source_logical_types();
+  column->set_column_index(1);
+  auto* logical = column->mutable_logical_type();
+  logical->set_canonical_sql("VECTOR(3)");
+  auto* list = logical->mutable_substrait_type()->mutable_list();
+  list->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  list->mutable_type()->mutable_fp32()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  auto* dimension = logical->add_constraints();
+  dimension->set_name("dimension");
+  dimension->set_integer_value(3);
+  auto* element = logical->add_constraints();
+  element->set_name("element_type");
+  element->set_string_value("FLOAT32");
+  *read->mutable_source_schema()->mutable_struct_()->mutable_types(1) = logical->substrait_type();
+  *read->mutable_output_schema()->mutable_struct_()->mutable_types(0) = logical->substrait_type();
+  read->set_schema_sha256(capability::functionContractDigest(read->source_schema()));
+  read->set_source_logical_types_sha256(
+      capability::tabularVectorSchemaCommitment(read->source_schema(), read->source_logical_types()));
+  auto node = converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, admission());
+  ASSERT_NE(std::dynamic_pointer_cast<const artifact::TrainingReadNode>(node), nullptr);
+  read->clear_source_logical_types_sha256();
+  EXPECT_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, admission()),
+      std::invalid_argument);
+  read->set_source_logical_types_sha256(std::string(32, 'x'));
+  EXPECT_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, admission()),
+      std::invalid_argument);
+}
+
 TEST_F(VeloxPlanConverterTest, TrainingReadRevisionScopeRequiresQualifiedExactProvider) {
   VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture());
   auto envelope = trainingReadEnvelope();

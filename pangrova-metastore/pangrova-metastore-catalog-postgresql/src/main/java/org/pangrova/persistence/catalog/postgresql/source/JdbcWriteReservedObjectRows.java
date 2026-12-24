@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -23,6 +25,8 @@ final class JdbcWriteReservedObjectRows {
     private JdbcWriteReservedObjectRows() {}
 
     static void reserve(Connection c, CatalogWriteObjectReservation s) throws SQLException {
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                new PackRegistration(s.plan().provider().name(), s.objectKey(), null)));
         try (var insert = c.prepareStatement("""
                 INSERT INTO write_commit_reserved_objects
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
@@ -85,6 +89,8 @@ final class JdbcWriteReservedObjectRows {
         if (mode != WriteReceiptAdoption.RECORD) {
             throw new IllegalStateException("Original Worker adoption is missing from the committed batch");
         }
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                new PackRegistration(s.plan().provider().name(), s.objectKey(), receipt.version())));
         try (var insert = c.prepareStatement("""
                 INSERT INTO write_commit_reserved_objects
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,

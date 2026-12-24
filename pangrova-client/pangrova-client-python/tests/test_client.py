@@ -88,7 +88,8 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
             contents = (payload if isinstance(payload, bytes)
                         else b"" if payload is None else json.dumps(payload).encode("utf-8"))
             self.send_response(status)
-            self.send_header("Content-Type", "image/svg+xml" if isinstance(payload, bytes) else "application/json")
+            self.send_header("Content-Type", getattr(fixture, "binary_content_type", "image/svg+xml")
+                             if isinstance(payload, bytes) else "application/json")
             self.send_header("Content-Length", str(len(contents)))
             for value in getattr(fixture, "applied_preferences", ()):
                 self.send_header("Preference-Applied", value)

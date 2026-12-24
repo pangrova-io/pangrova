@@ -73,13 +73,52 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var source = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "orders_archive")));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(support.selectedScalarFiles(source)).hasValue(List.of(facts(file)));
+            assertThatThrownBy(() -> metadata.getScopedIndexSupport(null)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("other", "db")))
+                    .isInstanceOf(SecurityException.class);
+            var otherSchema = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "other"))
+                    .orElseThrow();
+            assertThatThrownBy(() -> otherSchema.selectedScalarFiles(source)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> support.getSnapshotAwareMetadata("other", "orders_archive"))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> support.listDataFiles("other", "db", "orders_archive"))
+                    .isInstanceOf(SecurityException.class);
+            verifyScopedPin(support, source);
             try (var reader = support.getColumnValueReader(source, List.of(facts(file))).orElseThrow();
                     var rows = reader.readColumns(path, List.of("id"))) {
                 assertThat(rows.next()).containsExactly(17L);
                 assertThat(rows.hasNext()).isFalse();
             }
+        }
+    }
+
+    private static void verifyScopedPin(org.pangrova.connector.api.metadata.ConnectorIndexCapabilities support,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection source) {
+        var pins = support.getSnapshotPinProvider().orElseThrow();
+        String snapshot = Long.toString(source.snapshotId().orElseThrow());
+        String table = "orders_archive";
+        var owner = new org.pangrova.connector.api.index.SnapshotPinOwner("scoped-index", 0, "attempt");
+        assertThatThrownBy(() -> pins.pinSnapshot("other", "db", table, snapshot, owner))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> pins.pinSnapshot("cat", "other", table, snapshot, owner))
+                .isInstanceOf(SecurityException.class);
+        assertThat(pins.getSnapshotPinsForIndex("cat", "db", table, owner.indexId())).isEmpty();
+        pins.pinSnapshot("cat", "db", table, snapshot, owner);
+        try {
+            pins.validateSnapshotPin("cat", "db", table, snapshot, owner);
+            assertThatThrownBy(() -> pins.unpinSnapshot("other", "db", table, snapshot, owner))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "other", table, snapshot, owner))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.getPinnedSnapshots("other", "db", table))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "other", table, owner.indexId()))
+                    .isInstanceOf(SecurityException.class);
+            pins.validateSnapshotPin("cat", "db", table, snapshot, owner);
+        } finally {
+            pins.unpinSnapshot("cat", "db", table, snapshot, owner);
         }
     }
 
@@ -113,7 +152,7 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var source = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "items")));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(support.selectedScalarFiles(source)).hasValue(List.of(facts(file)));
             try (var reader = support.getColumnValueReader(source, List.of(facts(file))).orElseThrow()) {
                 try (var rows = reader.readColumns(path, List.of("category", "detail.rank", "id"))) {
@@ -157,7 +196,7 @@ class IcebergSelectedColumnValueReaderTest {
             var current = metadata.getPhysicalTableHandle(null, name);
             var historical = metadata.bindRead(null, current.withTimeTravelSnapshot(oldSnapshot));
             var latest = metadata.bindRead(null, current);
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(historical.schemaIdentity()).isPresent();
             try (var selected = support.getColumnValueReader(historical, List.of(facts(oldFile))).orElseThrow();
                  var captured = support.getColumnValueReader(oldSelection, List.of(facts(oldFile))).orElseThrow();
@@ -227,7 +266,9 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var selected = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "cursor_rows")));
-            assertThat(metadata.getIndexSupport().orElseThrow().selectedScalarFiles(selected))
+            assertThat(metadata
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db"))
+                    .orElseThrow().selectedScalarFiles(selected))
                     .hasValue(List.of(facts(file)));
             var io = new TrackingFileIO(table.io());
             try (var reader = new IcebergSnapshotColumnValueReader(io, table.schema(), Map.of(path, facts(file)))) {

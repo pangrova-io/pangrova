@@ -2,6 +2,7 @@ package org.pangrova.file.access;
 
 import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.access.FileStorageRoute;
+import org.pangrova.file.api.access.StageObjectRetention;
 
 import java.time.Duration;
 import java.util.Base64;
@@ -43,6 +44,9 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
  * secret boundary.</p>
  */
 public final class FileSpaceAccessService {
+    // Matches the bounded original inline external-media cohort; paged
+    // publication checks only one smaller committed page at a time.
+    private static final int MAX_RETENTION_STAGE_COHORT = 256;
 
     private final FileSpaceLookup spaces;
     private final CurrentStorageProfile profiles;
@@ -70,6 +74,9 @@ public final class FileSpaceAccessService {
             String name, String path, String operation) {
         return context.authority().read(() -> {
             FileOperation requested = FileOperation.parse(operation);
+            if (requested == FileOperation.RETENTION_PROOF || requested == FileOperation.RETENTION_WINDOW) {
+                throw new AccessDeniedException("Retention evidence requires its original Dataset publication");
+            }
             Resolved resolved = resolve(user, kind, catalog, schema, name, path, requested);
             return issue(resolved, requested);
         });
@@ -175,32 +182,85 @@ public final class FileSpaceAccessService {
 
     /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
     public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
+        return stageHead(user, expected, path, null, null, null, Long.MAX_VALUE);
+    }
+
+    /** Internal publication proof. The exact version, extent, checksum and horizon are signed into the grant. */
+    public FileAccessGrant stageRetentionProof(UserIdentity user, String datasetTenant, StageHeadScope expected,
+            String path, StageObjectRetention.Challenge challenge) {
+        Objects.requireNonNull(challenge).requireInlineProofBudget();
+        return stageHead(user, expected, path, challenge, null, Objects.requireNonNull(datasetTenant), Long.MAX_VALUE);
+    }
+
+    /** Used only by the original protected Dataset after validating its selected member and range. */
+    public FileAccessGrant stageRetentionWindow(UserIdentity user, String datasetTenant, StageHeadScope expected,
+            String path, StageObjectRetention.Challenge challenge, StageObjectRetention.Window window,
+            java.time.Instant notAfter) {
+        Objects.requireNonNull(window).requireExtent(challenge.revision());
+        return stageHead(user, expected, path, challenge, window, Objects.requireNonNull(datasetTenant),
+                Objects.requireNonNull(notAfter).toEpochMilli());
+    }
+
+    private FileAccessGrant stageHead(UserIdentity user, StageHeadScope expected, String path,
+            StageObjectRetention.Challenge challenge, StageObjectRetention.Window window, String datasetTenant,
+            long notAfterEpochMillis) {
         return context.authority().read(() -> {
-            FileSpace space = spaces.find(expected.stageId()).filter(value ->
-                    value.type() == FileSpaceType.STAGE && value.external()
-                            && value.updatedAt().equals(expected.stageRevision())
-                            && value.storageProfile().equals(expected.profileName()))
-                    .orElseThrow(() -> new AccessDeniedException("Exact Stage source no longer exists"));
-            var principal = subject(requireUser(user), space);
-            authorize(principal, space, FileOperation.HEAD);
-            var revision = profileFor(space);
-            if (!revision.incarnationId().equals(expected.profileIncarnationId())
-                    || revision.revision() != expected.profileRevision()
-                    || revision.profile().type() != org.pangrova.common.enums.StorageType.S3
-                    || !revision.profile().credentials().isEmpty()) {
-                throw new AccessDeniedException("Exact Stage storage source changed");
-            }
-            if (!(access instanceof StorageProfileAccessControl profileAccess)) {
-                throw new AccessDeniedException("Storage profile authorization is unavailable");
-            }
-            profileAccess.checkCanReadStorageProfile(principal, revision.profile().name());
-            Resolved resolved = descriptor(principal, space, requireObjectPath(path), FileOperation.HEAD, revision);
-            var grant = resolved.grant();
-            context.audit().granted(principal.principal(), tenantId(principal), space, grant.path(),
-                    FileOperation.HEAD, grant.expiresAtEpochMillis(), grant.workerUrl());
-            return grant;
+            var current = authorizedStage(user, datasetTenant, expected);
+            var operation = window != null ? FileOperation.RETENTION_WINDOW
+                    : (challenge == null ? FileOperation.HEAD : FileOperation.RETENTION_PROOF);
+            return issue(descriptor(current.subject(), current.space(), requireObjectPath(path), operation,
+                    current.profile(), challenge, window, notAfterEpochMillis), operation);
         });
     }
+
+    /** Rechecks current exact Stage/profile and tenant rights without minting another grant. */
+    public void requireCurrentRetentionStage(UserIdentity user, String datasetTenant, StageHeadScope expected) {
+        requireCurrentRetentionStages(user, datasetTenant, List.of(expected));
+    }
+
+    /** Checks the complete bounded Stage cohort under one original shared authorization gate.
+     * No provider or Worker I/O, no transfer tickets, no new authorization owner.
+     */
+    public void requireCurrentRetentionStages(UserIdentity user, String datasetTenant, List<StageHeadScope> expected) {
+        Objects.requireNonNull(datasetTenant);
+        var scopes = List.copyOf(expected);
+        if (scopes.isEmpty() || scopes.size() > MAX_RETENTION_STAGE_COHORT) {
+            throw new IllegalArgumentException("Exact nonempty bounded Stage retention cohort required");
+        }
+        var distinct = scopes.stream().distinct().toList();
+        context.authority().read(() -> {
+            for (var scope : distinct) authorizedStage(user, datasetTenant, scope);
+            return null;
+        });
+    }
+
+    private AuthorizedStage authorizedStage(UserIdentity user, String datasetTenant, StageHeadScope expected) {
+        FileSpace space = spaces.find(expected.stageId()).filter(value ->
+                value.type() == FileSpaceType.STAGE && value.external()
+                        && value.updatedAt().equals(expected.stageRevision())
+                        && value.storageProfile().equals(expected.profileName()))
+                .orElseThrow(() -> new AccessDeniedException("Exact Stage source no longer exists"));
+        var principal = subject(requireUser(user), space);
+        if (datasetTenant != null && !tenantId(principal).equals(datasetTenant)) {
+            throw new AccessDeniedException("Stage and Dataset media must share the authorized tenant");
+        }
+        authorize(principal, space, FileOperation.HEAD);
+        var revision = profileFor(space);
+        if (!revision.incarnationId().equals(expected.profileIncarnationId())
+                || revision.revision() != expected.profileRevision()
+                || revision.profile().type() != org.pangrova.common.enums.StorageType.S3
+                || !revision.profile().credentials().isEmpty()) {
+            throw new AccessDeniedException("Exact Stage storage source changed");
+        }
+        if (!(access instanceof StorageProfileAccessControl profileAccess)) {
+            throw new AccessDeniedException("Storage profile authorization is unavailable");
+        }
+        profileAccess.checkCanReadStorageProfile(principal, revision.profile().name());
+        return new AuthorizedStage(space, principal, revision);
+    }
+
+    private record AuthorizedStage(FileSpace space, UserIdentity subject,
+            org.pangrova.file.api.profile.StorageProfileRevision profile) {}
 
     /** Re-authorizes one immutable Stage ID before issuing its bounded transfer ticket. */
     public FileAccessGrant stageRead(UserIdentity user, UUID id, String path) {
@@ -246,15 +306,35 @@ public final class FileSpaceAccessService {
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
             FileOperation normalizedOperation, org.pangrova.file.api.profile.StorageProfileRevision revision) {
+        return descriptor(principal, space, path, normalizedOperation, revision, null, null, Long.MAX_VALUE);
+    }
+
+    private Resolved descriptor(UserIdentity principal, FileSpace space, String path, FileOperation normalizedOperation,
+            org.pangrova.file.api.profile.StorageProfileRevision revision, StageObjectRetention.Challenge challenge,
+            StageObjectRetention.Window window, long notAfterEpochMillis) {
         StorageProfile profile = revision.profile();
         String baseKey = space.external()
                 ? FileSpaceLayout.externalBaseKey(space, profile)
                 : FileSpaceLayout.managedKey(space, profile);
         String normalizedPath = normalizeRelativePath(path);
         // Validating against the resolved root rejects escapes before a descriptor exists.
-        new ObjectLocation(profile, baseKey).key(normalizedPath);
+        var storage = new ObjectLocation(profile, baseKey);
+        storage.key(normalizedPath);
+        if (challenge != null && (!normalizedPath.equals(storage.requireRevisionPath(profile.type(),
+                challenge.revision())) || challenge.retainThroughEpochMillis() <= context.clock().getAsLong())) {
+            throw new AccessDeniedException("Retention proof differs from the authorized Stage scope or horizon");
+        }
         String workerUrl = selectWorker();
-        long expiresAt = context.clock().getAsLong() + context.ttl().toMillis();
+        long now = context.clock().getAsLong();
+        long expiresAt = Math.addExact(now, context.ttl().toMillis());
+        if (challenge != null) {
+            expiresAt = Math.min(Math.min(expiresAt, Math.addExact(now, StageObjectRetention.IO_TIMEOUT.toMillis())),
+                    challenge.retainThroughEpochMillis());
+        }
+        expiresAt = Math.min(expiresAt, notAfterEpochMillis);
+        if (expiresAt <= now) {
+            throw new AccessDeniedException("Original retained media owner deadline expired");
+        }
         var route = FileStorageRoute.fromProfile(profile);
         // A legacy consumer cannot silently reinterpret an explicit CNAME as a virtual-hosted endpoint.
         String legacyEndpoint = route == null ? profile.endpoint() : "";
@@ -262,7 +342,8 @@ public final class FileSpaceAccessService {
                 profile.bucket(), profile.prefix(), legacyEndpoint, profile.region(),
                 profile.isPathStyleAccess(), baseKey, normalizedPath, normalizedOperation.wireName(),
                 expiresAt, space.id().toString(), principal.principal(), tenantId(principal),
-                revision.incarnationId(), revision.revision(), route));
+                revision.incarnationId(), revision.revision(), route, challenge,
+                challenge == null ? null : StageObjectRetention.StorageFence.from(profile), window));
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
                 normalizedOperation.wireName(), normalizedPath, expiresAt), new StageHeadScope(space.id(),
@@ -288,7 +369,7 @@ public final class FileSpaceAccessService {
     private static boolean writes(FileOperation operation) {
         return switch (operation) {
             case WRITE, DELETE -> true;
-            case HEAD, READ, LIST -> false;
+            case HEAD, RETENTION_PROOF, RETENTION_WINDOW, READ, LIST -> false;
         };
     }
 
@@ -431,7 +512,10 @@ public final class FileSpaceAccessService {
             String endpoint, String region, boolean pathStyleAccess, String baseKey,
             String path, String operation, long expiresAtEpochMillis, String spaceId,
             String subject, String tenantId, String profileIncarnationId, long profileRevision,
-            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route,
+            @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.Challenge retentionChallenge,
+            @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.StorageFence retentionStorageFence,
+            @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.Window retentionWindow) {
     }
 
     private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant, StageHeadScope scope) {

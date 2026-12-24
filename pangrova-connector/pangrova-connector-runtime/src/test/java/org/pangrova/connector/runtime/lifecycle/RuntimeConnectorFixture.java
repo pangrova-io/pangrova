@@ -401,24 +401,9 @@ final class RuntimeConnectorFixture implements Connector {
         }
 
         @Override
-        public Optional<ConnectorIndexCapabilities> getIndexSupport() {
+        public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
             requireOwner();
             return Optional.of(new ReaderSupport());
-        }
-
-        @Override
-        public Optional<FileSystemAccessor> getFileSystemAccessor() {
-            requireOwner();
-            return Optional.of(new Accessor());
-        }
-
-        @Override
-        public Optional<NativeIndexEvaluator> getNativeIndexEvaluator() {
-            requireOwner();
-            return Optional.of((path, predicates, capabilities) -> {
-                requireOwner();
-                return IndexEvalResult.UNKNOWN;
-            });
         }
 
         @Override
@@ -448,6 +433,22 @@ final class RuntimeConnectorFixture implements Connector {
     }
 
     private static final class ReaderSupport implements ConnectorIndexCapabilities {
+        @Override
+        public Optional<FileSystemAccessor> getFileSystemAccessor() {
+            requireOwner();
+            return Optional.of(new Accessor());
+        }
+
+        @Override
+        public Optional<NativeIndexEvaluator> getNativeIndexEvaluator() {
+            requireOwner();
+            return Optional.of((path, predicates, capabilities) -> {
+                requireOwner();
+                return IndexEvalResult.UNKNOWN;
+            });
+        }
+
+
         @Override
         public Optional<ColumnValueReader> getColumnValueReader(ConnectorReadSelection source,
                 List<SnapshotDataFile> files) {

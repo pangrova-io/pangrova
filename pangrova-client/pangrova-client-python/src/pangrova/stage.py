@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import sha256
+from hmac import compare_digest
 from re import fullmatch
 from time import monotonic, sleep
 from uuid import UUID
@@ -166,6 +168,25 @@ class StageImportRequest:
         return {"importId": self.import_id, "stageId": self.stage_id,
                 "destinationTableId": self.destination_table_id, "selection": self.selection.to_wire()}
 
+    def request_sha256(self) -> str:
+        """Canonical identity of the saved request, independent of observed source/manifest evidence."""
+        digest = sha256()
+
+        def frame(value: str | None):
+            raw = None if value is None else value.encode("utf-8")
+            digest.update((-1 if raw is None else len(raw)).to_bytes(4, "big", signed=True))
+            if raw is not None:
+                digest.update(raw)
+
+        for field in ("pangrova.stage-import-request.v1", self.import_id, self.stage_id,
+                      self.destination_table_id, self.selection.mode.value, str(len(self.selection.sources))):
+            frame(field)
+        for source in self.selection.sources:
+            frame(source.relative_path)
+            frame(source.immutable_version_id)
+            frame(None if source.size_bytes is None else str(source.size_bytes))
+        return digest.hexdigest()
+
     @classmethod
     def from_wire(cls, payload: dict) -> StageImportRequest:
         """Restore a saved caller-owned intent; does not submit or observe newer objects."""
@@ -183,6 +204,7 @@ class StageImportStatus:
     discovered_sources: int
     manifest_sha256: str | None
     failure_code: str | None = None
+    request_sha256: str | None = None
 
     @property
     def terminal(self) -> bool:
@@ -214,7 +236,10 @@ class StageImportStatus:
         if failure in _DISCOVERY_FAILURE_CODES and (
                 state != "FAILED" or digest is not None or discovered == requested):
             raise ProtocolError("Exact Stage discovery rejection differs from job evidence")
-        return cls(import_id, state, requested, discovered, digest, failure)
+        request_digest = body.get("requestSha256")
+        if request_digest is not None and not _digest(request_digest):
+            raise ProtocolError("Invalid Stage request identity digest")
+        return cls(import_id, state, requested, discovered, digest, failure, request_digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,13 +341,30 @@ class StageClient:
         _, response = self._client._request_json("POST", "/v1/stage-imports",
                                                  body=request.to_wire(), accepted=(202,))
         result = StageImportStatus.from_wire(response, request.import_id)
-        if result.requested_sources != len(request.selection.sources):
-            raise ProtocolError("Stage import response source count differs from the exact request")
+        if (result.requested_sources != len(request.selection.sources)
+                or (result.request_sha256 is not None
+                    and not compare_digest(result.request_sha256, request.request_sha256()))):
+            raise ProtocolError("Stage import response differs from the exact request")
         return result
 
     def status(self, import_id: str, *, timeout: float | None = None) -> StageImportStatus:
         _, response = self._client._request_json("GET", "/v1/stage-imports/" + _uuid(import_id), timeout=timeout)
         return StageImportStatus.from_wire(response, import_id)
+
+    def status_for(self, request: StageImportRequest, *, timeout: float | None = None) -> StageImportStatus:
+        """Recover the identity of a saved request using only the original authorized GET.
+
+        An absent digest from an older server is not sufficient recovery evidence.
+        This does not upload, publish, retry a write, or imply application commit.
+        """
+        if not isinstance(request, StageImportRequest):
+            raise TypeError("A saved exact Stage request is required")
+        status = self.status(request.import_id, timeout=timeout)
+        if (status.requested_sources != len(request.selection.sources)
+                or status.request_sha256 is None
+                or not compare_digest(status.request_sha256, request.request_sha256())):
+            raise ProtocolError("Stage status does not prove the exact original request")
+        return status
 
     def source_page(self, import_id: str, *, offset: int = 0, limit: int = 64,
                     timeout: float | None = None) -> StageImportSourcePage:
@@ -333,12 +375,19 @@ class StageClient:
         return StageImportSourcePage.from_wire(response, import_id, offset, limit)
 
     def iter_sources(self, import_id: str, *, page_size: int = 64,
-                     timeout: float | None = None) -> Iterator[StageImportSource]:
-        """Visit all immutable requested names once; positive phases may advance on later pages."""
+                     timeout: float | None = None,
+                     expected_status: StageImportStatus | None = None) -> Iterator[StageImportSource]:
+        """Visit immutable names, optionally bound to the exact original terminal publication."""
         _source_bounds(0, page_size)
+        if expected_status is not None and (
+                not isinstance(expected_status, StageImportStatus) or expected_status.import_id != _uuid(import_id)
+                or expected_status.state != "PUBLISHED" or expected_status.request_sha256 is None
+                or expected_status.manifest_sha256 is None):
+            raise ValueError("Expected the exact original published Stage status")
         offset = 0
         total: int | None = None
         manifest: str | None = None
+        request_identity: str | None = None
         previous_path: bytes | None = None
         discovered = 0
         terminal_state: str | None = None
@@ -347,6 +396,8 @@ class StageClient:
         rejection_count = 0
         while True:
             page = self.source_page(import_id, offset=offset, limit=page_size, timeout=timeout)
+            if expected_status is not None and page.status != expected_status:
+                raise ProtocolError("Stage source page differs from the exact published request and manifest")
             if total is None:
                 initial_rejection = page.status.failure_code in _DISCOVERY_FAILURE_CODES
             if total is not None and total != page.status.requested_sources:
@@ -355,6 +406,9 @@ class StageClient:
             if manifest is not None and manifest != page.status.manifest_sha256:
                 raise ProtocolError("Stage immutable manifest changed during enumeration")
             manifest = page.status.manifest_sha256
+            if request_identity is not None and request_identity != page.status.request_sha256:
+                raise ProtocolError("Stage request identity changed during enumeration")
+            request_identity = page.status.request_sha256
             if page.status.discovered_sources < discovered or (
                     terminal_state is not None and (page.status.state != terminal_state
                                                     or page.status.failure_code != terminal_failure)):

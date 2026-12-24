@@ -69,6 +69,11 @@ and replay instructions.
   streaming results and interactive data exploration. See the
   [Roadmap](docs/getting-started/roadmap.md#qualification-goals) for production
   qualification boundaries.
+- **Optional ML data consumption:** Development adapters for PyTorch, Ray
+  Data and Daft use the original authorized Python Dataset/Arrow contracts.
+  The [Python ecosystem guide](docs/getting-started/clients/python-ecosystem.md)
+  separates qualified development fixtures from pending distributed and
+  production acceptance; the frameworks remain external consumers.
 
 ## Architecture
 

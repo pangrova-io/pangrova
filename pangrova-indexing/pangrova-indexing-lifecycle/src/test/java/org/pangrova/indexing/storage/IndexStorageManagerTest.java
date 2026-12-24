@@ -89,7 +89,10 @@ class IndexStorageManagerTest {
         var connector = new IcebergConnector("index",
                 new HadoopCatalog(configuration, directory.resolve("warehouse").toString()), io, Set.of());
         try {
-            var support = connector.getMetadata(null).getIndexSupport().orElseThrow();
+            var scoped = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
+                    new org.pangrova.metadata.api.session.MetadataSessionContext("index-test", "index", "db",
+                            "UTC", "en", Map.of(), "test-tenant", "", "index-storage-test"));
+            var support = connector.getMetadata(scoped).getScopedIndexSupport(scoped).orElseThrow();
             try (var writer = support.getFileSystemAccessor().orElseThrow()) {
                 var receipt = storage.writeIndex(writer, path, prepared);
                 assertThat(receipt.sizeBytes()).isEqualTo(expected.length);

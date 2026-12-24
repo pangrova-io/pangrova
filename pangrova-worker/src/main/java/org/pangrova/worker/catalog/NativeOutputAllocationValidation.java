@@ -93,12 +93,34 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         var accepted = handle.acceptedWriteBaseSnapshot();
+        if (handle.acceptedWriteBaseExtent() && (accepted.isEmpty() || !binding.hasOriginalInputAllocation()
+                || binding.hasOrdinaryFile()
+                || binding.getOperation() != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                || (binding.getOriginalInputAllocation().hasRetainedMedia()
+                        && binding.getOriginalInputAllocation().hasRetainedFile())
+                || (binding.getOriginalInputAllocation().hasRetainedFile()
+                        && !binding.getDatasetUri().startsWith("s3://")))) {
+            throw mismatch();
+        }
         if (binding.hasBaseSnapshot() != accepted.isPresent()
                 || (accepted.isPresent()
-                        && !org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                        && !(handle.acceptedWriteBaseExtent()
+                                ? org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
                                         accepted.orElseThrow(), binding.getCatalog())
+                                : org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                                        accepted.orElseThrow(), binding.getCatalog()))
                                 .equals(binding.getBaseSnapshot()))) {
             throw mismatch();
+        }
+        if (handle.acceptedWriteBaseExtent() && binding.getOriginalInputAllocation().hasRetainedMedia()) {
+            org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(
+                    binding.getOriginalInputAllocation().getRetainedMedia(), binding);
+        }
+        if (handle.acceptedWriteBaseExtent() && binding.getOriginalInputAllocation().hasRetainedFile()) {
+            // Actual task admission independently compares this selected execution to its sealed attempt.
+            org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(binding,
+                    binding.getOriginalInputAllocation().getRetainedFile().getExecutionId(),
+                    accepted.orElseThrow().tenant());
         }
         validateSchemaAndStaging(binding, allocation);
         org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.requireConnectorProfile(binding, handle);

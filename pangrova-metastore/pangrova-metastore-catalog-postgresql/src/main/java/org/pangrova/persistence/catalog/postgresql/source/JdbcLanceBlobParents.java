@@ -22,12 +22,14 @@ final class JdbcLanceBlobParents {
             return Optional.empty();
         }
         var parent = reservation.baseSnapshot().orElseThrow();
+        // The legacy accepted header rejects a newer closure before the old OSS
+        // qualification or any membership roster lookup can reinterpret it.
+        var closure = JdbcSourceExactClosures.accepted(c, parent).orElseThrow(() ->
+                new IllegalStateException("Managed Blob APPEND lacks its original exact accepted parent"));
         if (parent.datasetUri().startsWith("oss://") && (!LanceBlobAppendParent.isOriginalOssAppend(writeBinding)
                 || !JdbcLanceBlobStages.hasOriginalOssSeal(c, parent, true))) {
             throw new IllegalStateException("Original OSS Blob APPEND requires its accepted independent parent");
         }
-        var closure = JdbcSourceExactClosures.accepted(c, parent).orElseThrow(() ->
-                new IllegalStateException("Managed Blob APPEND lacks its original exact accepted parent"));
         if (closure.dataObjects() <= 0 || closure.dataObjects() >= LanceBlobAppendParent.MAX_MEMBERS
                 || reservation.base().rows() <= 0 || reservation.base().rows() >= LanceBlobAppendParent.MAX_ROWS) {
             throw new IllegalStateException("Original Blob APPEND parent exceeds its bounded cohort");
@@ -58,6 +60,7 @@ final class JdbcLanceBlobParents {
         var members = new ArrayList<ExactReceipt>();
         JdbcSourceExactClosures.visitAcceptedMembers(c, parent, members::add);
         return Optional.of(LanceBlobAppendParent.original(reservation, closure, members, writeBinding,
-                inventory, observation));
+                inventory, observation, JdbcSourceExactClosures.blobSegmentManifest(c, parent.membershipId(),
+                        parent.datasetUri())));
     }
 }

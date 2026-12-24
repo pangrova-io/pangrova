@@ -8,6 +8,9 @@ import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -46,6 +49,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,6 +77,26 @@ class StageS3ExactMultipartIntegrationTest {
     }
 
     static void exerciseDisplacedStageVersion(DataSource db, Path directory) throws Exception {
+        exerciseDisplacedStageVersion(db, directory, 0);
+    }
+
+    @Test
+    void exactForeignMediaCustodyAndOriginalStageHandoffSerialize() throws Exception {
+        for (int mode = 1; mode <= 4; mode++) {
+            exerciseDisplacedStageVersion(MigratedPostgres.create(),
+                    Files.createDirectory(directory.resolve("custody-" + mode)), mode);
+        }
+    }
+
+    @Test
+    void originalStageWitnessSurvivesRetirementHandoffMigrationWithoutInventedMarker() throws Exception {
+        var db = org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource();
+        org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration").target("407")
+                .load().migrate();
+        exerciseDisplacedStageVersion(db, directory, 5);
+    }
+
+    static void exerciseDisplacedStageVersion(DataSource db, Path directory, int mode) throws Exception {
         try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
                 var ignored = fixture.trustInIsolatedJvm(); var provider = provider()) {
             var incoming = location(fixture, "source-profile", "incoming");
@@ -120,6 +146,14 @@ class StageS3ExactMultipartIntegrationTest {
             var retirement = new StageDisplacedObjectRetirement(owner.store(),
                     installed -> assertThat(installed.revisionScopeSha256())
                             .isEqualTo(destination.revisionScopeSha256()));
+            if (mode == 5) {
+                verifyHistoricalWitnessUpgrade(db, fixture, destination, managed, owner, winner, anchors, retirement);
+                return;
+            }
+            if (mode != 0) {
+                verifyCustodyRace(db, fixture, destination, managed, owner, winner, anchors, retirement, mode);
+                return;
+            }
             try (var connection = db.getConnection()) {
                 StageDisplacedEvidenceAssertions.verifyProviderRetirement(connection, managed, destination, winner,
                         candidate -> {
@@ -140,6 +174,189 @@ class StageS3ExactMultipartIntegrationTest {
             assertThat(fixture.calls().stream().filter(value -> value.startsWith("delete-version:")).count()).isOne();
             assertThat(fixture.observedSignedOwner()).isTrue();
         }
+    }
+
+    private static void verifyCustodyRace(DataSource db, S3VersionedMultipartFixture fixture,
+            ObjectLocation destination, ObjectStoreAccessor managed,
+            StageOriginalLateReceiptIntegrationTest.Attempt original, UUID winner, JdbcExecutionAnchorStore anchors,
+            StageDisplacedObjectRetirement retirement, int mode) throws Exception {
+        var manifest = original.manifest();
+        var owner = anchors.tryAcquire(manifest.executionId(), "maintenance", "fixture",
+                Duration.ofSeconds(60)).orElseThrow();
+        var pool = Executors.newFixedThreadPool(2);
+        UUID candidate = displacedCandidate(db, winner);
+        try {
+            var proof = original.store().inspectDisplacedVersion(manifest.importId(), manifest.sha256(),
+                    candidate, USER, owner).orElseThrow();
+            assertThat(original.store().inspectDisplacedVersion(manifest.importId(), manifest.sha256(),
+                    winner, USER, owner)).isEmpty();
+            assertThatThrownBy(() -> retirement.reclaim(manifest, candidate, USER, original.owner(),
+                    destination, managed)).isInstanceOf(ExecutionOwnerLostException.class);
+            boolean pinFirst = mode <= 2;
+            boolean commitFirst = mode == 1 || mode == 3;
+            if (pinFirst) {
+                try (var pin = db.getConnection()) {
+                    pin.setAutoCommit(false);
+                    addDatasetMediaOwner(pin, "foreign-displaced-stage", proof.revision(), destination.profile().bucket(), true);
+                    var handoff = pool.submit(() -> retirement.reclaim(manifest, candidate, USER, owner, destination, managed));
+                    awaitBlockedBy(db, backendPid(pin));
+                    if (commitFirst) {
+                        pin.commit();
+                        assertThatThrownBy(() -> handoff.get(15, TimeUnit.SECONDS))
+                                .hasStackTraceContaining("Stage displaced object version is held by another owner");
+                    } else {
+                        pin.rollback();
+                        assertThat(handoff.get(15, TimeUnit.SECONDS).orElseThrow().observation())
+                                .isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+                    }
+                }
+            } else {
+                try (var gate = db.getConnection(); var sql = gate.createStatement()) {
+                    sql.execute("""
+                            CREATE FUNCTION test_pause_stage_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN PERFORM pg_advisory_xact_lock(718204806);
+                            """ + (commitFirst ? " RETURN NEW; " : " RAISE EXCEPTION 'fixture rollback handoff'; ") + """
+                            END $$;
+                            CREATE TRIGGER test_pause_stage_handoff BEFORE UPDATE ON stage_import_exact_joined_selections
+                                FOR EACH ROW WHEN (OLD.displaced_reclaim_reserved_at IS NULL
+                                    AND NEW.displaced_reclaim_reserved_at IS NOT NULL)
+                                EXECUTE FUNCTION test_pause_stage_handoff();
+                            """);
+                    sql.execute("SELECT pg_advisory_lock(718204806)");
+                    var handoff = pool.submit(() -> retirement.reclaim(manifest, candidate, USER, owner, destination, managed));
+                    int reclaimer = awaitBlockedBy(db, backendPid(gate));
+                    var pin = pool.submit(() -> {
+                        try (var c = db.getConnection()) {
+                            c.setAutoCommit(false);
+                            if (commitFirst) {
+                                assertThatThrownBy(() -> addDatasetMediaOwner(c, "foreign-late-stage", proof.revision(),
+                                        destination.profile().bucket(), true)).hasMessageContaining("held by exact cleanup");
+                                c.rollback();
+                            } else {
+                                addDatasetMediaOwner(c, "foreign-late-stage", proof.revision(), destination.profile().bucket(), true);
+                                c.commit();
+                            }
+                        }
+                        return true;
+                    });
+                    awaitBlockedBy(db, reclaimer);
+                    sql.execute("SELECT pg_advisory_unlock(718204806)");
+                    if (commitFirst) {
+                        assertThat(handoff.get(15, TimeUnit.SECONDS).orElseThrow().observation())
+                                .isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+                    } else {
+                        assertThatThrownBy(() -> handoff.get(15, TimeUnit.SECONDS)).hasStackTraceContaining("fixture rollback handoff");
+                    }
+                    assertThat(pin.get(15, TimeUnit.SECONDS)).isTrue();
+                    sql.execute("DROP TRIGGER test_pause_stage_handoff ON stage_import_exact_joined_selections");
+                    sql.execute("DROP FUNCTION test_pause_stage_handoff()");
+                }
+            }
+            boolean retired = pinFirst != commitFirst;
+            if (retired) {
+                assertThat(retirement.reclaim(manifest, candidate, USER, owner, destination, managed).orElseThrow().observation())
+                        .isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+                try (var c = db.getConnection(); var q = c.prepareStatement("""
+                        UPDATE stage_import_exact_joined_selections SET displaced_reclaim_reserved_at=NULL,
+                            displaced_reclaim_bucket=NULL WHERE candidate_publication_id=?
+                        """)) {
+                    q.setObject(1, candidate);
+                    assertThatThrownBy(q::executeUpdate).hasMessageContaining("handoff is immutable");
+                }
+            } else {
+                assertThat(managed.statRevision(destination, proof.revision()).size()).isEqualTo(proof.revision().sizeBytes());
+                assertThatThrownBy(() -> retirement.reclaim(manifest, candidate, USER, owner, destination, managed))
+                        .hasMessageContaining("held by another owner");
+            }
+            verifyRetirementMarker(db, fixture, destination, candidate, retired);
+        } finally {
+            pool.shutdownNow();
+            assertThat(anchors.release(owner)).isTrue();
+        }
+    }
+
+    private static UUID displacedCandidate(DataSource db, UUID winner) throws java.sql.SQLException {
+        UUID candidate;
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT candidate_publication_id FROM stage_import_exact_joined_selections
+                WHERE selected_publication_id=? AND candidate_publication_id<>selected_publication_id
+                """)) {
+            q.setObject(1, winner);
+            try (var r = q.executeQuery()) {
+                assertThat(r.next()).isTrue();
+                candidate = r.getObject(1, UUID.class);
+                assertThat(r.next()).isFalse();
+            }
+        }
+        return candidate;
+    }
+
+    private static void verifyHistoricalWitnessUpgrade(DataSource db, S3VersionedMultipartFixture fixture,
+            ObjectLocation destination, ObjectStoreAccessor managed,
+            StageOriginalLateReceiptIntegrationTest.Attempt original, UUID winner, JdbcExecutionAnchorStore anchors,
+            StageDisplacedObjectRetirement retirement) throws Exception {
+        var manifest = original.manifest();
+        var owner = anchors.tryAcquire(manifest.executionId(), "maintenance", "fixture",
+                Duration.ofSeconds(60)).orElseThrow();
+        UUID candidate = displacedCandidate(db, winner);
+        try {
+            var before = original.store().inspectDisplacedVersion(manifest.importId(), manifest.sha256(),
+                    candidate, USER, owner).orElseThrow();
+            assertThat(org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration")
+                    .load().migrate().migrationsExecuted).isEqualTo(1);
+            org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration").load().validate();
+            assertThat(original.store().inspectDisplacedVersion(manifest.importId(), manifest.sha256(),
+                    candidate, USER, owner)).contains(before);
+            verifyRetirementMarker(db, fixture, destination, candidate, false);
+            assertThat(managed.statRevision(destination, before.revision()).size())
+                    .isEqualTo(before.revision().sizeBytes());
+            assertThat(retirement.reclaim(manifest, candidate, USER, owner, destination, managed)
+                    .orElseThrow().observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            verifyRetirementMarker(db, fixture, destination, candidate, true);
+        } finally {
+            assertThat(anchors.release(owner)).isTrue();
+        }
+    }
+
+    private static void verifyRetirementMarker(DataSource db, S3VersionedMultipartFixture fixture,
+            ObjectLocation destination, UUID candidate, boolean retired) throws java.sql.SQLException {
+        assertThat(fixture.calls().stream().filter(value -> value.startsWith("delete-version:")).count())
+                .isEqualTo(retired ? 1 : 0);
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT displaced_reclaim_reserved_at IS NOT NULL, displaced_reclaim_bucket
+                FROM stage_import_exact_joined_selections WHERE candidate_publication_id=?
+                """)) {
+            q.setObject(1, candidate);
+            try (var r = q.executeQuery()) {
+                assertThat(r.next()).isTrue();
+                assertThat(r.getBoolean(1)).isEqualTo(retired);
+                assertThat(r.getString(2)).isEqualTo(retired ? destination.profile().bucket() : null);
+            }
+        }
+    }
+
+    private static int backendPid(java.sql.Connection c) throws java.sql.SQLException {
+        try (var q = c.createStatement(); var r = q.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(r.next()).isTrue();
+            return r.getInt(1);
+        }
+    }
+
+    private static int awaitBlockedBy(DataSource db, int blocker) {
+        var blocked = new AtomicInteger();
+        org.awaitility.Awaitility.await("real PostgreSQL custody lock waiter").atMost(Duration.ofSeconds(10)).until(() -> {
+            try (var c = db.getConnection(); var q = c.prepareStatement("""
+                    SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)) LIMIT 1
+                    """)) {
+                q.setInt(1, blocker);
+                try (var r = q.executeQuery()) {
+                    if (!r.next()) return false;
+                    blocked.set(r.getInt(1));
+                    return true;
+                }
+            }
+        });
+        return blocked.get();
     }
 
     @Test
@@ -380,4 +597,106 @@ class StageS3ExactMultipartIntegrationTest {
         }
         @Override public void reserveRead(long bytes) { read += bytes; }
     }
+
+    private static void addDatasetMediaOwner(java.sql.Connection connection, String dataset,
+            ExactObjectRevision revision, String bucket, boolean checkCustody) throws java.sql.SQLException {
+        var incarnation = java.util.UUID.randomUUID();
+        if (bucket != null) {
+            try (var profile = connection.prepareStatement("""
+                    INSERT INTO storage_profile_definitions
+                        (name,incarnation_id,revision,storage_type,bucket,object_prefix,endpoint,region,options)
+                    VALUES(?, ?,1,'S3',?,'','https://stage.example','us-east-1','{}')
+                    """)) {
+                profile.setString(1, dataset);
+                profile.setObject(2, incarnation);
+                profile.setString(3, bucket);
+                profile.executeUpdate();
+            }
+        }
+        if (checkCustody) {
+            var identity = new JdbcObjectVersionCustodyFence.ObjectVersion(
+                    revision.provider().name(), revision.objectKey(), revision.versionId());
+            JdbcObjectVersionCustodyFence.requireAvailable(connection,
+                    List.of(new JdbcObjectVersionCustodyFence.VersionPin(incarnation, 1, identity)));
+        }
+        try (var version = connection.prepareStatement("""
+                INSERT INTO training_dataset_versions
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,owner_principal,definition_json,
+                     definition_sha256,normalized_plan,normalized_plan_sha256,split_kind,split_seed,created_at)
+                VALUES('media-tenant','lake','ml',?,1,'owner',
+                       '{"external_media":{"members":[{}]},"source_snapshots":{"lake.raw.labels":"1"}}',repeat('d',64),
+                       decode('01','hex'),repeat('e',64),'ALL',0,clock_timestamp())
+                """);
+                var owner = connection.prepareStatement("""
+                INSERT INTO training_dataset_lifecycle
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,source_format,
+                     source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,read_strategy,
+                     columns_json,output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
+                VALUES('media-tenant','lake','ml',?,1,'lake.raw.labels','1','ICEBERG','source',
+                    's3://dataset-table/labels','schema',repeat('c',64),'SNAPSHOT','["label"]',decode('01','hex'),
+                    repeat('a',64),clock_timestamp()-interval '1 day',?,clock_timestamp())
+                """)) {
+            version.setString(1, dataset);
+            version.executeUpdate();
+            owner.setString(1, dataset);
+            owner.setString(2, dataset);
+            owner.executeUpdate();
+        }
+        enrollDatasetMember(connection, dataset);
+        // Use the real commitment constraints and guards, not a physical provider mutation.
+        try (var proof = connection.prepareStatement("""
+                WITH receipt AS (
+                    SELECT jsonb_build_array(jsonb_build_object('profileIncarnation',CAST(? AS text),
+                        'profileRevision',1,'object',jsonb_build_object('provider','S3','scopeSha256',repeat('f',64),
+                            'objectKey',CAST(? AS text),'versionId',CAST(? AS text)))) AS members
+                ), page AS (
+                    SELECT members,encode(sha256(convert_to(members::text,'UTF8')),'hex') AS digest FROM receipt
+                ), root AS (
+                    INSERT INTO training_dataset_external_media_roots
+                        (tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,
+                         proof_metadata,recorded_at,page_sha256s)
+                    SELECT 'media-tenant','lake','ml',?,1,repeat('d',64),repeat('f',64),'{"memberCount":1}',
+                        clock_timestamp(),ARRAY[digest] FROM page RETURNING *
+                )
+                INSERT INTO training_dataset_external_media_pages
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,members,digest FROM root,page
+                """)) {
+            proof.setString(1, incarnation.toString());
+            proof.setString(2, revision.objectKey());
+            proof.setString(3, revision.versionId());
+            proof.setString(4, dataset);
+            proof.executeUpdate();
+        }
+    }
+
+    private static void enrollDatasetMember(java.sql.Connection connection, String dataset) throws java.sql.SQLException {
+        try (var member = connection.prepareStatement("""
+                INSERT INTO dataset_source_retention_members
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,source_id,source_snapshot,
+                     source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                     source_identity,pin_owner,pin_state)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,source_id,source_snapshot,
+                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                    'source-identity',pin_owner,'ABSENT'
+                FROM training_dataset_lifecycle WHERE dataset_name=?
+                """);
+                var intentMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='INTENDED' WHERE dataset_name=?");
+                var intentOwner = connection.prepareStatement("""
+                        UPDATE training_dataset_lifecycle SET state='PUBLISHING',pin_state='INTENDED',
+                            publication_principal='owner',authorization_scope_bytes=decode('01','hex')
+                        WHERE dataset_name=?
+                        """);
+                var pinMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?");
+                var pinOwner = connection.prepareStatement("UPDATE training_dataset_lifecycle "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?")) {
+            for (var action : java.util.List.of(member, intentMember, intentOwner, pinMember, pinOwner)) {
+                action.setString(1, dataset);
+                assertThat(action.executeUpdate()).isOne();
+            }
+        }
+    }
+
 }

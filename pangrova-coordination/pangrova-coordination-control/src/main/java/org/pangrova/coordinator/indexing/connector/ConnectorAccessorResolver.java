@@ -30,9 +30,8 @@ import java.util.Optional;
  * Resolves connector-specific accessors (FileSystemAccessor, ColumnValueReader,
  * NativeIndexEvaluator) from the catalog registry.
  *
- * <p>Prefers the consolidated {@link ConnectorIndexCapabilities} interface when
- * available, falling back to individual {@link ConnectorMetadata} methods
- * for backward compatibility with connectors that have not yet migrated.</p>
+ * <p>Only the scoped {@link ConnectorIndexCapabilities} is admitted; unsupported
+ * connector operations never fall back to unscoped metadata access.</p>
  *
  * <p>Instances are NOT cached — connector storage configuration may change
  * at runtime, so each resolution fetches fresh from the connector.</p>
@@ -95,13 +94,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             }
             return objects.orElseThrow().resolve(descriptor, tenant, session.getSchema().orElseThrow());
         }
-        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
-        if (support.isPresent()) {
-            return support.get().getFileSystemAccessor()
-                    .orElseThrow(() -> new IllegalArgumentException(
-                            "Catalog '" + catalogName + "' does not provide a FileSystemAccessor"));
-        }
-        return metadata.getFileSystemAccessor()
+        return metadata.getScopedIndexSupport(session).flatMap(ConnectorIndexCapabilities::getFileSystemAccessor)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Catalog '" + catalogName + "' does not provide a FileSystemAccessor"));
     }
@@ -268,11 +261,8 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     @Override
     public NativeIndexEvaluator resolveNativeIndexEvaluator(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
-        if (support.isPresent()) {
-            return support.get().getNativeIndexEvaluator().orElse(null);
-        }
-        return metadata.getNativeIndexEvaluator().orElse(null);
+        return metadata.getScopedIndexSupport(session)
+                .flatMap(ConnectorIndexCapabilities::getNativeIndexEvaluator).orElse(null);
     }
 
     /**
@@ -284,11 +274,8 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     @Override
     public List<NativeIndexCapability> resolveNativeCapabilities(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
-        if (support.isPresent()) {
-            return support.get().nativeIndexCapabilities();
-        }
-        return metadata.nativeIndexCapabilities();
+        return metadata.getScopedIndexSupport(session)
+                .map(ConnectorIndexCapabilities::nativeIndexCapabilities).orElseGet(List::of);
     }
 
     /** Resolves current metadata and identity under the exact authorized connector scope. */
@@ -323,11 +310,8 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     public org.pangrova.connector.api.index.SnapshotAwareMetadata resolveSnapshotAwareMetadata(
             String catalogName, String schemaName, String tableName) {
         ConnectorMetadata metadata = getMetadata(catalogName, schemaName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
-        if (support.isPresent()) {
-            return support.get().getSnapshotAwareMetadata(schemaName, tableName).orElse(null);
-        }
-        return metadata.getSnapshotAwareMetadata(schemaName, tableName).orElse(null);
+        return metadata.getScopedIndexSupport(session)
+                .flatMap(support -> support.getSnapshotAwareMetadata(schemaName, tableName)).orElse(null);
     }
 
     /**
@@ -351,7 +335,9 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         // metrics are allowed, but evidence from a different read must never replace this batch.
         var paths = List.copyOf(dataFilePaths);
         var remaining = new HashSet<>(paths);
-        var statistics = List.copyOf(metadata.getFileStatistics(catalogName, schemaName, tableName, snapshotId, paths));
+        var statistics = List.copyOf(metadata.getScopedIndexSupport(session)
+                .map(support -> support.getFileStatistics(catalogName, schemaName, tableName, snapshotId, paths))
+                .orElseGet(List::of));
         for (var file : statistics) {
             if (!snapshotId.equals(file.snapshotId()) || !remaining.remove(file.dataFilePath())) {
                 throw new IllegalStateException("File statistics do not match the commit snapshot and unique paths");

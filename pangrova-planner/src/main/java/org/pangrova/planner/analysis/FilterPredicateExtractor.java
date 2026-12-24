@@ -9,8 +9,6 @@ import org.pangrova.connector.api.index.predicate.IsNotNull;
 import org.pangrova.connector.api.index.predicate.IsNull;
 import org.pangrova.connector.api.index.predicate.LikePattern;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
-import org.pangrova.connector.api.enums.SpatialOp;
-import org.pangrova.connector.api.index.predicate.SpatialQuery;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Project;
@@ -36,7 +34,6 @@ import java.util.List;
  *
  * <p>Supports: EQUALS, LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN,
  * GREATER_THAN_OR_EQUAL, IS_NULL, IS_NOT_NULL, IN, LIKE,
- * spatial functions (ST_INTERSECTS, ST_WITHIN, ST_CONTAINS),
  * array functions (ARRAY_CONTAINS, ARRAY_CONTAINS_ALL),
  * and AND conjunctions.</p>
  */
@@ -278,53 +275,10 @@ public final class FilterPredicateExtractor {
         SqlOperator operator = call.getOperator();
         String name = operator.getName().toLowerCase(java.util.Locale.ROOT);
         switch (name) {
-            case "st_intersects", "st_within", "st_contains" ->
-                extractSpatialCoordinates(call, scan, out, name);
             case "array_contains", "array_contains_all" ->
                 extractArrayElements(call, scan, out, name);
             default -> { /* unsupported function — skip silently */ }
         }
-    }
-
-    private static void extractSpatialCoordinates(
-            RexCall call, RelNode scan, List<IndexPredicate> out, String name) {
-        List<RexNode> operands = call.getOperands();
-        if (operands.size() != 5 || !(operands.get(0) instanceof RexInputRef ref)) {
-            return;
-        }
-        double[] coords = parseSpatialCoords(operands);
-        if (coords == null) {
-            return;
-        }
-        String column = scan.getRowType().getFieldList().get(ref.getIndex()).getName();
-        SpatialOp op = toSpatialOp(name);
-        if (op != null) {
-            out.add(new SpatialQuery(column, coords[0], coords[1], coords[2], coords[3], op));
-        }
-    }
-
-    private static double[] parseSpatialCoords(List<RexNode> operands) {
-        double[] coords = new double[4];
-        for (int i = 0; i < 4; i++) {
-            if (!(operands.get(i + 1) instanceof RexLiteral lit)) {
-                return null;
-            }
-            Object raw = lit.getValue();
-            if (!(raw instanceof Number num)) {
-                return null;
-            }
-            coords[i] = num.doubleValue();
-        }
-        return coords;
-    }
-
-    private static SpatialOp toSpatialOp(String name) {
-        return switch (name) {
-            case "st_intersects" -> SpatialOp.INTERSECTS;
-            case "st_within" -> SpatialOp.WITHIN;
-            case "st_contains" -> SpatialOp.CONTAINS;
-            default -> null;
-        };
     }
 
     private static void extractArrayElements(

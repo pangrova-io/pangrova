@@ -55,6 +55,26 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
     private volatile org.pangrova.worker.catalog.NativeIndexWriteQualification nativeIndexWrite;
+    private volatile org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification generatedValueWrite;
+    private volatile java.util.function.BiFunction<TaskRequest, TaskRequest, TaskRequest>
+            prepareGeneratedValuesRead;
+
+    /** Independent signed generated value reader; only trusted Worker startup can install it once. */
+    public synchronized void installGeneratedValuesRead(
+            org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification qualification) {
+        if (prepareGeneratedValuesRead != null) {
+            throw new IllegalStateException("Generated values reader already installed");
+        }
+        prepareGeneratedValuesRead = java.util.Objects.requireNonNull(qualification)::appendTo;
+    }
+
+    /** Installs the separately signed generated value storage writer, never an index role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installGeneratedValueWrite(
+            org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification qualification) {
+        if (generatedValueWrite != null) throw new IllegalStateException("Generated value writer already installed");
+        generatedValueWrite = java.util.Objects.requireNonNull(qualification);
+    }
     private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedOssReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
@@ -86,12 +106,14 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRetainedBlobResultQualification retainedBlobResult;
+    private volatile org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification generatedInputWitness;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergEqualityRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergMixedRead;
     private volatile org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification paimonSnapshotHistory;
 
     private volatile org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask ossSelectedRead;
+    private volatile org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment extentRead;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -120,6 +142,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         historyReadQualification = java.util.Objects.requireNonNull(qualification);
     }
 
+    /** A separate independently enrolled generated artifact reader, absent in ordinary bootstrap. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installGeneratedInputWitness(
+            org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification qualification) {
+        if (generatedInputWitness != null) {
+            throw new IllegalStateException("Generated witness reader already installed");
+        }
+        generatedInputWitness = java.util.Objects.requireNonNull(qualification);
+    }
+
     /** Install only the trusted, independently enrolled S3 Blob result role. */
     @org.pangrova.common.api.annotation.Internal
     public synchronized void installRetainedBlobResultQualification(
@@ -138,6 +170,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original Lance OSS Dataset read is already installed");
         }
         ossSelectedRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Same independently verified local extent role, no generic provider fallback. */
+    public synchronized void installQualifiedExtentRead(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment role) {
+        if (extentRead != null) throw new IllegalStateException("Original extent read is already installed");
+        extentRead = java.util.Objects.requireNonNull(role);
     }
 
     /** Installs the independently qualified retained history owner once. */
@@ -301,7 +340,30 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     }
 
     private TaskRequest prepareLocalStorage(ValidatedTaskSubmission admission) {
+        var original = admission.submission().taskRequest();
+        if (!org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification.containsGeneratedRead(original)) {
+            return prepareOriginalLocalStorage(admission);
+        }
+        var prepare = java.util.Optional.ofNullable(prepareGeneratedValuesRead).orElseThrow(() ->
+                new IllegalStateException("No independently qualified generated values reader"));
+        return prepare.apply(original, prepareOriginalLocalStorage(admission));
+    }
+
+    private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
+            var role = java.util.Optional.ofNullable(extentRead).orElseThrow(() ->
+                    new IllegalStateException("Original typed extent task lacks its signed local Worker"));
+            var source = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(request);
+            if (source.datasetUri().startsWith("oss://")) {
+                return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
+                        new IllegalStateException("Original typed OSS extent lacks its selected source qualification"))
+                        .prepareExtent(request, catalogRuntime, role);
+            }
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareQualifiedExtent(
+                    request, catalogRuntime, role);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedOssRead(
@@ -351,6 +413,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
                     .prepare(request, catalogRuntime);
         }
+        if (org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(request).isPresent()) {
+            return java.util.Optional.ofNullable(generatedInputWitness).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original generated input witness READ owner"))
+                    .prepare(request);
+        }
         if (org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).isPresent()) {
             return java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
                     new IllegalStateException("No independently qualified original retained Blob result owner"))
@@ -375,6 +442,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             return java.util.Optional.ofNullable(prepareNativeIndexRead).orElseThrow(() ->
                     new IllegalStateException("No independently qualified Native index reader"))
                     .apply(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification.containsVersionedWrite(request)) {
+            return java.util.Optional.ofNullable(generatedValueWrite).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified generated value writer"))
+                    .prepare(request, catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeIndexWriteQualification.containsIndexWrite(request)) {
             return java.util.Optional.ofNullable(nativeIndexWrite).orElseThrow(() ->

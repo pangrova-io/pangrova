@@ -172,6 +172,7 @@ fn require_complete_index_scope<'a>(
     let catalog = catalog.ok_or("Missing original index catalog")?;
     let security = security.ok_or("Missing original index security")?;
     let receipts = receipts.ok_or("Missing original index DATA closure")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let (provider, root) = oss_scalar_index::index_root(accepted, !allow_original_ranked_index)?;
     if accepted.catalog.as_ref() != Some(catalog) || accepted.tenant_id != security.tenant_id
         || !receipts.physical_projection.is_empty() || receipts.objects.is_empty()

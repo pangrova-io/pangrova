@@ -98,6 +98,62 @@ class StageImportLifecyclePostgresTest {
     }
 
     @Test
+    void boundedOriginalSourcePagesSealAndReplayWithoutRelaxingTheirTenantOrRoster() throws Exception {
+        verifyBoundedSourceReplay(MigratedPostgres.create());
+    }
+
+    static void verifyBoundedSourceReplay(DataSource db) throws Exception {
+        var anchor = new JdbcExecutionAnchorStore(db).tryAcquire("stage-paged-roster", "owner", "incarnation",
+                Duration.ofMinutes(5)).orElseThrow();
+        var authority = new CurrentAuthority();
+        var first = new JdbcStageImportStore(db, new JdbcExecutionTransactionFence(), authority);
+        var original = java.util.stream.IntStream.range(0, StageImportManifest.MAX_SOURCES)
+                .mapToObj(index -> new StageImportManifest.Source("shard/sample-%05d.parquet".formatted(index),
+                        "v-" + index, index % 2 == 0 ? "" : "opaque-etag", (long) index + (1L << 32))).toList();
+        var importId = UUID.randomUUID();
+        var identity = pagedManifest(anchor, importId, original);
+        assertThat(first.seal(identity, USER, anchor).manifest()).isEqualTo(identity);
+        // A fresh store observes a lost response as the same exact admission, not another manifest or copy.
+        var reopened = new JdbcStageImportStore(db, new JdbcExecutionTransactionFence(), authority);
+        var reversed = new java.util.ArrayList<>(original);
+        java.util.Collections.reverse(reversed);
+        assertThat(reopened.seal(pagedManifest(anchor, importId, reversed), USER, anchor).manifest())
+                .isEqualTo(identity);
+        assertThat(count(db, "stage_import_manifests")).isOne();
+        assertThat(count(db, "stage_import_manifest_sources")).isEqualTo(StageImportManifest.MAX_SOURCES);
+
+        var tampered = new java.util.ArrayList<>(original);
+        var last = tampered.get(tampered.size() - 1);
+        tampered.set(tampered.size() - 1, new StageImportManifest.Source(last.relativePath(), "different",
+                last.etag(), last.sizeBytes()));
+        assertThatThrownBy(() -> reopened.seal(pagedManifest(anchor, importId, tampered), USER, anchor))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(count(db, "stage_import_manifest_sources")).isEqualTo(StageImportManifest.MAX_SOURCES);
+
+        // Deliberately inconsistent privileged fixture: one root cannot adopt a foreign source row.
+        try (var connection = db.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_manifest_sources
+                    (import_id,source_sha256,relative_path,immutable_version,etag,size_bytes)
+                VALUES(?,?,'fixture-unowned','v1','',1)
+                """)) {
+            insert.setObject(1, importId);
+            // This sorts after all original lower-case digests: crossing the final full page must fail too.
+            insert.setString(2, "f".repeat(64));
+            insert.executeUpdate();
+        }
+        assertThatThrownBy(() -> reopened.seal(identity, USER, anchor))
+                .hasMessageContaining("differs from its original exact source roster");
+        authority.allowed = false;
+        assertThatThrownBy(() -> reopened.seal(identity, USER, anchor)).isInstanceOf(AccessDeniedException.class);
+    }
+
+    private static StageImportManifest pagedManifest(ExecutionAnchor anchor, UUID id,
+            List<StageImportManifest.Source> sources) {
+        return new StageImportManifest(id, "tenant", "alice", anchor.executionId(), STAGE, Instant.EPOCH, "profile",
+                PROFILE, 1, "table-uuid", BACKEND, StagePublicationMode.GOVERNED_CONTENT, Instant.EPOCH, sources);
+    }
+
+    @Test
     void uncertainSourceAttemptRequiresRealDrainBeforeSameOwnerCanRetry() throws Exception {
         DataSource db = MigratedPostgres.create();
         var anchors = new JdbcExecutionAnchorStore(db);

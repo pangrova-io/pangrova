@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
@@ -445,6 +447,9 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     }
 
     private void insert(Connection c, Slot slot) throws SQLException {
+        var target = slot.target();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                new PackRegistration(target.provider().name(), target.objectKey(), null)));
         var reservation = original.publication().reservation();
         var base = reservation.base();
         try (var insert = c.prepareStatement("""

@@ -17,10 +17,6 @@ import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
-import org.pangrova.connector.api.index.FileSystemAccessor;
-import org.pangrova.connector.api.index.NativeIndexCapability;
-import org.pangrova.connector.api.index.NativeIndexEvaluator;
-import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.DeleteFilter;
 import org.pangrova.connector.api.enums.DeletionMode;
@@ -36,7 +32,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.common.file.CopyFilePublication;
-import org.pangrova.connector.api.index.statistics.DataFileStatistics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
@@ -594,26 +589,6 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     // --- Index SPI overrides ---
 
-    @Override
-    public Optional<FileSystemAccessor> getFileSystemAccessor() {
-        return indexAccessors.getFileSystemAccessor();
-    }
-
-    @Override
-    public Optional<NativeIndexEvaluator> getNativeIndexEvaluator() {
-        return indexAccessors.getNativeIndexEvaluator();
-    }
-
-    @Override
-    public List<NativeIndexCapability> nativeIndexCapabilities() {
-        return indexAccessors.nativeIndexCapabilities();
-    }
-
-    @Override
-    public List<String> listDataFiles(String targetCatalogName, String schemaName, String tableName) {
-        return indexAccessors.listDataFiles(targetCatalogName, schemaName, tableName);
-    }
-
     /** Registers the connector's internal lifecycle callback without a data session. */
     public void registerCommitListener(CommitListener listener) {
         notifier.registerCommitListener(listener);
@@ -625,18 +600,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
-            String schemaName, String tableName) {
-        return indexAccessors.getSnapshotAwareMetadata(schemaName, tableName);
-    }
-
-    @Override
-    public Optional<ConnectorIndexCapabilities> getIndexSupport() {
-        return Optional.of(indexAccessors);
-    }
-
-    @Override
     public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+        if (session == null || session.getUser() == null || session.getUser().isBlank()
+                || !session.getCatalog().equals(Optional.of(catalogName)) || session.getSchema().isEmpty()
+                || session.getSchema().orElseThrow().isBlank()
+                || session.getProperties().getOrDefault("tenant_id", "").isBlank()) {
+            throw new SecurityException("Iceberg index access requires its authenticated catalog/schema scope");
+        }
         return Optional.of(indexAccessors.forSession(session));
     }
 
@@ -659,19 +629,6 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
             getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return Optional.of(indexAccessors.datasetSourceHoldPinProvider(session));
-    }
-
-    @Override
-    public List<DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName,
-            List<String> dataFilePaths) {
-        return indexAccessors.getFileStatistics(schemaName, tableName, dataFilePaths);
-    }
-
-    @Override
-    public List<DataFileStatistics> getFileStatistics(String targetCatalogName, String schemaName, String tableName,
-            String snapshotId, List<String> dataFilePaths) {
-        return indexAccessors.getFileStatistics(schemaName, tableName, snapshotId, dataFilePaths);
     }
 
     @Override

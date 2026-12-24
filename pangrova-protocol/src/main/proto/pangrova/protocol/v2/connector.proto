@@ -334,6 +334,45 @@ message LanceReadObjectReceipt {
   Checksum content_sha256 = 3;
 }
 
+// Explicit closure framing, never inferred from a filename or hash. The
+// existing flat closure remains the protobuf default for historical bytes.
+enum LanceSourceClosureProfile {
+  LANCE_SOURCE_CLOSURE_PROFILE_LEGACY = 0;
+  reserved 1;
+  LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK = 2;
+}
+
+// Bounded descriptor of an independently observed immutable extent pack.
+// This is evidence, not storage authority or an implicit larger-row grant.
+message LanceBlobExtentRoot {
+  uint32 format_version = 1; // Exactly 1 for this distinct extent format.
+  bytes source_scope_sha256 = 2;
+  bytes publication_intent_sha256 = 3;
+  uint64 version = 4;
+  uint64 rows = 5;
+  uint64 data_objects = 6;
+  uint64 data_bytes = 7;
+  optional int32 blob_field_id = 8;
+  bytes row_root_sha256 = 9;
+  bytes member_root_sha256 = 10;
+  bytes pack_index_sha256 = 11;
+  uint64 pack_index_bytes = 12;
+  uint64 pack_bytes = 13;
+  bytes pack_sha256 = 14;
+  // Absent on the first full legacy conversion; otherwise exact prior pack.
+  bytes parent_pack_sha256 = 15;
+}
+
+// Bound one original selected receipt to the accepted member root. The
+// canonical proof contains a bounded count of non-default depth/hash siblings.
+message LanceBlobMemberProof {
+  string relative_path = 1;
+  uint32 role = 2; // Original stage DATA=3 or MEDIA=4.
+  uint64 created_version = 3;
+  bytes created_intent_sha256 = 4;
+  bytes sparse_proof = 5;
+}
+
 message LancePartitionReadReceipts {
   LanceReadObjectReceipt manifest = 1;
   repeated LanceReadObjectReceipt objects = 2;
@@ -345,6 +384,11 @@ message LancePartitionReadReceipts {
   // original manifest request has none; a dispatched selected reader must
   // carry the projection echoed by the SDK and resolved from its bound ReadRel.
   repeated string physical_projection = 6;
+  LanceSourceClosureProfile closure_profile = 7;
+  LanceBlobExtentRoot extent_root = 8;
+  LanceReadObjectReceipt extent_pack = 9;
+  repeated LanceBlobMemberProof member_proofs = 10;
+  bytes extent_role_sha256 = 11;
 }
 
 // Private typed, original accepted scalar selection. An earlier manifest-only
@@ -602,6 +646,7 @@ message AcceptedSourceSnapshotRef {
   uint64 accepted_origin_catalog_revision = 13;
   // Original non-secret exact filesystem namespace. Historical publications omit this scope.
   bytes exact_revision_scope_sha256 = 14;
+  LanceSourceClosureProfile closure_profile = 15;
 }
 
 
@@ -624,6 +669,11 @@ message LanceBlobSelection {
   uint64 object_read_budget_bytes = 14;
   // Explicit authorized logical field; ordinary selected reads may omit it.
   string field_name = 15;
+  LanceSourceClosureProfile closure_profile = 16;
+  LanceBlobExtentRoot extent_root = 17;
+  LanceReadObjectReceipt extent_pack = 18;
+  repeated LanceBlobMemberProof member_proofs = 19;
+  bytes extent_role_sha256 = 20;
 }
 
 enum LanceBlobPlacement {

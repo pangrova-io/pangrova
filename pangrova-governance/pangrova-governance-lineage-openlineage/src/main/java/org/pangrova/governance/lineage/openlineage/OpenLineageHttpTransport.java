@@ -2,6 +2,7 @@ package org.pangrova.governance.lineage.openlineage;
 
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
+import org.pangrova.governance.api.lineage.ExternalMediaInputReadReceipt;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
 import org.pangrova.governance.api.exception.LineageTransportException;
@@ -227,6 +228,21 @@ public final class OpenLineageHttpTransport implements LineageBackend {
         }
     }
 
+    private static final class ExternalMediaRunInputFacet extends OpenLineage.DefaultInputDatasetFacet {
+        private static final URI SCHEMA = URI.create(
+                "https://pangrova-io.github.io/pangrova/schemas/lineage/external-media-read-v1.json");
+
+        ExternalMediaRunInputFacet(ExternalMediaInputReadReceipt receipt) {
+            super(URI.create(PRODUCER));
+            getAdditionalProperties().put("mediaRootSha256", receipt.mediaRootSha256());
+            getAdditionalProperties().put("orderedSlicesSha256", receipt.orderedSlicesSha256());
+        }
+
+        @Override public URI get_schemaURL() {
+            return SCHEMA;
+        }
+    }
+
     private OpenLineage.InputDataset toInputDataset(DatasetRef ref) {
         var builder = openLineage.newInputDatasetBuilder()
                 .namespace(ref.namespace() != null ? ref.namespace() : namespace)
@@ -234,6 +250,11 @@ public final class OpenLineageHttpTransport implements LineageBackend {
         if (ref.sourceSnapshot() != null) {
             builder.facets(openLineage.newDatasetFacetsBuilder()
                     .version(openLineage.newDatasetVersionDatasetFacet(ref.sourceSnapshot().identity()))
+                    .build());
+        }
+        if (ref.inputReadReceipt() != null) {
+            builder.inputFacets(openLineage.newInputDatasetInputFacetsBuilder()
+                    .put("pangrova_external_media", new ExternalMediaRunInputFacet(ref.inputReadReceipt()))
                     .build());
         }
         return builder.build();

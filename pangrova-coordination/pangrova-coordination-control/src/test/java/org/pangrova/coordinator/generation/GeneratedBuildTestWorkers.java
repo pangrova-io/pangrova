@@ -37,11 +37,23 @@ final class GeneratedBuildTestWorkers {
         CapabilityInventory actual = org.pangrova.coordinator.worker
                 .TestWorkerInfoBuilder.canonicalInventory();
         CapabilityInventory.Builder inventory = actual.toBuilder().clearCapabilities();
-        actual.getCapabilitiesList().stream()
-                .filter(capability -> withMaterializer || !capability.getRef().getCapabilityId()
-                        .equals(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef()
-                                .getCapabilityId()))
-                .forEach(inventory::addCapabilities);
+        var generatedSink = BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef();
+        for (var descriptor : actual.getCapabilitiesList()) {
+            if (!descriptor.getRef().getCapabilityId().equals(generatedSink.getCapabilityId())) {
+                inventory.addCapabilities(descriptor);
+            } else if (withMaterializer) {
+                // This is a hypothetical new writer in a metadata fixture, not a released Native capture.
+                inventory.addCapabilities(descriptor.toBuilder()
+                        .setRef(generatedSink.toBuilder()
+                                .setImplementationBuildId(descriptor.getRef().getImplementationBuildId()))
+                        .addArguments(org.pangrova.protocol.v2.SignatureArgument.newBuilder().setName("model_input")
+                                .setType(org.pangrova.protocol.v2.LogicalType.newBuilder().setCanonicalSql("VARCHAR")
+                                        .setSubstraitType(io.substrait.proto.Type.newBuilder()
+                                                .setString(io.substrait.proto.Type.String.getDefaultInstance()))))
+                        .clearSupportedArtifactFormats()
+                        .addSupportedArtifactFormats(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()));
+            }
+        }
         inventory
                 .addCapabilities(CapabilityDescriptor.newBuilder()
                         .setRef(ai)

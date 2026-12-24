@@ -5,6 +5,7 @@
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "engine/velox/plan/TableFunctionNode.h"
+#include "engine/velox/plan/TemporalMatchOperator.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 #include "engine/velox/runtime/TableFunctionRegistry.h"
 
@@ -17,10 +18,115 @@ std::shared_ptr<const facebook::velox::core::PlanNode>
 VeloxPlanConverter::convertExtensionMultiRel(
     const substrait::ExtensionMultiRel& relation,
     const std::vector<split::SplitConfig>& splits) {
-  (void)relation;
-  (void)splits;
-  throw std::runtime_error(
-      "GENERATE_SERIES accepts at most one relational input");
+  protocol::v2::RelationDetailEnvelope envelope;
+  if (!relation.detail().UnpackTo(&envelope) || (envelope.schema_version() != 1 && envelope.schema_version() != 2) ||
+      !envelope.has_temporal_match() || relation.inputs_size() != 2 || relation.common().has_emit()) {
+    throw std::runtime_error("Unsupported multi-input Native extension relation");
+  }
+  if (envelope.schema_version() == 2) {
+    if (temporal_v2_consumed_ || !temporal_task_resources_) {
+      throw std::invalid_argument("ASOF V2 must be bound by its original Native task, not an ungranted converter");
+    }
+    temporal_task_resources_->require(envelope.temporal_match().max_input_rows(),
+        envelope.temporal_match().max_input_bytes());
+    temporal_v2_consumed_ = true;
+  }
+  // The canonical shape visitor has checked this typed relation and its input
+  // ordinals before conversion. Preserve both sides' exact physical values.
+  auto reference = convertRel(relation.inputs(0), splits);
+  auto observations = convertRel(relation.inputs(1), splits);
+  const size_t leftWidth = reference->outputType()->size();
+  const size_t width = leftWidth + observations->outputType()->size();
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  names.reserve(width + 1);
+  types.reserve(width);
+  for (size_t ordinal = 0; ordinal < width; ++ordinal) {
+    names.push_back(physicalFieldAlias(ordinal));
+    types.push_back(ordinal < leftWidth ? reference->outputType()->childAt(ordinal)
+                                        : observations->outputType()->childAt(ordinal - leftWidth));
+  }
+  auto output = ROW(names, types);
+  names.push_back(physicalFieldAlias(width));
+  auto tag = [&](const core::PlanNodePtr& input, bool observation) {
+    std::vector<core::TypedExprPtr> values;
+    values.reserve(width + 1);
+    for (size_t ordinal = 0; ordinal < width; ++ordinal) {
+      const auto& type = types[ordinal];
+      if ((ordinal >= leftWidth) != observation) {
+        values.push_back(std::make_shared<core::ConstantTypedExpr>(type, variant::null(type->kind())));
+        continue;
+      }
+      const auto sourceOrdinal = observation ? ordinal - leftWidth : ordinal;
+      values.push_back(std::make_shared<core::FieldAccessTypedExpr>(type, input->outputType()->nameOf(sourceOrdinal)));
+    }
+    values.push_back(std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), variant(observation)));
+    return std::make_shared<core::ProjectNode>(nextNodeId(), names, std::move(values), input);
+  };
+  const auto config = envelope.temporal_match();
+  const auto bridgeId = nextNodeId();
+  auto budget = [&](const core::PlanNodePtr& input, bool observation) {
+    auto tagged = tag(input, observation);
+    return std::make_shared<TemporalMatchNode>(nextNodeId(), config, leftWidth, width,
+        tagged->outputType(), tagged, observation ? TemporalStage::kObservationBudget
+                                                : TemporalStage::kReferenceBudget, bridgeId);
+  };
+  auto ref = budget(reference, false);
+  auto obs = budget(observations, true);
+  // Original side tagged payload is charged before adding internal fields.
+  auto commonNames = names;
+  auto commonTypes = types;
+  commonTypes.push_back(BOOLEAN());
+  for (int i = 0; i < config.group_keys_size() + 2; ++i) {
+    commonNames.push_back(physicalFieldAlias(width + 1 + i));
+    commonTypes.push_back(BIGINT());
+  }
+  auto commonType = ROW(commonNames, commonTypes);
+  std::vector<core::TypedExprPtr> referenceExprs;
+  for (size_t i=0;i<width+1;++i) {
+    referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        commonTypes[i], names[i]));
+  }
+  for (const auto& group : config.group_keys()) {
+    referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), names[group.reference_ordinal()]));
+  }
+  referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+      BIGINT(), names[config.reference_time_ordinal()]));
+  referenceExprs.emplace_back(std::make_shared<core::ConstantTypedExpr>(
+      BIGINT(), variant::null(TypeKind::BIGINT)));
+  auto projectedRef = std::make_shared<core::ProjectNode>(
+      nextNodeId(), commonNames, std::move(referenceExprs), ref);
+  std::vector<core::FieldAccessTypedExprPtr> commonKeys, observationKeys;
+  std::vector<core::SortOrder> commonOrders, observationOrders;
+  for (int i=0;i<config.group_keys_size()+1;++i) {
+    commonKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), commonNames[width+1+i]));
+    commonOrders.emplace_back(true,true);
+  }
+  // At equal start/reference timestamp, interval must be visible first.
+  commonKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(),names[width]));
+  commonOrders.emplace_back(false,true);
+  auto observationKey = [&](int ordinal) {
+    observationKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), names[leftWidth+ordinal]));
+    observationOrders.emplace_back(true,true);
+  };
+  for (const auto& group: config.group_keys()) observationKey(group.observation_ordinal());
+  observationKey(config.observation_time_ordinal());
+  observationKey(config.observation_sequence_ordinal());
+  observationKey(config.observation_id_ordinal());
+  auto sortedRef = std::make_shared<core::OrderByNode>(nextNodeId(), commonKeys, commonOrders, false, projectedRef);
+  auto sortedObs = std::make_shared<core::OrderByNode>(nextNodeId(),observationKeys,observationOrders,false,obs);
+  auto intervals = std::make_shared<TemporalMatchNode>(nextNodeId(),config,leftWidth,width,
+      commonType,sortedObs,TemporalStage::kIntervals,bridgeId);
+  // V1 preflight: duplicate or malformed observations must fail before any output.
+  // A blocking final sort forces complete validation and spills with the task grant.
+  auto verifiedIntervals = std::make_shared<core::OrderByNode>(nextNodeId(),commonKeys,commonOrders,false,intervals);
+  auto merged = std::make_shared<core::LocalMergeNode>(nextNodeId(),commonKeys,commonOrders,
+      std::vector<core::PlanNodePtr>{sortedRef,verifiedIntervals});
+  return std::make_shared<TemporalMatchNode>(bridgeId, config, leftWidth, width,
+      std::move(output), merged,TemporalStage::kSweep,bridgeId);
 }
 
 std::shared_ptr<const facebook::velox::core::PlanNode>
@@ -106,4 +212,3 @@ VeloxPlanConverter::convertTableFunctionDetail(
       std::move(arguments), std::move(physical));
 }
 }  // namespace pangrova::velox
-

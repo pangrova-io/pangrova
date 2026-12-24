@@ -57,7 +57,9 @@ class RegressionSelectionTest {
         assertThat(value(e2e, "/project/build/plugins/plugin[artifactId='maven-surefire-plugin']"
                 + "/configuration/excludedGroups")).isEqualTo("${pangrova.e2e.excludedGroups}");
         var workflow = Files.readString(ROOT.resolve(".github/workflows/ci.yml"));
-        assertThat(workflow).contains("-Dpangrova.e2e.excludedGroups=none -Dtest=\"$suite\" -DfailIfNoTests=true test");
+        assertThat(normalizeCommands(workflow)).contains(
+                "-Dpangrova.e2e.excludedGroups=none -Dtest=\"$suite\" -DfailIfNoTests=true"
+                        + " -Dsurefire.failIfNoSpecifiedTests=true test");
         for (var owner : List.of("WorkerBootstrapE2ETest",
                 "NativeExchangeTransportExternalIntegrationTest",
                 "WorkerShuffleChannelAdmissionIntegrationTest",
@@ -86,26 +88,43 @@ class RegressionSelectionTest {
                 ROOT.resolve(".pangrova/scripts/run-oss-materialized-qualification.sh"));
         var linked = selectors(ossQualification);
         assertThat(linked).containsExactlyInAnyOrder("IndependentOssMaterializedDatasetE2ETest",
+                "IndependentOssTensorDatasetE2ETest", "IndependentOssLanceTensorDatasetE2ETest",
                 "IndependentLanceOrdinaryPublicationE2ETest", "IndependentOssManagedBlobPublicationE2ETest",
                 "IndependentIcebergCompactionE2ETest", "IndependentManagedIcebergOssE2ETest",
                 "IndependentManagedPaimonOssE2ETest", "IndependentExternalIcebergRegistrationE2ETest",
                 "IndependentExternalLanceRegistrationE2ETest", "IndependentExternalPaimonRegistrationE2ETest");
-        var owners = runtimeOwnerSelectors();
+        var isolated = selectors(isolatedRun);
+        var selected = new HashSet<>(linked);
+        selected.addAll(isolated);
+        var owners = runtimeOwnerSelectors(selected);
         assertThat(owners).containsAll(linked);
         owners.removeAll(linked);
         // This one S3 case also qualifies the actual image. The full class requires the OSS-linked classifier.
         owners.add("IndependentLanceOrdinaryPublicationE2ETest"
                 + "#actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows");
-        assertThat(selectors(isolatedRun)).containsExactlyInAnyOrderElementsOf(owners);
+        assertThat(isolated).containsExactlyInAnyOrderElementsOf(owners);
     }
 
     private static List<String> selectors(String script) {
         var loop = java.util.regex.Pattern.compile("for suite in (.+?); do").matcher(normalizeCommands(script));
         assertThat(loop.find()).as("isolated Maven suite loop").isTrue();
-        return List.of(loop.group(1).replace("'", "").split(" "));
+        var expanded = new ArrayList<String>();
+        for (var selector : loop.group(1).replace("'", "").split(" ")) {
+            int separator = selector.indexOf('#');
+            if (separator < 0) {
+                expanded.add(selector);
+                continue;
+            }
+            String owner = selector.substring(0, separator);
+            for (var method : selector.substring(separator + 1).split("\\+", -1)) {
+                assertThat(method).as("exact isolated Native method").isNotBlank();
+                expanded.add(owner + "#" + method);
+            }
+        }
+        return expanded;
     }
 
-    private static List<String> runtimeOwnerSelectors() throws IOException {
+    private static List<String> runtimeOwnerSelectors(java.util.Set<String> selected) throws IOException {
         var owners = new ArrayList<String>();
         var compiler = ToolProvider.getSystemJavaCompiler();
         try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
@@ -121,7 +140,19 @@ class RegressionSelectionTest {
                 for (var declaration : unit.getTypeDecls()) {
                     if (!(declaration instanceof ClassTree type)) continue;
                     String name = type.getSimpleName().toString();
-                    if (isOwner(type.getModifiers())) owners.add(name);
+                    if (isOwner(type.getModifiers())) {
+                        if (selected.contains(name)) {
+                            owners.add(name);
+                        } else {
+                            // A class-level owner may be spelled as all its individual tests.
+                            // Never let a partial class selector silently satisfy this contract.
+                            var methods = type.getMembers().stream().filter(MethodTree.class::isInstance)
+                                    .map(MethodTree.class::cast).filter(RegressionSelectionTest::isTest)
+                                    .map(method -> name + "#" + method.getName()).toList();
+                            assertThat(methods).as("all tests of isolated class %s", name).isNotEmpty();
+                            owners.addAll(methods);
+                        }
+                    }
                     for (var member : type.getMembers()) {
                         if (member instanceof MethodTree method && isOwner(method.getModifiers())) {
                             owners.add(name + "#" + method.getName());
@@ -131,6 +162,14 @@ class RegressionSelectionTest {
             }
         }
         return owners;
+    }
+
+    private static boolean isTest(MethodTree method) {
+        return method.getModifiers().getAnnotations().stream().anyMatch(annotation -> {
+            String name = annotation.getAnnotationType().toString();
+            return List.of("Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate")
+                    .contains(name.substring(name.lastIndexOf('.') + 1));
+        });
     }
 
     private static boolean isOwner(ModifiersTree modifiers) {
@@ -308,7 +347,7 @@ class RegressionSelectionTest {
                 .contains("\"PANGROVA_E2E_IMAGE_ID=$image_id\" >> \"$GITHUB_ENV\"")
                 .contains("stage-production-regression-native.sh \"$PANGROVA_E2E_IMAGE_ID\"")
                 .contains("-Pnative-runtime,full-regression verify")
-                .contains("-Dtest=\"$suite\" -DfailIfNoTests=true test")
+                .contains("-Dtest=\"$suite\" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true test")
                 .doesNotContain("-Dtest=ActivationSmokeE2ETest test")
                 .doesNotContain("diff-coverage-check.sh")
                 .doesNotContain("pangrova/pangrova:latest");
@@ -336,7 +375,7 @@ class RegressionSelectionTest {
         assertThat(regression).contains("-Pnative-runtime,full-regression verify")
                 .doesNotContain("-Dtest=", "-DskipTests", "-Dmaven.test.skip");
         assertThat(isolated).contains(
-                "-Dtest=\"$suite\" -DfailIfNoTests=true test", "-Dpangrova.e2e.excludedGroups=none");
+                "-Dtest=\"$suite\" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true test", "-Dpangrova.e2e.excludedGroups=none");
         assertThat(isolated).contains("-Dpangrova.e2e.dataset.python=\"$PANGROVA_TESTED_PYTHON\"");
         for (var invocation : List.of(capture, regression, isolated)) {
             // Limit the evidence to this step's Maven execution, not a later artifact command.

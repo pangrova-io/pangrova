@@ -19,7 +19,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.file.api.access.FileUrlClient;
-import org.pangrova.file.worker.WorkerFileClient;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -83,9 +82,234 @@ class WorkerFileClientTest {
         server.stop(0);
     }
 
+    private static void delayResponse(long millis) throws IOException {
+        var elapsed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CompletableFuture.delayedExecutor(millis, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .execute(elapsed::countDown);
+        try {
+            assertThat(elapsed.await(millis + 5000, java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Delayed HTTP fixture interrupted", interrupted);
+        }
+    }
+
+    @Test
+    void retainedProofAndWindowRejectLateResponseAndExpiredGrantBeforeSend() throws Exception {
+        var revision = new org.pangrova.common.file.ExactObjectRevision(
+                org.pangrova.common.enums.StorageType.S3, "a".repeat(64), "stage/media.bin", "fixed-v1", 3);
+        var hash = org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{1, 2, 3});
+        var challenge = new org.pangrova.file.api.access.StageObjectRetention.Challenge(
+                revision, hash, System.currentTimeMillis() + 120_000);
+        var window = new org.pangrova.file.api.access.StageObjectRetention.Window(0, 3);
+        var proof = new org.pangrova.file.api.access.StageObjectRetention.Proof(
+                challenge, challenge.retainThroughEpochMillis());
+        var joined = new org.pangrova.file.api.access.StageObjectRetention.JoinedWindow(
+                challenge, window, new byte[]{1, 2, 3}, hash);
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("normal");
+        var observed = new java.util.concurrent.atomic.AtomicInteger();
+        var disconnected = new java.util.concurrent.atomic.AtomicReference<>(
+                new java.util.concurrent.CountDownLatch(1));
+        var handlerFinished = new java.util.concurrent.atomic.AtomicReference<>(
+                new java.util.concurrent.CountDownLatch(1));
+        java.util.function.Function<byte[], com.sun.net.httpserver.HttpHandler> handler = payload -> exchange -> {
+            String responseMode = mode.get();
+            var completion = handlerFinished.get();
+            var stopped = disconnected.get();
+            try (exchange) {
+                observed.incrementAndGet();
+                if ("headers".equals(responseMode)) {
+                    delayResponse(800);
+                }
+                exchange.sendResponseHeaders(200, payload.length);
+                if ("body".equals(responseMode)) {
+                    for (int i = 0; i < payload.length; i += 8) {
+                        exchange.getResponseBody().write(payload, i, Math.min(8, payload.length - i));
+                        exchange.getResponseBody().flush();
+                        delayResponse(30);
+                    }
+                } else {
+                    exchange.getResponseBody().write(payload);
+                }
+            } catch (IOException failure) {
+                stopped.countDown();
+            } finally {
+                completion.countDown();
+            }
+        };
+        server.createContext("/v1/file-space/retention-window", handler.apply(mapper.writeValueAsBytes(joined)));
+        server.createContext("/v1/file-space/retention-proof", handler.apply(mapper.writeValueAsBytes(proof)));
+        var client = client();
+        String worker = grant().workerUrl();
+        // Positive receipt identities through the actual HTTP client.
+        assertThat(client.requireRetention(new FileAccessGrant(worker, "descriptor", "signature",
+                "retention_proof", "media.bin", System.currentTimeMillis() + 5000), challenge)).isEqualTo(proof);
+        assertThat(client.readRetentionWindow(new FileAccessGrant(worker, "descriptor", "signature",
+                "retention_window", "media.bin", System.currentTimeMillis() + 5000), challenge, window).bytes())
+                .containsExactly(1, 2, 3);
+        var delayedHeaders = (org.junit.jupiter.api.function.Executable) () -> {
+            mode.set("headers");
+            handlerFinished.set(new java.util.concurrent.CountDownLatch(1));
+            long started = System.nanoTime();
+            try {
+                assertThatThrownBy(() -> client.readRetentionWindow(
+                        new FileAccessGrant(worker, "descriptor", "signature",
+                        "retention_window", "media.bin", System.currentTimeMillis() + 350), challenge, window))
+                        .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                                assertThat(failure.getErrorCode())
+                                        .isEqualTo(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED));
+                assertThat(java.time.Duration.ofNanos(System.nanoTime() - started))
+                        .isLessThan(java.time.Duration.ofMillis(750));
+            } finally {
+                assertThat(handlerFinished.get().await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        };
+        var delayedBody = (org.junit.jupiter.api.function.Executable) () -> {
+            mode.set("body");
+            disconnected.set(new java.util.concurrent.CountDownLatch(1));
+            handlerFinished.set(new java.util.concurrent.CountDownLatch(1));
+            long started = System.nanoTime();
+            try {
+                assertThatThrownBy(() -> client.readRetentionWindow(
+                        new FileAccessGrant(worker, "descriptor", "signature",
+                        "retention_window", "media.bin", System.currentTimeMillis() + 350), challenge, window))
+                        .isInstanceOf(PangrovaException.class);
+                assertThat(java.time.Duration.ofNanos(System.nanoTime() - started))
+                        .isLessThan(java.time.Duration.ofMillis(750));
+                assertThat(disconnected.get().await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            } finally {
+                assertThat(handlerFinished.get().await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        };
+        var delayedProof = (org.junit.jupiter.api.function.Executable) () -> {
+            mode.set("body");
+            disconnected.set(new java.util.concurrent.CountDownLatch(1));
+            handlerFinished.set(new java.util.concurrent.CountDownLatch(1));
+            try {
+                assertThatThrownBy(() -> client.requireRetention(new FileAccessGrant(worker, "descriptor", "signature",
+                        "retention_proof", "media.bin", System.currentTimeMillis() + 350), challenge))
+                        .isInstanceOf(PangrovaException.class);
+                assertThat(disconnected.get().await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            } finally {
+                assertThat(handlerFinished.get().await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        };
+        var expiredBeforeSend = (org.junit.jupiter.api.function.Executable) () -> {
+            mode.set("normal");
+            int before = observed.get();
+            assertThatThrownBy(() -> client.readRetentionWindow(
+                        new FileAccessGrant(worker, "descriptor", "signature",
+                    "retention_window", "media.bin", System.currentTimeMillis() - 1), challenge, window))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(observed).hasValue(before);
+        };
+        org.junit.jupiter.api.Assertions.assertAll(expiredBeforeSend, delayedHeaders, delayedBody, delayedProof);
+        mode.set("normal");
+        assertThat(client.readRetentionWindow(new FileAccessGrant(worker, "descriptor", "signature",
+                "retention_window", "media.bin", System.currentTimeMillis() + 5000), challenge, window).bytes())
+                .containsExactly(1, 2, 3);
+    }
+
+    @Test
+    void expiredRetainedExchangeDoesNotCancelAnotherOriginalWorker() throws Exception {
+        var revision = new org.pangrova.common.file.ExactObjectRevision(
+                org.pangrova.common.enums.StorageType.S3, "a".repeat(64), "stage/media.bin", "fixed-v1", 3);
+        var hash = org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{1, 2, 3});
+        var challenge = new org.pangrova.file.api.access.StageObjectRetention.Challenge(
+                revision, hash, System.currentTimeMillis() + 120_000);
+        var window = new org.pangrova.file.api.access.StageObjectRetention.Window(0, 3);
+        byte[] payload = mapper.writeValueAsBytes(new org.pangrova.file.api.access.StageObjectRetention.JoinedWindow(
+                challenge, window, new byte[]{1, 2, 3}, hash));
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/v1/file-space/retention-window", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload, 0, 1);
+                exchange.getResponseBody().flush();
+                started.countDown();
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                exchange.getResponseBody().write(payload, 1, payload.length - 1);
+            } catch (IOException disconnected) {
+                // Exact response intentionally cancelled.
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var second = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        second.createContext("/v1/file-space/retention-window", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        });
+        second.start();
+        try {
+            WorkerFileClient client = client();
+            var slow = java.util.concurrent.CompletableFuture.supplyAsync(() -> client.readRetentionWindow(
+                    new FileAccessGrant(grant().workerUrl(), "first", "signature", "retention_window",
+                            "media.bin", System.currentTimeMillis() + 800), challenge, window));
+            assertThat(started.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            String secondOrigin = "http://127.0.0.1:" + second.getAddress().getPort();
+            assertThat(client.readRetentionWindow(new FileAccessGrant(secondOrigin, "second", "signature",
+                    "retention_window", "media.bin", System.currentTimeMillis() + 5000), challenge, window).bytes())
+                    .containsExactly(1, 2, 3);
+            assertThatThrownBy(() -> slow.orTimeout(2, java.util.concurrent.TimeUnit.SECONDS).join())
+                    .isInstanceOf(java.util.concurrent.CompletionException.class)
+                    .hasCauseInstanceOf(PangrovaException.class);
+        } finally {
+            release.countDown();
+            second.stop(0);
+        }
+    }
+
+    @Test
+    void exactHeadCannotAcceptReceiptsAfterOriginalGrantExpiry() throws IOException {
+        verifyExpiredExactGrant(false);
+    }
+
+    @Test
+    void exactLookupCannotAcceptReceiptsAfterOriginalGrantExpiry() throws IOException {
+        verifyExpiredExactGrant(true);
+    }
+
+    private void verifyExpiredExactGrant(boolean lookup) throws IOException {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000);
+        var expire = new java.util.concurrent.atomic.AtomicBoolean();
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        byte[] stat = mapper.writeValueAsBytes(new org.pangrova.filesystem.api.object.FileStat(
+                "images/a.jpg", 10, java.time.Instant.EPOCH, "etag", "image/jpeg", "v1", null, "v1"));
+        byte[] listing = listingJson().getBytes(StandardCharsets.UTF_8);
+        java.util.function.Function<byte[], com.sun.net.httpserver.HttpHandler> reply = payload -> exchange -> {
+            try (exchange) {
+                requests.incrementAndGet();
+                if (expire.get()) clock.set(2_000);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        };
+        server.createContext("/v1/file-space/head", reply.apply(stat));
+        server.removeContext("/v1/file-space/lookup");
+        server.createContext("/v1/file-space/lookup", reply.apply(listing));
+        var client = new WorkerFileClient(HttpClient.newHttpClient(), SECRET, clock::get);
+        var exact = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature",
+                "head", "images/a.jpg", 2_000);
+        java.util.function.Supplier<String> observation = lookup
+                ? () -> client.list(exact, null).files().get(0).providerVersion()
+                : () -> client.head(exact).immutableVersionId();
+        assertThat(observation.get()).isEqualTo("v1");
+        expire.set(true);
+        assertThatThrownBy(observation::get).isInstanceOf(PangrovaException.class);
+        int count = requests.get();
+        assertThat(requests).hasValue(2);
+        assertThatThrownBy(observation::get).isInstanceOf(PangrovaException.class);
+        assertThat(requests).hasValue(count);
+    }
+
     @Test
     void exactSelectionRejectsChildrenCursorsAndUnprovenAbsence() {
-        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", 0);
+        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", System.currentTimeMillis() + 5000);
         var client = client();
         assertThat(client.list(grant, null).files()).singleElement().satisfies(file ->
                 assertThat(file.providerVersion()).isEqualTo("v1"));

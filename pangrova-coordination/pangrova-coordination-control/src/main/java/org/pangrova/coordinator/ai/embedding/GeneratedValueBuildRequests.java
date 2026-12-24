@@ -10,6 +10,8 @@ import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.NamedValue;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.OperatorResourceRequirement;
 
 import java.time.Instant;
 import java.util.HexFormat;
@@ -48,6 +50,14 @@ final class GeneratedValueBuildRequests {
                         ? ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS
                         : ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_FORBID)
                 .build();
+    }
+
+    /** Preserve an explicit bounded output grant in the original frozen stage; zero cannot produce physical rows. */
+    static OperatorBinding sink(GenerationPlan plan, ArtifactWriteBinding output, long writeBytes) {
+        if (writeBytes <= 0) throw new IllegalArgumentException("Generated values require a positive output grant");
+        return OperatorBinding.newBuilder().setPlanNodeId(plan.planNodeId()).setCapability(plan.capability())
+                .setOutputArtifact(output).setResources(OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(writeBytes)).build();
     }
 
     static GenerationJob job(GenerationPlan plan, Identity identity, int pageCount, Instant now,

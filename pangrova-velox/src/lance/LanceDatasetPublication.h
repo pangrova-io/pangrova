@@ -75,6 +75,8 @@ class LanceDatasetPublication final {
       const protocol::v2::ObserveSchemaMutationRequest& request, const std::string& storageBinding);
   static protocol::v2::ObserveRowDeletionResult observeRowDeletion(
       const protocol::v2::ObserveRowDeletionRequest& request, const std::string& storageBinding);
+  static protocol::v2::LanceBlobExtentProofResult proveBlobExtent(
+      const protocol::v2::LanceBlobExtentProofRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobPlanResult planBlob(
       const protocol::v2::LanceBlobPlanRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobReadResult readBlob(

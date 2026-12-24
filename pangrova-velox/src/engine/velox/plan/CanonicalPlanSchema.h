@@ -8,6 +8,8 @@
 namespace pangrova::velox::schema {
 
 // Schema metadata only, reconstructed from the one canonical Substrait IR.
+const substrait::NamedStruct& generatedInputWitnessReadSchema();
+
 struct Field {
   std::string name;
   substrait::Type type;

@@ -204,7 +204,9 @@ alongside each supported workflow.
 The following 14 architecture milestones are the parent roadmap. The 12
 protocol packages and 32 ecosystem tasks are assigned to those milestones,
 not additional parallel implementations. The existing eight multimodal groups,
-12 case recipes and production gates remain individually tracked. Stable
+eight current mandatory original-source case qualifications (11 historical)
+and 12 existing synthetic compatibility
+recipes remain separately tracked. Stable
 identifiers support issue and PR traceability. **Planned** means not yet
 implemented; **in progress** includes source changes, fixtures or draft PRs
 without final acceptance; **completed** requires the specified evidence.
@@ -303,10 +305,27 @@ remain interoperable; do not claim removal of all transitive third-party PB.
 ### External framework and storage acceleration roadmap
 
 The following 32 task IDs are the original eight ecosystem batches mapped to
-the master milestones. New formal adapters and optional external cache
-integrations are **planned**. Existing examples are a starting point, not
-proof of release support. Reuse the Python Dataset/FILE/physical reader/
-Arrow APIs and existing commit owners.
+the master milestones. Development implementations and qualification
+fixtures exist for parts of the roadmap; these are not production release
+claims. Reuse the original Python Dataset/FILE/physical reader/Arrow APIs
+and existing commit owners. See the [Python ecosystem guide](clients/python-ecosystem.md)
+for exact usage, tested scope and unsupported operations, and the
+[storage acceleration qualification](../architecture/storage-acceleration-qualification.md)
+for authorization and provider boundaries.
+
+| Batch | Implemented development contract | Additional acceptance required |
+|---|---|---|
+| E1 | Exact selection, stable shards, worker-local factory, bounded logical/physical readers and same-row local application CAS checkpoint. Optional independent packages. | Cross-host application checkpoint authority and original production service qualification. |
+| E2 | PyTorch adapter, exact sample/shape/null checks, rank assignment and CPU model/optimizer/RNG local checkpoint reference. | Pinned hosted CPU DDP plus genuinely independent hosts, GPU, elastic global application commit, measured throughput. |
+| E3 | Independent pinned Ray Data adapter, exact ordered/physical read tasks, original TLS fixture and receipt-only sink. Ray Train and map_batches actual pinned local CPU two-rank fixture with independent model/source oracle. | Multi-node Data/Train failure recovery, GPU deployment, distributed performance and authorized production workloads. |
+| E4 | Independent pinned Daft DataSource, async owning-thread read, exact projection/qualified physical reader and receipt-only sink; actual pinned local Ray-backed distributed runner on exact TLS/Flight rows. | Multi-host behavior, additional representable Arrow types and distributed performance; original binary/list tensor layout is explicitly unqualified in pinned Daft; unsupported pushdowns remain explicit refusals. |
+| E5 | Reference exact authorized read-cache path and read-only synthetic mount preflight. | Real JuiceFS/Alluxio deployment, version/ACL/metrics/cold-warm attribution and fault qualification. Enterprise/expanded paths are not enabled. |
+| E6 | Known-positive original FILE ACK/reopen/content verification, Stage exact request GET recovery, pending attempt in the existing local CAS row and Ray/Daft receipt-only validation; bounded ordinary non-paged Stage-to-derived Dataset publication and protected output readback fixture. | Unknown FILE and Dataset SQL outcomes, automatic payload sink, real deployed lineage/approval/revocation and distributed commit remain unresolved. |
+| E7 | Exact optional wheels, original mandatory SDK suite, isolated framework qualification, common exact TLS BIGINT fixture across all three adapters, exact variable-tensor bytes in Ray/PyTorch, strict Daft unsupported-schema admission, and migrated example paths. | Complete original CI, additional cross-framework typed and failure matrix, release and security acceptance. |
+| E8 | Existing original bounded FILE observation/receipt campaign and performance-comparison tools, documented in [production acceptance](../testing/production-acceptance.md). | Actual six format/store combinations, multiple deployment hosts, 1 TB/10 TB/100 TB/PB workload, fault recovery, 24h/72h/7-day evidence and rollback. No production tier inferred from local fixtures. |
+
+The fixed task rows below remain the acceptance checklist, not a count of
+implemented or passed production capabilities.
 
 | ID | Parent | Task | Dependency and exit gate |
 |---|---|---|---|
@@ -382,7 +401,7 @@ Lance is the multimodal-native focus for Blob and retrieval workloads.
 | M24 data supply | Exact FILE/Blob windows, bounded streaming/deadline/retry, multipart thresholds/receipts and performance, source authorization and failure recovery, real full-size and deployed load benchmarks. |
 | M25 quality | Frozen membership, labels/split, actual slice hash and near-duplicate evidence, independent exact ANN recall/coverage, quality report thresholds, producer attestation distinct from authorized validation/model execution. |
 | M26 annotation/derivative/feedback | Original and derived owner, exact transform/source and approval versions, withdrawn ancestry denied through public SQL/Flight and FILE; managed Stage/Lance custody and intact original readability. |
-| Cases (C01–C12) | Each legal original source/explicit simulation is separately recorded, with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
+| Cases (8 current required real-source cases; 11 historical) | The original C08/C09 capabilities form one historical full multi-sensor driving source target. C09 remains an optional compatibility identifier, not a second production requirement. Each lawful actual source, synthetic compatibility recipe and formal deployment run is separately recorded with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
 | M27 production | Genuine cross-host storage tiers, high-load concurrency, bounded consumption, long-running stability, fault injection, restart, upgrade/rollback and production handoff. |
 
 | Case | Detailed minimum contract |
@@ -394,9 +413,8 @@ Lance is the multimodal-native focus for Blob and retrieval workloads.
 | C05 video | Original version/codec timebase and clip PTS/frame oracle; truncated or misaligned range rejected. |
 | C06 LeRobot | Real episode, sensor/media/action and timestamps/sequence, exact schema, sample and split replay. |
 | C07 ROS2/MCAP | Lawful recorded or explicitly labeled simulated same-source RGB, depth and joints, topic/message/time/CRC proof and exact episode consumption. |
-| C08 KITTI | Lawful original camera/LiDAR frame, calibration, pose/timestamp/labels and stable split; exact synchronized read. |
-| C09 nuScenes | Lawful original tokens, calibration, ego pose/multi-sensor timestamps, membership and reproducible split. |
-| C10 MVTec AD | Lawful original defect image/category/mask, source and exact annotations, train/test leakage rejection. |
+| C08 multi-sensor driving (includes former C09 capabilities) | Lawfully authorized real, synchronized multi-camera/LiDAR samples, source sensor timestamps, calibration/extrinsics, ego pose, labels, membership and reproducible split; exact synchronized read and independently validated projection/coordinate transforms. KITTI and nuScenes remain optional format-compatibility targets, not required datasets. |
+| C10 industrial visual inspection | Lawfully authorized real normal and defect images paired with exact nonempty pixel mask/category, original source/split, shape and pixel integrity, and train/test leakage rejection. MVTec AD remains optional format compatibility; a lawful equivalent such as VisA may qualify. |
 | C11 EuroSAT | Two original Forest/River 13-band TIFFs; CRS and independent 16×16 spectral windows, wrong band/CRS/replacement/truncation rejected. |
 | C12 DICOM | Authorized anonymous/non-personal physical CT phantom, exact pixels/series/geometry, privacy and license admission. |
 
@@ -404,7 +422,16 @@ Synthetic corpus tests, lawful actual source cases, and formal deployment
 cases are distinct evidence tiers. A candidate PR does not establish a
 released feature. Track current qualification in the existing matrices and
 actual PR test results. Never use restricted or privacy-uncertain datasets
-or unrelated substitutes as completed original cases.
+or unrelated substitutes as completed cases. The historical mandatory industry-case
+set was C01–C08 and C10–C12 (11). VisA PCB3 original-source qualification
+and two independent local FILE/TLS restores brought the historical local
+count to 8/11, production 0/11. The current mandatory original-source set
+is C01–C06 and C10–C11 (8), local 8/8 and formal production 0/8.
+C07, C08 and C12 were excluded after bounded eligibility/source attempts;
+none passed. C09 remains optional. All 12 synthetic compatibility selectors
+and original strict minimum contracts are preserved. Restore any excluded
+real-source target only after lawful complete equivalent source qualification,
+license/privacy admission and original-byte/semantic replay.
 
 ### File transfer, Native performance and engineering
 

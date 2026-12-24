@@ -40,6 +40,12 @@ final class JdbcSourceObjectRegistrar {
             }
         }
         if (page.index() > 0) requirePreviousCursor(connection, reservation.fingerprint(), page);
+        boolean versioned = reservation.base().datasetUri().startsWith("s3://")
+                || reservation.base().datasetUri().startsWith("oss://");
+        if (versioned) {
+            JdbcSourceCleanupRegistrationFence.lock(connection, reservation);
+            JdbcSourceCleanupRegistrationFence.requireUnreserved(connection, reservation, page.objects());
+        }
         for (var object : page.objects()) {
             if (!object.s3VersionId().isEmpty() && !reservation.base().datasetUri().startsWith("s3://")) {
                 throw new IllegalArgumentException("S3 version supplied for a different storage authority");

@@ -43,6 +43,27 @@ class IndexSchemaGuardTest {
     private static final Instant NOW = Instant.parse("2026-11-26T00:00:00Z");
 
     @Test
+    void anAsynchronousGeneratedSelectedColumnCannotReuseAnOrdinaryPhysicalIndex() {
+        var fetcher = fetcher(descriptor(), new AtomicReference<>());
+        var codec = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.encode(
+                org.pangrova.protocol.v2.GeneratedColumnSet.newBuilder().setSchemaVersion(1)
+                        .addDefinitions(org.pangrova.protocol.v2.GeneratedColumnDefinition.newBuilder()
+                                .setTargetColumn("value")
+                                .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
+                                .setLogicalModelName("model").addSourceColumns("original")
+                                .setExecutionMode(org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC)
+                                .setOutputType(org.pangrova.protocol.type.VectorLogicalType.create(768))).build());
+        var deferred = source(PangrovaType.BIGINT, true, Optional.empty(), codec);
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value", List.of(deferred), Map.of()))
+                .isEmpty();
+        var physical = source(PangrovaType.BIGINT, true);
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
+                List.of(physical), Map.of())).hasSize(1);
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
+                List.of(physical, deferred), Map.of())).isEmpty();
+    }
+
+    @Test
     void matchingSchemaUsesTheIndex() {
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
 
@@ -240,9 +261,14 @@ class IndexSchemaGuardTest {
 
     private static SplitSourceDescriptor source(PangrovaType type, boolean withSchemaIdentity,
                                                 Optional<TableVersionToken> capturedVersion) {
+        return source(type, withSchemaIdentity, capturedVersion, Map.of());
+    }
+
+    private static SplitSourceDescriptor source(PangrovaType type, boolean withSchemaIdentity,
+            Optional<TableVersionToken> capturedVersion, Map<String, String> properties) {
         var column = new ConnectorTableMetadata.Column("value", type, OptionalInt.of(1), null);
         var metadata = new ConnectorTableMetadata(
-                new SchemaTableName("raw", "items"), List.of("value"), List.of(column), Map.of());
+                new SchemaTableName("raw", "items"), List.of("value"), List.of(column), properties);
         Optional<ConnectorReadSchemaIdentity> identity = withSchemaIdentity
                 ? Optional.of(new ConnectorReadSchemaIdentity(
                         new TableIdentity("TEST", "table-uuid", "file:///items", "schema-1"),

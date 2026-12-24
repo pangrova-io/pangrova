@@ -45,7 +45,9 @@ public final class GeneratedValuesOverlayPlanBinder {
             if (readOrdinal < 0 || table.size() != 3
                     || table.stream().anyMatch(String::isBlank) || targetColumn.isBlank()
                     || binding.getPlanNodeId().isBlank() || binding.getArtifactsCount() != 1
-                    || !binding.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())) {
+                    || (!binding.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                        && !binding.getCapability().equals(
+                                BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
                 throw new IllegalArgumentException("Generated overlay requires an exact read and template");
             }
         }
@@ -127,11 +129,43 @@ public final class GeneratedValuesOverlayPlanBinder {
             return relation;
         });
         var overlays = selectOverlays.apply(List.copyOf(reads));
-        if (!overlays.isEmpty()) return bind(plan, overlays);
+        if (!overlays.isEmpty()) return bind(plan, overlays, false);
         return new BoundExecutionPlan(plan.toByteArray(), List.of());
     }
 
-    private static BoundExecutionPlan bind(Plan plan, List<ReadOverlay> overlays) {
+    /**
+     * Replaces the vector of the original Native index build without changing its physical row locator.
+     * This performs only plan binding; it grants neither publication access nor index admission.
+     */
+    public static BoundExecutionPlan bindNativeVectorBuild(Plan plan, ReadOverlay requested) {
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()
+                || plan.getRelations(0).getRoot().getNamesCount() != 0
+                || !plan.getRelations(0).getRoot().getInput().hasExtensionSingle()
+                || requested.readOrdinal() != 0) {
+            throw new IllegalArgumentException("Generated Native vector build requires one canonical artifact sink");
+        }
+        var sink = plan.getRelations(0).getRoot().getInput().getExtensionSingle();
+        try {
+            var envelope = sink.getDetail().unpack(RelationDetailEnvelope.class);
+            var detail = envelope.getArtifactBuild();
+            var capability = detail.getInvocation().getCapability();
+            if (envelope.getSchemaVersion() != 1 || !envelope.hasArtifactBuild() || sink.hasCommon()
+                    || !List.of(BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(),
+                    BuiltInCapabilityCatalog.ivfPqArtifactBuildPlanRef(),
+                    BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef()).contains(capability)
+                    || !detail.getInputFieldsList().equals(List.of(POSITION, requested.targetColumn()))
+                    || !sink.getInput().hasRead()
+                    || !detail.getInvocation().getArgumentsList().equals(List.of(
+                            argument("row_position", 0), argument("vector", 1)))) {
+                throw new IllegalArgumentException("Generated Native vector build differs from the original sink");
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Generated Native vector build has invalid artifact detail", malformed);
+        }
+        return bind(plan, List.of(requested), true);
+    }
+
+    private static BoundExecutionPlan bind(Plan plan, List<ReadOverlay> overlays, boolean nativeVectorBuild) {
         Map<Integer, List<ReadOverlay>> byRead = new HashMap<>();
         for (var overlay : overlays) {
             var values = byRead.computeIfAbsent(overlay.readOrdinal(), ignored -> new ArrayList<>());
@@ -144,7 +178,7 @@ public final class GeneratedValuesOverlayPlanBinder {
         var ordinal = new java.util.concurrent.atomic.AtomicInteger();
         Plan rewritten = rewrite(plan, (relation, parent, grandparent) -> {
             var requested = byRead.get(ordinal.getAndIncrement());
-            return requested == null ? relation : bindRead(relation.getRead(), requested, bindings);
+            return requested == null ? relation : bindRead(relation.getRead(), requested, bindings, nativeVectorBuild);
         });
         if (bindings.size() != overlays.size()) {
             throw new IllegalArgumentException("Generated overlays must match exactly one serialized read each");
@@ -153,9 +187,9 @@ public final class GeneratedValuesOverlayPlanBinder {
     }
 
     private static Rel bindRead(ReadRel read, List<ReadOverlay> overlays,
-                                List<OperatorBinding> bindings) {
+                                List<OperatorBinding> bindings, boolean nativeVectorBuild) {
         requirePhysicalRead(read, overlays);
-        ReadLayout layout = prepareRead(read, overlays);
+        ReadLayout layout = prepareRead(read, overlays, nativeVectorBuild);
         NamedStruct schema = read.getBaseSchema();
         Map<Integer, ReadOverlay> targets = layout.targets();
         List<Integer> kept = layout.kept();
@@ -170,7 +204,7 @@ public final class GeneratedValuesOverlayPlanBinder {
                     .setStruct(currentSchema.getStruct().toBuilder()
                             .addTypes(schema.getStruct().getTypes(entry.getKey())))
                     .build();
-            relation = overlay(relation, currentSchema, nodeId, kept.size(),
+            relation = overlay(relation, currentSchema, nodeId, layout.sourceField(), layout.positionField(),
                     entry.getValue().binding().getCapability());
             bindings.add(entry.getValue().binding());
         }
@@ -189,36 +223,50 @@ public final class GeneratedValuesOverlayPlanBinder {
                 .setCommon(RelCommon.newBuilder().setEmit(originalEmit))).build();
     }
 
-    private static ReadLayout prepareRead(ReadRel read, List<ReadOverlay> overlays) {
+    private static ReadLayout prepareRead(ReadRel read, List<ReadOverlay> overlays, boolean nativeVectorBuild) {
         NamedStruct schema = read.getBaseSchema();
         List<String> names = SubstraitRelationLayout.topLevelNames(schema);
-        if (names.contains(SOURCE_OBJECT) || names.contains(POSITION)) {
+        if (names.contains(SOURCE_OBJECT) || (!nativeVectorBuild && names.contains(POSITION))) {
             throw new IllegalArgumentException("Generated physical read schema is invalid");
+        }
+        if (nativeVectorBuild && (!names.equals(List.of(POSITION, overlays.get(0).targetColumn()))
+                || !schema.getStruct().getTypes(0).hasI64()
+                || schema.getStruct().getTypes(0).getI64().getNullability()
+                        != Type.Nullability.NULLABILITY_REQUIRED
+                || read.hasFilter() || read.hasBestEffortFilter() || read.hasCommon())) {
+            throw new IllegalArgumentException(
+                    "Generated Native vector build requires the exact physical row position");
         }
         int fields = schema.getStruct().getTypesCount();
         List<Integer> original = SubstraitRelationLayout.outputMapping(read.getCommon(), fields);
         Map<Integer, ReadOverlay> targets = targetFields(schema, overlays);
         List<Integer> kept = java.util.stream.IntStream.range(0, fields).boxed()
                 .filter(field -> !targets.containsKey(field)).toList();
-        var extended = schema.toBuilder().addNames(SOURCE_OBJECT).addNames(POSITION)
+        var extended = schema.toBuilder().addNames(SOURCE_OBJECT)
                 .setStruct(schema.getStruct().toBuilder()
                         .addTypes(Type.newBuilder().setString(Type.String.newBuilder()
-                                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
-                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
                                 .setNullability(Type.Nullability.NULLABILITY_REQUIRED))));
-        var emitted = RelCommon.Emit.newBuilder().addAllOutputMapping(kept)
-                .addOutputMapping(fields).addOutputMapping(fields + 1);
-        Rel relation = Rel.newBuilder().setRead(read.toBuilder().setBaseSchema(extended)
-                .clearFilter().clearBestEffortFilter()
-                .setCommon(read.getCommon().toBuilder().setEmit(emitted))).build();
+        var emitted = RelCommon.Emit.newBuilder().addAllOutputMapping(kept).addOutputMapping(fields);
+        if (!nativeVectorBuild) {
+            extended.addNames(POSITION).getStructBuilder().addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED)));
+            emitted.addOutputMapping(fields + 1);
+        }
         NamedStruct currentSchema = SubstraitRelationLayout.projectSchema(
                 extended.build(), emitted.getOutputMappingList());
+        // The original generated value is virtual, not a physical connector field.
+        // Selected retained readers cannot prune a locator-bearing ReadRel by emit;
+        // freeze the actual physical columns rather than asking them to read the virtual target.
+        Rel relation = Rel.newBuilder().setRead(read.toBuilder().setBaseSchema(currentSchema)
+                .clearFilter().clearBestEffortFilter()
+                .setCommon(read.getCommon().toBuilder().clearEmit())).build();
 
-        return new ReadLayout(original, targets, kept, relation, currentSchema);
+        return new ReadLayout(original, targets, kept, relation, currentSchema, kept.size(),
+                nativeVectorBuild ? kept.indexOf(0) : kept.size() + 1);
     }
 
     private record ReadLayout(List<Integer> original, Map<Integer, ReadOverlay> targets, List<Integer> kept,
-                              Rel relation, NamedStruct schema) {}
+                              Rel relation, NamedStruct schema, int sourceField, int positionField) {}
 
     private static void requirePhysicalRead(ReadRel read, List<ReadOverlay> overlays) {
         if (!read.hasNamedTable() || !read.hasBaseSchema() || read.hasProjection()
@@ -244,11 +292,11 @@ public final class GeneratedValuesOverlayPlanBinder {
         return targets;
     }
 
-    private static Rel overlay(Rel input, NamedStruct output, String nodeId, int hiddenStart,
+    private static Rel overlay(Rel input, NamedStruct output, String nodeId, int sourceField, int positionField,
                                org.pangrova.protocol.v2.CapabilityRef capability) {
         var invocation = CapabilityInvocation.newBuilder().setCapability(capability)
-                .addArguments(argument("source_object_id", hiddenStart))
-                .addArguments(argument("row_position", hiddenStart + 1));
+                .addArguments(argument("source_object_id", sourceField))
+                .addArguments(argument("row_position", positionField));
         var detail = TableFunctionDetail.newBuilder().setPlanNodeId(nodeId)
                 .setInvocation(invocation).setOutputSchema(output);
         return Rel.newBuilder().setExtensionSingle(io.substrait.proto.ExtensionSingleRel.newBuilder()

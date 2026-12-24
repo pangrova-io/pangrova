@@ -2847,3 +2847,63 @@ current delegation authority under the shared authorization mutation gate.
 and security-disabled configurations register explicit rejection, not an unsecured
 implementation. Query UUIDs identify durable privilege mutation receipts.
 See [security semantics and verification limits](security.md#sql-privilege-administration).
+
+## Bounded sensor-time ASOF matching
+
+Use an explicit ASOF join to align a reference event with at most one
+observation from the same episode and any additional declared partition keys.
+The input time columns are signed BIGINT nanoseconds, not timestamps converted
+by the engine. Correct sensor clocks upstream and keep the correction version
+and original clock values in the source data.
+
+```sql
+SELECT r.frame_id, r.event_ns, o.observation_id, o.event_ns AS observation_ns
+FROM lake.training.frames r
+LEFT ASOF JOIN lake.training.observations o
+MATCH_CONDITION (r.event_ns >= o.event_ns)
+ON r.episode_id = o.episode_id
+TOLERANCE_NS 20000000
+TIE_BREAK BY (o.sequence, o.observation_id);
+```
+
+- The default matches the nearest observation **at or before** the reference
+  time. Add `MODE NEAREST` after the tie-break clause to permit future
+  observations. The tolerance includes both endpoints; equal distances prefer
+  the earlier time. Equal observation times use the lowest sequence, then the
+  lowest observation ID. Repeated complete observation identities are rejected.
+- Each equality in `ON` must use a direct BIGINT column from each input.
+  The time, sequence and ID columns are distinct direct BIGINT fields.
+  A NULL partition or time does not match; `LEFT ASOF` retains the reference
+  row with a NULL observation, while `ASOF` drops it. Neither form creates a
+  global row ordering. Expression subqueries and correlated inputs are not
+  supported by this version.
+- For independently partitionable read inputs, Pangrova moves both streams
+  through complete hash exchanges on the ordered `ON` keys. All rows of one
+  matching group go to exactly one compute owner; observations are not
+  broadcast and ordinary adaptive hash-join splitting is not used. When
+  parallel placement is disabled or cannot be proved, a single compute owner
+  receives both original inputs.
+- The default V1 compute owner rejects input above 65,536 rows or 64 MiB
+  of charged input and identity storage. An explicit V2
+  `RESOURCE_BUDGET (rows, bytes)` requires the original admitted memory and
+  spill grant and a complete externally published Shuffle before public
+  output. Dispatch requires a Worker that advertises the Native relation;
+  there is no ordinary-join fallback.
+- The V2 time-bucket candidate adds `TIME_BUCKET_NS width` after the resource
+  budget, for example `RESOURCE_BUDGET (100000, 100663296) TIME_BUCKET_NS 100000000`.
+  The width must be at least two nanoseconds, no larger than half the signed
+  BIGINT maximum, and strictly larger than the tolerance. A compatible
+  distributed HASH plan and a spare equality-key slot are required; otherwise
+  the explicit request fails closed. Each reference is routed to exactly one
+  home bucket. Each observation is scanned once and expanded through the
+  existing Native series into only the home and necessary adjacent buckets
+  (at most three); the original matching operation still chooses the one
+  winning observation, and the internal bucket is not a result field.
+  The actual expanded input, including halo rows, is subject to the original
+  task resource grant. The complete immutable producer publications and
+  untouched-bucket recovery contract are unchanged.
+- Time buckets are opt-in, not a change to ordinary V1 or V2 semantics. The
+  Java/serialized-plan tests and independent signed-boundary interval oracle
+  are not a substitute for the two-Worker packaged Native qualification.
+  Do not claim production skew throughput or general time-window splitting
+  until that same-revision qualification has passed.

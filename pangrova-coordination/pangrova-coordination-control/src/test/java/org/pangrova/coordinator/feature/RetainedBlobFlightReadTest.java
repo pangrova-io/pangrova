@@ -30,6 +30,12 @@ class RetainedBlobFlightReadTest {
         var selected = SourceSnapshotCodec.encode(source, binding);
 
         assertThat(RetainedBlobFlightRead.requireFrozenSource(original, source, selected)).isEqualTo(binding);
+        var typed = SourceSnapshotCodec.encodeExtent(source, binding);
+        assertThat(RetainedBlobFlightRead.requireFrozenSource(original, source, typed)).isEqualTo(binding);
+        assertThatThrownBy(() -> RetainedBlobFlightRead.requireFrozenSource(original, source,
+                typed.toBuilder().setVersion(3).build())).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> RetainedBlobFlightRead.requireFrozenSource(original, source,
+                typed.toBuilder().setClosureProfileValue(99).build())).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> RetainedBlobFlightRead.requireFrozenSource(deployment("changed"), source, selected))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> RetainedBlobFlightRead.requireFrozenSource(original, source,

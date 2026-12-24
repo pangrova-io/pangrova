@@ -5,6 +5,7 @@ import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.api.access.FileDeletionClient;
 import org.pangrova.file.api.access.FileListingClient;
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.StageObjectRetention;
 
 import java.io.IOException;
 import java.net.URI;
@@ -15,6 +16,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -45,11 +47,18 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
 
     private final HttpClient httpClient;
     private final String internalAuthSecret;
+    private final LongSupplier clock;
     private final ObjectMapper mapper = JsonMapperFactory.create();
 
     public WorkerFileClient(HttpClient httpClient, String internalAuthSecret) {
+        this(httpClient, internalAuthSecret, System::currentTimeMillis);
+    }
+
+    /** Uses the same clock as the signed grant issuer (also allows deterministic fixtures). */
+    public WorkerFileClient(HttpClient httpClient, String internalAuthSecret, LongSupplier clock) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
         this.internalAuthSecret = internalAuthSecret;
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /** Creates a client with the standard connection timeout. */
@@ -66,7 +75,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
                 + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
-                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+                .timeout(headTimeout(grant)).POST(HttpRequest.BodyPublishers.noBody());
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
@@ -75,6 +84,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             if (response.statusCode() != HTTP_OK) throw headFailed();
             var stat = mapper.readValue(response.body(), FileStat.class);
             if (stat == null || !grant.path().equals(stat.path())) throw headFailed();
+            requireHeadGrantLive(grant);
             return stat;
         } catch (IOException | IllegalArgumentException failure) {
             throw headFailed();
@@ -82,6 +92,106 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             Thread.currentThread().interrupt();
             throw headFailed();
         }
+    }
+
+    /** Calls the original authorized Worker; the returned exact proof must agree with the signed request. */
+    public StageObjectRetention.Proof requireRetention(FileAccessGrant grant, StageObjectRetention.Challenge expected) {
+        Objects.requireNonNull(grant);
+        Objects.requireNonNull(expected).requireInlineProofBudget();
+        if (!"retention_proof".equals(grant.operation())) {
+            throw new IllegalArgumentException("An original Stage retention grant is required");
+        }
+        try {
+            var response = retentionExchange(grant, "retention-proof", MAX_METADATA_BYTES);
+            if (response.statusCode() != HTTP_OK) throw retentionFailed();
+            var proof = mapper.readValue(response.body(), StageObjectRetention.Proof.class).require(expected);
+            requireRetainedGrantLive(grant);
+            return proof;
+        } catch (IOException | IllegalArgumentException failure) {
+            throw retentionFailed();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw retentionFailed();
+        }
+    }
+
+    /** Reopens only the retained Stage window named in the original signed grant. */
+    public StageObjectRetention.JoinedWindow readRetentionWindow(FileAccessGrant grant,
+            StageObjectRetention.Challenge expected, StageObjectRetention.Window window) {
+        Objects.requireNonNull(expected);
+        Objects.requireNonNull(window);
+        if (!"retention_window".equals(Objects.requireNonNull(grant).operation())) {
+            throw new IllegalArgumentException("An original Stage retention window grant is required");
+        }
+        try {
+            var response = retentionExchange(grant, "retention-window", 128 * 1024);
+            if (response.statusCode() != HTTP_OK) throw retentionFailed();
+            var joined = mapper.readValue(response.body(), StageObjectRetention.JoinedWindow.class)
+                    .require(expected, window);
+            requireRetainedGrantLive(grant);
+            return joined;
+        } catch (IOException | IllegalArgumentException failure) {
+            throw retentionFailed();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw retentionFailed();
+        }
+    }
+
+    private HttpResponse<byte[]> retentionExchange(FileAccessGrant grant, String operation, int limit)
+            throws IOException, InterruptedException {
+        long now = requireRetainedGrantLive(grant);
+        long millis = Math.min(StageObjectRetention.IO_TIMEOUT.toMillis(), grant.expiresAtEpochMillis() - now);
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/" + operation + "?descriptor="
+                + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
+                + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
+        // Account for request construction before sending; never renew a signed
+        // window by restarting the generic 30-second control response timeout.
+        now = requireRetainedGrantLive(grant);
+        millis = Math.min(millis, grant.expiresAtEpochMillis() - now);
+        var request = retentionRequest(uri, Duration.ofMillis(millis));
+        var response = exchange(request, limit);
+        requireRetainedGrantLive(grant);
+        return response;
+    }
+
+    /** Rechecks the original internal signed window deadline for bytes recovered by the same owner. */
+    public void requireCurrentRetentionWindowGrant(FileAccessGrant grant) {
+        if (!"retention_window".equals(Objects.requireNonNull(grant).operation())) {
+            throw new IllegalArgumentException("An original Stage retention window grant is required");
+        }
+        requireRetainedGrantLive(grant);
+    }
+
+    private long requireRetainedGrantLive(FileAccessGrant grant) {
+        long now = clock.getAsLong();
+        if (now >= grant.expiresAtEpochMillis()) throw retentionFailed();
+        return now;
+    }
+
+    private HttpRequest retentionRequest(URI uri, Duration timeout) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
+                .timeout(timeout).POST(HttpRequest.BodyPublishers.noBody());
+        if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
+            builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
+        }
+        return builder.build();
+    }
+
+    private static PangrovaException retentionFailed() {
+        return new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                "Worker could not prove immutable Stage object retention");
+    }
+
+    private Duration headTimeout(FileAccessGrant grant) {
+        long now = requireHeadGrantLive(grant);
+        return Duration.ofMillis(Math.min(TIMEOUT.toMillis(), grant.expiresAtEpochMillis() - now));
+    }
+
+    private long requireHeadGrantLive(FileAccessGrant grant) {
+        long now = clock.getAsLong();
+        if (now >= grant.expiresAtEpochMillis()) throw headFailed();
+        return now;
     }
 
     private static PangrovaException headFailed() {
@@ -100,6 +210,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             if (result.hasMore() || result.files().stream().anyMatch(file -> !file.path().equals(grant.path()))) {
                 throw invalidListing();
             }
+            requireHeadGrantLive(grant);
             return result;
         }
         return list(grant, pageToken, DEFAULT_LIST_PAGE_SIZE);
@@ -117,11 +228,12 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
 
     private FileListing page(FileAccessGrant grant, String pageToken, int pageSize, String endpoint) {
         FileListing.requireToken(pageToken);
+        boolean exact = "head".equals(grant.operation());
         URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space" + endpoint);
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .timeout(TIMEOUT)
+                .timeout(exact ? headTimeout(grant) : TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(
                         body(new ListRequest(grant.descriptor(), grant.signature(),
                                 pageToken, pageSize))));
@@ -135,7 +247,9 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                         "Worker listing failed with HTTP " + response.statusCode()
                                 + " at " + grant.workerUrl());
             }
-            return listing(response.body(), grant.path(), pageToken, pageSize);
+            var result = listing(response.body(), grant.path(), pageToken, pageSize);
+            if (exact) requireHeadGrantLive(grant);
+            return result;
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "Worker listing failed at " + grant.workerUrl() + ": "
@@ -257,9 +371,16 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     }
 
     private HttpResponse<byte[]> exchange(HttpRequest request, int limit) throws IOException, InterruptedException {
+        long budget = request.timeout().orElse(TIMEOUT).toNanos();
+        long started = System.nanoTime();
         var pending = httpClient.sendAsync(request, ignored -> new BoundedHttpBodySubscriber(limit));
         try {
-            return pending.get(TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            long left = budget - (System.nanoTime() - started);
+            var response = pending.get(Math.max(left, 0), java.util.concurrent.TimeUnit.NANOSECONDS);
+            if (System.nanoTime() - started >= budget) {
+                throw new java.util.concurrent.TimeoutException("Worker control response exceeded its deadline");
+            }
+            return response;
         } catch (java.util.concurrent.TimeoutException timeout) {
             throw new IOException("Worker control response exceeded its deadline", timeout);
         } catch (java.util.concurrent.ExecutionException failure) {

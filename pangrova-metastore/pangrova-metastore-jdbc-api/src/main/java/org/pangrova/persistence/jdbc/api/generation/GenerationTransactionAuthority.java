@@ -43,4 +43,11 @@ public interface GenerationTransactionAuthority {
     /** Authorizes a persisted submission subject before its durable job and stage graph exist. */
     void requireCurrent(Connection connection, String tenantId, String principal,
                         DeferredAuthorizationScope authorizationScope) throws SQLException;
+
+    /** Authorizes an exact generated ANN reader under the current tenant and original table policy owner. */
+    default void requireGeneratedAnnReader(Connection connection, String tenant, String principal,
+            DeferredAuthorizationScope originalSource, DeferredAuthorizationScope.TablePermission read)
+            throws SQLException {
+        throw new UnsupportedOperationException("Current generated ANN read authorization is unavailable");
+    }
 }

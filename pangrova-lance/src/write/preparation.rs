@@ -686,6 +686,7 @@ async fn candidate_reference(
     .await
     .map_err(|error| error.to_string())?;
     Ok(Some(wire::AcceptedSourceSnapshotRef {
+        closure_profile: 0,
         catalog: inputs.binding.catalog.clone(),
         table_id: inputs.reservation.table_id.clone(),
         table_generation: inputs.reservation.table_generation,

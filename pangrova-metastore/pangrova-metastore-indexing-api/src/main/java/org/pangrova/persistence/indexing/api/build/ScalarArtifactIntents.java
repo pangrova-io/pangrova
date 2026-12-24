@@ -45,9 +45,14 @@ public interface ScalarArtifactIntents {
         throw new UnsupportedOperationException("Versioned scalar artifact tracking is required");
     }
 
-    /** Reclamation additionally requires the current unreferenced retirement or orphan claim. */
+    /** Resolve the original receipt; external reclamation separately requires the durable handoff. */
     default ObjectReceipt requireScalarObject(ObjectScope scope, String path, boolean reclaim) {
         throw new UnsupportedOperationException("Versioned scalar artifact authority is required");
+    }
+
+    /** Reserve the exact original remote revision before issuing the externally visible delete. */
+    default void reserveScalarObjectReclaim(ObjectScope scope, String path, ObjectReceipt receipt) {
+        throw new UnsupportedOperationException("Versioned scalar reclamation authority is required");
     }
 
     default void beginScalarArtifactWrite(ScalarArtifactIntent intent) {

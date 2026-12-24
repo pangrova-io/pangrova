@@ -91,17 +91,21 @@ inline constexpr std::string_view kBm25RetrievalVersion = "1.0.0";
 inline constexpr std::string_view kGeneratedValuesArtifactBuildId =
     "pangrova.artifact.build.generated_values";
 inline constexpr std::string_view kGeneratedValuesArtifactBuildVersion =
-    "2.0.0";
+    "3.0.0";
 inline constexpr std::string_view kGeneratedValuesArtifactFormatId =
     "pangrova.generated-values.segment";
-inline constexpr uint32_t kGeneratedValuesArtifactFormatMajor = 2;
+inline constexpr uint32_t kGeneratedValuesArtifactFormatMajor = 3;
 inline constexpr uint64_t kGeneratedValuesArtifactMaxRows = 1'000'000;
 inline constexpr std::string_view kGeneratedValuesOverlayId =
     "pangrova.generated-values.overlay";
-inline constexpr std::string_view kGeneratedValuesOverlayVersion = "2.0.0";
+inline constexpr std::string_view kGeneratedValuesOverlayVersion = "3.0.0";
+inline constexpr std::string_view kGeneratedValuesBackgroundOverlayId = "pangrova.generated-values.background-overlay";
+inline constexpr std::string_view kGeneratedValuesBackgroundOverlayVersion = "1.0.0";
 inline constexpr std::string_view kTabularExportId =
     "pangrova.artifact.export.tabular";
 inline constexpr std::string_view kTabularExportVersion = "1.0.0";
+inline constexpr std::string_view kTabularTypedVectorId = "pangrova.tabular-export.typed-vector";
+inline constexpr std::string_view kTabularTypedVectorVersion = "1.0.0";
 inline constexpr std::string_view kTabularExportFormatId =
     "pangrova.tabular-export.arrow-stream";
 inline constexpr uint32_t kTabularExportFormatMajor = 1;
@@ -203,6 +207,7 @@ std::string generatedValuesArtifactFormatSignature();
 bool isGeneratedValuesArtifactBuild(
     const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::ArtifactFormatRef generatedValuesArtifactFormat();
+pangrova::protocol::v2::ArtifactFormatRef historicalGeneratedValuesArtifactFormat();
 pangrova::protocol::v2::CapabilityDescriptor
 generatedValuesArtifactBuildDescriptor();
 
@@ -210,12 +215,18 @@ std::string generatedValuesOverlaySignature();
 bool isGeneratedValuesOverlay(
     const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::CapabilityDescriptor generatedValuesOverlayDescriptor();
+bool isGeneratedValuesBackgroundOverlay(const pangrova::protocol::v2::CapabilityRef& capability);
+bool isAnyGeneratedValuesOverlay(const pangrova::protocol::v2::CapabilityRef& capability);
+pangrova::protocol::v2::CapabilityDescriptor generatedValuesBackgroundOverlayDescriptor();
 
 std::string tabularExportSignature();
 std::string tabularExportFormatSignature();
 bool isTabularExport(
     const pangrova::protocol::v2::CapabilityRef& capability);
+bool isTypedTabularExport(const pangrova::protocol::v2::CapabilityRef& capability);
+bool isAnyTabularExport(const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::ArtifactFormatRef tabularExportFormat();
 pangrova::protocol::v2::CapabilityDescriptor tabularExportDescriptor();
+pangrova::protocol::v2::CapabilityDescriptor typedTabularExportDescriptor();
 
 }  // namespace pangrova::capability

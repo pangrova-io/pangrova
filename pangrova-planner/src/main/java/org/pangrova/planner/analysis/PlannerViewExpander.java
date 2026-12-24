@@ -12,6 +12,7 @@ import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.sql2rel.StandardConvertletTable;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -35,8 +36,14 @@ final class PlannerViewExpander implements RelOptTable.ViewExpander {
         this.operators = operators;
     }
 
-    static SqlToRelConverter.Config converterConfig() {
-        return SqlToRelConverter.config().addRelBuilderConfigTransform(config -> config.withBloat(-1));
+    static SqlToRelConverter.Config converterConfig(SqlNode validated, boolean explicitTemporal) {
+        var config = SqlToRelConverter.config().addRelBuilderConfigTransform(builder -> builder.withBloat(-1));
+        if (explicitTemporal || TemporalMatchPlanning.containsMatch(validated)) {
+            // Keep expression subqueries explicit so temporal admission can reject
+            // them before Calcite rewrites or trims the independent match predicate.
+            return config.withDecorrelationEnabled(false).withExpand(false).withTrimUnusedFields(false);
+        }
+        return config;
     }
 
     @Override
@@ -56,10 +63,12 @@ final class PlannerViewExpander implements RelOptTable.ViewExpander {
             }
             var scopedCatalog = catalog.withSchemaPath(schemaPath);
             var validator = PlannerComponentFactory.buildValidator(operators, scopedCatalog, cluster.getTypeFactory());
+            var temporal = TemporalMatchPlanning.capture(query);
             var validated = validator.validate(query);
             var converter = new SqlToRelConverter(this, validator, scopedCatalog, cluster,
-                    StandardConvertletTable.INSTANCE, converterConfig());
-            return converter.convertQuery(validated, false, false);
+                    StandardConvertletTable.INSTANCE, converterConfig(validated, temporal.isPresent()));
+            var converted = converter.convertQuery(validated, false, false);
+            return converted.withRel(TemporalMatchPlanning.bind(converted.rel, temporal));
         } finally {
             active.pop();
         }

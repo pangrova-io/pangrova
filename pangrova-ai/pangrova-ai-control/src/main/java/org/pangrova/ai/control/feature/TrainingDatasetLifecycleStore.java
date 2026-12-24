@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -310,7 +311,16 @@ public interface TrainingDatasetLifecycleStore {
     record ReadRequest(Key key, String manifestSha256, String principal, String readId,
                        Long start, Long stop, List<String> columns, String workerId,
                        String workerIncarnation, String ownerId, String ownerIncarnation,
-                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy) {
+                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy,
+                       Optional<DatasetDerivedMediaAuthority.DerivedMediaReadIdentity> derivedReadBinding) {
+        public ReadRequest(Key key, String manifestSha256, String principal, String readId,
+                Long start, Long stop, List<String> columns, String workerId, String workerIncarnation,
+                String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt,
+                TrainingDatasetReadStrategy strategy) {
+            this(key, manifestSha256, principal, readId, start, stop, columns, workerId, workerIncarnation,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, strategy, Optional.empty());
+        }
+
         public ReadRequest(Key key, String manifestSha256, String principal, String readId, long start, long stop,
                 List<String> columns, String workerId, String workerIncarnation, String ownerId,
                 String ownerIncarnation, long ownerFence, Instant expiresAt) {
@@ -323,8 +333,18 @@ public interface TrainingDatasetLifecycleStore {
             return new ReadRequest(key, manifestSha256, principal, readId, null, null, columns, null, null,
                     ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.SNAPSHOT);
         }
+        public ReadRequest withDerivedReadBinding(DatasetDerivedMediaAuthority authority) {
+            return new ReadRequest(key, manifestSha256, principal, readId, start, stop, columns, workerId,
+                    workerIncarnation, ownerId, ownerIncarnation, ownerFence, expiresAt, strategy,
+                    Optional.of(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(authority)));
+        }
+
         public ReadRequest {
             Objects.requireNonNull(key);
+            Objects.requireNonNull(derivedReadBinding);
+            if (derivedReadBinding.isPresent() && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                throw new IllegalArgumentException("Derived read authority requires its original snapshot lease");
+            }
             requireDigest(manifestSha256);
             requireText(principal, "read principal");
             requireText(readId, "read id");
@@ -514,6 +534,9 @@ public interface TrainingDatasetLifecycleStore {
     List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
             Optional<GenerationManifest> publishedManifest);
 
+    /** Reserve the original exact provider revision before any irreversible operation. */
+    boolean reserveArtifactReclaim(Key key, ArtifactReclaim receipt, ExactObjectRevision revision, Instant now);
+
     /** Revalidate a provider operation against the current immutable retirement receipt. */
     boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now);
 
@@ -553,6 +576,163 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
+
+    /** Inspect only the original paged declaration owner's durable admission and proof progress. */
+    default DatasetMediaPageDeclaration.Progress mediaDeclarationProgress(Key key, String principal, Instant now) {
+        throw new UnsupportedOperationException("Paged media declaration progress is unavailable");
+    }
+
+    /** Capture current original authorization revision and subject; reset only metadata checks if changed. */
+    default DatasetMediaPageDeclaration.AuthorityCheck beginPagedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
+    /** Fetch one already verified page needing original Stage metadata requalification. */
+    default DatasetMediaPageDeclaration.Page pagedMediaAuthorityPage(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
+    /** Commit the exact next current Stage authorization check after independent authorization. */
+    default DatasetMediaPageDeclaration.AuthorityCheck recordPagedMediaAuthority(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
+    /** Next unverified original declaration; the owner remains PUBLISHING and inaccessible to readers. */
+    default Optional<DatasetMediaPageDeclaration.Page> nextPagedMediaProof(Key key, Intent intent, Instant now) {
+        throw new UnsupportedOperationException("Paged media proof is unavailable");
+    }
+
+    /** Rechecks the original retained source custody for a single page during provider verification. */
+    default void requirePagedMediaPublicationCustody(Key key, Intent intent, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Paged media custody is unavailable");
+    }
+
+    /** Commit only one exact independently verified page behind its original publication owner. */
+    default void recordPagedMediaProof(Key key, Intent intent, int ordinal,
+            DatasetExternalMediaManifest proof, Instant now) {
+        throw new UnsupportedOperationException("Paged media proof is unavailable");
+    }
+
+    /** One already proved original media/assignment page awaiting actual retained-slice verification. */
+    default Optional<DatasetPagedMediaQualityDeclaration.ProofPage> nextPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        throw new UnsupportedOperationException("Paged quality verification is unavailable");
+    }
+
+    /** Persist exact independently observed slice digests under the original current Dataset owner. */
+    default int recordPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority,
+            int ordinal, Map<String, String> verifiedSlices, Instant now) {
+        throw new UnsupportedOperationException("Paged quality verification is unavailable");
+    }
+
+    /** Current read-only qualification of the original published media root. */
+    default DatasetMediaPageDeclaration.AuthorityCheck beginPublishedQualityAuthority(
+            Key key, String root, String principal, String subject, Instant now) {
+        throw new UnsupportedOperationException("Published paged quality authorization is unavailable");
+    }
+
+    default DatasetMediaPageDeclaration.AuthorityCheck recordPublishedQualityAuthority(Key key, String root,
+            String principal, DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Published paged quality authorization is unavailable");
+    }
+
+    /** Advances at most 128 immutable retained slices in the original global quality scan. */
+    default boolean advancePagedQualityScan(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        throw new UnsupportedOperationException("Paged quality scan is unavailable");
+    }
+
+    /** Atomically makes the complete original proof tree visible under the original snapshot owner. */
+    default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        throw new UnsupportedOperationException("Paged media publication is unavailable");
+    }
+
+    /** Same original paged publication, with the independently complete derived source authority. */
+    default Version markPagedDerivedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck outputAuthority, DatasetDerivedMediaAuthority sourceAuthority,
+            Instant now) {
+        throw new UnsupportedOperationException("Paged derived media publication is unavailable");
+    }
+
+    /** Read one original declaration page, not an access grant. */
+    default Optional<DatasetMediaPageDeclaration.Page> externalMediaDeclarationPage(Key key, int ordinal) {
+        throw new UnsupportedOperationException("Paged media declaration read is unavailable");
+    }
+
+    /** Resolve one exact immutable member to its original page without reconstructing the roster. */
+    default Optional<Integer> externalMediaDeclarationOrdinal(Key key, String memberId) {
+        throw new UnsupportedOperationException("Paged media declaration lookup is unavailable");
+    }
+
+    /** Persist one exact, bounded declaration page of the original Dataset version. */
+    default void appendMediaDeclarationPage(Key key, String definitionSha256, String principal,
+            DatasetMediaPageDeclaration.Page page, Instant now) {
+        throw new UnsupportedOperationException("Paged media declaration intake is unavailable");
+    }
+
+    /** Begin or resume the current authorization witness of an exact persisted derivation recipe. */
+    default DatasetDerivedMediaAuthority beginDerivedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Commit the next independently authorized original input or predecessor page under its existing owner. */
+    default DatasetDerivedMediaAuthority recordDerivedMediaAuthority(Key key, Intent intent,
+            DatasetDerivedMediaAuthority expected, DatasetDerivedMediaAuthority.Cursor cursor, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Recheck the original published recipe without mistaking a historical Stage check for current authority. */
+    default void requirePublishedDerivedMediaAuthority(Key key, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Recheck the exact complete ancestry of the original authenticated reader. */
+    default void requireCurrentPublishedDerivedMediaAuthority(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
+            Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Publish bounded output only after every paged original input was checked at the same authorization epoch. */
+    default Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            DatasetDerivedMediaAuthority authority, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
+    Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
+
+    /** Records one idempotent human review against the original retained media release. */
+    DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
+            DatasetExternalMediaAnnotation.Command command, String actor, Instant now);
+
+    /** Verifies that an exact retained release still has every required review across its data ancestry. */
+    boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now);
+
+    /** Checks the original accepted Stage copies and active retained source before provider I/O. */
+    void requireManagedExternalMediaPublication(Key key, Intent intent, String definitionSha256, Instant now);
+
+    /** Revalidates the selected managed copy against the original retained snapshot owner's current hold. */
+    void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
+            Set<String> selectedMembers, Instant now);
+
+    /** Retrieves metadata-only passing evidence from the original immutable proof root. */
+    Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key);
+
+    /** Reopens the immutable metadata root; it does not grant access to bytes. */
+    Optional<DatasetExternalMediaManifest> externalMedia(Key key);
+
+    /** Bounded ordinal lookup against one already committed proof root; it is not a read grant. */
+    Optional<DatasetExternalMediaManifest.Page> externalMediaPage(Key key, int ordinal);
+
 
     /**
      * Publishes the exact generic manifest and verifies its scoped output receipts while
@@ -610,6 +790,24 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Authorizes and acquires the exact live version, serialized against retirement. */
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
+
+    /**
+     * Internal pre-admission qualification of the ordinary paged derived snapshot's original
+     * data ancestry, bound to the actual admitted reader and execution owner. This creates
+     * no read lease and grants no data access. Public admission remains separately required.
+     */
+    default void requireDerivedSnapshotAncestryQualification(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        throw new UnsupportedOperationException("Derived snapshot ancestry qualification is unavailable");
+    }
+
+    /** Prepare the original read under the exact authenticated current ancestry witness, not a caller token. */
+    default ReadLease prepareDerivedSnapshotRead(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        throw new UnsupportedOperationException("Derived snapshot read admission is unavailable");
+    }
 
     /** Internal data qualification of an already-published, retained materialized source vector. */
     default ReadLease prepareMaterializedQualificationRead(ReadRequest request, Intent intent, Instant now) {
@@ -698,6 +896,12 @@ public interface TrainingDatasetLifecycleStore {
     default ReadLease requireCurrentSnapshotRead(ReadRequest request, Instant now) {
         throw new UnsupportedOperationException("Original current snapshot read proof is unavailable");
     }
+
+    /**
+     * Rechecks current authority for an exact active public lease. A returned lease records
+     * durable close intent, never proof of drain. Absence grants no read or renewal authority.
+     */
+    Optional<ReadLease> requestCloseIfAuthorizationRevoked(ReadRequest request, Instant now);
 
     /** Makes a prepared worker response visible only while its read is still open. */
     boolean activateRead(ReadRequest request, Instant now);

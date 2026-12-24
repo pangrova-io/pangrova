@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.IcebergIndexTestSessions;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -592,7 +593,9 @@ class IcebergCompactionExecutorTest {
         var second = new SnapshotPinOwner("index-two", 0, "attempt-two");
         var replacement = new SnapshotPinOwner("index-one", 1, "attempt-three");
         var metadata = new IcebergMetadata(catalog, CATALOG_NAME);
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = metadata
+                .getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                .orElseThrow().getSnapshotPinProvider().orElseThrow();
         pins.pinSnapshot(CATALOG_NAME, NAMESPACE, name, oldToken, first);
         pins.pinSnapshot(CATALOG_NAME, NAMESPACE, name, oldToken, second);
 
@@ -613,7 +616,9 @@ class IcebergCompactionExecutorTest {
         var reopenedCatalog = buildHadoopCatalog();
         try {
             var reopened = new IcebergMetadata(reopenedCatalog, CATALOG_NAME);
-            var reopenedPins = reopened.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+            var reopenedPins = reopened
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                    .orElseThrow().getSnapshotPinProvider().orElseThrow();
             reopenedPins.validateSnapshotPin(CATALOG_NAME, NAMESPACE, name, oldToken, first);
             reopenedPins.validateSnapshotPin(CATALOG_NAME, NAMESPACE, name, oldToken, second);
             assertThat(readRowsAtSnapshot(table, oldSnapshot)).extracting(row -> row.getField("id"))

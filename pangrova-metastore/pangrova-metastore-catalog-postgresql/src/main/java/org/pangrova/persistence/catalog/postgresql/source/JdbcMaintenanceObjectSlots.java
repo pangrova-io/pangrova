@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -276,6 +278,11 @@ final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
     }
 
     private void insertAll(Connection c, List<Slot> slots) throws SQLException {
+        var packs = slots.stream().filter(slot -> PackRegistration.reservedExtentPath(
+                        slot.target().provider().name(), slot.target().objectKey()))
+                .map(slot -> new PackRegistration(slot.target().provider().name(),
+                        slot.target().objectKey(), null)).toList();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, packs);
         // One bounded immutable inventory: no growing JSON, no repeated per-object count scans.
         try (var insert = c.prepareStatement("""
                 INSERT INTO write_commit_reserved_objects

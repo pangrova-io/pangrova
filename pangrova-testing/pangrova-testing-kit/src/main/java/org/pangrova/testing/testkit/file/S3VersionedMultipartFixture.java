@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
@@ -46,6 +47,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private final Map<String, Upload> uploads = new HashMap<>();
     private final Map<String, Stored> current = new HashMap<>();
     private final Map<Revision, Stored> revisions = new HashMap<>();
+    private final Map<Revision, Instant> complianceRetention = new HashMap<>();
     private final List<String> calls = new CopyOnWriteArrayList<>();
     private final List<String> owners = new CopyOnWriteArrayList<>();
     private final List<Boolean> signed = new CopyOnWriteArrayList<>();
@@ -111,6 +113,14 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     public synchronized List<CurrentObject> currentObjects() {
         return current.entrySet().stream().map(entry -> new CurrentObject(entry.getKey(),
                 entry.getValue().version(), entry.getValue().size())).toList();
+    }
+
+    /** Models an independently retained exact fixture version, never the mutable current key. */
+    public synchronized void protectComplianceVersion(String key, String version, Instant retainUntil) {
+        var revision = new Revision(key, version);
+        if (!revisions.containsKey(revision) || complianceRetention.putIfAbsent(revision, retainUntil) != null) {
+            throw new IllegalArgumentException("Compliance retention requires an existing previously unsealed version");
+        }
     }
 
     /** Read fixture-owned bytes using bounded scratch, independent of provider requests. */
@@ -333,6 +343,11 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             return;
         }
         metadata(exchange, object);
+        var retainedUntil = complianceRetention.get(new Revision(key, object.version()));
+        if (retainedUntil != null) {
+            exchange.getResponseHeaders().set("x-amz-object-lock-mode", "COMPLIANCE");
+            exchange.getResponseHeaders().set("x-amz-object-lock-retain-until-date", retainedUntil.toString());
+        }
         if (omitCurrentHeadVersion && value(query, "versionId") == null) {
             exchange.getResponseHeaders().remove("x-amz-version-id");
         }

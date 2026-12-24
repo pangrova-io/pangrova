@@ -197,6 +197,153 @@ class TrainingDatasetStorageAuthorityTest {
                 name -> { throw new AssertionError("Undeclared ordinary storage must not query profiles"); })).isEmpty();
     }
 
+    @Test
+    void independentTypedS3TargetReopensOnlyItsFrozenDeployment() {
+        var source = s3Catalog("source", "s3://source-bucket/warehouse", 1);
+        var target = s3Catalog("target", "s3://target-bucket/warehouse", 1);
+        var changed = s3Catalog("target", "s3://target-bucket/warehouse", 2);
+        var store = new TestDeployments();
+        var catalogs = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), store,
+                TestHandle::new, null, null);
+        try {
+            catalogs.register(source);
+            catalogs.register(target);
+            var bound = TrainingDatasetStorageAuthority.bindDeployment(
+                    org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "target", "tenant"),
+                    target.properties().get("warehouse") + "/exports/v2/generation", false);
+            String marker = org.pangrova.common.crypto.Sha256Digests.sha256Hex(bound.getCatalog().toByteArray());
+            var version = typedVersion(bound);
+            assertThat(TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1, Optional.of(marker)))
+                    .isEqualTo(bound);
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1))
+                    .hasMessageContaining("frozen owner");
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1,
+                    Optional.of("b".repeat(64)))).hasMessageContaining("frozen storage authority");
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 2,
+                    Optional.of(marker))).hasMessageContaining("frozen storage authority");
+            var old = TrainingDatasetStorageAuthority.bindDeployment(
+                    org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "source", "tenant"),
+                    source.properties().get("warehouse") + "/exports/v2/generation", false);
+            assertThat(TrainingDatasetStorageAuthority.requireCurrent(catalogs, typedVersion(old), 1))
+                    .isEqualTo(old);
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, typedVersion(old), 1,
+                    Optional.of(marker))).hasMessageContaining("frozen storage authority");
+            store.saveCatalogDescriptor(changed);
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1,
+                    Optional.of(marker))).isInstanceOf(RuntimeException.class);
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    @Test
+    void independentTypedOssTargetReopensExactProviderNotS3OrPrivateAlias() {
+        var source = s3Catalog("source", "s3://source-bucket/warehouse", 1);
+        var target = new CatalogDescriptor("target", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", "oss://target-bucket/warehouse",
+                        "native.storage.oss.endpoint", "https://localhost:9000", "native.storage.oss.region", "cn-hangzhou",
+                        "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true"),
+                "", Set.of("tenant"), "target-instance", 1);
+        var store = new TestDeployments();
+        var catalogs = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), store,
+                TestHandle::new, null, null);
+        try {
+            catalogs.register(source);
+            catalogs.register(target);
+            var bound = TrainingDatasetStorageAuthority.bindDeployment(
+                    org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "target", "tenant"),
+                    "oss://target-bucket/warehouse/exports/v2/generation", true);
+            String marker = org.pangrova.common.crypto.Sha256Digests.sha256Hex(bound.getCatalog().toByteArray());
+            var version = typedVersion(bound);
+            var declared = new org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.IndependentTarget(
+                    marker, true);
+            assertThat(TrainingDatasetStorageAuthority.requireCurrentTarget(catalogs, version, 1,
+                    Optional.of(declared))).isEqualTo(bound);
+            assertThat(TrainingDatasetStorageAuthority.exactLocation(bound, target, Map.of()).profile().type())
+                    .isEqualTo(StorageType.OSS);
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1,
+                    Optional.of(marker))).hasMessageContaining("frozen storage authority");
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1))
+                    .hasMessageContaining("frozen owner");
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    private static CatalogDescriptor s3Catalog(String name, String warehouse, long revision) {
+        return new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", warehouse, "native.storage.s3.endpoint", "https://localhost:9000",
+                        "native.storage.s3.region", "us-east-1", "native.storage.s3.path-style-access", "true",
+                        "native.storage.s3.tls-enabled", "true"), "", Set.of("tenant"), name + "-instance", revision);
+    }
+
+    private static org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version typedVersion(
+            ArtifactStorageAuthority authority) {
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
+                new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                        "tenant", "target", "ml", "dataset"), 1);
+        var source = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                "source.raw.docs", "7", "ICEBERG", "uuid", "s3://source-bucket/warehouse/docs", "schema");
+        byte[] schema = {1};
+        var definition = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition(
+                key, source, java.util.List.of("payload"), java.util.Base64.getEncoder().encodeToString(schema),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(schema), java.time.Instant.EPOCH, "pin",
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED, "a".repeat(64));
+        var export = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Export(
+                "artifact", "generation", "job", java.util.Base64.getEncoder().encodeToString(authority.toByteArray()));
+        return new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version(definition,
+                org.pangrova.ai.control.enums.TrainingDatasetState.PUBLISHING,
+                org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED,
+                Optional.empty(), Optional.of(export), Optional.empty());
+    }
+
+    private static final class TestDeployments
+            implements org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository {
+        private final Map<String, CatalogDescriptor> descriptors = new java.util.HashMap<>();
+
+        @Override public void saveCatalogDescriptor(CatalogDescriptor descriptor) {
+            descriptors.put(descriptor.name(), descriptor);
+        }
+        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
+            return Optional.ofNullable(descriptors.get(name));
+        }
+        @Override public Optional<CatalogDescriptor> findCatalogDescriptorRevision(
+                String name, String incarnationId, long revision) {
+            return getCatalogDescriptor(name).filter(value -> value.incarnationId().equals(incarnationId)
+                    && value.revision() == revision);
+        }
+        @Override public boolean deleteCatalogDescriptor(
+                org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity expected) {
+            return descriptors.values().removeIf(value -> value.identity().equals(expected));
+        }
+        @Override public java.util.List<CatalogDescriptor> listAllCatalogDescriptors() {
+            return java.util.List.copyOf(descriptors.values());
+        }
+    }
+
+    private record TestHandle(CatalogDescriptor descriptor) implements org.pangrova.metadata.api.catalog.CatalogHandle {
+        @Override public CatalogDescriptor getDescriptor() { return descriptor; }
+
+        @Override public CatalogState getState() { return descriptor.state(); }
+        @Override public void setState(CatalogState state) { throw new UnsupportedOperationException(); }
+        @Override public org.pangrova.connector.api.metadata.ConnectorMetadata getMetadata(
+                org.pangrova.connector.api.session.ConnectorSession session) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public org.pangrova.connector.api.metadata.ConnectorSplitManager getSplitManager() {
+            throw new UnsupportedOperationException();
+        }
+        @Override public org.pangrova.connector.api.data.ConnectorPageSourceProvider getPageSourceProvider() {
+            throw new UnsupportedOperationException();
+        }
+        @Override public org.pangrova.metadata.api.catalog.CatalogHealthStatus checkHealth() {
+            return org.pangrova.metadata.api.catalog.CatalogHealthStatus.healthy();
+        }
+        @Override public void shutdown() {}
+    }
+
     private static CatalogDescriptor declaredOssCatalog(UUID reference) {
         return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 Map.of("warehouse", "oss://bucket/warehouse",

@@ -16,11 +16,14 @@ import org.pangrova.generation.api.publication.GenerationManifest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 
 /** Durable, lease-fenced control plane for generic immutable artifact builds. */
 @Internal
 public interface GenerationJobStore {
+    int GENERATED_ANN_SOURCE_WINDOW = 256;
 
     void createJob(
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
@@ -107,6 +110,48 @@ public interface GenerationJobStore {
     void retainSnapshotPinForExecution(
             String tenantId, String artifactId, String generation,
             String sourceSnapshot, String executionId);
+
+    /** Selects and retains the exact two original owners for a bounded live generated ANN read. */
+    default GeneratedAnnRead retainGeneratedAnnRead(GenerationManifest index,
+            org.pangrova.execution.api.ownership.ExecutionAnchor query, String principal,
+            java.util.Map<String, GeneratedAnnQuerySource> sources,
+            GeneratedAnnModelCheck modelCheck) {
+        throw new UnsupportedOperationException("Generated ANN query transaction is unavailable");
+    }
+
+    /** Wire-stable physical selection and independently bound catalog deployment of the current query. */
+    record GeneratedAnnQuerySource(String splitId, String catalogDeploymentSha256) {
+        public GeneratedAnnQuerySource {
+            if (splitId == null || splitId.isBlank()) throw new IllegalArgumentException("Missing generated ANN split");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(catalogDeploymentSha256,
+                    "generated ANN query catalog deployment");
+        }
+    }
+
+    /** Issued only after revalidating both publishers, exact page receipts and pins on one owned transaction. */
+    record GeneratedAnnRead(GenerationManifest manifest, org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
+            Map<String, GeneratedAnnQuerySource> sources, List<GenerationOutput> outputs) {
+        public GeneratedAnnRead {
+            java.util.Objects.requireNonNull(manifest);
+            java.util.Objects.requireNonNull(anchor);
+            sources = Map.copyOf(sources);
+            if (sources.isEmpty() || sources.size() > GENERATED_ANN_SOURCE_WINDOW) {
+                throw new IllegalArgumentException("Generated ANN receipt exceeds its original source window");
+            }
+            outputs = List.copyOf(outputs);
+        }
+
+        public Set<String> sourceObjects() {
+            return sources.keySet();
+        }
+    }
+
+    /** Deployment verifier consumes facts read from the original publisher; it cannot invent a query identity. */
+    @FunctionalInterface
+    interface GeneratedAnnModelCheck {
+        void require(GenerationManifest index, GenerationDispatchSpec indexDispatch,
+                GenerationDispatchSpec inputDispatch, String catalogDeployment);
+    }
 
     /** Immutable memory demand selected with the runnable job, before any attempt is claimed. */
     record RunnableJob(GenerationJobKey key, long maxMemoryBytes) {}

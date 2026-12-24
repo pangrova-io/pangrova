@@ -292,6 +292,7 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
             assertThat(indexes.sealNativeRetirement(publication, cutoff, current)).isFalse();
             var outputs = indexes.readPendingNativeOutputs(publication, 4, current).orElseThrow();
             assertThat(outputs).hasSize(3);
+            assertThat(indexes.reserveNativeOutputReclaim(publication, 4, outputs, current)).isTrue();
             var observations = outputs.stream().map(output -> new NativeOutputAbsence(publication, output,
                     reports.reclaim(output.revision(), output.checksumSha256()))).toList();
             assertThat(indexes.recordNativeOutputAbsence(publication, 4, observations, cutoff, current)).isTrue();

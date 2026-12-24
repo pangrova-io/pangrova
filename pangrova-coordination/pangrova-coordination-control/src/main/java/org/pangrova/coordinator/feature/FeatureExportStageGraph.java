@@ -10,6 +10,11 @@ import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
+import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
+import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
+import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder;
+import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.ReadOverlay;
+import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
@@ -77,7 +82,12 @@ final class FeatureExportStageGraph {
 
     /** Retain exact local scan ownership, including a stage that also consumes an exchange. */
     static FixedAllocation fixedAllocation(AuthorizedStageGraph graph, Map<String, List<GenerationSplit>> sources) {
-        requireSourceAllocations(graph, sources);
+        return fixedAllocation(graph, sources, false);
+    }
+
+    static FixedAllocation fixedAllocation(AuthorizedStageGraph graph, Map<String, List<GenerationSplit>> sources,
+            boolean deferGenerated) {
+        requireSourceAllocations(graph, sources, deferGenerated);
         var stages = new TreeMap<Integer, List<List<GenerationSplit>>>();
         for (var stage : graph.stages()) {
             var weighted = stageSplits(stage, sources).stream()
@@ -109,9 +119,9 @@ final class FeatureExportStageGraph {
     }
 
     private static void requireSourceAllocations(AuthorizedStageGraph graph,
-            Map<String, List<GenerationSplit>> sources) {
+            Map<String, List<GenerationSplit>> sources, boolean deferGenerated) {
         if (sources.isEmpty()) throw new IllegalArgumentException("Export source allocation is empty");
-        requireAdmitted(graph, sources.keySet());
+        requireAdmitted(graph, sources.keySet(), deferGenerated);
         var observed = new java.util.HashSet<String>();
         sources.forEach((id, splits) -> {
             for (var split : splits) {
@@ -128,6 +138,16 @@ final class FeatureExportStageGraph {
                 }
             }
         });
+    }
+
+    private static boolean exactSource(GenerationSplit split) {
+        try {
+            var data = DataSplit.parseFrom(split.canonicalSplitBytes());
+            return org.pangrova.protocol.source.ExactSourceReadContract.requiresExactFileReader(data)
+                    || org.pangrova.protocol.source.ExactSourceReadContract.requiresRetainedPartitionReader(data);
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Typed source allocation lacks exact canonical split bytes", failure);
+        }
     }
 
     private static long scanWork(GenerationSplit split) {
@@ -186,7 +206,20 @@ final class FeatureExportStageGraph {
             OperatorBinding sink, int maxAttempts,
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
             Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask) {
-        requireSourceAllocations(graph, sources);
+        return prepare(graph, jobId, sources, sink, maxAttempts, independentAllocation, fixedAllocation,
+                retainedComputeSourceReadBytesPerTask, Optional.empty());
+    }
+
+    static Prepared prepare(AuthorizedStageGraph graph, String jobId, Map<String, List<GenerationSplit>> sources,
+            OperatorBinding sink, int maxAttempts,
+            Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
+            Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask,
+            Optional<BoundExecutionPlan> generatedRelational) {
+        if (generatedRelational.isEmpty()) requirePhysicalGeneratedInputs(graph);
+        else if (sources.size() != 1 || graph.stages().size() != 1 || !graph.transfers().isEmpty()) {
+            throw new IllegalArgumentException("Generated export requires one complete independent source stage");
+        }
+        requireSourceAllocations(graph, sources, generatedRelational.isPresent());
         if (retainedComputeSourceReadBytesPerTask < 0) {
             throw new IllegalArgumentException("Negative source read budget");
         }
@@ -209,26 +242,12 @@ final class FeatureExportStageGraph {
         var stages = new ArrayList<GenerationStageGraph.StagePlan>();
         var pages = new ArrayList<GenerationPage>();
         var frozen = independentAllocation.isPresent() ? null
-                : fixedAllocation.orElseGet(() -> fixedAllocation(graph, sources));
+                : fixedAllocation.orElseGet(() -> fixedAllocation(graph, sources, generatedRelational.isPresent()));
         for (var stage : topologicalStages(graph)) {
             boolean terminal = "OUTPUT".equals(stage.taskType());
-            if (terminal && sink.getOutputArtifact().hasTabularOutputSchema()) {
-                requireTrainingSchema(stage, sink);
-            }
-            var plan = terminal ? TabularExportPlanBuilder.build(stage.serializedPlan().planBytes()).planBytes()
-                    : stage.serializedPlan().planBytes();
-            try {
-                var root = org.pangrova.protocol.substrait.SubstraitPlanCodec
-                        .parse(plan).getRelations(0).getRoot();
-                SubstraitRelationLayout.rootSchema(root);
-            } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-                throw new IllegalArgumentException("Feature export stage " + stage.stageId()
-                        + " has an invalid Substrait plan", failure);
-            } catch (IllegalArgumentException failure) {
-                throw new IllegalArgumentException("Feature export stage " + stage.stageId()
-                        + " has an invalid canonical schema: " + failure.getMessage(), failure);
-            }
-            var bound = new BoundExecutionPlan(plan, terminal ? List.of(sink) : List.of());
+            var bound = exportStagePlan(stage, sink, generatedRelational.orElseGet(() ->
+                    new BoundExecutionPlan(stage.serializedPlan().planBytes(), List.of())));
+            var plan = bound.planBytes();
             var kind = terminal ? GenerationPageKind.RELATIONAL_PARTITION : GenerationPageKind.RELATIONAL_COMPUTE;
             int parallelism = independentAllocation.map(value -> value.pages().size()).orElse(stage.parallelism());
             var frozenStage = GenerationStageGraph.StagePlan.of(stage.stageId(), parallelism, kind, plan,
@@ -237,6 +256,16 @@ final class FeatureExportStageGraph {
                     stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs());
             if (!terminal && !stage.sources().isEmpty()) {
                 frozenStage = frozenStage.withExactSourceReadBytesPerTask(retainedComputeSourceReadBytesPerTask);
+            } else if (terminal && !stage.sources().isEmpty()
+                    && sink.getOutputArtifact().getTabularOutputLogicalTypesCount() != 0
+                    && stageSplits(stage, sources).stream().anyMatch(FeatureExportStageGraph::exactSource)) {
+                // The original terminal read allowance is also the maximum independently reserved
+                // physical-source bytes. It cannot be borrowed from generated overlays or sink verification.
+                long sourceBudget = sink.getResources().getObjectStoreReadBytes();
+                if (sourceBudget <= 0) {
+                    throw new IllegalArgumentException("Typed terminal requires its explicit source read allowance");
+                }
+                frozenStage = frozenStage.withExactSourceReadBytesPerTask(sourceBudget);
             }
             stages.add(frozenStage);
             var allocations = independentAllocation.map(TrainingExportPartitionPlanner.Allocation::pages)
@@ -249,6 +278,148 @@ final class FeatureExportStageGraph {
                 edge.partitionCount(), edge.batchSerde().name(), edge.requireComplete())).toList();
         return new Prepared(new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                 GenerationGraphPurpose.RELATIONAL_EXPORT, stages, edges, List.of()), List.copyOf(pages));
+    }
+
+    /**
+     * Prepares an unsigned generated-value stage using only actual frozen source declarations and the
+     * original publication resolver. This is not admission: the durable execution owner must still
+     * retain the exact publication before issuing any Worker task.
+     */
+    static BoundExecutionPlan prepareUnsignedGeneratedStage(AuthorizedStageGraph.SerializedStage stage,
+            OperatorBinding sink, String tenant, Map<String, List<DataSplit>> sourceSplits,
+            GeneratedValueGenerationBindingResolver resolver) {
+        return exportStagePlan(stage, sink, prepareQualifiedGeneratedRelational(stage, tenant, sourceSplits, resolver));
+    }
+
+    static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
+            String tenant, Map<String, List<DataSplit>> sourceSplits,
+            GeneratedValueGenerationBindingResolver resolver) {
+        return prepareQualifiedGeneratedRelational(stage, tenant, sourceSplits, resolver,
+                artifact -> (source, bytes) -> {});
+    }
+
+    static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
+            String tenant, Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
+        var sources = selectedGeneratedSources(stage);
+        try {
+            var original = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
+            var relational = GeneratedValuesOverlayPlanBinder.resolve(original, reads ->
+                    selectGeneratedStageOverlays(stage.stageId(), tenant, sourceSplits, resolver,
+                            sources, reads, budget));
+            if (!SubstraitRelationLayout.rootSchema(original.getRelations(0).getRoot()).equals(
+                    SubstraitRelationLayout.rootSchema(org.pangrova.protocol.substrait.SubstraitPlanCodec
+                            .parse(relational.planBytes()).getRelations(0).getRoot()))) {
+                throw new IllegalStateException("Generated overlay changes the original export projection or type");
+            }
+            return relational;
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Durable generated export has an invalid source plan", failure);
+        }
+    }
+
+    private static Map<List<String>, org.pangrova.planner.analysis.SplitSourceDescriptor> selectedGeneratedSources(
+            AuthorizedStageGraph.SerializedStage stage) {
+        var sources = new java.util.HashMap<List<String>, org.pangrova.planner.analysis.SplitSourceDescriptor>();
+        for (var source : stage.sources()) {
+            var name = List.of(source.catalogName(), source.schemaName(), source.tableName());
+            var prior = sources.putIfAbsent(name, source);
+            if (prior != null && !prior.readBinding().equals(source.readBinding())) {
+                throw new IllegalArgumentException("Durable generated export has conflicting source declarations");
+            }
+        }
+        return Map.copyOf(sources);
+    }
+
+    private static List<ReadOverlay> selectGeneratedStageOverlays(int stageId, String tenant,
+            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            Map<List<String>, org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
+            List<GeneratedValuesOverlayPlanBinder.ReadSite> reads,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
+        var overlays = new ArrayList<ReadOverlay>();
+        var publications = new java.util.HashMap<GeneratedStageInput,
+                GeneratedValueGenerationBindingResolver.ResolvedRead>();
+        for (int ordinal = 0; ordinal < reads.size(); ordinal++) {
+            var site = reads.get(ordinal);
+            var source = sources.get(site.read().getNamedTable().getNamesList());
+            if (source == null) {
+                throw new IllegalArgumentException("Durable generated stage read lacks its exact selected source");
+            }
+            var selected = source.readBinding().orElseThrow(() ->
+                    new IllegalArgumentException("Durable generated export lacks its selected declaration"));
+            var definitions = GeneratedColumnMetadataCodec.decode(
+                    selected.declaration().requireExactDeclaration().properties());
+            for (var definition : definitions.getDefinitionsList()) {
+                if (definition.getExecutionMode() != ExecutionMode.EXECUTION_MODE_ASYNC
+                        || !site.usesColumn(definition.getTargetColumn())) continue;
+                var input = new GeneratedStageInput(source.qualifiedName(), definition.getTargetColumn());
+                var prepared = publications.computeIfAbsent(input, key -> resolveGeneratedStageInput(
+                        tenant, key, source, sourceSplits, resolver, budget));
+                String node = "generated-export:" + stageId + ":" + ordinal + ":" + input.column();
+                var binding = prepared.bind(node).toBuilder().setCapability(
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                                .generatedValuesBackgroundOverlayPlanRef()).build();
+                overlays.add(new ReadOverlay(ordinal, site.read().getNamedTable().getNamesList(),
+                        input.column(), binding));
+            }
+        }
+        return List.copyOf(overlays);
+    }
+
+    private record GeneratedStageInput(String source, String column) {}
+
+    private static GeneratedValueGenerationBindingResolver.ResolvedRead resolveGeneratedStageInput(
+            String tenant, GeneratedStageInput key, org.pangrova.planner.analysis.SplitSourceDescriptor source,
+            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
+        var splits = sourceSplits.get(key.source());
+        if (splits == null || splits.isEmpty()) {
+            throw new IllegalArgumentException("Durable generated export requires exact source splits");
+        }
+        String snapshot = splits.get(0).getSourceSnapshot();
+        if (splits.stream().anyMatch(split -> !key.source().equals(split.getSourceId())
+                || !snapshot.equals(split.getSourceSnapshot()))) {
+            throw new IllegalArgumentException("Durable generated export source snapshots differ");
+        }
+        var prepared = resolver.prepareDurableTemplate(tenant, key.source(), key.column(), snapshot, splits,
+                source.readBinding().orElseThrow()).orElseThrow(() ->
+                        new IllegalStateException("Durable generated export has no retained publication"));
+        resolver.requireDurableOutput(tenant, prepared, splits, budget.apply(prepared.artifact()));
+        return prepared;
+    }
+
+    private static BoundExecutionPlan exportStagePlan(AuthorizedStageGraph.SerializedStage stage,
+            OperatorBinding sink, BoundExecutionPlan relational) {
+        boolean terminal = "OUTPUT".equals(stage.taskType());
+        if (terminal && sink.getOutputArtifact().hasTabularOutputSchema()) requireTrainingSchema(stage, sink);
+        var typed = terminal ? sink.getOutputArtifact().getTabularOutputLogicalTypesList()
+                : List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
+        if (terminal) {
+            org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(sink);
+            if (!typed.isEmpty() && !typed.equals(stage.resultColumnTypes())) {
+                throw new IllegalArgumentException("Typed export terminal differs from its original compiled columns");
+            }
+        }
+        var plan = terminal ? TabularExportPlanBuilder.build(relational.planBytes(), typed).planBytes()
+                : relational.planBytes();
+        try {
+            var root = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(plan).getRelations(0).getRoot();
+            SubstraitRelationLayout.rootSchema(root);
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Feature export stage " + stage.stageId()
+                    + " has an invalid Substrait plan", failure);
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException("Feature export stage " + stage.stageId()
+                    + " has an invalid canonical schema: " + failure.getMessage(), failure);
+        }
+        var bindings = new ArrayList<>(relational.operatorBindings());
+        if (terminal) bindings.add(sink);
+        // An artifact terminal returns a work report, not the projected source rows.
+        // Its typed row contract is carried by the frozen sink binding itself.
+        return new BoundExecutionPlan(plan, bindings, typed.isEmpty() ? relational.resultColumnTypes() : List.of());
     }
 
     private static void requireTrainingSchema(AuthorizedStageGraph.SerializedStage stage, OperatorBinding sink) {
@@ -265,7 +436,7 @@ final class FeatureExportStageGraph {
         }
     }
 
-    private static List<AuthorizedStageGraph.SerializedStage> topologicalStages(AuthorizedStageGraph graph) {
+    static List<AuthorizedStageGraph.SerializedStage> topologicalStages(AuthorizedStageGraph graph) {
         var stages = graph.stages().stream().collect(java.util.stream.Collectors.toMap(
                 AuthorizedStageGraph.SerializedStage::stageId, java.util.function.Function.identity()));
         var inDegree = new java.util.HashMap<Integer, Integer>();
@@ -305,11 +476,63 @@ final class FeatureExportStageGraph {
         return job + ":stage:" + stage + ":partition:" + partition;
     }
 
+    /**
+     * Until the durable export owns an actual retained generated-publication input, an ASYNC
+     * virtual column must not be exported as the underlying physical placeholder.
+     */
+    private static void requirePhysicalGeneratedInputs(AuthorizedStageGraph graph) {
+        if (consumesGeneratedInputs(graph)) {
+            throw new IllegalArgumentException(
+                    "Durable export requires its retained generated-value publication for ASYNC input");
+        }
+    }
+
+    static boolean consumesGeneratedInputs(AuthorizedStageGraph graph) {
+        for (var stage : graph.stages()) {
+            var deferred = new java.util.HashMap<List<String>, Set<String>>();
+            for (var source : stage.sources()) {
+                if (source.readBinding().isEmpty()) continue;
+                var declaration = source.readBinding().orElseThrow().declaration().requireExactDeclaration();
+                var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
+                        declaration.properties());
+                var columns = definitions.getDefinitionsList().stream().filter(definition ->
+                        definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC)
+                        .map(org.pangrova.protocol.v2.GeneratedColumnDefinition::getTargetColumn)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                var table = List.of(source.catalogName(), source.schemaName(), source.tableName());
+                var existing = deferred.putIfAbsent(table, columns);
+                if (existing != null && !existing.equals(columns)) {
+                    throw new IllegalArgumentException("Durable export has conflicting generated declarations");
+                }
+            }
+            if (deferred.values().stream().allMatch(Set::isEmpty)) continue;
+            try {
+                var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
+                var consumed = new java.util.concurrent.atomic.AtomicBoolean();
+                org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.resolve(plan, reads -> {
+                    consumed.set(reads.stream().anyMatch(site -> {
+                        var columns = deferred.get(site.read().getNamedTable().getNamesList());
+                        return columns != null && columns.stream().anyMatch(site::usesColumn);
+                    }));
+                    return List.of();
+                });
+                if (consumed.get()) return true;
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Durable export has invalid generated-column scan plan", malformed);
+            }
+        }
+        return false;
+    }
+
     static void requireAdmitted(AuthorizedStageGraph graph, String sourceId) {
         requireAdmitted(graph, Set.of(sourceId));
     }
 
     static void requireAdmitted(AuthorizedStageGraph graph, Set<String> sourceIds) {
+        requireAdmitted(graph, sourceIds, false);
+    }
+
+    static void requireAdmitted(AuthorizedStageGraph graph, Set<String> sourceIds, boolean deferGenerated) {
         if (graph.terminalPurpose() != StageTerminalPurpose.RELATIONAL_EXPORT) {
             throw new IllegalArgumentException(
                     "Feature materialization requires the protected export-purpose stage graph");
@@ -328,6 +551,7 @@ final class FeatureExportStageGraph {
             }
             stage.sources().forEach(source -> observed.add(source.qualifiedName()));
         }
+        if (!deferGenerated) requirePhysicalGeneratedInputs(graph);
         if (!observed.equals(sourceIds)) {
             throw new IllegalArgumentException("Protected Dataset stage graph omits an enrolled source");
         }

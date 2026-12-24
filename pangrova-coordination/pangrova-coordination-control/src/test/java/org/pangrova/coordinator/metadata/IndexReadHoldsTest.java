@@ -12,6 +12,8 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -101,9 +103,88 @@ class IndexReadHoldsTest {
         assertThat(releases).hasValue(1);
     }
 
+    @Test
+    void typedExtentRetainsEachPublicationAndReleasesExactlyOnceAfterPhysicalDrain() {
+        var other = new SourceTableKey("tenant", new SchemaTableName("default", "another"));
+        var otherSource = new AcceptedSourceSnapshot(deployment, "tenant", "another-table", 1,
+                "s3://bucket/another", 3, "_pangrova/prepared/" + "ef".repeat(32) + ".manifest",
+                new byte[32], new byte[32], 51, "V2", "ef".repeat(32), 1, "cd".repeat(32));
+        var released = new ArrayList<List<Object>>();
+        var typedCatalog = extentCatalog(released);
+        var first = holds.acquireExtent(owner, key, source, typedCatalog, pin -> "first");
+        assertThat(first.pin()).isEqualTo(SnapshotPinOwner.forBlobRead(owner.queryId()));
+        assertThat(holds.acquireExtent(owner, key, source, typedCatalog, pin -> "first")).isEqualTo(first);
+        var second = holds.acquireExtent(owner, other, otherSource, typedCatalog, pin -> "second");
+        assertThat(second.pin()).isEqualTo(first.pin());
+        assertThat(second.publication()).isNotEqualTo(first.publication());
+        assertThatThrownBy(() -> holds.acquireExtent(new Owner(), other, otherSource, typedCatalog, pin -> "stale"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> holds.cleanup(owner, deployment)).isInstanceOf(IllegalStateException.class);
+        owner.closed = true;
+        assertThatThrownBy(() -> holds.cleanup(new Owner(), deployment)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> holds.cleanup(owner, deployment)).isInstanceOf(IllegalStateException.class);
+        owner.drained = true;
+        holds.cleanup(owner, new SourceCatalogDeployment("other", "incarnation", 1));
+        assertThat(released).isEmpty();
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
+        assertThat(released).containsExactlyInAnyOrder(List.of(key, first.publication(), first.pin()),
+                List.of(other, second.publication(), second.pin()));
+    }
+
+    @Test
+    void unconfirmedExtentRpcNeverUnpinsItsOriginalPublicationEvenAfterDrain() {
+        var otherSource = new AcceptedSourceSnapshot(deployment, "tenant", "table", 1,
+                "s3://bucket/table", 3, "_pangrova/prepared/" + "ef".repeat(32) + ".manifest",
+                new byte[32], new byte[32], 51, "V2", "ef".repeat(32), 1, "cd".repeat(32));
+        var released = new ArrayList<List<Object>>();
+        var typedCatalog = extentCatalog(released);
+        holds.acquireExtent(owner, key, source, typedCatalog, pin -> "first");
+        var confirmed = holds.acquireExtent(owner, key, otherSource, typedCatalog, pin -> "second");
+        assertThatThrownBy(() -> holds.markExtentUnconfirmed(new Owner(), key, source))
+                .isInstanceOf(IllegalStateException.class);
+        holds.markExtentUnconfirmed(owner, key, source);
+        holds.markExtentUnconfirmed(owner, key, source);
+        // Subsequent successful operations cannot turn a lost RPC into a confirmed one.
+        holds.acquireExtent(owner, key, source, typedCatalog, pin -> "third");
+        owner.closed = true;
+        owner.drained = true;
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
+        assertThat(released).containsExactly(List.of(key, confirmed.publication(), confirmed.pin()));
+    }
+
+    @Test
+    void unconfirmedExtentPinAcknowledgementReleasesOnlyAfterPhysicalDrain() {
+        var released = new ArrayList<List<Object>>();
+        var typedCatalog = extentCatalog(released);
+        assertThatThrownBy(() -> holds.acquireExtent(owner, key, source, typedCatalog, pin -> {
+            throw new IllegalStateException("Pin acknowledgement unavailable");
+        })).isInstanceOf(IllegalStateException.class);
+        owner.closed = true;
+        assertThatThrownBy(() -> holds.cleanup(owner, deployment)).isInstanceOf(IllegalStateException.class);
+        assertThat(released).isEmpty();
+        owner.drained = true;
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
+        assertThat(released).containsExactly(List.of(key, SourceRetentionIdentity.from(source),
+                SnapshotPinOwner.forBlobRead(owner.queryId())));
+    }
+
+    private ManagedSourceCatalog extentCatalog(List<List<Object>> released) {
+        return (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
+                new Class<?>[] {ManagedSourceCatalog.class}, (proxy, method, args) -> {
+                    assertThat(method.getName()).isEqualTo("unpinRetainedSnapshot");
+                    assertThat(owner.closed && owner.drained).isTrue();
+                    released.add(List.of(args));
+                    return null;
+                });
+    }
+
     private static final class Owner implements ConnectorQueryAuthority {
         private boolean closed;
         private boolean drained;
+
         @Override public String queryId() { return "scalar-test"; }
         @Override public boolean isClosed() { return closed; }
         @Override public void requireDrained() {

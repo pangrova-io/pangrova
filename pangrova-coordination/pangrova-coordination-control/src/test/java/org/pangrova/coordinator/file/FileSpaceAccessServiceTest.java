@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.file;
 
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.StageObjectRetention;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -133,6 +137,75 @@ class FileSpaceAccessServiceTest {
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
                 .grant(tenantless, "stages", "media", "raw", "landing", "x", "write"))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("tenant");
+    }
+
+    @Test
+    void externalStageProofIsBoundToTheOriginalProfilePathAndCannotBeMintedThroughPublicAccess() throws Exception {
+        verifyOriginalExternalStageProof(FileAuthorityTestFixture.authority());
+    }
+
+    void verifyOriginalExternalStageProof(FileSpaceAuthority authority) throws Exception {
+        var profile = profile("media", "");
+        profiles.register(profile);
+        var original = space(FileSpaceType.STAGE, true, "media", "s3://acme/stage/landing");
+        spaces.put(original);
+        var context = new FileSpaceAccessService.FileSpaceAccessContext("media", Duration.ofMinutes(5),
+                () -> NOW, () -> List.of("http://w1:8080"), new FileGrantAudit(event -> {}), SECRET, authority);
+        var service = new FileSpaceAccessService(spaces, profiles, access, context);
+        var revision = profiles.getCurrentRevision("media").orElseThrow();
+        var scope = new FileSpaceAccessService.StageHeadScope(original.id(), original.updatedAt(), "media",
+                revision.incarnationId(), revision.revision());
+        var location = new ObjectLocation(profile, "stage/landing");
+        var request = new StageObjectRetention.Challenge(
+                location.exactRevision("file.bin", "media-v1", 12), "a".repeat(64), NOW + 60_000);
+        assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
+                "retention_proof")).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "other.bin", request))
+                .isInstanceOf(AccessDeniedException.class);
+        var issued = service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request);
+        assertThat(issued.operation()).isEqualTo("retention_proof");
+        assertThat(issued.expiresAtEpochMillis()).isEqualTo(NOW + StageObjectRetention.IO_TIMEOUT.toMillis());
+        var earlyHorizon = new StageObjectRetention.Challenge(request.revision(), request.contentSha256(), NOW + 1_000);
+        assertThat(service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", earlyHorizon)
+                .expiresAtEpochMillis()).isEqualTo(NOW + 1_000);
+        assertThat(descriptor(issued)).containsEntry("path", "file.bin").containsKey("retentionChallenge");
+        assertThat(issued.signature()).isEqualTo(FileAccessSignature.sign(SECRET, issued.descriptor()));
+        assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
+                "retention_window")).isInstanceOf(AccessDeniedException.class);
+        var bounded = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", request,
+                new StageObjectRetention.Window(2, 4), java.time.Instant.ofEpochMilli(NOW + 1_000));
+        assertThat(bounded.expiresAtEpochMillis()).isEqualTo(NOW + 1_000);
+        assertThat(descriptor(bounded)).containsKey("retentionWindow");
+        assertThat(bounded.signature()).isNotEqualTo(issued.signature());
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", request,
+                new StageObjectRetention.Window(2, 4), java.time.Instant.ofEpochMilli(NOW)))
+                .isInstanceOf(AccessDeniedException.class);
+        service.requireCurrentRetentionStage(USER, "tenant-a", scope);
+
+        // Only the internal reader of a preverified source can name a large revision. The ordinary
+        // proof endpoint must not hash a large object or mint a whole-object proof grant.
+        long largeSize = (1L << 32) + 7;
+        var large = new StageObjectRetention.Challenge(
+                location.exactRevision("file.bin", "media-v2", largeSize), request.contentSha256(), NOW + 60_000);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", large))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inline retention proof budget");
+        var nearEnd = new StageObjectRetention.Window(largeSize - 4, 4);
+        var exactRange = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large,
+                nearEnd, java.time.Instant.ofEpochMilli(NOW + 60_000));
+        assertThat(exactRange.operation()).isEqualTo("retention_window");
+        assertThat(exactRange.signature()).isEqualTo(FileAccessSignature.sign(SECRET, exactRange.descriptor()));
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large,
+                new StageObjectRetention.Window(largeSize - 3, 4),
+                java.time.Instant.ofEpochMilli(NOW + 60_000))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "another-tenant", scope, "file.bin", large,
+                nearEnd, java.time.Instant.ofEpochMilli(NOW + 60_000))).isInstanceOf(AccessDeniedException.class);
+
+        profiles.unregister("media");
+        profiles.createIfAbsent(profile);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> service.requireCurrentRetentionStage(USER, "tenant-a", scope))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test
@@ -278,7 +351,9 @@ class FileSpaceAccessServiceTest {
                 Map.of("path-style-access", "true"));
     }
 
-    private static final class RecordingAccessControl implements FileSpaceAccessControl {
+    private static final class RecordingAccessControl implements FileSpaceAccessControl, StorageProfileAccessControl {
+        @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) { }
+
         boolean readVolumes;
         boolean wroteVolumes;
         boolean usedStages;
@@ -372,6 +447,5 @@ class FileSpaceAccessServiceTest {
             throw new UnsupportedOperationException();
         }
     }
-
 
 }

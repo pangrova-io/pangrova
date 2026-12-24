@@ -16,12 +16,18 @@ import java.util.Optional;
 /** Exact Blob expiration under an admitted table-maintenance run. No caller selects a physical object. */
 @Internal
 public final class LanceBlobRetention {
-    private static final int MAX_RETIREMENT_MEMBERS = 258;
+    private static final int MAX_ORIGINAL_RETIREMENT_MEMBERS = 258;
 
     private LanceBlobRetention() {}
 
     public record Request(SourceSnapshot current, ConnectorMaintenanceRun run, String actor,
-            long retainLast, long cutoffMillis, boolean dryRun) {
+            long retainLast, long cutoffMillis, boolean dryRun, boolean extentRetirementQualified) {
+        /** Historical connector and test callers cannot activate extent retirement. */
+        public Request(SourceSnapshot current, ConnectorMaintenanceRun run, String actor,
+                long retainLast, long cutoffMillis, boolean dryRun) {
+            this(current, run, actor, retainLast, cutoffMillis, dryRun, false);
+        }
+
         public Request {
             var table = current.table();
             var snapshot = current.reference();
@@ -60,8 +66,10 @@ public final class LanceBlobRetention {
     public record Claim(String fingerprint, List<Member> members) {
         public Claim {
             members = List.copyOf(members);
+            long segmentManifests = members.stream()
+                    .filter(member -> member.path().startsWith("_pangrova/blob-segments/")).count();
             if (!Sha256Digests.isSha256Hex(fingerprint) || members.isEmpty()
-                    || members.size() > MAX_RETIREMENT_MEMBERS
+                    || segmentManifests > 1 || members.size() - segmentManifests > MAX_ORIGINAL_RETIREMENT_MEMBERS
                     || members.stream().map(Member::path).distinct().count() != members.size()) {
                 throw new IllegalArgumentException("Invalid immutable Blob retirement roster");
             }

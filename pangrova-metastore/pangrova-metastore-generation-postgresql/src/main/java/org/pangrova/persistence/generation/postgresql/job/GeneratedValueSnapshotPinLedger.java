@@ -170,6 +170,59 @@ public final class GeneratedValueSnapshotPinLedger {
         }
     }
 
+    /** Retains an original published sidecar under the already authorized durable export transaction. */
+    static void retainForDurableExport(Connection connection,
+            org.pangrova.generation.api.publication.GenerationManifest manifest,
+            org.pangrova.generation.api.job.GenerationDispatchSpec consumer,
+            String catalogDeploymentSha256, String executionId) throws SQLException {
+        String target = originalPublishedTarget(connection, manifest);
+        var selected = consumer.authorizationScope().permissions().stream().filter(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                        && permission.table().toString().equals(manifest.sourceId())
+                        && permission.readMode()
+                                == org.pangrova.security.api.enums.AuthorizedReadMode.SECURITY_TRANSFORMED
+                        && permission.columns().contains(target)).toList();
+        if (selected.size() != 1) {
+            throw new IllegalStateException("Durable generated export lacks the exact authorized target column");
+        }
+        var proof = manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(), manifest.sourceSnapshot())
+                .orElseThrow(() -> new IllegalStateException("Durable generated export lacks original source proof"));
+        retainForExecution(connection, manifest.tenantId(), manifest.jobId(), manifest.artifactId(),
+                manifest.generation(), manifest.sourceId(), manifest.sourceSnapshot(), catalogDeploymentSha256,
+                proof, executionId);
+    }
+
+    static String originalPublishedTarget(Connection connection,
+            org.pangrova.generation.api.publication.GenerationManifest manifest) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT target_column FROM generated_value_generation_manifests
+                WHERE tenant_id=? AND artifact_id=? AND generation=? AND source_id=? AND source_snapshot=?
+                  AND manifest_sha256=? AND object_count=? AND row_count=? AND total_bytes=?
+                  AND state IN ('ACTIVE','RETIRED')
+                """)) {
+            int parameter = 1;
+            statement.setString(parameter++, manifest.tenantId());
+            statement.setString(parameter++, manifest.artifactId());
+            statement.setString(parameter++, manifest.generation());
+            statement.setString(parameter++, manifest.sourceId());
+            statement.setString(parameter++, manifest.sourceSnapshot());
+            statement.setString(parameter++, manifest.manifestSha256());
+            statement.setLong(parameter++, manifest.objectCount());
+            statement.setLong(parameter++, manifest.rowCount());
+            statement.setLong(parameter, manifest.totalBytes());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) {
+                    throw new IllegalStateException("Durable generated export lacks its original published target");
+                }
+                String target = row.getString("target_column");
+                if (target == null || target.isBlank() || row.next()) {
+                    throw new IllegalStateException("Durable generated export target is not exact");
+                }
+                return target;
+            }
+        }
+    }
+
     /** Borrows the original immutable generated generation, including legitimate published history. */
     public static void retainForExecution(Connection connection, String tenantId, String jobId, String artifactId,
             String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,

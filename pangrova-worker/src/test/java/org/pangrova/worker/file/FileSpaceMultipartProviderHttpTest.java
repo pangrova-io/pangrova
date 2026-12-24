@@ -137,6 +137,125 @@ class FileSpaceMultipartProviderHttpTest {
     }
 
     @Test
+    void multipartIngressRejectsExcessBeforeProviderAndReleasesAfterTheEnteredWritesJoin() throws Exception {
+        var audit = new CopyOnWriteArrayList<AuditEvent>();
+        var now = new AtomicLong(FileSpaceStorageRouteTest.NOW);
+        try (var oss = new OssMultipartBackend(directory); var worker = new WorkerEndpoint(oss, audit, now)) {
+            var grant = FileSpaceStorageRouteTest.issue(oss.profile(), FileSpaceType.STAGE, "write", now.get());
+            var session = begin(worker.url(), grant);
+            int max = FileMultipartIngress.MAX_TENANT_PARTS;
+            var rejectedSize = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1,
+                    FileSpaceFileResource.MULTIPART_PART_SIZE + 1, HttpRequest.BodyPublishers.noBody()),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(rejectedSize.statusCode()).isEqualTo(400); // Exact size and HTTP framing disagree.
+            var validFraming = HttpRequest.BodyPublishers.ofInputStream(
+                    () -> new java.io.ByteArrayInputStream(new byte[0]));
+            var cap = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1,
+                    FileSpaceFileResource.MULTIPART_PART_SIZE + 1, validFraming),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(cap.statusCode()).isEqualTo(413);
+            assertThat(oss.partWrites).hasValue(0);
+
+            var barrier = new ProviderPause(max);
+            oss.partPause = barrier;
+            var waiting = new java.util.ArrayList<CompletableFuture<HttpResponse<String>>>();
+            for (int number = 1; number <= max; number++) {
+                waiting.add(CLIENT.sendAsync(partRequest(worker.url(), grant, session.uploadId(), number,
+                        1, HttpRequest.BodyPublishers.ofByteArray(new byte[]{(byte) number})),
+                        HttpResponse.BodyHandlers.ofString()));
+            }
+            try {
+                assertThat(barrier.entered.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(oss.partWrites).hasValue(max);
+                var refused = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), max + 1,
+                        1, HttpRequest.BodyPublishers.ofByteArray(new byte[]{9})),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(refused.statusCode()).isEqualTo(429);
+                var detail = mapper.readTree(refused.body());
+                assertThat(detail.path("error_code").textValue()).isEqualTo("FILE-0008");
+                assertThat(detail.path("error_type").textValue()).isEqualTo("USER_ERROR");
+                assertThat(oss.partWrites).hasValue(max);
+            } finally {
+                barrier.release.countDown();
+            }
+            for (var receipt : waiting) {
+                assertThat(receipt.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+            }
+            assertThat(CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), max + 1,
+                    1, HttpRequest.BodyPublishers.ofByteArray(new byte[]{9})),
+                    HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+            assertThat(oss.partWrites).hasValue(max + 1);
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + session.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+
+            var maximum = directory.resolve("maximum-part.bin");
+            try (var input = new java.io.RandomAccessFile(maximum.toFile(), "rw")) {
+                input.setLength(FileSpaceFileResource.MULTIPART_PART_SIZE);
+            }
+            var atLimit = begin(worker.url(), grant);
+            assertThat(part(worker.url(), grant, atLimit.uploadId(), 1, maximum).size())
+                    .isEqualTo(FileSpaceFileResource.MULTIPART_PART_SIZE);
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + atLimit.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+        }
+    }
+
+    @Test
+    void multipartChunkedTrailingBytesNeverProduceAnAcknowledgedProviderPart() throws Exception {
+        var audit = new CopyOnWriteArrayList<AuditEvent>();
+        var now = new AtomicLong(FileSpaceStorageRouteTest.NOW);
+        try (var oss = new OssMultipartBackend(directory); var worker = new WorkerEndpoint(oss, audit, now)) {
+            var grant = FileSpaceStorageRouteTest.issue(oss.profile(), FileSpaceType.STAGE, "write", now.get());
+            var session = begin(worker.url(), grant);
+            var conflict = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofByteArray(new byte[]{1, 2, 3})),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(conflict.statusCode()).isEqualTo(400);
+            assertThat(oss.partWrites).hasValue(0);
+            var chunked = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofInputStream(
+                            () -> new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}))),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(chunked.statusCode()).isGreaterThanOrEqualTo(400);
+            assertThat(oss.partWrites).hasValue(0);
+            assertThat(oss.sessions.values()).allSatisfy(parts -> assertThat(parts).isEmpty());
+            assertThat(oss.completions).hasValue(0);
+            assertThat(audit).isEmpty();
+            // Explicit abort of the original incomplete session; no blind retry
+            // or promotion of a provider error to a successful receipt.
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + session.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+
+            // Valid chunked framing remains the same original provider path.
+            var valid = begin(worker.url(), grant);
+            var accepted = CLIENT.send(partRequest(worker.url(), grant, valid.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofInputStream(
+                            () -> new java.io.ByteArrayInputStream(new byte[]{7, 8}))),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(accepted.statusCode()).isEqualTo(200);
+            assertThat(mapper.readValue(accepted.body(), UploadedPart.class).size()).isEqualTo(2);
+            assertThat(oss.partWrites).hasValue(1);
+            assertThat(oss.sessions.values()).singleElement().satisfies(parts -> {
+                assertThat(parts.keySet()).containsExactly(1);
+                assertThat(parts.get(1)).hasBinaryContent(new byte[]{7, 8});
+            });
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + valid.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+        }
+    }
+
+    private static HttpRequest partRequest(String base, FileAccessGrant grant, String session, int part,
+            long length, HttpRequest.BodyPublisher body) {
+        return HttpRequest.newBuilder(URI.create(base + "/multipart/part" + query(grant)
+                + "&uploadId=" + session + "&partNumber=" + part + "&length=" + length))
+                .header("Content-Type", "application/octet-stream").PUT(body).build();
+    }
+
+    @Test
     void localMultipartResumesAfterOpeningWorkerStopsAndPublishesOrderedReceipt() throws Exception {
         var root = Files.createDirectories(directory.resolve("local-objects"));
         String location = FileSpaceLayout.normalizeLocation(Files.createDirectories(root.resolve("files"))
@@ -291,8 +410,16 @@ class FileSpaceMultipartProviderHttpTest {
     }
 
     private static final class ProviderPause {
-        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch entered;
         final CountDownLatch release = new CountDownLatch(1);
+
+        ProviderPause() {
+            this(1);
+        }
+
+        ProviderPause(int expectedCalls) {
+            entered = new CountDownLatch(expectedCalls);
+        }
 
         void waitForRelease() throws IOException {
             entered.countDown();
@@ -444,6 +571,8 @@ class FileSpaceMultipartProviderHttpTest {
         private final Path published;
         private final TestTlsAuthority authority;
         private final HttpsServer server;
+        private final java.util.concurrent.ExecutorService providerThreads =
+                java.util.concurrent.Executors.newFixedThreadPool(FileMultipartIngress.MAX_TENANT_PARTS + 2);
         private final Map<String, Map<Integer, Path>> sessions = new ConcurrentHashMap<>();
         private final AtomicInteger initiations = new AtomicInteger();
         private final AtomicInteger partWrites = new AtomicInteger();
@@ -452,6 +581,7 @@ class FileSpaceMultipartProviderHttpTest {
         private final AtomicInteger aborts = new AtomicInteger();
         private final AtomicInteger absenceProbes = new AtomicInteger();
         private volatile ProviderPause abortPause;
+        private volatile ProviderPause partPause;
         private volatile ProviderPause completePause;
         private volatile String lastHeadVersion;
         private volatile String lastGetVersion;
@@ -467,10 +597,12 @@ class FileSpaceMultipartProviderHttpTest {
                 opened.setHttpsConfigurator(new HttpsConfigurator(
                         TestHttpsEndpoint.serverContext(authority.root(), identity)));
                 opened.createContext("/", this::serve);
+                opened.setExecutor(providerThreads);
                 opened.start();
                 server = opened;
             } catch (Exception | Error failure) {
                 if (opened != null) opened.stop(0);
+                providerThreads.shutdownNow();
                 try {
                     authority.close();
                 } catch (IOException cleanup) {
@@ -562,6 +694,8 @@ class FileSpaceMultipartProviderHttpTest {
             }
             parts.put(number, target);
             partWrites.incrementAndGet();
+            var pause = partPause;
+            if (pause != null) pause.waitForRelease();
             var headers = exchange.getResponseHeaders();
             headers.set("ETag", "\"" + HexFormat.of().formatHex(digest.digest()) + "\"");
             headers.set("x-oss-hash-crc64ecma", Long.toUnsignedString(crc.getValue()));
@@ -661,6 +795,7 @@ class FileSpaceMultipartProviderHttpTest {
         @Override
         public void close() throws IOException {
             server.stop(0);
+            providerThreads.shutdownNow();
             authority.close();
         }
     }

@@ -213,8 +213,13 @@ final class TrainingDatasetReadReconciler {
         }
         if (lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.CLOSING) {
             closeRead.accept(lease.orElseThrow());
-        } else if (!request.expiresAt().isAfter(clock.instant())) {
-            cancelRead.accept(request.readId());
+        } else {
+            var now = clock.instant();
+            if (!request.expiresAt().isAfter(now)) {
+                cancelRead.accept(request.readId());
+            } else if (lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.ACTIVE) {
+                lifecycle.requestCloseIfAuthorizationRevoked(request, now).ifPresent(closeRead);
+            }
         }
         return false;
     }

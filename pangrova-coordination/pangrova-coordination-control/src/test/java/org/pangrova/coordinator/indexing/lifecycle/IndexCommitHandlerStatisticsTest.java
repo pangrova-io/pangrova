@@ -547,13 +547,16 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         @Override
-        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
-            if (snapshots == null) return Optional.empty();
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
             return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
                 @Override
                 public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
-                    return Optional.of(snapshots);
+                    return Optional.ofNullable(snapshots);
                 }
+
+                @Override
+                public List<DataFileStatistics> getFileStatistics(String cat, String sch, String tbl,
+                        String snapshotId, List<String> paths) { return stats; }
 
                 @Override
                 public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
@@ -562,16 +565,7 @@ class IndexCommitHandlerStatisticsTest {
             });
         }
 
-        @Override
-        public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
-            return Optional.ofNullable(snapshots);
-        }
 
-        @Override
-        public List<DataFileStatistics> getFileStatistics(
-                String cat, String sch, String tbl, List<String> paths) {
-            return stats;
-        }
 
         @Override public List<String> listSchemaNames(ConnectorSession s) { return List.of(); }
         @Override public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) { return List.of(); }
@@ -606,9 +600,14 @@ class IndexCommitHandlerStatisticsTest {
     /** ConnectorMetadata that throws on getFileStatistics. */
     static final class FailingConnectorMetadata implements ConnectorMetadata {
         @Override
-        public List<DataFileStatistics> getFileStatistics(
-                String cat, String sch, String tbl, List<String> paths) {
-            throw new RuntimeException("Simulated connector failure");
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(
+                ConnectorSession session) {
+            return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
+                @Override public List<DataFileStatistics> getFileStatistics(String cat, String sch, String tbl,
+                        String snapshotId, List<String> paths) {
+                    throw new RuntimeException("Simulated connector failure");
+                }
+            });
         }
 
         @Override public List<String> listSchemaNames(ConnectorSession s) { return List.of(); }

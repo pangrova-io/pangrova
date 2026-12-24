@@ -35,6 +35,7 @@ class SparseRangeFixture:
         self.bytes_served = 0
         self.rejected = 0
         self.replace_after = None
+        self.before_range = None
 
     @contextmanager
     def worker(self, tls=None):
@@ -69,6 +70,8 @@ class SparseRangeFixture:
                     self.send_error(416)
                     return
                 owner.ranges.append((start, stop))
+                if owner.before_range is not None:
+                    owner.before_range(start, stop)
                 if len(owner.ranges) == owner.replace_after:
                     owner.version = "changed-current-version"
                 self.send_response(206)

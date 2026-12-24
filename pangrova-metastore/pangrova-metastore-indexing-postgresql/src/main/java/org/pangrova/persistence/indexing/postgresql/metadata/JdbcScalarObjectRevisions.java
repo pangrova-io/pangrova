@@ -7,6 +7,9 @@ import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectReceipt;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -69,7 +72,7 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
                 || target.sizeBytes() <= 0 || !Sha256Digests.isSha256Hex(sha256)) {
             throw new IllegalArgumentException("Scalar PUT differs from the reserved object target");
         }
-        int count = executeUpdateCount("""
+        int count = updateWithPackCustody(new PackRegistration(target.provider().name(), target.objectKey(), null), """
                 INSERT INTO scalar_index_object_revisions(artifact_digest,artifact_path,index_id,descriptor_ref,
                     generation,attempt_owner,data_file_path,tenant_id,catalog_name,schema_name,table_name,
                     catalog_incarnation,catalog_revision,provider,scope_sha256,object_key,size_bytes,sha256)
@@ -99,7 +102,8 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
                 AND r.version_id IS NULL AND r.provider=? AND r.scope_sha256=? AND r.object_key=?
                 AND r.size_bytes=? AND r.sha256=?
                 """;
-        int count = executeUpdateCount(sql, query -> {
+        var pack = new PackRegistration(revision.provider().name(), revision.objectKey(), revision.versionId());
+        int count = updateWithPackCustody(pack, sql, query -> {
             query.setString(1, revision.versionId());
             int i = bindIdentity(query, 2, scope, path);
             query.setString(i++, revision.provider().name());
@@ -110,6 +114,29 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
         });
         if (count != 1 && !require(scope, path, false).equals(receipt)) {
             throw new IllegalStateException("Scalar object differs from the original PUT receipt");
+        }
+    }
+
+    private int updateWithPackCustody(PackRegistration pack, String sql, SqlConsumer binder) {
+        if (!pack.reservedExtentPath()) return executeUpdateCount(sql, binder);
+        try (var c = dataSource().getConnection()) {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            c.setAutoCommit(false);
+            try {
+                JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, List.of(pack));
+                final int count;
+                try (var query = c.prepareStatement(sql)) {
+                    binder.accept(query);
+                    count = query.executeUpdate();
+                }
+                c.commit();
+                return count;
+            } catch (SQLException | RuntimeException failure) {
+                rollbackAfterFailure(c, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Could not register original scalar extent path", failure);
         }
     }
 
@@ -128,6 +155,42 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
             }
         } catch (SQLException failure) {
             throw new MetastoreException("Could not resolve exact scalar artifact ownership", failure);
+        }
+    }
+
+    void reserveReclaim(ObjectScope scope, String path, ObjectReceipt expected) {
+        try (var c = dataSource().getConnection()) {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            c.setAutoCommit(false);
+            try {
+                lockReclamation(c, scope, path);
+                var receipt = read(c, scope, path, true);
+                if (!receipt.equals(expected)) {
+                    throw new IllegalStateException("Scalar reclamation receipt differs from its original owner");
+                }
+                var revision = receipt.object();
+                String provider = revision.provider().name();
+                String bucket = StorageObjectScope.canonical(provider.toLowerCase(Locale.ROOT), path).getHost();
+                var versions = List.of(new ObjectVersion(provider, revision.objectKey(), revision.versionId()));
+                JdbcObjectVersionCustodyFence.lock(c, versions, true);
+                if (JdbcObjectVersionCustodyFence.activeDatasetMedia(c, provider, bucket, versions)) {
+                    throw new IllegalStateException("Scalar artifact is retained by a Dataset media owner");
+                }
+                try (var mark = c.prepareStatement("UPDATE scalar_index_object_revisions r "
+                        + "SET reclaim_reserved_at=COALESCE(reclaim_reserved_at,clock_timestamp()) WHERE "
+                        + IDENTITY)) {
+                    bindIdentity(mark, 1, scope, path);
+                    if (mark.executeUpdate() != 1) {
+                        throw new IllegalStateException("No current scalar reclamation owner");
+                    }
+                }
+                c.commit();
+            } catch (SQLException | RuntimeException failure) {
+                rollbackAfterFailure(c, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Could not reserve exact scalar artifact reclamation", failure);
         }
     }
 

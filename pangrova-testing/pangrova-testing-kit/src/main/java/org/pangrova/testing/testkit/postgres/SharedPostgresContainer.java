@@ -44,7 +44,7 @@ public final class SharedPostgresContainer {
     }
 
     private static PostgreSQLContainer<?> startPostgres() {
-        PostgreSQLContainer<?> container = new PostgreSQLContainer<>("postgres:16-alpine")
+        PostgreSQLContainer<?> container = new PostgreSQLContainer<>(PostgresTestDatabases.containerImage())
                 .withSharedMemorySize(SHARED_MEMORY_BYTES)
                 .withDatabaseName("pangrova_metadata_test")
                 .withUsername("pangrova")

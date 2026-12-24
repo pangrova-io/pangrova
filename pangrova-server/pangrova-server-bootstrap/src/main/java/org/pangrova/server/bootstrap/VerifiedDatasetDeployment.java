@@ -21,7 +21,8 @@ public final class VerifiedDatasetDeployment {
     private static final Set<TrustedReleaseRole> ROLES = Set.of(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR,
             TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT,
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
-            TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
+            TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED,
+            TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_V161_OSS_READ, TrustedReleaseRole.LANCE_V241_OSS_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
             TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ, TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ,
@@ -29,6 +30,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
             TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
             TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
+            TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
             TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR,
@@ -111,6 +113,28 @@ public final class VerifiedDatasetDeployment {
                 && selected.observedArtifacts().equals(baseline.observedArtifacts())
                 && !selected.acceptance().acceptanceSha256().equals(baseline.acceptance().acceptanceSha256())
                 && searchWorkerId(selected).equals(searchWorkerId(baseline));
+    }
+
+    /**
+     * Independently check both signed releases and the exact cohort subset.
+     * This checks evidence only. The public serving route must still be installed separately.
+     */
+    public static Optional<VerifiedRole> ossPublicTensor(Map<TrustedReleaseRole, VerifiedRole> roles) {
+        var proof = roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ);
+        if (proof == null) return Optional.empty();
+        var selected = roles.get(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ);
+        if (selected == null
+                || selected.acceptance().role() != TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ
+                || proof.acceptance().role() != TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ
+                || !proof.acceptance().release().equals(selected.acceptance().release())
+                || !proof.observedArtifacts().equals(selected.observedArtifacts())
+                || proof.acceptance().acceptanceSha256().equals(selected.acceptance().acceptanceSha256())
+                || proof.acceptance().cohorts().stream().map(cohort ->
+                        cohort.replace("LANCE:OSS:TENSOR_SNAPSHOT_V1:", "LANCE:OSS:SELECTED_PARTITION_V1:"))
+                        .anyMatch(cohort -> !selected.acceptance().cohorts().contains(cohort))) {
+            throw new IllegalArgumentException("Public OSS tensor requires independent original selected evidence");
+        }
+        return Optional.of(proof);
     }
 
     /** Every profile in one signed search role must name the same Worker. */
@@ -316,6 +340,7 @@ public final class VerifiedDatasetDeployment {
         if (ossPublicBlob(roles, true).isEmpty()) {
             ossPublicBlob(roles, false);
         }
+        ossPublicTensor(roles);
         return roles;
     }
 }

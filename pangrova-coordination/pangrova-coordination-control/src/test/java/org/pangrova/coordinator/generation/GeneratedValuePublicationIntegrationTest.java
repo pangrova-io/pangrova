@@ -74,7 +74,7 @@ class GeneratedValuePublicationIntegrationTest {
         if (executions != null) executions.close();
     }
 
-    private static final Instant START = Instant.parse("2026-09-13T00:00:00Z");
+    private Instant start;
     private static final String SOURCE_ID = "lake.sales.documents";
     private static final String SNAPSHOT = "branch/main@snapshot-41";
     private static final String ARTIFACT_ID = "generated-values-test";
@@ -87,6 +87,7 @@ class GeneratedValuePublicationIntegrationTest {
     void atomicallyPublishesSidecarAndBindsOnlyTheTaskSourceObject() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource(
                 "generated_value_publication");
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         PostgresGenerationJobStore buildStore = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
@@ -96,7 +97,7 @@ class GeneratedValuePublicationIntegrationTest {
         publicationStore.register(new GeneratedValueBuildDescriptor(
                 TENANT, ARTIFACT_ID, SOURCE_ID,
                 "lake", "sales", "documents", "embedding",
-                "12".repeat(32), GENERATION, SNAPSHOT, START));
+                "12".repeat(32), GENERATION, SNAPSHOT, start));
 
         DataSplit split = firstSplit(SNAPSHOT);
         publishBuild(buildStore, publicationStore, split);
@@ -109,7 +110,11 @@ class GeneratedValuePublicationIntegrationTest {
 
     @Test
     void lostCommittedReplyReturnsTheExactGenerationAndReleasesItsOriginalOwner() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("generated_committed_reply");
+        verifyLostCommittedReply(SharedPostgresContainer.migratedDataSource("generated_committed_reply"));
+    }
+
+    void verifyLostCommittedReply(DataSource dataSource) throws Exception {
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         var job = job();
         var buildStore = prepareNormalPublication(dataSource, job);
         var anchor = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
@@ -126,14 +131,14 @@ class GeneratedValuePublicationIntegrationTest {
             return receipt;
         }, executions.ownership("publisher-a"), ignored -> { },
                 new DurableGenerationPublisher.PollSettings(Duration.ofSeconds(30), Duration.ofSeconds(15),
-                        Duration.ofSeconds(1), 8, java.time.Clock.fixed(START.plusSeconds(2), java.time.ZoneOffset.UTC)),
+                        Duration.ofSeconds(1), 8, java.time.Clock.fixed(start.plusSeconds(2), java.time.ZoneOffset.UTC)),
                 Executors.newSingleThreadScheduledExecutor())) {
             publisher.publishAvailable();
             publisher.publishAvailable();
         }
         assertThat(calls).hasValue(1);
         assertThat(originals.current(anchor.executionId())).isEmpty();
-        assertThat(buildStore.listReadyForPublication(8, START.plusSeconds(60))).isEmpty();
+        assertThat(buildStore.listReadyForPublication(8, start.plusSeconds(60))).isEmpty();
         assertThat(receipts).singleElement().isEqualTo(buildStore.findPublishedGeneration(
                 TENANT, job.artifactId(), job.stagingGeneration(), job.sourceSnapshot()).orElseThrow());
         assertThat(publicationCount(dataSource, job)).isOne();
@@ -142,10 +147,11 @@ class GeneratedValuePublicationIntegrationTest {
     @Test
     void failureWithoutACommittedReceiptPreservesTheOriginalPublicationError() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource("generated_uncommitted_reply");
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         var job = job();
         var buildStore = prepareNormalPublication(dataSource, job);
         var anchor = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
-        Instant now = START.plusSeconds(2);
+        Instant now = start.plusSeconds(2);
         var claim = buildStore.claimReadyForPublication(
                 TENANT, job.jobId(), anchor, anchor.fencingToken(), Duration.ofMinutes(1), now).orElseThrow();
         var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(
@@ -163,10 +169,11 @@ class GeneratedValuePublicationIntegrationTest {
     @Test
     void matchingManifestUnderASuccessorFenceDoesNotConfirmTheFailedOriginal() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource("generated_successor_reply");
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         var job = job();
         var buildStore = prepareNormalPublication(dataSource, job);
         var original = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
-        var now = START.plusSeconds(2);
+        var now = start.plusSeconds(2);
         var claim = buildStore.claimReadyForPublication(
                 TENANT, job.jobId(), original, original.fencingToken(), Duration.ofMinutes(1), now).orElseThrow();
         var stores = ModelAuthorityFixtures.artifacts();
@@ -193,7 +200,7 @@ class GeneratedValuePublicationIntegrationTest {
         var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(dataSource, TENANT, "alice", rawScope());
-        registerTarget(publicationStore, job, START);
+        registerTarget(publicationStore, job, start);
         prepareBuild(buildStore, job, firstSplit(job.sourceSnapshot()));
         return buildStore;
     }
@@ -245,6 +252,7 @@ class GeneratedValuePublicationIntegrationTest {
     @Test
     void sameSnapshotReadsItsExactDeclarationBeforeConsideringActiveAndPublicationEpoch() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource("generated_value_late_publication");
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         var buildStore = ModelAuthorityFixtures.artifacts().builds(dataSource);
         var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
@@ -256,15 +264,15 @@ class GeneratedValuePublicationIntegrationTest {
         var historical = job("historical-job", "historical-generation", SNAPSHOT);
         var superseded = job("slow-job", "superseded-generation", SNAPSHOT);
         var current = job("current-job", "current-generation", SNAPSHOT);
-        registerTarget(publicationStore, historical, START);
+        registerTarget(publicationStore, historical, start);
         prepareBuild(buildStore, historical, firstSplit(SNAPSHOT), priorScope);
-        publishPrepared(buildStore, publicationStore, historical, START.plusSeconds(2));
-        registerTarget(publicationStore, superseded, START.plusSeconds(3));
+        publishPrepared(buildStore, publicationStore, historical, start.plusSeconds(2));
+        registerTarget(publicationStore, superseded, start.plusSeconds(3));
         prepareBuild(buildStore, superseded, firstSplit(SNAPSHOT), currentScope);
-        registerTarget(publicationStore, current, START.plusSeconds(4));
+        registerTarget(publicationStore, current, start.plusSeconds(4));
         prepareBuild(buildStore, current, firstSplit(SNAPSHOT), currentScope);
-        publishPrepared(buildStore, publicationStore, current, START.plusSeconds(5));
-        publishPrepared(buildStore, publicationStore, superseded, START.plusSeconds(7));
+        publishPrepared(buildStore, publicationStore, current, start.plusSeconds(5));
+        publishPrepared(buildStore, publicationStore, superseded, start.plusSeconds(7));
 
         assertSelectedRead(publicationStore, buildStore, historical, priorScope);
         assertSelectedRead(publicationStore, buildStore, current, currentScope);
@@ -506,7 +514,7 @@ class GeneratedValuePublicationIntegrationTest {
             var key = new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, consumerJob);
             var claims = java.util.stream.IntStream.range(0, partitions.size())
                     .mapToObj(i -> new GenerationStageExecutionStore.PartitionClaim(key, owner,
-                            0, i, i, 10, Duration.ofSeconds(30), START)).toList();
+                            0, i, i, 10, Duration.ofSeconds(30), start)).toList();
             var stages = ModelAuthorityFixtures.artifacts().stages(pool);
             replaceConsumerSplit(dataSource, consumerJob, GenerationSplit.of("object-b", new byte[]{1}));
             assertThatThrownBy(() -> stages.preparePartitions(claims, prepared -> {
@@ -591,13 +599,13 @@ class GeneratedValuePublicationIntegrationTest {
         }
     }
 
-    private static GenerationJob consumerJob(String id) {
+    private GenerationJob consumerJob(String id) {
         var original = job();
         return new GenerationJob(TENANT, id, "consumer-artifact", original.artifactType(), "consumer-generation",
                 SOURCE_ID, SNAPSHOT, original.executionKind(), original.dependencySet(), original.emptyPartitionPolicy(),
                 "s3://warehouse/consumer-generation", original.formatId(), original.formatMajor(), original.formatMinor(),
                 original.schemaSha256(), original.writerBuildId(), "", id, 2, 0, GenerationJobState.QUEUED,
-                0, START, START, START);
+                0, start, start, start);
     }
 
     private void publishBuild(PostgresGenerationJobStore buildStore,
@@ -607,10 +615,10 @@ class GeneratedValuePublicationIntegrationTest {
         prepareBuild(buildStore, job, split);
         assertThatThrownBy(() -> buildStore.claimReadyForPublication(
                 "tenant-b", JOB_ID, executions.takeOwnership("tenant-b", JOB_ID, "publisher-b", 9), 9,
-                Duration.ofMinutes(1), START.plusSeconds(2)))
+                Duration.ofMinutes(1), start.plusSeconds(2)))
                 .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)
                 .hasMessageContaining("no scoped dispatch specification");
-        publishPrepared(buildStore, publicationStore, job, START.plusSeconds(2));
+        publishPrepared(buildStore, publicationStore, job, start.plusSeconds(2));
     }
 
     private void prepareBuild(PostgresGenerationJobStore buildStore, GenerationJob job, DataSplit split) {
@@ -642,15 +650,15 @@ class GeneratedValuePublicationIntegrationTest {
     private void completeSourcePage(PostgresGenerationJobStore buildStore, String jobId, String suffix) {
         var page = buildStore.claimNextPage(
                 TENANT, jobId, executions.takeOwnership(TENANT, jobId, "coordinator-a", 7), 7,
-                Duration.ofMinutes(1), START)
+                Duration.ofMinutes(1), start)
                 .orElseThrow();
         assertThat(page.pageId()).isEqualTo("page-" + suffix);
         assertThat(buildStore.completePage(GenerationArtifactReportFixture.completion(
                 buildStore.findJob(TENANT, page.jobId()).orElseThrow(), page,
-                outputs(suffix), START.plusSeconds(1)))).isTrue();
+                outputs(suffix), start.plusSeconds(1)))).isTrue();
     }
 
-    private static void assertPublication(PostgresGenerationJobStore buildStore,
+    private void assertPublication(PostgresGenerationJobStore buildStore,
                                            JdbcGeneratedValuePublicationStore publicationStore) {
         assertThat(buildStore.findJob(TENANT, JOB_ID).orElseThrow().state())
                 .isEqualTo(GenerationJobState.PUBLISHED);
@@ -663,7 +671,7 @@ class GeneratedValuePublicationIntegrationTest {
         publicationStore.register(new GeneratedValueBuildDescriptor(
                 "tenant-b", ARTIFACT_ID, SOURCE_ID,
                 "lake", "sales", "documents", "embedding",
-                "12".repeat(32), GENERATION, SNAPSHOT, START));
+                "12".repeat(32), GENERATION, SNAPSHOT, start));
         assertThat(publicationStore.findGeneration(
                 "tenant-b", SOURCE_ID, "embedding", SNAPSHOT)).isEmpty();
     }
@@ -716,11 +724,11 @@ class GeneratedValuePublicationIntegrationTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("exactly cover");
     }
 
-    private static GenerationJob job() {
+    private GenerationJob job() {
         return job(JOB_ID, GENERATION, SNAPSHOT);
     }
 
-    private static GenerationJob job(String jobId, String generation, String snapshot) {
+    private GenerationJob job(String jobId, String generation, String snapshot) {
         var format = BuiltInCapabilityCatalog.generatedValuesArtifactFormat();
         return new GenerationJob(
                 TENANT, jobId, ARTIFACT_ID,
@@ -734,7 +742,7 @@ class GeneratedValuePublicationIntegrationTest {
                 format.getMajorVersion(), format.getMinorVersion(),
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()),
                 format.getWriterBuildId(), "", jobId, 2, 0,
-                GenerationJobState.QUEUED, 0, START, START, START);
+                GenerationJobState.QUEUED, 0, start, start, start);
     }
 
     private static GenerationDispatchSpec dispatch() {

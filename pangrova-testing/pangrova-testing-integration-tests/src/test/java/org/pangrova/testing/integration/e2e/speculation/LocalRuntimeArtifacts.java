@@ -23,6 +23,8 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                              Optional<Path> shuffleExecutable, Path manifestPath,
                              Optional<Path> coordinatorPlugins, Optional<Path> workerPlugins,
                              String manifestSha256, String nativeSha256) {
+    static final String HISTORICAL_BLOB_SOURCE = "c45fc83a43efd22dd7f4dcdeb48ade33f9196d55";
+    private static final String HISTORICAL = "pangrova.e2e.historical.";
     private static final String ISOLATED_CANDIDATE = "pangrova.e2e.local.isolated-connector-candidate";
     private static final List<String> PRIVATE_CONNECTORS = List.of("iceberg", "lance", "paimon");
     private static final String IMAGE_ID = "pangrova.e2e.image-id";
@@ -72,15 +74,139 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
     }
 
     static LocalRuntimeArtifacts fromRequiredProperties() throws Exception {
-        Platform platform = Platform.current();
         boolean isolatedCandidate = isolatedCandidate();
         boolean imageMode = imageMode();
         if (isolatedCandidate && imageMode) {
             throw new IllegalStateException("Use a local Release stage for the isolated connector candidate");
         }
-        boolean privateRoles = imageMode || isolatedCandidate;
-        Path lib = Path.of(required("pangrova.e2e.local.lib-dir")).toRealPath();
-        Path nativeLibrary = Path.of(required("pangrova.e2e.local.native-lib")).toRealPath();
+        return verifiedRuntime(Path.of(required("pangrova.e2e.local.lib-dir")),
+                Path.of(required("pangrova.e2e.local.native-lib")),
+                Path.of(required("pangrova.e2e.local.jar-manifest")), imageMode || isolatedCandidate,
+                imageMode ? new ImageOrigin(required(IMAGE_ID), required(SOURCE_COMMIT),
+                        Path.of(required(IMAGE_PROVENANCE))) : null);
+    }
+
+    private record ImageOrigin(String imageId, String sourceCommit, Path receipt) {}
+
+    /** One immutable prior release. Verify its own image/roles rather than borrowing the current runtime. */
+    static LocalRuntimeArtifacts historicalBlobRuntime() throws Exception {
+        String source = required(HISTORICAL + "source-commit");
+        if (!HISTORICAL_BLOB_SOURCE.equals(source)) {
+            throw new IllegalStateException("Historical managed Blob runtime must name the pinned prior source");
+        }
+        boolean linked = switch (System.getProperty(HISTORICAL + "isolated-connector-candidate", "false")) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalStateException("Invalid historical linked runtime mode");
+        };
+        if (linked != isolatedCandidate()) {
+            throw new IllegalStateException("Historical Blob runtime must preserve the current canonical or linked lane");
+        }
+        var canonical = verifiedRuntime(Path.of(required(HISTORICAL + "lib-dir")),
+                Path.of(required(HISTORICAL + "native-lib")), Path.of(required(HISTORICAL + "jar-manifest")),
+                true, new ImageOrigin(required(HISTORICAL + "image-id"), source,
+                        Path.of(required(HISTORICAL + "image-provenance"))));
+        if (!linked) return canonical;
+        Path nativeLibrary = Path.of(required(HISTORICAL + "linked-native-lib")).toRealPath();
+        Path linkedDirectory = nativeLibrary.getParent();
+        var cache = Files.readAllLines(linkedDirectory.resolve("CMakeCache.txt"));
+        if (!Files.readString(linkedDirectory.resolve("source.commit")).strip().equals(source)
+                || !cache.contains("CMAKE_BUILD_TYPE:STRING=Release")
+                || !cache.contains("PANGROVA_LINK_OSS_READER:BOOL=ON")) {
+            throw new IllegalStateException("Historical linked Native artifact lacks its original exact source and build receipt");
+        }
+        var checksums = byRelativePath(linkedDirectory.resolve("SHA256SUMS"));
+        var names = Set.of(nativeLibrary.getFileName().toString(), "CMakeCache.txt", "source.commit",
+                "official-sdk.sha256");
+        if (!checksums.keySet().equals(names)) {
+            throw new IllegalStateException("Historical linked Native artifact lacks its exact complete build receipt");
+        }
+        for (String name : names) {
+            if (!hash(linkedDirectory.resolve(name)).equals(checksums.get(name))) {
+                throw new IllegalStateException("Historical linked Native build receipt differs: " + name);
+            }
+        }
+        var candidate = verifiedRuntime(Path.of(required(HISTORICAL + "linked-lib-dir")), nativeLibrary,
+                Path.of(required(HISTORICAL + "linked-jar-manifest")), true, null);
+        requireLinkedBundleOnly(canonical, candidate);
+        return candidate;
+    }
+
+    /** Use only prior compiled test fixtures on the already verified prior linked role classpath. */
+    static String historicalOssFixtureClasspath(String roleClasspath) throws Exception {
+        if (!isolatedCandidate() || !HISTORICAL_BLOB_SOURCE.equals(required(HISTORICAL + "source-commit"))) {
+            throw new IllegalStateException("Historical OSS fixture requires the exact pinned prior linked runtime");
+        }
+        Path root = Path.of(required(HISTORICAL + "oss.fixture-dir")).toRealPath();
+        var manifest = byRelativePath(root.resolve("SHA256SUMS"));
+        var families = Set.of("org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain",
+                "org/pangrova/coordinator/metadata/ManagedBlobRetainedQualification",
+                "org/pangrova/server/worker/bootstrap/OssRetainedMediaQualificationWorkerMain");
+        if (!Files.readString(root.resolve("source.commit")).strip().equals(HISTORICAL_BLOB_SOURCE)
+                || !manifest.containsKey("source.commit")
+                || !families.stream().allMatch(name -> manifest.containsKey(name + ".class"))) {
+            throw new IllegalStateException("Historical OSS fixture lacks the exact prior compiled class roster");
+        }
+        for (var entry : manifest.entrySet()) {
+            String name = entry.getKey();
+            boolean allowed = name.equals("source.commit") || families.stream().anyMatch(family ->
+                    name.equals(family + ".class") || (name.startsWith(family + "$")
+                            && name.substring(family.length()).matches("[$][A-Za-z0-9_$]+[.]class")));
+            Path file = root.resolve(name).normalize();
+            if (!allowed || !file.startsWith(root) || !Files.isRegularFile(file)
+                    || !file.toRealPath().equals(file) || !hash(file).equals(entry.getValue())) {
+                throw new IllegalStateException("Historical OSS fixture differs from original sealed class bytes");
+            }
+        }
+        Set<String> actual = new HashSet<>();
+        try (var paths = Files.walk(root)) {
+            for (Path file : paths.toList()) {
+                if (Files.isSymbolicLink(file)) {
+                    throw new IllegalStateException("Historical OSS fixture cannot use symbolic link aliases");
+                }
+                if (Files.isRegularFile(file) && !file.equals(root.resolve("SHA256SUMS"))) {
+                    actual.add(root.relativize(file).toString());
+                }
+            }
+        }
+        if (!actual.equals(manifest.keySet())) {
+            throw new IllegalStateException("Historical OSS fixture contains unsealed class bytes");
+        }
+        return roleClasspath + java.io.File.pathSeparator + root;
+    }
+
+    private static void requireLinkedBundleOnly(LocalRuntimeArtifacts canonical, LocalRuntimeArtifacts candidate)
+            throws Exception {
+        Map<String, String> parent = byRelativePath(canonical.manifestPath());
+        Map<String, String> linked = byRelativePath(candidate.manifestPath());
+        if (!parent.keySet().equals(linked.keySet()) || canonical.nativeSha256().equals(candidate.nativeSha256())) {
+            throw new IllegalStateException("Historical linked runtime differs from the original role inventory");
+        }
+        for (String path : parent.keySet()) {
+            String name = Path.of(path).getFileName().toString();
+            boolean bundle = name.startsWith("pangrova-bundle-") && name.endsWith("-" + classifier() + ".jar");
+            if (parent.get(path).equals(linked.get(path)) == bundle) {
+                throw new IllegalStateException("Historical linked runtime may replace only its original classifier JAR");
+            }
+        }
+    }
+
+    private static Map<String, String> byRelativePath(Path manifest) throws Exception {
+        Map<String, String> hashes = new HashMap<>();
+        for (String line : Files.readAllLines(manifest)) {
+            int at = line.indexOf("  ");
+            if (at != 64 || hashes.put(line.substring(at + 2), line.substring(0, at)) != null) {
+                throw new IllegalStateException("Historical runtime manifest repeats a relative path");
+            }
+        }
+        return Map.copyOf(hashes);
+    }
+
+    private static LocalRuntimeArtifacts verifiedRuntime(Path inputLib, Path inputNative, Path inputManifest,
+            boolean privateRoles, ImageOrigin origin) throws Exception {
+        Platform platform = Platform.current();
+        Path lib = inputLib.toRealPath();
+        Path nativeLibrary = inputNative.toRealPath();
         if (!nativeLibrary.getFileName().toString().equals(platform.libraryFile())) {
             throw new IllegalStateException("Native library filename does not match local platform");
         }
@@ -90,7 +216,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         }
         String nativeHash = HexFormat.of().formatHex(expected);
         List<Path> jars = jarInventory(lib);
-        Path manifestPath = Path.of(required("pangrova.e2e.local.jar-manifest")).toRealPath();
+        Path manifestPath = inputManifest.toRealPath();
         Path stage = manifestPath.getParent();
         if (!Files.isSameFile(lib, stage.resolve("lib"))) {
             throw new IllegalStateException("Runtime lib and manifest must share the same staging directory");
@@ -102,7 +228,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         Path bundle = unique(jars, "pangrova-bundle-",
                 "-" + platform.classifier() + ".jar");
         String nativeEntry = nativeEntry();
-        verifyOrigin(imageMode, lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
+        verifyOrigin(origin, lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
                 nativeEntry, nativeHash, manifestHash);
         var inventory = new ArrayList<>(cliJars);
         inventory.addAll(jars);
@@ -257,19 +383,19 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         }
     }
 
-    private static void verifyOrigin(boolean imageMode, Path lib, Path nativeLibrary, Path manifest, Path bundle,
+    private static void verifyOrigin(ImageOrigin origin, Path lib, Path nativeLibrary, Path manifest, Path bundle,
                                      String classifier, String nativeEntry,
                                      String nativeHash, String manifestHash) throws Exception {
-        if (!imageMode) {
+        if (origin == null) {
             verifyReleaseCache(nativeLibrary);
             return;
         }
-        String imageId = required(IMAGE_ID);
-        String sourceCommit = required(SOURCE_COMMIT);
+        String imageId = origin.imageId();
+        String sourceCommit = origin.sourceCommit();
         if (!imageId.matches("sha256:[0-9a-f]{64}") || !sourceCommit.matches("[0-9a-f]{40}")) {
             throw new IllegalStateException("Image digest or source commit is not canonical");
         }
-        Path receipt = Path.of(required(IMAGE_PROVENANCE)).toRealPath();
+        Path receipt = origin.receipt().toRealPath();
         verifyExtractionOwner(lib, nativeLibrary, manifest, receipt, nativeEntry);
         verifyImageReceipt(receipt, bundle, classifier, imageId, sourceCommit, nativeHash, manifestHash);
         verifyDockerIdentity(imageId, sourceCommit);

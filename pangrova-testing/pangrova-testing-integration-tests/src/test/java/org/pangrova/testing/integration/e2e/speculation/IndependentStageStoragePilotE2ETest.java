@@ -114,6 +114,21 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void originalHeldStageFileAppendsOnlyToAcceptedTypedExtent(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        try (var storage = IndependentStageStorage.frozenStage();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            try {
+                IndependentFrozenStageNativePublication.exerciseTypedFile(directory, storage, processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Typed retained FILE diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void jdbcImportsAnExactWorkerVersionAndVerifiesTheManagedObject(@org.junit.jupiter.api.io.TempDir
             java.nio.file.Path directory) throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {

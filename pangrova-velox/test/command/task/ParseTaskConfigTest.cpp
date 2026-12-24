@@ -4,6 +4,9 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <array>
 #include <limits>
 #include <map>
@@ -15,9 +18,15 @@
 #include <google/protobuf/descriptor.pb.h>
 
 #include "engine/executor/driver/TaskExecutor.h"
+#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
+#include "capabilities/artifact/GeneratedValueSegment.h"
+#include "capabilities/artifact/RowLocatorSidecar.h"
+#include "TestTempDirectory.h"
+#include "substrait/plan.pb.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/EmbeddingVectorContract.h"
 #include "command/task/TaskRequestParser.h"
+#include "command/task/RetainedTerminalExportContract.h"
 #include "engine/split/CopyFileCache.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
@@ -229,6 +238,195 @@ proto::TaskRequest validRequest() {
   return request;
 }
 
+TEST(ParseTaskConfigTest, GeneratedWitnessReadRequiresExactOriginalMarkerAndLocalObjects) {
+  pangrova::test::TestTempDirectory directory;
+  const auto base = std::filesystem::canonical(directory.path());
+  const std::string artifactId = "generated-values-" + std::string(64, '1');
+  const std::string generation(64, '2');
+  const auto tenant = "tenant-a";
+  const auto root = base / "v2" / "tenants" / toHex(sha256(tenant)).substr(0, 32) /
+      "artifacts" / artifactId / ("generation-" + generation);
+  std::filesystem::create_directories(root);
+  const auto valuesPath = root / "temporary-values";
+  const auto locatorPath = root / "temporary-locators";
+  std::array<float, 2> values{1.0f, 2.0f};
+  std::array<uint8_t, 1> validity{1};
+  artifact::GeneratedValueInputWitness witness{};
+  witness.present = 1;
+  const auto inputDigest = sha256("alpha");
+  std::copy(inputDigest.begin(), inputDigest.end(), witness.sha256.begin());
+  std::array<artifact::GeneratedValueInputWitness, 1> witnesses{witness};
+  artifact::GeneratedValueSegment::writeWithInputWitnesses(valuesPath.string(), values, validity, 1, 2, witnesses);
+  std::array<uint64_t, 1> positions{7};
+  artifact::RowLocatorSidecar::writePhysicalRowPositions(locatorPath.string(), positions);
+  proto::RelationDetailEnvelope envelope;
+  envelope.set_schema_version(1);
+  auto* read = envelope.mutable_generated_input_witness_read();
+  read->set_plan_node_id("generated-witness");
+  read->set_row_count(1);
+  *read->mutable_output_schema() = artifact::generatedInputWitnessReadSchema();
+  auto* original = read->mutable_artifact();
+  original->set_artifact_id(artifactId);
+  original->set_artifact_type("GENERATED_COLUMN_VALUES");
+  original->set_generation(generation);
+  original->set_source_id("source-table");
+  original->set_source_snapshot("snapshot");
+  original->set_read_epoch(std::string(64, '0'));
+  original->mutable_manifest_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  original->mutable_manifest_checksum()->set_digest(std::string(32, '\0'));
+  *original->mutable_format() = capability::generatedValuesArtifactFormat();
+  *original->mutable_row_locator() = capability::physicalRowLocatorContract();
+  auto* dim = original->add_properties();
+  dim->set_name("vector_dimension");
+  dim->mutable_value()->set_int64_value(2);
+  auto addObject = [&](const std::filesystem::path& path, std::string role, uint32_t ordinal) {
+    std::ifstream input(path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    const auto digest = sha256(content);
+    const auto finalPath = root / (role + "-" + toHex(digest) + ".bin");
+    std::filesystem::rename(path, finalPath);
+    auto* object = original->add_split_objects();
+    object->set_object_id(role);
+    object->set_scope(proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT);
+    object->set_source_object_id("physical-source");
+    object->set_object_role(role);
+    object->set_ordinal(ordinal);
+    object->set_row_count(1);
+    object->set_size_bytes(content.size());
+    object->set_opaque_uri(finalPath.string());
+    object->mutable_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+    object->mutable_checksum()->set_digest(digest);
+    read->set_object_read_bytes(read->object_read_bytes() + content.size());
+  };
+  addObject(valuesPath, "GENERATED_VALUES", 0);
+  addObject(locatorPath, "ROW_LOCATORS", 1);
+  const auto bindingDigest = sha256(original->SerializeAsString());
+  original->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  original->mutable_binding_checksum()->set_digest(bindingDigest);
+  EXPECT_NO_THROW(artifact::requireGeneratedInputWitnessRead(*read, root.string(), tenant));
+
+  substrait::Plan plan;
+  plan.mutable_version()->set_producer("Pangrova/0.1.0");
+  plan.mutable_version()->set_minor_number(51);
+  auto* planRoot = plan.add_relations()->mutable_root();
+  for (const auto& name : read->output_schema().names()) planRoot->add_names(name);
+  planRoot->mutable_input()->mutable_extension_leaf()->mutable_detail()->PackFrom(envelope);
+
+  auto task = validRequest();
+  task.mutable_attempt()->set_stage_id(0);
+  task.mutable_attempt()->set_partition_id(0);
+  auto* worker = task.mutable_attempt()->mutable_worker_execution_identity();
+  worker->set_admission_domain_id("00000000-0000-0000-0000-000000000001");
+  worker->set_incarnation_id("00000000-0000-0000-0000-000000000002");
+  task.mutable_execution_options()->set_direct_result_output(true);
+  task.set_substrait_plan(plan.SerializeAsString());
+  task.mutable_substrait_plan_checksum()->set_digest(sha256(task.substrait_plan()));
+  task.mutable_resource_grant()->set_shuffle_buffer_bytes(1024 * 1024);
+  task.mutable_resource_grant()->set_fill_keys(1);
+  task.mutable_resource_grant()->set_object_store_read_bytes(read->object_read_bytes());
+  auto identity = creationIdentity(task);
+  const auto taskDigest = identity.admission_seal().canonical_request_checksum().digest();
+  EXPECT_THROW(taskConfigFromRequest(task, taskDigest), std::exception);
+  auto* marker = task.mutable_worker_local_generated_input_witness_read();
+  marker->set_task_sha256(taskDigest);
+  marker->set_detail_sha256(sha256(read->SerializeAsString()));
+  marker->set_original_generation_root(root.string());
+  marker->set_object_read_bytes(read->object_read_bytes());
+  marker->set_row_count(1);
+  EXPECT_EQ(creationIdentity(task).SerializeAsString(), identity.SerializeAsString());
+  EXPECT_EQ(taskConfigFromRequest(task, taskDigest).generated_input_witness_root, root.string());
+  EXPECT_THROW(taskConfigFromRequest(task, std::string(32, 'x')), std::exception);
+  auto substituted = task;
+  substituted.mutable_worker_local_generated_input_witness_read()->set_original_generation_root(base.string());
+  EXPECT_THROW(taskConfigFromRequest(substituted, taskDigest), std::exception);
+  auto over = task;
+  over.mutable_resource_grant()->set_object_store_read_bytes(read->object_read_bytes() + 1);
+  EXPECT_THROW(taskConfigFromRequest(over, taskDigest), std::exception);
+  // Remote private read still uses the same direct leaf and current held marker.
+  // This metadata fixture exercises parser admission, not real provider access.
+  auto remote = task;
+  remote.clear_worker_local_generated_input_witness_read();
+  auto remoteEnvelope = envelope;
+  auto* remoteRead = remoteEnvelope.mutable_generated_input_witness_read();
+  auto* remoteArtifact = remoteRead->mutable_artifact();
+  auto* authority = remoteArtifact->mutable_original_generated_values_storage();
+  const std::string remoteWarehouse = "s3://bucket/generated";
+  const std::string remoteRoot = remoteWarehouse + "/v2/tenants/" + toHex(sha256(tenant)).substr(0, 32) +
+      "/artifacts/" + artifactId + "/generation-" + generation;
+  authority->set_root_uri(remoteRoot);
+  authority->set_require_s3_version(true);
+  authority->set_exact_revision_scope_sha256(std::string(32, 's'));
+  auto* catalog = authority->mutable_catalog();
+  catalog->set_catalog_name("generated");
+  catalog->set_connector_provider("lance");
+  catalog->set_catalog_incarnation_id("fixture");
+  catalog->set_catalog_revision(1);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'f'));
+  for (auto& object : *remoteArtifact->mutable_split_objects()) {
+    const auto uri = remoteRoot + "/attempt-" + std::string(64, '4') + "/" +
+        object.object_role() + "-" + toHex(object.checksum().digest()) + ".bin";
+    object.set_opaque_uri(uri);
+    object.set_s3_version_id("retained");
+    auto* receipt = object.mutable_exact_revision();
+    receipt->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+    receipt->set_scope_sha256(authority->exact_revision_scope_sha256());
+    receipt->set_object_key(uri.substr(std::string("s3://bucket/").size()));
+    receipt->set_version_id("retained");
+    receipt->set_size_bytes(object.size_bytes());
+  }
+  remoteArtifact->clear_binding_checksum();
+  const auto remoteBindingDigest = sha256(remoteArtifact->SerializeAsString());
+  remoteArtifact->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  remoteArtifact->mutable_binding_checksum()->set_digest(remoteBindingDigest);
+  EXPECT_NO_THROW(artifact::requireGeneratedInputWitnessRead(*remoteRead, remoteRoot, tenant));
+  auto remotePlan = plan;
+  remotePlan.mutable_relations(0)->mutable_root()->mutable_input()->mutable_extension_leaf()
+      ->mutable_detail()->PackFrom(remoteEnvelope);
+  remote.set_substrait_plan(remotePlan.SerializeAsString());
+  remote.mutable_substrait_plan_checksum()->set_digest(sha256(remote.substrait_plan()));
+  auto remoteIdentity = creationIdentity(remote);
+  auto remoteDigest = remoteIdentity.admission_seal().canonical_request_checksum().digest();
+  EXPECT_THROW(taskConfigFromRequest(remote, remoteDigest), std::exception);
+  auto* remoteMarker = remote.mutable_worker_local_generated_input_witness_read();
+  remoteMarker->set_task_sha256(remoteDigest);
+  remoteMarker->set_detail_sha256(sha256(remoteRead->SerializeAsString()));
+  remoteMarker->set_original_generation_root(remoteRoot);
+  remoteMarker->set_original_remote_scope_sha256(authority->exact_revision_scope_sha256());
+  remoteMarker->set_object_read_bytes(remoteRead->object_read_bytes());
+  remoteMarker->set_row_count(1);
+  auto* storage = remote.add_worker_local_storage_bindings();
+  *storage->mutable_catalog() = *catalog;
+  storage->set_tenant_id(tenant);
+  storage->set_warehouse_uri(remoteWarehouse);
+  storage->mutable_s3()->set_endpoint("https://object.example.com");
+  storage->mutable_s3()->set_region("us-east-1");
+  storage->mutable_s3()->set_tls_enabled(true);
+  storage->mutable_s3()->set_access_key("fixture-only");
+  storage->mutable_s3()->set_secret_key("fixture-only");
+  EXPECT_EQ(taskConfigFromRequest(remote, remoteDigest).generated_input_witness_root, remoteRoot);
+  EXPECT_EQ(taskConfigFromRequest(remote, remoteDigest).generated_input_witness_storage, storage->SerializeAsString());
+  auto wrongRemote = remote;
+  wrongRemote.mutable_worker_local_generated_input_witness_read()->clear_original_remote_scope_sha256();
+  EXPECT_THROW(taskConfigFromRequest(wrongRemote, remoteDigest), std::exception);
+  wrongRemote = remote;
+  wrongRemote.mutable_worker_local_storage_bindings(0)->mutable_qualified_generated_value_output();
+  EXPECT_THROW(taskConfigFromRequest(wrongRemote, remoteDigest), std::exception);
+  auto invalidRead = *remoteRead;
+  invalidRead.mutable_artifact()->mutable_split_objects(0)->clear_exact_revision();
+  invalidRead.mutable_artifact()->clear_binding_checksum();
+  const auto invalidDigest = sha256(invalidRead.artifact().SerializeAsString());
+  invalidRead.mutable_artifact()->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  invalidRead.mutable_artifact()->mutable_binding_checksum()->set_digest(invalidDigest);
+  EXPECT_THROW(artifact::requireGeneratedInputWitnessRead(invalidRead, remoteRoot, tenant), std::exception);
+  const auto oldPath = std::filesystem::path(original->split_objects(0).opaque_uri());
+  const auto moved = oldPath.parent_path() / "displaced";
+  std::filesystem::rename(oldPath, moved);
+  std::filesystem::create_symlink(moved, oldPath);
+  EXPECT_THROW(taskConfigFromRequest(task, taskDigest), std::exception);
+}
+
 TEST(ParseTaskConfigTest, CopyStagingDigestCannotBypassWorkerStaging) {
   auto request = validRequest();
   request.set_task_kind(proto::TASK_KIND_WRITE);
@@ -250,6 +448,53 @@ TEST(ParseTaskConfigTest, DirectResultRequiresPositiveExactSerializedBufferGrant
   request.mutable_execution_options()->set_direct_result_output(false);
   request.mutable_resource_grant()->set_shuffle_buffer_bytes(0);
   EXPECT_FALSE(parseTaskConfig(serializeRaw(request)).is_result_task);
+}
+
+TEST(ParseTaskConfigTest, OssTensorWholeTaskPreflightRejectsOrphanMarkerAndMixedRoster) {
+  auto request = validRequest();
+  request.mutable_execution_options()->set_direct_result_output(true);
+  request.mutable_resource_grant()->set_shuffle_buffer_bytes(1024);
+  const auto empty = taskConfigFromRequest(request);
+  EXPECT_TRUE(empty.is_result_task);
+  EXPECT_TRUE(empty.splits.empty());
+  auto* admission = request.mutable_lance_oss_tensor_snapshot();
+  admission->set_dataset_manifest_sha256(std::string(32, 'm'));
+  admission->set_tensor_acceptance_sha256(std::string(32, 'a'));
+  admission->set_selected_split_roster_sha256(std::string(32, 'r'));
+  admission->set_read_lease_id(request.attempt().query_or_job_id());
+  admission->set_dataset_pin_owner("original-owner");
+  admission->set_source_id("lake.db.table");
+  request.mutable_resource_grant()->set_object_store_read_bytes(9);
+  const std::string digest(32, 'd');
+  auto* local = request.add_worker_local_storage_bindings()->mutable_qualified_lance_oss_selected_read();
+  local->set_tensor_acceptance_sha256(admission->tensor_acceptance_sha256());
+  local->set_task_sha256(digest);
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // no fake selected split
+  auto* split = request.add_splits();
+  split->set_split_id("ordinary");
+  split->set_source_id(admission->source_id());
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // ordinary first split
+  split->set_split_id("selected");
+  auto* detail = split->mutable_file_detail();
+  detail->set_file_format(proto::FILE_FORMAT_LANCE);
+  auto* partition = detail->mutable_scan_partition();
+  partition->set_partition_id(7);
+  partition->mutable_accepted_snapshot()->set_dataset_uri("oss://bucket/table");
+  auto* revision = partition->mutable_exact_read_receipts()->mutable_manifest()->mutable_revision();
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_OSS);
+  revision->set_size_bytes(9);
+  // Even the same selected source and valid summed bytes cannot borrow another roster digest.
+  try {
+    (void)taskConfigFromRequest(request, digest);
+    FAIL() << "Stale original roster digest was accepted";
+  } catch (const std::runtime_error& failure) {
+    EXPECT_NE(std::string(failure.what()).find("split roster digest"), std::string::npos);
+  }
+  revision->set_size_bytes(10);
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // aggregate cap
+  request.clear_lance_oss_tensor_snapshot();
+  request.clear_splits();
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // unused marker
 }
 
 TEST(ParseTaskConfigTest, AcceptsOnlyBoundedSortedBuildKeyOrdinalsForLeafShuffle) {
@@ -829,6 +1074,39 @@ TEST(ParseTaskConfigTest, RejectsMissingAttemptFenceAndDeadline) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(missing_deadline)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, NamedSchemaPromotionUsesExactTargetIdentity) {
+  auto request = validRequest();
+  auto* split = addFileSplit(request);
+  auto* evolution = split->mutable_file_detail()->mutable_schema_evolution();
+  auto* mapping = evolution->add_column_mappings();
+  mapping->set_source_field_id(3);
+  mapping->set_target_field_id(29);
+  mapping->set_source_name("old_col");
+  mapping->set_target_name("new_col");
+  auto* promotion = evolution->add_type_promotions();
+  promotion->set_field_id(29);
+  promotion->set_source_type("INTEGER");
+  promotion->set_target_type("BIGINT");
+  promotion->set_column_name("new_col");
+
+  auto config = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(config.splits.front().type_promotions.size(), 1);
+  EXPECT_EQ(config.splits.front().type_promotions.front().field_id, 29);
+  EXPECT_EQ(config.splits.front().type_promotions.front().column_name, "new_col");
+  auto unnamed = request;
+  unnamed.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution()
+      ->mutable_type_promotions(0)->clear_column_name();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(unnamed)), std::invalid_argument);
+  auto mismatched = request;
+  mismatched.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution()
+      ->mutable_type_promotions(0)->set_field_id(3);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mismatched)), std::invalid_argument);
+  auto duplicate = request;
+  auto* dupe = duplicate.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution();
+  *dupe->add_type_promotions() = dupe->type_promotions(0);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(duplicate)), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, ParsesGenericDataSplitAndTypedFileDetail) {
   auto request = validRequest();
   auto* split = addFileSplit(request);
@@ -1048,6 +1326,41 @@ TEST(ParseTaskConfigTest, ManagedOssParquetReadRequiresOneSealedSourceAndIndepen
 #else
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
 #endif
+}
+
+TEST(ParseTaskConfigTest, RetainedSpatialHintUsesOnlyExactClosedBoxAndOriginalReceipt) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  addRetainedScalarIndex(input);
+  auto* hint = input->mutable_file_detail()->mutable_index_eval_hints(0);
+  hint->set_index_type("R_TREE");
+  hint->mutable_predicate()->set_column("x");
+  auto* box = hint->mutable_predicate()->mutable_spatial_query();
+  box->set_op("INTERSECTS");
+  box->set_min_x(-1); box->set_min_y(0); box->set_max_x(0); box->set_max_y(1);
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize + 128);
+  const auto admission = std::string(32, 'a');
+  const auto parsed = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(parsed.splits.size(), 1U);
+  const auto& scan = parsed.splits.front();
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  EXPECT_EQ(scan.index_hints->front().original_revision().version_id(), "index-original+1/=");
+  EXPECT_EQ(scan.exact_source->split.exact_source_revision().version_id(), "old+version/=");
+  box->set_op("CONTAINS");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_op("INTERSECTS");
+  box->set_min_x(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_min_x(2);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_min_x(-1);
+  hint->set_generation(0); // physical g1 cannot be selected by stale g0
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  hint->set_generation(2);
+  input->mutable_exact_source_revision()->set_version_id("replacement-data");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
@@ -2274,6 +2587,150 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
   ASSERT_TRUE(parsed.write_config.lance_output.has_value());
   ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
   EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+
+  // The eager input producer only writes its original private Arrow slots.
+  // An accepted P2 base uses the same producer, while the stage independently
+  // proves the actual extent successor. Incomplete retained inputs stay closed.
+  output->set_operation(proto::LANCE_WRITE_OPERATION_APPEND);
+  output->set_expected_read_version(42);
+  auto* base = output->mutable_base_snapshot();
+  base->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  base->set_dataset_uri(output->dataset_uri());
+  base->set_version(output->expected_read_version());
+  *base->mutable_catalog() = output->catalog();
+  *base->mutable_physical_schema_sha256() = output->schema_fence_sha256();
+  base->set_exact_revision_scope_sha256(std::string(32, 's'));
+  base->set_tenant_id(request.security().tenant_id());
+  parsed = parseTaskConfig(serializeRaw(request));
+  ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
+  EXPECT_EQ(parsed.write_config.lance_output->expected_read_version, 42);
+  EXPECT_EQ(parsed.write_config.lance_output->accepted_base_snapshot, base->SerializeAsString());
+  EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+
+  // The original retained FILE source is still ordinary and independently
+  // held. Only the destination uses the accepted typed APPEND profile.
+  auto fileRequest = request;
+  auto* fileTarget = fileRequest.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  auto* allocation = fileTarget->mutable_original_input_allocation();
+  allocation->set_maximum_rows(1);
+  fileTarget->mutable_base_snapshot()->set_table_id("original-blob-target");
+  auto* file = allocation->mutable_retained_file();
+  file->mutable_source_snapshot()->set_dataset_uri("s3://warehouse/db/original-file-source.lance");
+  file->mutable_source_snapshot()->set_table_id("original-file-source");
+  file->mutable_source_snapshot()->set_tenant_id(fileRequest.security().tenant_id());
+  file->mutable_source_snapshot()->set_version(1);
+  file->mutable_source_snapshot()->set_exact_revision_scope_sha256(std::string(32, 'i'));
+  file->set_execution_id(fileRequest.attempt().query_or_job_id());
+  file->set_source_hold_id("stage-file-read:" + file->execution_id());
+  file->set_file_publication_id("12345678-1234-1234-1234-123456789abc");
+  file->set_exact_locator("pangrova-blob://exact/fixture");
+  file->set_source_schema("db"); file->set_source_table("original-file-source");
+  file->set_source_column("file"); file->set_destination_column("id"); file->set_mime_type("application/octet-stream");
+  auto* revision = file->mutable_revision();
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+  revision->set_scope_sha256(std::string(32, 'v')); revision->set_object_key("fixture/file");
+  revision->set_version_id("retained-exact-version"); revision->set_size_bytes(3);
+  file->mutable_content_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  file->mutable_content_sha256()->set_digest(sha256("abc"));
+  auto* fileIssued = fileTarget->mutable_original_input_task();
+  fileIssued->mutable_logical_allocation_sha256()->set_digest(sha256(allocation->SerializeAsString()));
+  auto* local = fileRequest.mutable_worker_local_retained_file();
+  local->set_local_file_path("/tmp/retained-file-fixture/source.blob");
+  local->set_pre_native_read_bytes(3);
+  local->mutable_input_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  local->mutable_input_sha256()->set_digest(sha256(file->SerializeAsString()));
+  fileRequest.mutable_resource_grant()->set_spill_bytes(16384);
+  fileRequest.mutable_resource_grant()->set_object_store_read_bytes(16384);
+  auto fileParsed = parseTaskConfig(serializeRaw(fileRequest));
+  ASSERT_TRUE(fileParsed.write_config.lance_output.has_value());
+  EXPECT_EQ(fileParsed.write_config.lance_output->retained_file_path, local->local_file_path());
+  auto wrongFile = fileRequest;
+  auto* wrong = wrongFile.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  wrong->mutable_original_input_allocation()->mutable_retained_file()->mutable_source_snapshot()->set_table_id(
+      wrong->base_snapshot().table_id());
+  EXPECT_THROW(parseTaskConfig(serializeRaw(wrongFile)), std::invalid_argument);
+  wrongFile = fileRequest;
+  wrongFile.clear_worker_local_retained_file();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(wrongFile)), std::invalid_argument);
+
+  // The Arrow producer admits the exact original retained media envelope;
+  // the stage independently verifies actual cryptographic DATA/MEDIA membership.
+  auto mediaRequest = request;
+  auto* mediaTarget = mediaRequest.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  auto* mediaAllocation = mediaTarget->mutable_original_input_allocation();
+  mediaAllocation->set_maximum_rows(1);
+  auto* media = mediaAllocation->mutable_retained_media();
+  media->set_execution_id(mediaRequest.attempt().query_or_job_id());
+  media->set_source_hold_id("original-blob-write:" + media->execution_id() + ":generation:0:attempt:retained-media");
+  media->set_destination_column("id");
+  media->set_range_offset(1); media->set_range_length(2);
+  media->mutable_range_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  media->mutable_range_sha256()->set_digest(sha256("ab"));
+  auto* cell = media->mutable_selection();
+  *cell->mutable_accepted_snapshot() = mediaTarget->base_snapshot();
+  cell->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  cell->set_extent_role_sha256(std::string(32, 'r'));
+  cell->set_field_name("id"); cell->set_field_id(7);
+  cell->mutable_extent_root()->set_version(42);
+  cell->mutable_extent_root()->set_blob_field_id(7);
+  cell->mutable_extent_pack()->set_relative_path("_pangrova/blob-extents/fixture.bin");
+  cell->add_descriptor_objects()->set_relative_path("data/descriptor.lance");
+  auto* dataProof = cell->add_member_proofs();
+  dataProof->set_role(3); dataProof->set_relative_path("data/descriptor.lance");
+  media->mutable_payload()->set_relative_path("_blobs/member.bin");
+  media->mutable_payload_member_proof()->set_role(4);
+  media->mutable_payload_member_proof()->set_relative_path("_blobs/member.bin");
+  auto* plan = media->mutable_original_plan();
+  plan->set_sdk_joined(true);
+  auto* descriptor = plan->mutable_blob_descriptor();
+  descriptor->set_placement(proto::LANCE_BLOB_PLACEMENT_MANAGED);
+  descriptor->set_relative_path("_blobs/member.bin"); descriptor->set_length(8);
+  const auto refreshMedia = [](auto& value) {
+    auto* target = value.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+    target->mutable_original_input_task()->mutable_logical_allocation_sha256()->set_digest(
+        sha256(target->original_input_allocation().SerializeAsString()));
+  };
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->set_external_reference(true);
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->set_external_reference(false);
+  media->clear_payload_member_proof();
+  refreshMedia(mediaRequest);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mediaRequest)), std::invalid_argument);
+  *media->mutable_payload() = cell->descriptor_objects(0);
+  descriptor->set_placement(proto::LANCE_BLOB_PLACEMENT_INLINE);
+  descriptor->set_relative_path(media->payload().relative_path());
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->mutable_payload_member_proof()->set_role(3);
+  refreshMedia(mediaRequest);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mediaRequest)), std::invalid_argument);
+
+  const auto reject = [&](auto mutate) {
+    auto bad = request;
+    auto* target = bad.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+    mutate(target);
+    EXPECT_THROW(parseTaskConfig(serializeRaw(bad)), std::invalid_argument);
+  };
+  reject([](auto* target) { target->clear_original_input_allocation(); });
+  reject([](auto* target) { target->clear_original_input_task(); });
+  reject([](auto* target) {
+    target->clear_original_input_allocation();
+    target->clear_original_input_task();
+  });
+  reject([](auto* target) { target->mutable_ordinary_file(); });
+  reject([](auto* target) { target->mutable_original_input_allocation()->mutable_retained_media(); });
+  reject([](auto* target) { target->mutable_original_input_allocation()->mutable_retained_file(); });
+  reject([](auto* target) { target->set_operation(proto::LANCE_WRITE_OPERATION_OVERWRITE); });
+  reject([](auto* target) { target->set_expected_read_version(0); });
+  reject([](auto* target) { target->mutable_base_snapshot()->set_version(41); });
+  reject([](auto* target) { target->mutable_base_snapshot()->set_tenant_id("foreign-tenant"); });
+  reject([](auto* target) { target->mutable_base_snapshot()->clear_exact_revision_scope_sha256(); });
+  reject([](auto* target) {
+    target->mutable_base_snapshot()->set_closure_profile(static_cast<proto::LanceSourceClosureProfile>(1));
+  });
 }
 
 TEST(ParseTaskConfigTest, LanceWriteBindingFailsClosed) {
@@ -2929,6 +3386,41 @@ TEST(ParseTaskConfigTest, AcceptsFencedBudgetedDiskAnnBackgroundBuild) {
   EXPECT_THROW(taskConfigFromRequest(export_request, kIndexAdmissionDigest), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, TypedRetainedSinkAllowsOnlyOriginalGeneratedOverlaysAndSeparateSourceGrant) {
+  auto request = validRequest();
+  request.set_task_kind(proto::TASK_KIND_BACKGROUND_EXPORT);
+  auto* sink = request.add_operator_bindings();
+  sink->set_plan_node_id("typed-sink");
+  *sink->mutable_capability() = pangrova::capability::typedTabularExportDescriptor().ref();
+  sink->mutable_output_artifact()->mutable_tabular_output_schema();
+  sink->mutable_output_artifact()->add_tabular_output_logical_types();
+  sink->mutable_resources()->set_object_store_read_bytes(100);
+  auto* overlay = request.add_operator_bindings();
+  overlay->set_plan_node_id("generated");
+  *overlay->mutable_capability() = pangrova::capability::generatedValuesBackgroundOverlayDescriptor().ref();
+  overlay->mutable_resources()->set_object_store_read_bytes(70);
+  auto* artifact = overlay->add_artifacts();
+  artifact->set_artifact_type("GENERATED_COLUMN_VALUES");
+  *artifact->mutable_format() = pangrova::capability::generatedValuesArtifactFormat();
+  *artifact->mutable_row_locator() = pangrova::capability::physicalRowLocatorContract();
+  request.mutable_resource_grant()->set_object_store_read_bytes(370);
+  ASSERT_EQ(pangrova::jni::retained::retainedTerminalSink(request), sink);
+  EXPECT_EQ(pangrova::jni::retained::exactSourceReadGrant(request), 200);
+  auto insufficient = request;
+  insufficient.mutable_resource_grant()->set_object_store_read_bytes(169);
+  EXPECT_THROW(pangrova::jni::retained::exactSourceReadGrant(insufficient), std::runtime_error);
+  auto unrelated = request;
+  *unrelated.mutable_operator_bindings(1)->mutable_capability() =
+      pangrova::capability::generatedValuesOverlayDescriptor().ref();
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(unrelated), nullptr);
+  auto duplicate = request;
+  duplicate.mutable_operator_bindings(1)->set_plan_node_id("typed-sink");
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(duplicate), nullptr);
+  auto extra_output = request;
+  extra_output.mutable_operator_bindings(1)->mutable_output_artifact();
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(extra_output), nullptr);
+}
+
 TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {
   auto request = validRequest();
   request.set_task_kind(proto::TASK_KIND_BACKGROUND_EXPORT);
@@ -3174,7 +3666,7 @@ TEST(ParseTaskConfigTest,
   output->set_generation("9");
   output->set_source_id("catalog.schema.items");
   output->set_source_snapshot("123");
-  output->set_staging_uri("s3://bucket/generated-column-1/9/staging/page-9");
+  output->set_staging_uri("file:///tmp/generated-column-1/9/staging/page-9");
   *output->mutable_format() =
       pangrova::capability::generatedValuesArtifactFormat();
   *output->mutable_row_locator() =
@@ -3195,6 +3687,36 @@ TEST(ParseTaskConfigTest,
   EXPECT_TRUE(build_config.operator_bindings
                   .at("artifact-build-generated-values")
                   .has_output_artifact());
+
+  auto unqualified = build;
+  unqualified.mutable_operator_bindings(1)->mutable_output_artifact()->set_staging_uri(
+      "s3://bucket/generated-column-1/9/staging/page-9");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(unqualified)), std::runtime_error);
+
+  auto remote = build;
+  auto* remote_output = remote.mutable_operator_bindings(1)->mutable_output_artifact();
+  remote_output->set_artifact_id("generated-values-" + std::string(64, '2'));
+  remote_output->set_generation(std::string(64, '1'));
+  const auto remote_root = "s3://bucket/generated/v2/tenants/" +
+      toHex(sha256(remote.security().tenant_id())).substr(0, 32) + "/artifacts/" +
+      remote_output->artifact_id() + "/generation-" + remote_output->generation();
+  remote_output->set_staging_uri(remote_root);
+  auto& authority = *remote_output->mutable_storage_authority();
+  addNativeIndexRoute(remote, authority, remote_root);
+  auto* route = remote.mutable_worker_local_storage_bindings(remote.worker_local_storage_bindings_size() - 1);
+  route->set_warehouse_uri("s3://bucket/generated");
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
+  auto* qualification = route->mutable_qualified_generated_value_output();
+  qualification->set_task_sha256(kIndexAdmissionDigest);
+  qualification->set_scope_sha256(authority.exact_revision_scope_sha256());
+  qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes());
+  EXPECT_NO_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest));
+  route->add_qualified_generated_values_reads();
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
+  route->clear_qualified_generated_values_reads();
+  EXPECT_NO_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest));
+  qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes() + 1);
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
 
   auto overlay = validRequest();
   addFileSplit(overlay);
@@ -3223,6 +3745,60 @@ TEST(ParseTaskConfigTest,
       overlay_config.operator_bindings
           .at("generated-values-overlay-1")
           .capability()));
+
+  auto background = build;
+  auto* background_read = background.add_operator_bindings();
+  *background_read = *overlay_binding;
+  background_read->mutable_execution_policy()->set_idempotency_key("job-9:page-9:generated-overlay");
+  auto* background_artifact = background_read->mutable_artifacts(0);
+  for (auto& object : *background_artifact->mutable_split_objects()) {
+    object.set_opaque_uri("file:///tmp/generated/" + object.object_id());
+  }
+  signArtifact(background_artifact);
+  background.mutable_resource_grant()->set_fill_keys(10);
+  background.mutable_resource_grant()->set_object_store_read_bytes(128 * 1024 * 1024);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(background)), std::runtime_error);
+  *background_read->mutable_capability() = pangrova::capability::generatedValuesBackgroundOverlayDescriptor().ref();
+  EXPECT_NO_THROW(parseTaskConfig(serializeRaw(background)));
+
+  auto remote_read = overlay;
+  auto* read_binding = remote_read.mutable_operator_bindings(0);
+  auto* read_artifact = read_binding->mutable_artifacts(0);
+  read_artifact->set_artifact_id("generated-values-" + std::string(64, '2'));
+  read_artifact->set_generation(std::string(64, '1'));
+  const auto read_root = "s3://bucket/generated/v2/tenants/" +
+      toHex(sha256(remote_read.security().tenant_id())).substr(0, 32) + "/artifacts/" +
+      read_artifact->artifact_id() + "/generation-" + read_artifact->generation();
+  auto& read_authority = *read_artifact->mutable_original_generated_values_storage();
+  addNativeIndexRoute(remote_read, read_authority, read_root);
+  auto* read_route = remote_read.mutable_worker_local_storage_bindings(remote_read.worker_local_storage_bindings_size() - 1);
+  read_route->set_warehouse_uri("s3://bucket/generated");
+  uint64_t read_bytes = 0;
+  for (auto& object : *read_artifact->mutable_split_objects()) {
+    const std::string key = read_root + "/attempt-" + std::string(64, '3') + "/" +
+        object.object_role() + "-" + toHex(object.checksum().digest()) + ".bin";
+    object.set_opaque_uri(key);
+    object.set_s3_version_id("original-generated-version");
+    auto* exact = object.mutable_exact_revision();
+    exact->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+    exact->set_scope_sha256(read_authority.exact_revision_scope_sha256());
+    exact->set_version_id(object.s3_version_id());
+    exact->set_object_key(key.substr(std::string("s3://bucket/").size()));
+    exact->set_size_bytes(object.size_bytes());
+    read_bytes += object.size_bytes();
+  }
+  signArtifact(read_artifact);
+  read_binding->mutable_resources()->set_object_store_read_bytes(read_bytes);
+  remote_read.mutable_resource_grant()->set_object_store_read_bytes(read_bytes);
+  EXPECT_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest), std::exception);
+  auto* read_marker = read_route->add_qualified_generated_values_reads();
+  read_marker->set_plan_node_id(read_binding->plan_node_id());
+  read_marker->set_task_sha256(kIndexAdmissionDigest);
+  read_marker->set_scope_sha256(read_authority.exact_revision_scope_sha256());
+  read_marker->set_exact_object_read_bytes(read_bytes);
+  EXPECT_NO_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest));
+  read_marker->set_exact_object_read_bytes(read_bytes + 1);
+  EXPECT_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest), std::exception);
 
   auto snapshot_mismatch = overlay;
   auto* artifact = snapshot_mismatch.mutable_operator_bindings(0)

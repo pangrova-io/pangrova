@@ -517,7 +517,7 @@ public final class DatasetClient {
         public byte[] data() { return data == null ? null : data.clone(); }
     }
 
-    /** Reads exactly one committed bounded Blob window without transferring its bytes through REST. */
+    /** Reads one bounded Blob window after original Flight EOF, close acceptance and physical drain. */
     public RetainedBlobFlightCell readBlobWindowFlight(DatasetVersionStatus status,
             org.pangrova.common.client.dataset.DatasetBlobWindow window, Duration timeout) {
         try (var cursor = openBlobFlight(status, window, timeout)) {
@@ -527,6 +527,8 @@ public final class DatasetClient {
             if (cursor.next() || cursor.completion().isEmpty()) {
                 throw DatasetReadWire.invalid("Retained Blob Flight requires one committed result row");
             }
+            // EOF accepted a close intent, not a physical Worker retirement.
+            cursor.requireDrained();
             return cell;
         }
     }

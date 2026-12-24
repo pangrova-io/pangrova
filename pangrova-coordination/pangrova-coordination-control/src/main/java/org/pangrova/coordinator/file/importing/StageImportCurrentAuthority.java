@@ -100,25 +100,32 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
 
     @Override
     public UserIdentity current(StageImportJobStore.Submission submission) {
-        return deps.subjects().read(() -> {
-            var source = resolveSource(submission.stageId(), submission.tenantId(),
-                    new UserIdentity(submission.principal(), java.util.Set.of(),
-                            java.util.Map.of("tenant_id", submission.tenantId()), java.time.Instant.EPOCH));
-            if (!source.stage().updatedAt().equals(submission.stageRevision())
-                    || !source.profile().profile().name().equals(submission.profileName())
-                    || !source.profile().incarnationId().equals(submission.profileIncarnation().toString())
-                    || source.profile().revision() != submission.profileRevision()
-                    || !managedBackendSha256.equals(submission.backendSha256())
-                    || publicationMode != submission.publicationMode()) {
-                throw denied();
-            }
-            var target = resolveDestination(submission.destination().tableId(), source.identity());
-            if (!destination(target, source.identity(), false, submission.destination().baseVersion())
-                    .equals(submission.destination())) {
-                throw denied();
-            }
-            return source.identity();
-        });
+        return deps.subjects().read(() -> resolveCurrentSubmission(submission));
+    }
+
+    @Override
+    public UserIdentity currentDiscovery(StageImportJobStore.Submission submission) {
+        return resolveCurrentSubmission(submission);
+    }
+
+    private UserIdentity resolveCurrentSubmission(StageImportJobStore.Submission submission) {
+        var source = resolveSource(submission.stageId(), submission.tenantId(),
+                new UserIdentity(submission.principal(), java.util.Set.of(),
+                        java.util.Map.of("tenant_id", submission.tenantId()), java.time.Instant.EPOCH));
+        if (!source.stage().updatedAt().equals(submission.stageRevision())
+                || !source.profile().profile().name().equals(submission.profileName())
+                || !source.profile().incarnationId().equals(submission.profileIncarnation().toString())
+                || source.profile().revision() != submission.profileRevision()
+                || !managedBackendSha256.equals(submission.backendSha256())
+                || publicationMode != submission.publicationMode()) {
+            throw denied();
+        }
+        var target = resolveDestination(submission.destination().tableId(), source.identity());
+        if (!destination(target, source.identity(), false, submission.destination().baseVersion())
+                .equals(submission.destination())) {
+            throw denied();
+        }
+        return source.identity();
     }
 
     @Override

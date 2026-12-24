@@ -130,6 +130,7 @@ final class ScalarObjectFiles implements FileSystemAccessor {
     @Override public void reclaimArtifact(String path, Runnable requireCurrent) throws IOException {
         requireCurrent.run();
         var receipt = original(path, true);
+        receipts.reserveScalarObjectReclaim(scope, path, receipt);
         try (var owner = ObjectStoreProviders.openExplicit(location.profile())) {
             var evidence = owner.accessor(location.profile()).reclaimRevisionWithEvidence(
                     location, receipt.object(), receipt.sha256(), requireCurrent);

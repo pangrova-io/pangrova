@@ -125,6 +125,7 @@ VeloxPlanConverter::convertValidatedPlan(
   owner_set_ = true;
 
   next_node_id_ = 0;
+  temporal_v2_consumed_ = false;
   shuffle_partition_count_ = shuffle_partition_count;
   shuffle_output_spec_.reset();
   relation_output_types_.clear();

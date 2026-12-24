@@ -52,6 +52,14 @@ public final class LanceBlobAppendParent {
     public static LanceBlobAppendParent original(SourcePublicationReservation reservation,
             AcceptedSourceClosure closure, List<ExactReceipt> members, byte[] originalBinding,
             byte[] originalInventory, byte[] originalObservation) {
+        return original(reservation, closure, members, originalBinding, originalInventory, originalObservation,
+                Optional.empty());
+    }
+
+    /** Rebuild the original accepted parent, including its separately retained version metadata when present. */
+    public static LanceBlobAppendParent original(SourcePublicationReservation reservation,
+            AcceptedSourceClosure closure, List<ExactReceipt> members, byte[] originalBinding,
+            byte[] originalInventory, byte[] originalObservation, Optional<ExactReceipt> segmentManifest) {
         var accepted = reservation.baseSnapshot().orElseThrow();
         if (!SourceRetentionIdentity.from(accepted).equals(closure.publication())
                 || reservation.base().version() != accepted.version()
@@ -77,7 +85,7 @@ public final class LanceBlobAppendParent {
                     || !MessageDigest.isEqual(originalObservation, observation.toByteArray())
                     || !inventory.getUnknownFields().asMap().isEmpty()
                     || !observation.getUnknownFields().asMap().isEmpty()
-                    || !observation.getSdkJoined() || !LanceBlobStageEvidence.qualifiedField(inventory)
+                    || !observation.getSdkJoined()
                     || inventory.getVersion() != accepted.version()
                     || !inventory.getPublicationIntentSha256().equals(ByteString.copyFrom(
                             java.util.HexFormat.of().parseHex(accepted.membershipId())))
@@ -87,13 +95,10 @@ public final class LanceBlobAppendParent {
                     || !observation.getInventorySha256().equals(inventory.getInventorySha256())
                     || !observation.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
                     || !observation.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
-                    || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(accepted.schemaSha256()))
-                    || observation.getFieldRowsCount() != 1
-                    || !observation.getFieldRows(0).hasFieldId()
-                    || observation.getFieldRows(0).getFieldId() != inventory.getBlobFieldIds(0)
-                    || observation.getFieldRows(0).getRowsSha256().size() != 32) {
+                    || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(accepted.schemaSha256()))) {
                 throw new IllegalArgumentException("Blob APPEND requires the original observed V289 parent");
             }
+            LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observation);
             var retained = LancePartitionReadReceipts.newBuilder()
                     .setManifest(NativeDatasetReadReceiptCodec.encodeObject(accepted.datasetUri(), closure.manifest()))
                     .setSelectedMembershipSha256(NativeDatasetReadReceiptCodec.checksum(
@@ -106,8 +111,36 @@ public final class LanceBlobAppendParent {
             var wire = LanceBlobAppendBase.newBuilder().setSnapshot(snapshot).setReceipts(retained)
                     .setRows(inventory.getRows()).setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
                     .setBlobFieldId(inventory.getBlobFieldIds(0))
-                    .setFieldRowsSha256(observation.getFieldRows(0).getRowsSha256()).build();
-            return decode(wire, catalog, accepted.datasetUri(), accepted.exactRevisionScopeSha256());
+                    .setFieldRowsSha256(observation.getFieldRows(0).getRowsSha256());
+            if (observation.getFieldRows(0).hasSegmentSeal()) {
+                wire.setFieldSegmentSeal(observation.getFieldRows(0).getSegmentSeal());
+            }
+            if (observation.getFieldRows(0).hasTreeSeal()) {
+                if (segmentManifest.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Blob parent tree proof requires its original V2 metadata receipt");
+                }
+                wire.setFieldTreeSeal(observation.getFieldRows(0).getTreeSeal());
+            }
+            var segmentMembers = inventory.getMembersList().stream()
+                    .filter(member -> member.getRole() == LanceBlobStageInventory.Member.Role.SEGMENT_MANIFEST)
+                    .toList();
+            if (segmentMembers.size() != (segmentManifest.isPresent() ? 1 : 0)) {
+                throw new IllegalArgumentException("Original retained Blob segment manifest receipt is missing");
+            }
+            if (segmentManifest.isPresent()) {
+                var receipt = segmentManifest.orElseThrow();
+                var member = segmentMembers.get(0);
+                if (!inventory.hasProducerSegmentSeal()
+                        || !receipt.uri().equals(accepted.datasetUri() + "/" + member.getRelativePath())
+                        || receipt.revision().sizeBytes() != member.getSizeBytes()
+                        || !MessageDigest.isEqual(java.util.HexFormat.of().parseHex(receipt.sha256()),
+                                member.getSha256().toByteArray())) {
+                    throw new IllegalArgumentException("Blob parent segment manifest differs from the original member");
+                }
+                wire.setSegmentManifest(NativeDatasetReadReceiptCodec.encodeObject(accepted.datasetUri(), receipt));
+            }
+            return decode(wire.build(), catalog, accepted.datasetUri(), accepted.exactRevisionScopeSha256());
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Blob APPEND parent", malformed);
         }
@@ -143,6 +176,7 @@ public final class LanceBlobAppendParent {
     /** Revalidate the exact canonical parent; the caller must already hold the original authority. */
     public static LanceBlobAppendParent decode(LanceBlobAppendBase wire, CatalogExecutionBinding catalog,
             String datasetUri, String scopeSha256) {
+        LanceBlobExtentProfile.requireLegacyAppend(wire);
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasSnapshot() || !wire.hasReceipts()
                 || wire.getRows() <= 0 || wire.getRows() >= MAX_ROWS || !wire.hasBlobFieldId()
                 || wire.getBlobFieldId() < 0 || wire.getSemanticSchemaSha256().size() != 32
@@ -152,12 +186,34 @@ public final class LanceBlobAppendParent {
                 || wire.getReceipts().getObjectsCount() >= MAX_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded managed Blob APPEND parent");
         }
+        if (wire.hasFieldSegmentSeal()) {
+            LanceBlobCandidateCodec.requireSegmentSeal(wire.getRows(), wire.getFieldSegmentSeal());
+        }
+        if (wire.hasFieldTreeSeal()) {
+            LanceBlobCandidateCodec.requireTreeSeal(wire.getRows(), wire.getFieldTreeSeal());
+            if (!wire.hasFieldSegmentSeal() || !wire.hasSegmentManifest()) {
+                throw new IllegalArgumentException(
+                            "Blob parent tree proof requires its original V2 metadata receipt");
+            }
+        }
         var snapshot = SourceSnapshotCodec.decode(wire.getSnapshot(), catalog);
         if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(wire.getSnapshot())
                 || !snapshot.datasetUri().equals(datasetUri)
                 || !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), scopeSha256)
                 || (!datasetUri.startsWith("s3://") && !datasetUri.startsWith("oss://"))) {
             throw new IllegalArgumentException("Blob APPEND parent differs from the original deployment");
+        }
+        if (wire.hasSegmentManifest()) {
+            var manifest = NativeDatasetReadReceiptCodec.decodeObject(datasetUri, wire.getSegmentManifest());
+            String path = LanceBlobStageEvidence.segmentManifestPath(snapshot.membershipId(), manifest.sha256());
+            if (!wire.hasFieldSegmentSeal() || !manifest.uri().equals(datasetUri + "/" + path)
+                    || !Sha256Digests.equalSha256(manifest.revision().scopeSha256(), scopeSha256)
+                    || manifest.revision().sizeBytes() <= 0 || manifest.revision().sizeBytes() > 1024
+                    || !manifest.revision().provider().name()
+                            .equalsIgnoreCase(java.net.URI.create(datasetUri).getScheme())) {
+                throw new IllegalArgumentException(
+                        "Original Blob parent segment manifest is outside its retained scope");
+            }
         }
         var receipts = NativeDatasetReadReceiptCodec.decodeSelection(wire.getReceipts(), snapshot,
                 Optional.empty());

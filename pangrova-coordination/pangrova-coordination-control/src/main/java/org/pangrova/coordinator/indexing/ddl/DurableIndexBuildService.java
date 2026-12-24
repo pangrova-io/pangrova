@@ -109,6 +109,14 @@ public final class DurableIndexBuildService implements AutoCloseable {
         }
     }
 
+    private volatile GeneratedAnnIndexInputResolver generatedAnn;
+
+    /** Startup installs the independent model authority only on the original durable ANN builder. */
+    public synchronized void installGeneratedAnnInput(GeneratedAnnIndexInputResolver resolver) {
+        if (generatedAnn != null) throw new IllegalStateException("Generated ANN authority is already installed");
+        generatedAnn = Objects.requireNonNull(resolver);
+    }
+
     /** Construct the original durable builder with its versioned output admission policy. */
     public DurableIndexBuildService(
             GenerationJobStore store, IndexMetadataStore indexMetadataStore,
@@ -242,7 +250,11 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 throw new IllegalStateException("Native submission is terminal or differs from its durable identity");
             }
             var existingProof = existing.dependencySet().nativeSourceIdentity(existing.sourceId(),
-                    existing.sourceSnapshot()).orElseThrow(() -> new IllegalStateException(
+                    existing.sourceSnapshot()).or(() -> existing.dependencySet().nativeGeneratedVectorIdentity(
+                            existing.sourceId(), existing.sourceSnapshot()).map(
+                                    org.pangrova.generation.api.dependency.GenerationDependencySet
+                                            .NativeGeneratedVectorIdentity::source))
+                    .orElseThrow(() -> new IllegalStateException(
                             "Bound Native submission has no physical owner proof; explicit rebuild required"));
             NativeIndexBuildSource.requireReplacementSource(existingProof, previousSource);
             DurableIndexBuildSubmission.requireStoredOutput(
@@ -250,6 +262,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
                             new IllegalStateException("Bound Native index output has no stored dispatch plan")),
                     new DurableIndexBuildSubmission.VersionedOutput(admitted.authority(),
                             admitted.readBytes(), admitted.writeBytes()));
+            recheckGeneratedAnn(existing);
             return existing.jobId();
         }
         previousSource.filter(NativeIndexReplacementSource::requiresCurrentOwner).ifPresent(previous ->
@@ -318,7 +331,13 @@ public final class DurableIndexBuildService implements AutoCloseable {
         var proof = NativeIndexBuildSource.requireSourceProof(metadata, session, selected);
         NativeIndexBuildSource.requireSameSourceProof(proofBeforePin, proof);
         NativeIndexBuildSource.requireReplacementSource(proof, previousSource);
-        NativeBuildSpec build = prepareBuild(descriptor, table, selected);
+        boolean generated = descriptor.indexType() == IndexType.VECTOR
+                && !org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
+                        selected, descriptor.columnNames());
+        if (generated && generatedAnn == null) {
+            throw validation("Native generated ANN requires an independently measured model authority");
+        }
+        NativeBuildSpec build = prepareBuild(descriptor, table, selected, generated);
         metadata.validateReadBinding(session, selected);
         deployment.verifyCurrent();
         if (!store.markSnapshotPinPinned(intent.tenantId(), intent.pinOwner(), Instant.now())) {
@@ -330,7 +349,15 @@ public final class DurableIndexBuildService implements AutoCloseable {
         NativeIndexBuildSource.requireSameSourceProof(
                 proof, NativeIndexBuildSource.requireSourceProof(metadata, session, selected));
         deployment.verifyCurrent();
-        return new CompiledNativeSource(build, List.copyOf(splits), proof, deployment);
+        if (generated) {
+            splits = GeneratedAnnIndexInputResolver.bindCatalog(splits,
+                    org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(deployment.descriptor()));
+        }
+        var input = generated ? generatedAnn.prepare(intent.tenantId(), table, intent.sourceSnapshot(),
+                requireSingleColumn(descriptor), selected, proof, deployment.fingerprint(), splits,
+                build.plan().capability()) : null;
+        deployment.verifyCurrent();
+        return new CompiledNativeSource(build, List.copyOf(splits), proof, deployment, input);
     }
 
     static List<GenerationPage> buildPages(
@@ -376,9 +403,9 @@ public final class DurableIndexBuildService implements AutoCloseable {
     }
 
     private NativeBuildSpec prepareBuild(
-            IndexDescriptor descriptor, QualifiedTableName table, ConnectorReadSelection selected) {
+            IndexDescriptor descriptor, QualifiedTableName table, ConnectorReadSelection selected, boolean generated) {
         String column = requireSingleColumn(descriptor);
-        var sourceColumn = NativeIndexBuildSource.resolveColumn(descriptor, column, selected);
+        var sourceColumn = NativeIndexBuildSource.resolveColumn(descriptor, column, selected, generated);
         List<String> tableName = List.of(table.catalog(), table.schema(), table.table());
         if (descriptor.indexType() == IndexType.INVERTED) {
             if (sourceColumn.type() != PangrovaType.VARCHAR) {
@@ -430,6 +457,15 @@ public final class DurableIndexBuildService implements AutoCloseable {
     /** Revalidates the durable and connector pin before publication can expose a generation. */
     public void validateSnapshotPin(GenerationJob job) {
         snapshotValidator.validate(job);
+        recheckGeneratedAnn(job);
+    }
+
+    private void recheckGeneratedAnn(GenerationJob job) {
+        var identity = job.dependencySet().nativeGeneratedVectorIdentity(job.sourceId(), job.sourceSnapshot());
+        if (identity.isEmpty()) return;
+        var resolver = generatedAnn;
+        if (resolver == null) throw validation("Native generated ANN model measurement is unavailable");
+        resolver.recheck(job, identity.orElseThrow());
     }
 
     /** Completes a durable cleanup claim; uncertain connector outcomes remain RELEASING for retry. */
@@ -824,7 +860,8 @@ public final class DurableIndexBuildService implements AutoCloseable {
     }
 
     private record CompiledNativeSource(NativeBuildSpec build, List<GenerationSplit> splits,
-            NativeSourceIdentity sourceProof, RetainedCatalogDeployment deployment) {}
+            NativeSourceIdentity sourceProof, RetainedCatalogDeployment deployment,
+            DurableIndexBuildSubmission.GeneratedIndexInput generatedInput) {}
 
     private record VectorShape(int dimension, VectorElementType elementType) {}
 

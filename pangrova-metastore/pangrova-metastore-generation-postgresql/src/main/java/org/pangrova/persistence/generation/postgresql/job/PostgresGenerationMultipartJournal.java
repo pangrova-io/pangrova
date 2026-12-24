@@ -1,5 +1,8 @@
 package org.pangrova.persistence.generation.postgresql.job;
 
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -77,6 +80,9 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
             }
             long reserved = Math.addExact(reservedBytes(connection, lease), draft.sizeBytes());
             context.contract().requireMultipartDraft(draft.sizeBytes(), reserved, context.maxSpillBytes());
+            JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection,
+                    PackRegistration.fromUri(target, null,
+                            uri -> StorageObjectScope.canonical("s3", uri)).stream().toList());
             try (var insert = connection.prepareStatement("""
                     INSERT INTO artifact_multipart_transfers (tenant_id,job_id,page_id,fencing_token,object_ordinal,
                         attempt_id,owner_epoch,execution_owner_id,execution_owner_incarnation,execution_owner_token,

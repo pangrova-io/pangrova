@@ -229,6 +229,21 @@ final class FileWire {
         }
     }
 
+    static boolean multipartPartNotAdmitted(byte[] bytes) {
+        try {
+            var payload = JsonMapperFactory.reader()
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(bytes);
+            return payload != null && payload.isObject() && payload.size() == 3
+                    && "FILE-0008".equals(payload.path("error_code").textValue())
+                    && "USER_ERROR".equals(payload.path("error_type").textValue())
+                    && payload.path("message").isTextual();
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
+
     static void requireStatus(int actual, int expected) {
         if (actual >= HttpStatusCodes.BAD_REQUEST) {
             throw new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_FILE_STATUS.code(),

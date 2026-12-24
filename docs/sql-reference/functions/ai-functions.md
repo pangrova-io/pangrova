@@ -885,8 +885,10 @@ reuse with [Worker model settings](../../configuration/worker.md). Set
 provider revision and `worker.ai.models.<id>.generated-embedding-reuse` to
 `true`. Keep reuse off for a mutable endpoint or when retaining vectors in
 Worker memory is unsuitable. The operator must verify which revision the
-endpoint serves. Both settings affect the model signature, so update the
-deployment and its admitted model identity together.
+endpoint serves. The setting is an operator deployment declaration, not an
+independent verification of model weight bytes; the generic HTTP provider does
+not open or inspect model artifacts. Both settings affect the model signature,
+so update the deployment and its admitted model identity together.
 
 Each generation still scans the protected snapshot, assigns its own row
 positions and writes its own sidecars. A Worker can skip a provider call when

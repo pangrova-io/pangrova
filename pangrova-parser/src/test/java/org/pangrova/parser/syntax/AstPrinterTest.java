@@ -2,7 +2,7 @@ package org.pangrova.parser.syntax;
 
 import org.pangrova.parser.format.AstPrinter;
 
-import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.junit.jupiter.api.Test;
 
@@ -17,6 +17,22 @@ class AstPrinterTest {
     private final AntlrSqlParser parser = new AntlrSqlParser();
 
     // ── Literal round-trips ──
+
+    @Test
+    void printTemporalJoinsPreservesMatchToleranceTieBreakAndMode() {
+        String temporal = "SELECT r.event_ns FROM refs r LEFT ASOF JOIN observed o"
+                + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode_id = o.episode_id"
+                + " TOLERANCE_NS 9223372036854775807 TIE_BREAK BY (o.sequence, o.observation_id) MODE NEAREST";
+        assertRoundTrip(temporal);
+        String halo = temporal.replace("9223372036854775807", "5")
+                + " RESOURCE_BUDGET (70000, 83886080) TIME_BUCKET_NS 10";
+        assertRoundTrip(halo);
+        assertThat(printer.print(parser.parse(halo))).contains("TIME_BUCKET_NS 10");
+        assertRoundTrip("SELECT time_bucket_ns FROM refs");
+        assertRoundTrip(temporal.replace("LEFT ASOF", "ASOF").replace(" MODE NEAREST", ""));
+        assertThat(printer.print(parser.parse(temporal))).contains(
+                "LEFT ASOF JOIN", "MATCH_CONDITION", "TOLERANCE_NS 9223372036854775807", "MODE NEAREST");
+    }
 
     @Test
     void printWindowFramesPreservesRowsVersusRange() {

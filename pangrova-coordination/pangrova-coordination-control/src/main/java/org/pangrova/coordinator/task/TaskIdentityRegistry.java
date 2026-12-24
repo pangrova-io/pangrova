@@ -319,11 +319,21 @@ final class TaskIdentityRegistry {
     }
 
     CoordinatorTaskTracker.IssuedTask liveReadTarget(String taskId, String queryId) {
+        return liveReadTarget(taskId, queryId, task -> task.getSplitsCount() != 0);
+    }
+
+    CoordinatorTaskTracker.IssuedTask liveGeneratedWitnessTarget(String taskId, String queryId) {
+        return liveReadTarget(taskId, queryId, task -> task.getSplitsCount() == 0
+                && org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(task).isPresent());
+    }
+
+    private CoordinatorTaskTracker.IssuedTask liveReadTarget(String taskId, String queryId,
+            java.util.function.Predicate<org.pangrova.protocol.v2.TaskRequest> shape) {
         var identity = identities.get(taskId);
         if (identity == null || !identity.entered() || identity.drainReceipt() != null
                 || identity.worker() == null || identity.request() == null) return null;
         var task = identity.request().taskRequest();
-        if (!task.getAttempt().getQueryOrJobId().equals(queryId) || task.getSplitsCount() == 0
+        if (!task.getAttempt().getQueryOrJobId().equals(queryId) || !shape.test(task)
                 || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) return null;
         return new CoordinatorTaskTracker.IssuedTask(identity.request(), identity.worker(), java.util.Optional.empty());
     }

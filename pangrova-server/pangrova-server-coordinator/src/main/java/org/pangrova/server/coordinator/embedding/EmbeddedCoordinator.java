@@ -107,8 +107,9 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         if (retainedFileArguments.length != 0) {
             try {
                 PangrovaCoordinatorMain.configureRetainedStageFile(retainedFileArguments, bootstrap);
+                PangrovaCoordinatorMain.configureBlobExtent(retainedFileArguments, bootstrap);
             } catch (java.io.IOException | java.security.GeneralSecurityException | java.net.URISyntaxException e) {
-                throw new IllegalStateException("Cannot qualify the retained FILE deployment", e);
+                throw new IllegalStateException("Cannot qualify the retained FILE or typed Blob deployment", e);
             }
         }
         return start(config, bootstrap);

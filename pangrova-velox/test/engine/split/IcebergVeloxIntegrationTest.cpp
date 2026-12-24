@@ -211,6 +211,7 @@ TEST_F(IcebergVeloxIntegrationTest, SchemaEvolutionColumnMapping) {
   tp.field_id = 2;
   tp.source_type = "INTEGER";
   tp.target_type = "BIGINT";
+  tp.column_name = "new_name";
   split.type_promotions.push_back(tp);
 
   EXPECT_EQ(split.column_mappings.size(), 1);

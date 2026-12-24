@@ -12,6 +12,8 @@ import java.util.UUID;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -56,6 +58,9 @@ final class JdbcStageExactPublicationRows {
 
     static void reserve(Connection connection, StageImportManifest manifest, String nonceHash,
             StageExactPublication.Reservation reservation, boolean retainLate) throws SQLException {
+        var target = reservation.target();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, java.util.List.of(
+                new PackRegistration(target.provider().name(), target.objectKey(), null)));
         // A lost reservation response is not permission to reuse the physical target. One nonce, one attempt.
         String sql = retainLate ? """
                 INSERT INTO stage_import_exact_publication_reservations(
@@ -132,6 +137,8 @@ final class JdbcStageExactPublicationRows {
     static void acknowledge(Connection connection, StageExactPublication.Reservation reservation,
             ExactObjectRevision revision) throws SQLException {
         requireExactRevision(reservation, revision);
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, List.of(new PackRegistration(
+                revision.provider().name(), revision.objectKey(), revision.versionId())));
         var id = reservation.publicationId();
         try (var insert = connection.prepareStatement("""
                 INSERT INTO stage_import_exact_publication_acks(publication_id,version_id)

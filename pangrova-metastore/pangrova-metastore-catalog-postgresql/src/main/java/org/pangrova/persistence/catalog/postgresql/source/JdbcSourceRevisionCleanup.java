@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -23,35 +24,71 @@ final class JdbcSourceRevisionCleanup {
             + "exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,"
             + "winner_write_sha256";
 
+    // ABORTED is only the durable admission barrier, not evidence that an issued sibling
+    // preparation has physically exited. Keep the existing overlapping-path veto until drain.
+    private static final String LIVE_SIBLING = """
+            SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p
+                ON p.fingerprint=other.fingerprint
+            CROSS JOIN (VALUES (CAST(? AS text),CAST(? AS text))) AS reserved(dataset_uri,bucket_prefix)
+            WHERE p.fingerprint<>o.fingerprint AND other.deleted_at IS NULL
+                AND (p.state<>'ABORTED' OR EXISTS (
+                    SELECT 1 FROM managed_source_prepare_invocations invocation
+                    WHERE invocation.fingerprint=p.fingerprint AND invocation.state<>'DRAINED'
+                ))
+                AND (
+                    (other.relative_path=o.relative_path AND p.dataset_uri=reserved.dataset_uri)
+                    OR (starts_with(p.dataset_uri,reserved.bucket_prefix)
+                        AND starts_with(reserved.bucket_prefix||o.exact_revision_key,
+                            rtrim(p.dataset_uri,'/')||'/')
+                        AND other.relative_path=substring(reserved.bucket_prefix||o.exact_revision_key
+                            FROM char_length(rtrim(p.dataset_uri,'/'))+2))
+                )
+            """;
+
     private JdbcSourceRevisionCleanup() {}
+
+    private static void lockExactVersions(Connection connection, List<ExactObjectRevision> revisions)
+            throws SQLException {
+        JdbcObjectVersionCustodyFence.lock(connection, revisions.stream().map(revision ->
+                new JdbcObjectVersionCustodyFence.ObjectVersion(
+                        revision.provider().name(), revision.objectKey(), revision.versionId())).toList(), true);
+    }
 
     static Optional<SourceCleanupBatch> reserve(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
-        try (var statement = connection.prepareStatement("SELECT cleanup_id FROM managed_source_cleanup_batches "
-                + "WHERE fingerprint=? AND state='DELETING' ORDER BY cleanup_id LIMIT 1 FOR UPDATE")) {
-            statement.setString(1, reservation.fingerprint());
-            try (var result = statement.executeQuery()) {
-                if (result.next()) return Optional.of(batch(connection, reservation, result.getString(1)));
-            }
+        JdbcSourceCleanupRegistrationFence.lock(connection, reservation);
+        var scope = JdbcSourceCleanupRegistrationFence.scope(reservation);
+        var replay = reservedBatch(connection, reservation);
+        if (replay.isPresent()) {
+            var original = batch(connection, reservation, replay.orElseThrow());
+            lockExactVersions(connection, original.exactRevisions());
+            // Keep the same immutable cleanup receipt pending if another publisher now holds the path.
+            // An existing deletion identifier does not grant permission to bypass the live owner check.
+            return hasLiveSibling(connection, reservation, original.cleanupId())
+                    || JdbcDatasetMediaCleanupProtection.active(connection, scope, original.exactRevisions())
+                    ? Optional.empty() : Optional.of(original);
         }
         var objects = new ArrayList<SourceObjectPage.ObjectReference>();
         var revisions = new ArrayList<ExactObjectRevision>();
         try (var statement = connection.prepareStatement("SELECT " + RECEIPT_COLUMNS
                 + " FROM managed_source_objects o WHERE o.fingerprint=? AND o.cleanup_id IS NULL"
                 + " AND o.deleted_at IS NULL AND o.purpose='WINNER_SIDECAR' AND o.winner_write_sha256 IS NOT NULL"
-                + " AND NOT EXISTS (SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p"
-                + " ON p.fingerprint=other.fingerprint WHERE other.relative_path=o.relative_path AND p.dataset_uri=?"
-                + " AND p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL)"
+                + " AND NOT EXISTS (" + LIVE_SIBLING + ")"
                 + " ORDER BY o.relative_path COLLATE \"C\" LIMIT ? FOR UPDATE OF o")) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, reservation.base().datasetUri());
-            statement.setInt(3, SourceCleanupBatch.MAX_EXACT_OBJECTS);
+            statement.setString(3, scope.bucketPrefix());
+            statement.setInt(4, SourceCleanupBatch.MAX_EXACT_OBJECTS);
             try (var result = statement.executeQuery()) {
                 readMembers(result, reservation, objects, revisions);
             }
         }
         if (objects.isEmpty()) return Optional.empty();
         requirePageProofs(connection, reservation, objects);
+        // The original Stage provider's COMPLIANCE hold still guards in-flight publication.
+        // A committed Dataset receipt is an additional veto, not proof that other owners are absent.
+        lockExactVersions(connection, revisions);
+        if (JdbcDatasetMediaCleanupProtection.active(connection, scope, revisions)) return Optional.empty();
         String id = UUID.randomUUID().toString().replace("-", "");
         var batch = newBatch(reservation, id, objects, revisions);
         try (var statement = connection.prepareStatement("INSERT INTO managed_source_cleanup_batches("
@@ -76,6 +113,33 @@ final class JdbcSourceRevisionCleanup {
             }
         }
         return Optional.of(batch);
+    }
+
+    private static Optional<String> reservedBatch(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = connection.prepareStatement("SELECT cleanup_id FROM managed_source_cleanup_batches "
+                + "WHERE fingerprint=? AND state='DELETING' ORDER BY cleanup_id LIMIT 1 FOR UPDATE")) {
+            query.setString(1, reservation.fingerprint());
+            try (var result = query.executeQuery()) {
+                return result.next() ? Optional.of(result.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    private static boolean hasLiveSibling(Connection connection, SourcePublicationReservation reservation,
+            String cleanupId) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM managed_source_objects o
+                WHERE o.fingerprint=? AND o.cleanup_id=? AND EXISTS (
+                """ + LIVE_SIBLING + ") LIMIT 1")) {
+            query.setString(1, reservation.fingerprint());
+            query.setString(2, cleanupId);
+            query.setString(3, reservation.base().datasetUri());
+            query.setString(4, JdbcSourceCleanupRegistrationFence.scope(reservation).bucketPrefix());
+            try (var result = query.executeQuery()) {
+                return result.next();
+            }
+        }
     }
 
     static void complete(Connection connection, SourcePublicationReservation reservation, SourceCleanupBatch expected,

@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises selected file evidence, including real Parquet bounds and Iceberg deletion vectors. */
 class IcebergFileStatisticsTest {
@@ -172,7 +173,9 @@ class IcebergFileStatisticsTest {
         DataFile file = writeDataFileWithColumn(table, "name", "same", null, "same");
         table.newAppend().appendFile(file).commit();
         var metadata = new IcebergMetadata(catalog, CATALOG_NAME);
-        var files = metadata.getFileStatistics(CATALOG_NAME, NAMESPACE, "no_metrics_evidence", List.of(file.location()));
+        var files = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                .orElseThrow().getFileStatistics(CATALOG_NAME, NAMESPACE, "no_metrics_evidence",
+                        Long.toString(table.currentSnapshot().snapshotId()), List.of(file.location()));
         assertThat(files).singleElement().satisfies(statistics -> {
             assertThat(statistics.rowCount()).isEqualTo(3L);
             assertThat(statistics.columnStatistics()).isEmpty();
@@ -226,7 +229,15 @@ class IcebergFileStatisticsTest {
         assertThat(table.schema().findField("label")).isNotNull();
 
         var metadata = new IcebergMetadata(catalog, CATALOG_NAME);
-        var statistics = metadata.getFileStatistics(CATALOG_NAME, NAMESPACE, "delayed_statistics",
+        var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                .orElseThrow();
+        assertThatThrownBy(() -> support.getFileStatistics("another", NAMESPACE, "delayed_statistics",
+                Long.toString(originalSnapshot), List.of(originalFile))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.getFileStatistics(CATALOG_NAME, "another", "delayed_statistics",
+                Long.toString(originalSnapshot), List.of(originalFile))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> support.getFileStatistics(CATALOG_NAME, NAMESPACE, "delayed_statistics",
+                null, List.of(originalFile))).isInstanceOf(NullPointerException.class);
+        var statistics = support.getFileStatistics(CATALOG_NAME, NAMESPACE, "delayed_statistics",
                 Long.toString(originalSnapshot), List.of(originalFile));
         assertThat(statistics).singleElement().satisfies(file -> {
             assertThat(file.dataFilePath()).isEqualTo(originalFile);
@@ -249,7 +260,9 @@ class IcebergFileStatisticsTest {
     private FileColumnStatistics publicFileStats(Table table, String path, String column) {
         String tableName = table.name().substring(table.name().lastIndexOf('.') + 1);
         var metadata = new IcebergMetadata(catalog, CATALOG_NAME);
-        var files = metadata.getFileStatistics(CATALOG_NAME, NAMESPACE, tableName, List.of(path));
+        var files = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                .orElseThrow().getFileStatistics(CATALOG_NAME, NAMESPACE, tableName,
+                        Long.toString(table.currentSnapshot().snapshotId()), List.of(path));
         assertThat(files).hasSize(1);
         var stats = findColumn(files.get(0).columnStatistics(), column);
         assertThat(stats).isNotNull();

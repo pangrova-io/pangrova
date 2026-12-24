@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle.gc;
 
+import org.pangrova.coordinator.query.statement.StatementTestSessions;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -88,7 +89,8 @@ class IndexGcIcebergPinIntegrationTest {
             table.newFastAppend().appendFile(nextFile).commit();
             long rebuiltSnapshot = table.currentSnapshot().snapshotId();
             assertThat(rebuiltSnapshot).isNotEqualTo(firstSnapshot);
-            var pin = new IcebergMetadata(catalog, "cat").getIndexSupport().orElseThrow()
+            var pin = new IcebergMetadata(catalog, "cat")
+                    .getScopedIndexSupport(StatementTestSessions.connector("cat", "db")).orElseThrow()
                     .getSnapshotPinProvider().orElseThrow();
             var old = Instant.now().minusSeconds(3600);
             var buildTime = org.pangrova.persistence.jdbc.operation.JdbcOperations.canonicalInstant(Instant.now());
@@ -204,7 +206,8 @@ class IndexGcIcebergPinIntegrationTest {
                 indexes.registerIndexFile(OWNER, new IndexFileMapping(descriptor.indexId(),
                         file.path().toString(), artifactPath, 1, 3,
                         "a".repeat(64), 0, Long.toString(snapshot), 0, old, 0));
-                var directPin = connector.getMetadata(null).getIndexSupport().orElseThrow()
+                var directPin = connector.getMetadata(null)
+                        .getScopedIndexSupport(StatementTestSessions.connector("cat", "db")).orElseThrow()
                         .getSnapshotPinProvider().orElseThrow();
                 var deferredPin = new DeferredSnapshotPinProvider(indexes, null, resolver);
                 var constructionOwner = new org.pangrova.connector.api.index.SnapshotPinOwner(
@@ -272,7 +275,8 @@ class IndexGcIcebergPinIntegrationTest {
                         "iceberg", CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a")));
                 var resolver = new ConnectorAccessorResolver(registry);
                 var provider = new DeferredSnapshotPinProvider(indexes, null, resolver);
-                var direct = new IcebergMetadata(catalog, "cat").getIndexSupport().orElseThrow()
+                var direct = new IcebergMetadata(catalog, "cat")
+                        .getScopedIndexSupport(StatementTestSessions.connector("cat", "db")).orElseThrow()
                         .getSnapshotPinProvider().orElseThrow();
                 Instant now = Instant.now().minusSeconds(2);
                 String token = Long.toString(snapshot);

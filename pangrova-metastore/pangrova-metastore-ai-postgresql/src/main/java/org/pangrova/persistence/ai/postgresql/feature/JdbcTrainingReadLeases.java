@@ -1,6 +1,9 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.persistence.ai.postgresql.enums.TrainingReadLeasePurpose;
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -64,24 +67,84 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
     }
 
     ReadLease prepare(ReadRequest request, Intent intent, Instant now) {
-        return prepare(request, intent, now, TrainingReadLeasePurpose.PUBLIC);
+        return prepare(request, intent, now, TrainingReadLeasePurpose.PUBLIC, null, null);
+    }
+
+    ReadLease prepareDerivedSnapshotRead(ReadRequest request, Intent intent, UserIdentity subject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        if (subject == null || expected == null || request.derivedReadBinding().isEmpty()
+                || !request.derivedReadBinding().orElseThrow()
+                        .equals(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(expected))) {
+            throw new IllegalStateException("Derived read requires its exact authenticated ancestry qualification");
+        }
+        return prepare(request, intent, now, TrainingReadLeasePurpose.PUBLIC, subject, expected);
+    }
+
+    /** Internal ancestry qualification only; it never installs or activates a public read. */
+    void requireDerivedSnapshotAncestryQualification(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority expected, Instant now) {
+        if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || authenticatedSubject == null
+                || !request.principal().equals(authenticatedSubject.principal())
+                || !request.principal().equals(intent.principal())) {
+            throw new IllegalStateException("Derived snapshot qualification differs from its authenticated reader");
+        }
+        transaction(dataSource, connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            authorize(connection, request.key(), intent);
+            var owner = requireOwner(connection, request);
+            var version = JdbcTrainingDatasetLifecycleStore.requireShared(connection, request.key());
+            requireIntent(version, intent);
+            requireDerivedAdmission(connection, request, version, owner, authenticatedSubject, expected, now);
+            return null;
+        });
+    }
+
+    private static void requireDerivedAdmission(Connection connection, ReadRequest request, Version version,
+            org.pangrova.execution.api.ownership.ExecutionAnchor owner, UserIdentity subject,
+            DatasetDerivedMediaAuthority expected, Instant now) throws SQLException {
+        if (subject == null || !request.principal().equals(subject.principal())
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || version.state() != TrainingDatasetState.PUBLISHED
+                || version.pinState() != TrainingDatasetPinState.PINNED || !request.expiresAt().isAfter(now)
+                || request.expiresAt().isAfter(owner.expiresAt())
+                || request.expiresAt().isAfter(version.definition().retentionUntil())
+                || !version.readManifestSha256().filter(request.manifestSha256()::equals).isPresent()
+                || !matchesReadShape(version, request)) {
+            throw new IllegalStateException("Derived snapshot qualification no longer matches its live owner");
+        }
+        JdbcDatasetMediaApprovalChain.lockRows(connection, request.key());
+        JdbcDatasetDerivedMediaAuthority.requireReadAncestry(connection, request.key(), version,
+                DatasetDerivedMediaAuthority.subjectSha256(subject), expected, now);
     }
 
     ReadLease prepareMaterializedQualification(ReadRequest request, Intent intent, Instant now) {
-        return prepare(request, intent, now, TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION);
+        return prepare(request, intent, now, TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION, null, null);
     }
 
-    private ReadLease prepare(ReadRequest request, Intent intent, Instant now, TrainingReadLeasePurpose purpose) {
+    private ReadLease prepare(ReadRequest request, Intent intent, Instant now, TrainingReadLeasePurpose purpose,
+            UserIdentity authenticatedSubject, DatasetDerivedMediaAuthority expected) {
+        if (request.derivedReadBinding().isPresent() != (expected != null)) {
+            throw new IllegalStateException("Derived read requires its exact authenticated ancestry qualification");
+        }
         return transaction(dataSource, connection -> {
             String tenant = request.key().id().tenantId();
             if (!request.principal().equals(intent.principal())) {
                 throw new IllegalStateException("Read actor differs from immutable publication authority");
             }
+            if (expected != null) JdbcDatasetPagedMediaAuthorization.lock(connection);
             authority.requireCurrent(connection, tenant, intent.principal(), intent.authorizationScope());
-            requireOwner(connection, request);
+            var owner = requireOwner(connection, request);
             var version = require(connection, request.key(), true);
             requireIntent(version, intent);
             var definition = version.definition();
+            boolean typedCandidate = definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                    && !definition.publicSourceVector()
+                    && DatasetTypedMaterializedQualification.inventory(
+                            JdbcDatasetDefinitions.requireLogical(connection, request.key())).isPresent();
+            if (typedCandidate && purpose != TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
+                throw new IllegalStateException("Private typed qualification has no public read lease");
+            }
             if (definition.privateSingletonQualification() || version.state() != TrainingDatasetState.PUBLISHED
                     || !definition.retentionUntil().isAfter(now)
                     || !request.expiresAt().isAfter(now) || request.expiresAt().isAfter(definition.retentionUntil())
@@ -90,8 +153,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !matchesReadShape(version, request)) {
                 throw new IllegalStateException("Training Dataset read does not match a live published range");
             }
+            // Preserve the original public delivery guard even after ancestry qualification.
+            requireDerivedMediaApproval(connection, request, now);
+            if (expected != null) {
+                requireDerivedAdmission(connection, request, version, owner, authenticatedSubject, expected, now);
+            }
             if (purpose == TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
-                requireMaterializedQualification(connection, version, request.key());
+                requireMaterializedQualification(connection, version, request.key(), typedCandidate);
             } else if (definition.publicSourceVector()
                     && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
                 var members = JdbcDatasetSourceHolds.find(connection, request.key());
@@ -117,10 +185,60 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         });
     }
 
+    /** Use the original recursive media authority, including withdrawals on any data ancestor.
+     * Lock the live ancestor rows first, then use a fresh READ COMMITTED statement: a writer that
+     * held a source version lock may have committed a withdrawal while this read was waiting.
+     */
+    private static void requireDerivedMediaApproval(Connection connection, ReadRequest request, Instant now)
+            throws SQLException {
+        requireDerivedMediaApproval(connection, request, now, false);
+    }
+
+    private static void requireDerivedMediaApproval(Connection connection, ReadRequest request, Instant now,
+            boolean closingProbe) throws SQLException {
+        if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) return;
+        var key = request.key();
+        if (!JdbcDatasetMediaApprovalChain.hasDerivation(connection, key)) {
+            if (request.derivedReadBinding().isPresent()) throw derivedReadDenied();
+            return;
+        }
+        if (request.derivedReadBinding().isEmpty()) {
+            JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, key);
+        }
+        if (closingProbe) {
+            // Target first, preserving the original prepare/activate/close order.
+            require(connection, key, true);
+        }
+        JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+        if (!JdbcDatasetMediaApprovalChain.available(connection, key, request.manifestSha256(), now)) {
+            throw derivedReadDenied();
+        }
+        if (JdbcDatasetDerivedMediaAuthority.requiresReadBinding(connection, key)) {
+            var binding = request.derivedReadBinding().orElseThrow(JdbcTrainingReadLeases::derivedReadDenied);
+            try {
+                JdbcDatasetDerivedMediaAuthority.requireReadBinding(connection, key,
+                        JdbcTrainingDatasetLifecycleStore.requireShared(connection, key), binding, now);
+            } catch (JdbcDatasetDerivedMediaAuthority.AuthorityUnavailable denied) {
+                throw derivedReadDenied();
+            }
+        } else if (request.derivedReadBinding().isPresent()) {
+            throw derivedReadDenied();
+        }
+    }
+
+    private static org.pangrova.security.api.exception.AuthorizationDeniedException derivedReadDenied() {
+        return new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                "Derived Dataset access requires its original retained media lineage and approvals");
+    }
+
     private static void requireMaterializedQualification(Connection connection,
-            TrainingDatasetLifecycleStore.Version version, Key key) throws SQLException {
+            TrainingDatasetLifecycleStore.Version version, Key key, boolean typedCandidate) throws SQLException {
         var members = JdbcDatasetSourceHolds.find(connection, key);
-        if (!version.definition().privateMaterializedVector(members.size())
+        boolean privateSingleton = typedCandidate && members.size() == 1
+                && !version.definition().publicSourceVector()
+                && !version.definition().privateSingletonQualification()
+                && version.definition().source().location().startsWith("s3://");
+        if (!(privateSingleton || version.definition().privateMaterializedVector(members.size()))
                 || members.stream().anyMatch(member -> member.state()
                         != org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED)) {
             throw new IllegalStateException("Materialized qualification requires all retained source members");
@@ -267,8 +385,9 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                 INSERT INTO training_dataset_read_leases (tenant_id,read_id,catalog_name,schema_name,
                     dataset_name,version,generation,read_strategy,manifest_sha256,principal,range_start,range_stop,
                     projection_json,worker_id,worker_incarnation,owner_id,owner_incarnation,owner_fence,
-                    expires_at,created_at,updated_at,read_purpose,qualification_manifest_sha256)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    expires_at,created_at,updated_at,read_purpose,qualification_manifest_sha256,
+                    derived_subject_sha256,derived_authorization_revision,derived_authorization_generation)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """)) {
             int i = 1;
             var id = request.key().id();
@@ -294,7 +413,17 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             setInstant(statement, i++, now);
             setInstant(statement, i++, now);
             statement.setString(i++, purpose.name());
-            statement.setString(i, purpose == TrainingReadLeasePurpose.QUALIFICATION ? request.manifestSha256() : null);
+            statement.setString(i++,
+                    purpose == TrainingReadLeasePurpose.QUALIFICATION ? request.manifestSha256() : null);
+            var binding = request.derivedReadBinding();
+            statement.setString(i++,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::subjectSha256).orElse(null));
+            statement.setObject(i++,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::revision).orElse(null),
+                    java.sql.Types.BIGINT);
+            statement.setObject(i,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::generation).orElse(null),
+                    java.sql.Types.BIGINT);
             one(statement, "prepare read");
         }
     }
@@ -374,6 +503,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             throw new IllegalArgumentException("Original retained read proof requires a snapshot lease");
         }
         return transaction(dataSource, connection -> {
+            if (request.derivedReadBinding().isPresent()) JdbcDatasetPagedMediaAuthorization.lock(connection);
             var intent = require(connection, request.key(), false).intent().orElseThrow();
             authorize(connection, request.key(), intent);
             requireOwner(connection, request);
@@ -387,6 +517,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !matchesReadShape(version, request)) {
                 throw new IllegalStateException("Original snapshot read no longer has its live published owner");
             }
+            requireDerivedMediaApproval(connection, request, now);
             var held = find(connection, request.key().id().tenantId(), request.readId(), false,
                     TrainingReadLeasePurpose.PUBLIC).orElseThrow();
             requireExact(held, request);
@@ -398,8 +529,43 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         });
     }
 
+    /** Uses the same authorization lock and immutable intent as activation, before any lease write. */
+    Optional<ReadLease> closeIfAuthorizationRevoked(ReadRequest request, Instant now) {
+        return transaction(dataSource, connection -> {
+            if (request.derivedReadBinding().isPresent()) JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var tenant = request.key().id().tenantId();
+            var observed = find(connection, tenant, request.readId(), false, TrainingReadLeasePurpose.PUBLIC);
+            if (observed.isEmpty()) return Optional.empty();
+            requireExact(observed.orElseThrow(), request);
+            if (observed.orElseThrow().state() != TrainingDatasetReadState.ACTIVE) return Optional.empty();
+
+            var intent = require(connection, request.key(), false).intent().orElseThrow();
+            if (!request.principal().equals(intent.principal())) {
+                throw new IllegalStateException("Active Dataset read differs from its publication actor");
+            }
+            try {
+                authorize(connection, request.key(), intent);
+                requireDerivedMediaApproval(connection, request, now, true);
+                return Optional.empty();
+            } catch (org.pangrova.security.api.exception.AuthorizationDeniedException revoked) {
+                // A definitive policy denial is not an IO/transaction failure. Leave a durable close
+                // intent under the version/lease lock even if Coordinator cancellation later fails.
+                var current = require(connection, request.key(), true);
+                requireIntent(current, intent);
+                var lease = find(connection, tenant, request.readId(), true,
+                        TrainingReadLeasePurpose.PUBLIC).orElseThrow();
+                requireExact(lease, request);
+                if (lease.state() != TrainingDatasetReadState.ACTIVE) return Optional.empty();
+                updateState(connection, tenant, request.readId(), TrainingDatasetReadState.CLOSING,
+                        now, TrainingReadLeasePurpose.PUBLIC);
+                return Optional.of(new ReadLease(request, lease.generation(), TrainingDatasetReadState.CLOSING));
+            }
+        });
+    }
+
     boolean activate(ReadRequest request, Instant now) {
         return transaction(dataSource, connection -> {
+            if (request.derivedReadBinding().isPresent()) JdbcDatasetPagedMediaAuthorization.lock(connection);
             var intent = require(connection, request.key(), false).intent().orElseThrow();
             authority.requireCurrent(connection, request.key().id().tenantId(), intent.principal(),
                     intent.authorizationScope());
@@ -410,6 +576,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !version.definition().retentionUntil().isAfter(now)) {
                 return false;
             }
+            requireDerivedMediaApproval(connection, request, now);
             var lease = find(connection, request.key().id().tenantId(), request.readId(), true).orElseThrow();
             requireExact(lease, request);
             if (lease.state() == TrainingDatasetReadState.ACTIVE) {
@@ -751,18 +918,25 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
     private static ReadLease map(ResultSet row) throws SQLException {
         var key = new Key(new TrainingDatasetId(row.getString("tenant_id"), row.getString("catalog_name"),
                 row.getString("schema_name"), row.getString("dataset_name")), row.getLong("version"));
+        var digest = row.getString("derived_subject_sha256");
+        var binding = digest == null ? Optional.<DatasetDerivedMediaAuthority.DerivedMediaReadIdentity>empty()
+                : Optional.of(new DatasetDerivedMediaAuthority.DerivedMediaReadIdentity(digest,
+                        row.getLong("derived_authorization_revision"),
+                        row.getLong("derived_authorization_generation")));
         var request = new ReadRequest(key, row.getString("manifest_sha256"), row.getString("principal"),
                 row.getString("read_id"), row.getObject("range_start", Long.class),
                 row.getObject("range_stop", Long.class),
                 columns(row, "projection_json"), row.getString("worker_id"), row.getString("worker_incarnation"),
                 row.getString("owner_id"), row.getString("owner_incarnation"), row.getLong("owner_fence"),
-                getInstant(row, "expires_at"), TrainingDatasetReadStrategy.valueOf(row.getString("read_strategy")));
+                getInstant(row, "expires_at"),
+                TrainingDatasetReadStrategy.valueOf(row.getString("read_strategy")), binding);
         return new ReadLease(request, row.getString("generation"),
                 TrainingDatasetReadState.valueOf(row.getString("state")));
     }
 
-    private void requireOwner(Connection connection, ReadRequest request) throws SQLException {
-        executionFence.requireCurrent(connection, request.readId(), request.ownerId(),
+    private org.pangrova.execution.api.ownership.ExecutionAnchor requireOwner(Connection connection,
+            ReadRequest request) throws SQLException {
+        return executionFence.requireCurrent(connection, request.readId(), request.ownerId(),
                 request.ownerIncarnation(), request.ownerFence());
     }
 
@@ -770,7 +944,8 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         var canonical = new ReadRequest(expected.key(), expected.manifestSha256(), expected.principal(),
                 expected.readId(), expected.start(), expected.stop(), expected.columns(), expected.workerId(),
                 expected.workerIncarnation(), expected.ownerId(), expected.ownerIncarnation(),
-                expected.ownerFence(), canonicalInstant(expected.expiresAt()), expected.strategy());
+                expected.ownerFence(), canonicalInstant(expected.expiresAt()), expected.strategy(),
+                expected.derivedReadBinding());
         if (!lease.request().equals(canonical)) {
             throw new IllegalStateException("Stale or different Training Dataset read owner");
         }

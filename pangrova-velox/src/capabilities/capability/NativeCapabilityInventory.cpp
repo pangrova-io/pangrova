@@ -134,6 +134,10 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
   if (tenant_capacity > 0) {
     *inventory_v2->add_capabilities() =
         pangrova::capability::generatedValuesOverlayDescriptor();
+    *inventory_v2->add_capabilities() =
+        pangrova::capability::generatedValuesBackgroundOverlayDescriptor();
+    // Native implementation readiness is not independent public Dataset release acceptance.
+    *inventory_v2->add_capabilities() = pangrova::capability::typedTabularExportDescriptor();
     inventory_v2->set_immutable_artifact_cache_capacity_bytes(tenant_capacity);
   }
   inventory_v2->add_supported_relation_type_urls(
@@ -147,7 +151,7 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
         "MergeJoinRel", "JoinRel", "NestedLoopJoinRel", "ExchangeRel", "ExtensionLeafRel",
         "SortRel", "FetchRel",
         "ConsistentPartitionWindowRel", "SetRel", "CrossRel",
-        "ExtensionSingleRel"}) {
+        "ExtensionSingleRel", "ExtensionMultiRel"}) {
     inventory_v2->add_supported_substrait_rel_types(rel);
   }
   for (const auto* expression : {"FieldReference", "Literal", "ScalarFunction",

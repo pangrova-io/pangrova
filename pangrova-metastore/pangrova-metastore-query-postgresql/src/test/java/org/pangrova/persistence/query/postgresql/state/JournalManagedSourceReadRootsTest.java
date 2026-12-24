@@ -120,6 +120,33 @@ class JournalManagedSourceReadRootsTest {
         requireExactRetirement(source, membership, attempt);
     }
 
+    private static void requireLiveOriginalRootFence(DataSource source, ExecutionAnchor owner) throws Exception {
+        // This is the same row lock used by exact Stage input admission. If retirement races while
+        // the original proof is being joined, it must not mark the root drained or release its pin.
+        try (var original = source.getConnection(); var retirement = source.getConnection()) {
+            original.setAutoCommit(false);
+            retirement.setAutoCommit(false);
+            try (var lock = original.prepareStatement("""
+                    SELECT 1 FROM managed_source_task_read_roots
+                    WHERE execution_id=? AND execution_drained_at IS NULL FOR SHARE
+                    """)) {
+                lock.setString(1, owner.executionId());
+                try (var rows = lock.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+            }
+            try (var bound = retirement.createStatement()) {
+                bound.execute("SET LOCAL lock_timeout = '150ms'");
+            }
+            assertThatThrownBy(() -> JdbcExecutionRetirement.retireQuery(retirement, owner))
+                    .isInstanceOfSatisfying(SQLException.class, error -> assertThat(error.getSQLState())
+                            .isEqualTo("55P03"));
+            retirement.rollback();
+            assertThat(held(source)).isEqualTo(3);
+            original.commit();
+        }
+    }
+
     private static void requireExactRetirement(DataSource source, ManagedSourceReadSet.Membership membership,
             String attempt) throws Exception {
         // Joined task receipts alone must not release the source while this execution can issue new participants.
@@ -133,6 +160,7 @@ class JournalManagedSourceReadRootsTest {
             connection.commit();
         }
         assertThat(held(source)).isEqualTo(3);
+        requireLiveOriginalRootFence(source, owner);
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
             assertThat(JdbcExecutionRetirement.retireQuery(connection, owner)).isTrue();

@@ -75,6 +75,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     public State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             requireIdentity(connection, manifest, identity, anchor);
+            boolean inserted;
             try (var insert = connection.prepareStatement("""
                     INSERT INTO stage_import_manifests
                         (import_id,tenant_id,execution_id,manifest_sha256,manifest_json,table_id)
@@ -86,29 +87,17 @@ public final class JdbcStageImportStore implements StageImportStore {
                 insert.setString(4, manifest.sha256());
                 insert.setString(5, encode(manifest));
                 insert.setString(6, manifest.destinationTableId());
-                if (insert.executeUpdate() == 1) insertSources(connection, manifest);
+                inserted = insert.executeUpdate() == 1;
             }
-            return lockedState(connection, manifest.importId(), manifest.sha256(), identity, anchor);
+            if (inserted) {
+                JdbcStageImportSourceRoster.insert(connection, manifest);
+            }
+            var sealed = lockedState(connection, manifest.importId(), manifest.sha256(), identity, anchor);
+            if (!inserted) {
+                JdbcStageImportSourceRoster.requireUnchanged(connection, sealed.manifest());
+            }
+            return sealed;
         });
-    }
-
-    private static void insertSources(Connection connection, StageImportManifest manifest) throws SQLException {
-        try (var insert = connection.prepareStatement("""
-                INSERT INTO stage_import_manifest_sources
-                    (import_id,source_sha256,relative_path,immutable_version,etag,size_bytes)
-                VALUES(?,?,?,?,?,?)
-                """)) {
-            for (var entry : manifest.sources()) {
-                insert.setObject(1, manifest.importId());
-                insert.setString(2, entry.sha256());
-                insert.setString(3, entry.relativePath());
-                insert.setString(4, entry.immutableVersion());
-                insert.setString(5, entry.etag());
-                insert.setLong(6, entry.sizeBytes());
-                insert.addBatch();
-            }
-            insert.executeBatch();
-        }
     }
 
     @Override
@@ -153,10 +142,22 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
             UserIdentity actor, ExecutionAnchor owner) {
+        return displacedVersion(importId, manifestSha256, candidate, actor, owner, Optional.empty());
+    }
+
+    @Override
+    public boolean reserveDisplacedVersion(UUID importId, String manifestSha256, DisplacedVersion original,
+            UserIdentity actor, ExecutionAnchor owner) {
+        return displacedVersion(importId, manifestSha256, original.candidate(), actor, owner, Optional.of(original))
+                .isPresent();
+    }
+
+    private Optional<DisplacedVersion> displacedVersion(UUID importId, String manifestSha256, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner, Optional<DisplacedVersion> reserve) {
         Objects.requireNonNull(candidate);
         if (exactDestination.isEmpty()) return Optional.empty();
         return transaction(owner, connection -> {
-            // Use the same parent/manifest order as cancel or settle. This only reads custody; it cannot delete.
+            // Use the same parent/manifest order as cancel or settle, then exact physical custody.
             lockPublicJob(connection, importId);
             StageImportManifest manifest;
             try (var select = connection.prepareStatement("""
@@ -173,16 +174,18 @@ public final class JdbcStageImportStore implements StageImportStore {
                     || !Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) throw denied();
             requireIdentity(connection, manifest, actor, owner);
             var destination = exactDestination.orElseThrow();
-            return JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate)
-                    .map(evidence -> {
-                        String exactPath = destination.requireRevisionPath(destination.profile().type(),
-                                evidence.revision());
-                        String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
-                        if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) {
-                            throw denied();
-                        }
-                        return evidence;
-                    });
+            var found = JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate);
+            if (found.isEmpty()) return Optional.empty();
+            var evidence = found.orElseThrow();
+            String exactPath = destination.requireRevisionPath(destination.profile().type(), evidence.revision());
+            String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
+            if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) throw denied();
+            if (reserve.isPresent() && (!reserve.orElseThrow().equals(evidence)
+                    || !JdbcStageDisplacedObjectEvidence.reserve(connection, evidence,
+                            destination.profile().bucket()))) {
+                return Optional.empty();
+            }
+            return found;
         });
     }
 

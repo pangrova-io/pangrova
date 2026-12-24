@@ -40,7 +40,8 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobRead,
-        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobFlight) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobFlight,
+        Optional<TrustedReleaseEvidence.VerifiedRole> typedMaterialized) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(physicalSingleton);
@@ -48,6 +49,7 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(publicS3BlobRead);
         Objects.requireNonNull(publicOssBlobRead);
         Objects.requireNonNull(publicOssBlobFlight);
+        Objects.requireNonNull(typedMaterialized);
         // Carry signed evidence in the boot result; policy() still grants only the installed S3 transport.
         var ossBlobRoles = new java.util.EnumMap<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole>(
                 TrustedReleaseRole.class);
@@ -95,7 +97,8 @@ public record TrustedDatasetRelease(
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
                 paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
@@ -217,7 +220,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
         Objects.requireNonNull(synchronousAcceptance);
         var proofs = List.of(physicalVector, physicalSingleton, singletonTerminalExport, terminalExport,
-                        computeExport, publicMaterialized, publicS3BlobRead)
+                        computeExport, publicMaterialized, publicS3BlobRead, typedMaterialized)
                 .stream()
                 .flatMap(Optional::stream).toList();
         if (proofs.isEmpty()) return Optional.empty();
@@ -252,6 +255,10 @@ public record TrustedDatasetRelease(
             policy = policy.withQualifiedPublicS3BlobRead(artifact, qualification(publicS3BlobRead.orElseThrow(),
                     TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ));
         }
+        if (typedMaterialized.isPresent()) {
+            policy = policy.withQualifiedTypedMaterialized(artifact, qualification(typedMaterialized.orElseThrow(),
+                    TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED));
+        }
         return Optional.of(policy);
     }
 
@@ -270,10 +277,39 @@ public record TrustedDatasetRelease(
         if (acceptance.role() != expected) {
             throw new IllegalArgumentException("Wrong independent Dataset release role");
         }
+        String suffix = ":S3:S3:INDEPENDENT_TARGET_V2";
+        var independent = expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                ? acceptance.cohorts().stream().filter(cohort -> cohort.endsWith(suffix))
+                        .map(cohort -> ConnectorFormat.fromFormatName(
+                                cohort.substring(0, cohort.length() - suffix.length())))
+                        .collect(Collectors.toUnmodifiableSet())
+                : Set.<ConnectorFormat>of();
+        String ossDelimiter = ":S3:OSS:INDEPENDENT_TARGET_V2:";
+        var ossTargets = new java.util.HashMap<ConnectorFormat, Set<String>>();
+        if (expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED) {
+            acceptance.cohorts().stream().filter(cohort -> cohort.contains(ossDelimiter)).forEach(cohort -> {
+                int delimiter = cohort.indexOf(ossDelimiter);
+                var format = ConnectorFormat.fromFormatName(cohort.substring(0, delimiter));
+                ossTargets.computeIfAbsent(format, ignored -> new TreeSet<>())
+                        .add(cohort.substring(delimiter + ossDelimiter.length()));
+            });
+        }
+        String ossSourcePrefix = "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:";
+        var ossSources = expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                ? acceptance.cohorts().stream().filter(cohort -> cohort.startsWith(ossSourcePrefix))
+                        .map(cohort -> cohort.substring(ossSourcePrefix.length()))
+                        .collect(Collectors.toUnmodifiableSet())
+                : Set.<String>of();
         return new DatasetPhysicalServingPolicy.Qualification(acceptance.artifacts().coordinatorSha256(),
                 acceptance.acceptanceSha256(), acceptance.artifacts().inventorySha256(),
-                acceptance.cohorts().stream().map(TrustedDatasetRelease::sourceCohort)
-                        .collect(Collectors.toUnmodifiableSet()));
+                acceptance.cohorts().stream().filter(cohort ->
+                        expected != TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                        || (!cohort.endsWith(suffix) && !cohort.contains(ossDelimiter)
+                                && !cohort.startsWith(ossSourcePrefix)))
+                        .map(cohort -> TrustedReleaseEvidence.PHYSICAL_TYPED_SHUFFLE_COHORT.equals(cohort)
+                                && expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                                ? Set.of(ConnectorFormat.ICEBERG, ConnectorFormat.LANCE) : sourceCohort(cohort))
+                        .collect(Collectors.toUnmodifiableSet()), independent, ossTargets, ossSources);
     }
 
     // A cohort is one exact sorted set of existing canonical format names, joined by colons.

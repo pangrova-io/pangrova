@@ -5,6 +5,36 @@ use crate::canonical::pangrova::protocol::v2::{checksum::Algorithm, AcceptedSour
 
 pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
+// An old complete-membership digest is not an extent-pack root. Reject the
+// explicit new profile and mixed evidence before any legacy provider open.
+pub(crate) fn require_legacy_snapshot(reference: &AcceptedSourceSnapshotRef) -> Result<(), String> {
+    if reference.closure_profile != 0 {
+        return Err("Extent-pack membership is not admitted by the original flat reader".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_legacy_receipts(receipts: &crate::canonical::pangrova::protocol::v2::LancePartitionReadReceipts)
+        -> Result<(), String> {
+    if receipts.closure_profile != 0 || receipts.extent_root.is_some() || receipts.extent_pack.is_some()
+        || !receipts.member_proofs.is_empty() || !receipts.extent_role_sha256.is_empty() {
+        return Err("Extent-pack receipt proof is not admitted by the original flat reader".into());
+    }
+    Ok(())
+}
+
+
+pub(crate) fn require_legacy_blob_selection(selection: &crate::canonical::pangrova::protocol::v2::LanceBlobSelection)
+        -> Result<(), String> {
+    let accepted = selection.accepted_snapshot.as_ref().ok_or("Blob requires accepted source membership")?;
+    require_legacy_snapshot(accepted)?;
+    if selection.closure_profile != 0 || selection.extent_root.is_some() || selection.extent_pack.is_some()
+        || !selection.member_proofs.is_empty() || !selection.extent_role_sha256.is_empty() {
+        return Err("Extent-pack selection is not admitted by the original flat Blob reader".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64) -> Result<(), String> {
     validate_membership(reference, uri, version, reference.dataset_uri.starts_with("s3://"))
 }
@@ -26,6 +56,50 @@ pub(crate) fn ordinary_provider(uri: &str)
         return Err("Invalid original ordinary Dataset root".into());
     }
     Ok(provider)
+}
+
+/// The original stable source identity for the distinct extent profile. A
+/// provider receipt scope and a source identity are deliberately not interchangeable.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn blob_extent_scope(reference: &AcceptedSourceSnapshotRef) -> Result<[u8; 32], String> {
+    let catalog = reference.catalog.as_ref().ok_or("Missing original extent catalog")?;
+    if reference.accepted_origin_catalog_revision != catalog.catalog_revision {
+        return Err("Extent source differs from its current original exact deployment".into());
+    }
+    let schema = reference.physical_schema_sha256.as_ref().ok_or("Missing original extent schema")?;
+    if schema.algorithm != Algorithm::Sha256 as i32 {
+        return Err("Invalid original extent schema identity".into());
+    }
+    blob_extent_source_scope(catalog, &reference.tenant_id, &reference.table_id, reference.table_generation,
+        &reference.dataset_uri, &schema.digest, &reference.exact_revision_scope_sha256)
+}
+
+/// The same exact stable source identity before first publication and after acceptance.
+/// A CREATE uses only its real version-zero reservation, never an invented snapshot.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn blob_extent_source_scope(catalog: &crate::canonical::pangrova::protocol::v2::CatalogExecutionBinding,
+        tenant: &str, table_id: &str, generation: u64, uri: &str, schema: &[u8], exact_scope: &[u8])
+        -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    ordinary_provider(uri)?;
+    if catalog.catalog_revision == 0 || exact_scope.len() != 32 || generation == 0
+        || catalog.catalog_name.is_empty() || catalog.catalog_incarnation_id.is_empty()
+        || tenant.is_empty() || table_id.is_empty() || schema.len() != 32 {
+        return Err("Extent source differs from its current original exact deployment".into());
+    }
+    let mut proof = Sha256::new();
+    proof.update(b"pangrova.lance.managed-blob.stable-source.v1\0");
+    fn framed(proof: &mut Sha256, value: &str) -> Result<(), String> {
+        let len = u32::try_from(value.len()).map_err(|_| "Original extent source identity is too long")?;
+        proof.update(len.to_be_bytes()); proof.update(value.as_bytes()); Ok(())
+    }
+    framed(&mut proof, &catalog.catalog_name)?; framed(&mut proof, &catalog.catalog_incarnation_id)?;
+    proof.update(catalog.catalog_revision.to_be_bytes());
+    framed(&mut proof, tenant)?; framed(&mut proof, table_id)?;
+    proof.update(generation.to_be_bytes());
+    framed(&mut proof, uri)?;
+    proof.update(schema); proof.update(exact_scope);
+    Ok(proof.finalize().into())
 }
 
 // Ordinary replacement is a schema-preserving transaction over its own
@@ -62,6 +136,21 @@ pub(crate) fn validate_joined_ordinary(reference: &AcceptedSourceSnapshotRef, ur
 
 fn validate_membership(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64,
         provider_allowed: bool) -> Result<(), String> {
+    require_legacy_snapshot(reference)?;
+    validate_membership_fields(reference,uri,version,provider_allowed)
+}
+
+/// Explicit typed Blob extent only; legacy generic readers still require profile zero.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn validate_extent_snapshot(reference:&AcceptedSourceSnapshotRef)->Result<(),String>{
+    if reference.closure_profile!=2 || blob_extent_scope(reference).is_err(){
+        return Err("Original typed Blob snapshot is not an exact accepted extent".into());
+    }
+    validate_membership_fields(reference,&reference.dataset_uri,reference.version,true)
+}
+
+fn validate_membership_fields(reference:&AcceptedSourceSnapshotRef,uri:&str,version:u64,
+        provider_allowed:bool)->Result<(),String>{
     if reference.dataset_uri != uri || reference.version != version || version == 0
         || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
         || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0
@@ -311,5 +400,82 @@ mod ordinary_replacement_tests {
             ));
         }
         assert!(ordinary_provider("file:///warehouse/table").is_err());
+    }
+}
+
+#[cfg(test)]
+mod extent_profile_tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{CatalogExecutionBinding,Checksum,LancePartitionReadReceipts,
+        LanceBlobExtentRoot,LanceReadObjectReceipt,LanceBlobMemberProof};
+    use sha2::{Digest,Sha256};
+
+    fn checksum(bytes:&[u8])->Checksum {
+        Checksum{algorithm:Algorithm::Sha256 as i32,digest:Sha256::digest(bytes).to_vec()}
+    }
+    fn snapshot()->AcceptedSourceSnapshotRef {
+        AcceptedSourceSnapshotRef {
+            catalog:Some(CatalogExecutionBinding{catalog_name:"lake".into(),catalog_incarnation_id:"incarnation".into(),
+                catalog_revision:3,..Default::default()}),
+            table_id:"table".into(),table_generation:9,dataset_uri:"s3://bucket/db/t".into(),version:2,
+            membership_id:"af".repeat(32),manifest_relative_path:format!("_pangrova/prepared/{}.manifest","af".repeat(32)),
+            tenant_id:"tenant".into(),manifest_sha256:Some(checksum(b"manifest")),
+            physical_schema_sha256:Some(checksum(b"schema")),size_bytes:64,naming_scheme:"V2".into(),
+            accepted_origin_catalog_revision:3,exact_revision_scope_sha256:Sha256::digest(b"provider scope").to_vec(),
+            closure_profile:0,
+        }
+    }
+
+    #[test]
+    fn explicit_or_mixed_extent_profile_cannot_enter_original_flat_read() {
+        let source=snapshot();
+        assert!(validate(&source,&source.dataset_uri,source.version).is_ok());
+        for profile in [2,99] {
+            let ordinary=AcceptedSourceSnapshotRef{closure_profile:profile,..source.clone()};
+            assert!(validate(&ordinary,&ordinary.dataset_uri,ordinary.version).is_err());
+            assert!(require_legacy_receipts(&LancePartitionReadReceipts{closure_profile:profile,
+                ..Default::default()}).is_err());
+        }
+        assert!(require_legacy_receipts(&LancePartitionReadReceipts::default()).is_ok());
+        assert!(require_legacy_receipts(&LancePartitionReadReceipts{extent_root:Some(LanceBlobExtentRoot::default()),
+            ..Default::default()}).is_err());
+        assert!(require_legacy_receipts(&LancePartitionReadReceipts{extent_pack:Some(LanceReadObjectReceipt::default()),
+            ..Default::default()}).is_err());
+        assert!(require_legacy_receipts(&LancePartitionReadReceipts{member_proofs:vec![LanceBlobMemberProof::default()],
+            ..Default::default()}).is_err());
+    }
+
+    #[test]
+    fn nested_retained_blob_selection_requires_legacy_profile() {
+        use crate::canonical::pangrova::protocol::v2::LanceBlobSelection;
+        let old = LanceBlobSelection {accepted_snapshot: Some(snapshot()), ..Default::default()};
+        assert!(require_legacy_blob_selection(&old).is_ok());
+        assert!(require_legacy_blob_selection(&LanceBlobSelection {closure_profile:2,..old.clone()}).is_err());
+        assert!(require_legacy_blob_selection(&LanceBlobSelection {extent_pack:Some(LanceReadObjectReceipt::default()),
+            ..old.clone()}).is_err());
+        assert!(require_legacy_blob_selection(&LanceBlobSelection {accepted_snapshot: Some(
+            AcceptedSourceSnapshotRef {closure_profile:99,..snapshot()}),..old}).is_err());
+    }
+
+    #[test]
+    fn independently_framed_stable_source_matches_original_java_extent_golden() {
+        let source=snapshot();
+        let catalog=source.catalog.as_ref().unwrap();
+        let mut proof=Sha256::new();
+        proof.update(b"pangrova.lance.managed-blob.stable-source.v1\0");
+        let text=|proof:&mut Sha256,value:&str| {
+            proof.update((value.len() as u32).to_be_bytes());proof.update(value.as_bytes());
+        };
+        text(&mut proof,&catalog.catalog_name);text(&mut proof,&catalog.catalog_incarnation_id);
+        proof.update(source.accepted_origin_catalog_revision.to_be_bytes());
+        text(&mut proof,&source.tenant_id);text(&mut proof,&source.table_id);
+        proof.update(source.table_generation.to_be_bytes());text(&mut proof,&source.dataset_uri);
+        proof.update(&source.physical_schema_sha256.as_ref().unwrap().digest);
+        proof.update(&source.exact_revision_scope_sha256);
+        let expected: [u8;32] = proof.finalize().into();
+        #[cfg(feature = "official-candidate")]
+        assert_eq!(blob_extent_scope(&source).unwrap(), expected);
+        let digest=expected.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        assert_eq!(digest,"3826240f978a0b1ae0eb426101f1940c0d44c7e141a1b0629d554980eb042910");
     }
 }

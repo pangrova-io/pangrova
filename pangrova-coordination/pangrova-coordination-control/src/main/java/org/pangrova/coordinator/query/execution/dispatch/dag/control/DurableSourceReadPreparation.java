@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.pangrova.common.api.annotation.Internal;
@@ -31,6 +33,7 @@ public final class DurableSourceReadPreparation {
     private final Clock clock;
     private final CandidatePlanner receiptPlanner;
     private final Function<GenerationJob, Optional<String>> terminalQualification;
+    private final Function<GenerationJob, java.util.Set<String>> typedOssWorkers;
     private final Function<GenerationJob, Optional<String>> computeQualification;
 
     /** Exact metadata only, not the independent Native task admission. */
@@ -66,6 +69,16 @@ public final class DurableSourceReadPreparation {
     public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
             CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification,
             Function<GenerationJob, Optional<String>> computeQualification) {
+        this(snapshotValidator, clock, receiptPlanner, terminalQualification, computeQualification,
+                job -> java.util.Set.of());
+    }
+
+    /** All three qualifications originate at the same durable Dataset release owner. */
+    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
+            CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification,
+            Function<GenerationJob, Optional<String>> computeQualification,
+            Function<GenerationJob, java.util.Set<String>> typedOssWorkers) {
+        this.typedOssWorkers = Objects.requireNonNull(typedOssWorkers);
         this.terminalQualification = Objects.requireNonNull(terminalQualification, "terminal qualification");
         this.computeQualification = Objects.requireNonNull(computeQualification, "compute qualification");
         this.snapshotValidator = Objects.requireNonNull(snapshotValidator, "snapshotValidator");
@@ -129,6 +142,24 @@ public final class DurableSourceReadPreparation {
         return List.copyOf(updated);
     }
 
+    private final org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement generatedReads =
+            new org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement();
+
+    /** Use the same original dispatch filter for separately enrolled generated overlay readers. */
+    public void installGeneratedValuesReader(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment enrollment) {
+        generatedReads.install(enrollment);
+    }
+
+    private final org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement generatedPlacement =
+            new org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement();
+
+    /** Keep the generated-output placement in the same original dispatch candidate evaluation. */
+    public void installGeneratedValuesWorker(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment enrollment) {
+        generatedPlacement.install(enrollment);
+    }
+
     private final org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement nativeIndexPlacement =
             new org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement();
 
@@ -137,16 +168,71 @@ public final class DurableSourceReadPreparation {
         nativeIndexPlacement.install(tenant, enrolled);
     }
 
-    public boolean nativeIndexWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
+    private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null) throw new IllegalStateException("Generated source already set");
+        icebergOssGeneratedSource = Objects.requireNonNull(installed);
+    }
+
+    private boolean originalGeneratedSourceMatches(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.coordinator.worker.WorkerInfo candidate) {
-        return nativeIndexPlacement.matches(tenant, request, candidate);
+        boolean sourceMap = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD;
+        boolean generatedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                && request.getOperatorBindingsList().stream().anyMatch(binding -> binding.getCapability().equals(
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                                .generatedValuesBackgroundOverlayPlanRef()));
+        if ((!sourceMap && !generatedExport) || request.getSplitsList().stream()
+                .noneMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            return true;
+        }
+        var installed = icebergOssGeneratedSource;
+        if (installed == null || candidate.workerExecutionIdentity() == null
+                || !installed.matches(candidate.workerId(), candidate.capabilityInventory().toByteArray())) {
+            return false;
+        }
+        if (sourceMap) {
+            installed.requireLocalOutput(request);
+        } else {
+            installed.requireLocalInputs(request);
+        }
+        return true;
+    }
+
+    /** Select the same registered Worker with its separate exact artifact/source proof. */
+    public boolean artifactOutputWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
+            org.pangrova.coordinator.worker.WorkerInfo candidate) {
+        return originalGeneratedSourceMatches(request, candidate)
+                && nativeIndexPlacement.matches(tenant, request, candidate)
+                && generatedPlacement.matches(tenant, request, candidate)
+                && generatedReads.matches(tenant, request.getOperatorBindingsList(), candidate);
+    }
+
+    /** Preserve the signed provider-pair Worker cohort in the original job placement predicate. */
+    public java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> typedOssWorkerSupport(
+            GenerationJob job, org.pangrova.protocol.v2.TaskRequest request) {
+        boolean oss = request.getOperatorBindingsList().stream().anyMatch(binding -> {
+            var output = binding.getOutputArtifact();
+            return output.hasStorageAuthority() && output.getArtifactType().equals("TABULAR_EXPORT")
+                    && output.getTabularOutputLogicalTypesCount() != 0
+                    && (org.pangrova.protocol.storage.ArtifactStorageAuthorityContract
+                            .isOssCandidate(output.getStorageAuthority()) || request.getSplitsList().stream().anyMatch(
+                                    org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead));
+        });
+        if (!oss) return worker -> true;
+        var ids = java.util.Set.copyOf(typedOssWorkers.apply(job));
+        if (ids.isEmpty()) throw new GenerationSourceUnsupportedException(
+                "Typed OSS export has no independently enrolled Worker cohort");
+        return worker -> worker.workerExecutionIdentity() != null && ids.contains(worker.workerId());
     }
 
     /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */
     public java.util.function.Predicate<CapabilityInventory> workerSupport(GenerationJob job,
             SubmitTaskRequest request) {
-        if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
-                || job.dependencySet().tabularInputs().isEmpty() || !requiresRetainedReader(request)) {
+        if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())) return inventory -> true;
+        var tabular = job.dependencySet().tabularInputs();
+        boolean typed = tabular.flatMap(inputs -> inputs.logicalTypesSha256()).isPresent();
+        if (tabular.isEmpty() || (!typed && !requiresRetainedReader(request))) {
             return inventory -> true;
         }
         var digest = retainedInventory(job, request.taskRequest().getTaskKind())

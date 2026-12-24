@@ -56,6 +56,35 @@ class DatasetReadLineageTest {
                 new SourceSnapshot(null, manifest)));
     }
 
+    @Test
+    void ordinaryExternalMediaReadEmitsExactProofAndRangeIdentityWithoutRawCoordinates() {
+        var key = new Key(new TrainingDatasetId("tenant", "lake", "ml", "training"), 3);
+        var state = new QueryStateMachine();
+        String manifest = "a".repeat(64);
+        String root = "b".repeat(64);
+        var next = mediaPart("second-camera", "label-from-caller", 9, (byte) 4);
+        var prior = mediaPart("private-member", "request-label", 9, (byte) 3);
+        var proved = List.of(next, prior);
+        var receipt = DatasetReadLineage.externalMediaReceipt(root, proved);
+        assertThat(receipt.mediaRootSha256()).isEqualTo(root);
+        assertThat(receipt.orderedSlicesSha256()).doesNotContain(
+                "second-camera", "private-member", "request-label", "label-from-caller");
+        assertThat(DatasetReadLineage.externalMediaReceipt(root, List.of(prior, next))).isNotEqualTo(receipt);
+        assertThat(DatasetReadLineage.externalMediaReceipt(root, List.of(
+                mediaPart("second-camera", "fresh-label", 9, (byte) 4), prior))).isEqualTo(receipt);
+        DatasetReadLineage.bindExternalMedia(state, key, manifest, root, proved);
+        terminal(state, new QueryLineageMetadata.Dataset("pangrova", "lake.ml.training", List.of(),
+                new SourceSnapshot(null, manifest), receipt));
+    }
+
+    private static DatasetExternalMediaWindowBatch.SelectedPart mediaPart(String member, String request,
+            long offset, byte value) {
+        byte[] bytes = {value};
+        return new DatasetExternalMediaWindowBatch.SelectedPart(member, new DatasetExternalMediaWindowBatch.Part(
+                request, offset, bytes.length, bytes, org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes),
+                "complete"));
+    }
+
     private static void terminal(QueryStateMachine state, QueryLineageMetadata.Dataset expected) {
         try (var dispatch = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING);
                 var lineage = new LineageEventEmitter(new LineageBackend() {

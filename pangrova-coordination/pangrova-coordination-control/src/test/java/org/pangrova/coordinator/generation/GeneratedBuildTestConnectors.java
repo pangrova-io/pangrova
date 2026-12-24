@@ -59,6 +59,7 @@ public final class GeneratedBuildTestConnectors {
     public static final class SnapshotConnector implements Connector {
         private final ConnectorMetadata metadata;
         private final String snapshot;
+        private final String connectorId;
         private final Runnable beforeEnumeration;
         private final AtomicInteger enumerations = new AtomicInteger();
 
@@ -72,8 +73,14 @@ public final class GeneratedBuildTestConnectors {
 
         SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration,
                 List<ConnectorTableMetadata.Column> columns) {
-            this.metadata = new SnapshotConnectorMetadata(properties, snapshot, columns);
+            this(properties, snapshot, beforeEnumeration, columns, "fixture", "test");
+        }
+
+        SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration,
+                List<ConnectorTableMetadata.Column> columns, String format, String connectorId) {
+            this.metadata = new SnapshotConnectorMetadata(properties, snapshot, columns, format);
             this.snapshot = snapshot;
+            this.connectorId = connectorId;
             this.beforeEnumeration = beforeEnumeration;
         }
 
@@ -87,7 +94,7 @@ public final class GeneratedBuildTestConnectors {
             return (transaction, session, table, dynamicFilter, constraint) -> {
                 beforeEnumeration.run();
                 enumerations.incrementAndGet();
-                return new FixedSplitSource(List.of(split(0, snapshot), split(1, snapshot)));
+                return new FixedSplitSource(List.of(split(0, snapshot, connectorId), split(1, snapshot, connectorId)));
             };
         }
 
@@ -111,13 +118,15 @@ public final class GeneratedBuildTestConnectors {
         private final Map<String, String> properties;
         private final String snapshot;
         private final List<ConnectorTableMetadata.Column> columns;
+        private final TableIdentity physicalIdentity;
         private volatile List<ConnectorTableMetadata.Column> currentColumns;
 
         private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot,
-                List<ConnectorTableMetadata.Column> columns) {
+                List<ConnectorTableMetadata.Column> columns, String format) {
             this.properties = Map.copyOf(properties);
             this.snapshot = snapshot;
             this.columns = withFieldIds(columns);
+            this.physicalIdentity = new TableIdentity(format, "documents-owner", "/fixture/documents", "schema-v1");
             this.currentColumns = this.columns;
         }
         @Override
@@ -173,7 +182,7 @@ public final class GeneratedBuildTestConnectors {
                     empty ? new TableStatistics(0, 0) : TableStatistics.UNKNOWN,
                     empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, sourceIdentity,
                     Optional.of(new ConnectorReadSchemaIdentity(
-                            new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
+                            physicalIdentity,
                             "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
                     Optional.empty(), Optional.of(FIXTURE_PHYSICAL_OWNER));
         }
@@ -190,8 +199,7 @@ public final class GeneratedBuildTestConnectors {
         private final class RetainedFixturePins implements org.pangrova.connector.api.metadata.SnapshotPinProvider {
             private void require(String token,
                     org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
-                if (!snapshot.equals(token) || !expected.equals(new TableIdentity("fixture", "documents-owner",
-                        "/fixture/documents", "schema-v1"))
+                if (!snapshot.equals(token) || !expected.equals(physicalIdentity)
                         || !owner.indexId().startsWith("generated-value-generation:")) {
                     throw new IllegalStateException("Fixture retained identity differs");
                 }
@@ -346,10 +354,10 @@ public final class GeneratedBuildTestConnectors {
         }
     }
 
-    private static SnapshotSplit split(int ordinal, String snapshot) {
+    private static SnapshotSplit split(int ordinal, String snapshot, String connectorId) {
         var dataSplit = DataSplitProtoCodec.buildFileSplit(
                 new DataSplitProtoCodec.FileSplitInput(
-                        "test", "lake.sales.documents", snapshot,
+                        connectorId, "lake.sales.documents", snapshot,
                         "object-" + ordinal,
                         "s3://bucket/object-" + ordinal + ".parquet",
                         0, 1024, Map.of(),

@@ -89,47 +89,95 @@ class PaimonCatalogAuthorityIntegrationTest {
         sql(db, GRANT);
     }
 
-    private static void exerciseProvider(DataSource db, String provider) throws Exception {
+    @Test
+    void unroutedFixtureCannotPrepareAnOrdinaryPublication() throws Exception {
+        verifyUnroutedPreparation(MigratedPostgres.create());
+    }
+
+    static void verifyUnroutedPreparation(DataSource db) throws Exception {
+        installSecurity(db);
         var desc = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", provider + "://bucket/wh"), "", Set.of("tenant"));
-        var catalogs = new PostgresCatalogDeploymentRepository(db);
-        catalogs.saveCatalogDescriptor(desc);
+                Map.of("warehouse", "s3://bucket/wh"), "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
         var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
-        var head = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", provider + "://bucket/wh/db/docs",
-                provider + "-deployment", UUID.randomUUID(), 0);
+        var head = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/wh/db/docs",
+                "unrouted-fixture", UUID.randomUUID(), 0);
+        insertHead(db, deployment, head);
+        var authority = new JdbcPaimonCatalogAuthority(db, deployment, security());
+        var candidate = candidate(db, deployment, head);
+        assertThatThrownBy(() -> authority.prepare(candidate.owner(), candidate.proposal(), objects(head).iterator()))
+                .hasMessageContaining("exact provider revision scope");
+        assertThat(authority.preparedForReplay(candidate.owner())).isEmpty();
+    }
+
+    private static JdbcPaimonCatalogAuthority.Security security() {
+        return new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
+                new JdbcCurrentModelAuthority(),
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
+                PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
+    }
+
+    private static void insertHead(DataSource db, SourceCatalogDeployment deployment,
+            PaimonSnapshotCommitPolicy.Head head) throws SQLException {
         try (var c = db.getConnection(); var st = c.prepareStatement("INSERT INTO paimon_catalog_heads "
-                + "(table_uuid,branch,catalog_name,catalog_incarnation,catalog_revision,tenant_id,schema_name,table_name,"
-                + "storage_namespace,table_root,schema_id,schema_fingerprint,reference_revision) "
+                + "(table_uuid,branch,catalog_name,catalog_incarnation,catalog_revision,tenant_id,"
+                + "schema_name,table_name,storage_namespace,table_root,schema_id,schema_fingerprint,reference_revision) "
                 + "VALUES(?,'main','lake',?,1,'tenant','db','docs',?,?,0,?,?)")) {
             st.setObject(1, head.tableId());
-            st.setString(2, desc.incarnationId());
+            st.setString(2, deployment.incarnation());
             st.setString(3, head.namespaceId());
             st.setString(4, head.tableRoot());
             st.setString(5, HASH);
             st.setObject(6, head.revision());
             st.executeUpdate();
         }
+    }
+
+    private static void exerciseProvider(DataSource db, String provider) throws Exception {
+        var desc = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("warehouse", provider + "://bucket/wh"), "", Set.of("tenant"));
+        var catalogs = new PostgresCatalogDeploymentRepository(db);
+        catalogs.saveCatalogDescriptor(desc);
+        var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
+        String uri = provider + "://bucket/wh/db/docs";
+        var type = org.pangrova.common.enums.StorageType.valueOf(provider.toUpperCase(java.util.Locale.ROOT));
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                type, uri, "https://fixture.invalid", "fixture-region",
+                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                Map.of("path-style-access", "true"));
+        var genesis = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", uri,
+                location.revisionScopeSha256(), UUID.randomUUID(), 0);
+        insertHead(db, deployment, genesis);
         assertThatThrownBy(() -> sql(db, "UPDATE paimon_catalog_heads SET reference_revision=gen_random_uuid() "
-                + "WHERE table_uuid='" + head.tableId() + "'")).isInstanceOf(SQLException.class);
-        var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
-                new JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
-                PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
+                + "WHERE table_uuid='" + genesis.tableId() + "'")).isInstanceOf(SQLException.class);
+        var security = security();
         var first = new JdbcPaimonCatalogAuthority(db, deployment, security);
         var second = new JdbcPaimonCatalogAuthority(db, deployment, security);
-        var a = candidate(db, deployment, head);
-        var initialRoot = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(deployment,
-                "tenant", head.tableId(), head.branch(), "db", "docs",
-                new CatalogObjectMembership.Scope(head.namespaceId(), head.tableRoot()), 0, HASH);
-        assertThat(first.originalAppendParent(a.owner(), initialRoot, head.revision(), 0)).isEmpty();
-        var b = candidate(db, deployment, head);
-        var members = objects(head);
+        var initialRoot = new PaimonRetainedPublication.Root(deployment, "tenant", genesis.tableId(),
+                genesis.branch(), "db", "docs", new CatalogObjectMembership.Scope(
+                        genesis.namespaceId(), genesis.tableRoot()), 0, HASH);
+        var seed = candidate(db, deployment, genesis);
+        assertThat(first.originalAppendParent(seed.owner(), initialRoot, genesis.revision(), 0)).isEmpty();
+        var inherited = objects(genesis);
+        stageMembers(first, seed, initialRoot, genesis, inherited, List.of());
+        first.prepare(seed.owner(), seed.proposal(), inherited.iterator());
+        first.publish(seed.owner(), seed.proposal());
+        var head = currentAcceptedHead(db, genesis);
+        var a = candidate(db, deployment, head, originalSdkBase(db, head), "contender-a");
+        var b = candidate(db, deployment, head, originalSdkBase(db, head), "contender-b");
+        var members = objects(head, deltaName(head, "contender-a"));
+        var otherMembers = objects(head, deltaName(head, "contender-b"));
         assertThatThrownBy(() -> first.prepare(a.owner(), a.proposal(), members.subList(1, members.size()).iterator()))
                 .hasMessageContaining("membership differs");
+        assertThatThrownBy(() -> first.prepare(a.owner(), a.proposal(), members.iterator()))
+                .hasMessageContaining("independently verified");
+        stageMembers(first, a, initialRoot, head, members, inherited);
+        stageMembers(second, b, initialRoot, head, otherMembers, inherited);
         first.prepare(a.owner(), a.proposal(), members.iterator());
-        second.prepare(b.owner(), b.proposal(), members.iterator());
-        assertThatThrownBy(() -> second.prepare(b.owner(), b.proposal(), List.<CatalogObjectMembership.Receipt>of().iterator()))
-                .hasMessageContaining("membership differs");
+        second.prepare(b.owner(), b.proposal(), otherMembers.iterator());
+        assertThatThrownBy(() -> second.prepare(b.owner(), b.proposal(),
+                List.<CatalogObjectMembership.Receipt>of().iterator())).hasMessageContaining("membership differs");
         // Failure after inserting the accepted row and mutating the head must roll both back with the journal.
         sql(db, "CREATE FUNCTION reject_paimon_test_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ "
                 + "BEGIN RAISE EXCEPTION 'injected lost transaction'; END; $$");
@@ -180,7 +228,7 @@ class PaimonCatalogAuthorityIntegrationTest {
                     assertThat(rs.next()).isTrue();
                     assertThat(rs.getBytes(1)).containsExactly(winner.proposal().requestWire());
                     assertThat(rs.getLong(2)).isEqualTo(members.size());
-                    assertThat(rs.getLong(3)).isOne();
+                    assertThat(rs.getLong(3)).isEqualTo(head.snapshotId() + 1);
                     assertThat(rs.next()).isFalse();
                 }
             }
@@ -190,6 +238,35 @@ class PaimonCatalogAuthorityIntegrationTest {
         var latest = advanceAndVerifyRetention(db, deployment, first, head, competingUuids(a, b));
         assertThat(catalogs.deleteCatalogDescriptor(desc.identity())).isTrue();
         PaimonRetainedPublicationTests.verifyAfterDrop(db, latest);
+    }
+
+    private static PaimonSnapshotCommitPolicy.Head currentAcceptedHead(DataSource db,
+            PaimonSnapshotCommitPolicy.Head original) throws SQLException {
+        try (var c = db.getConnection(); var q = c.prepareStatement(
+                "SELECT reference_revision,snapshot_id FROM paimon_catalog_heads WHERE table_uuid=?")) {
+            q.setObject(1, original.tableId());
+            try (var rows = q.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return new PaimonSnapshotCommitPolicy.Head(original.tableId(), original.branch(),
+                        original.tableRoot(), original.namespaceId(), rows.getObject(1, UUID.class), rows.getLong(2));
+            }
+        }
+    }
+
+    /** Existing journal/staged receipt state machine; provider ACK values remain synthetic PG fixture data. */
+    private static void stageMembers(JdbcPaimonCatalogAuthority authority, Candidate candidate,
+            PaimonRetainedPublication.Root root, PaimonSnapshotCommitPolicy.Head parent,
+            List<CatalogObjectMembership.Receipt> selected, List<CatalogObjectMembership.Receipt> inherited) {
+        var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(),
+                candidate.proposal().fingerprint());
+        for (var member : selected.stream().filter(item -> !inherited.contains(item)).toList()) {
+            var slot = authority.reserveStage(candidate.owner(), plan, member.uri(), member.bytes(), member.sha256());
+            authority.beginStage(candidate.owner(), slot);
+            var revision = new ExactObjectRevision(slot.provider(), slot.scope(), slot.objectKey(), member.version(),
+                    member.bytes());
+            authority.acknowledgeStage(candidate.owner(), slot, revision);
+            assertThat(authority.confirmStage(candidate.owner(), slot, revision, member.sha256())).isEqualTo(member);
+        }
     }
 
     private static void exerciseStaged(DataSource db, String provider) throws Exception {
@@ -434,7 +511,12 @@ class PaimonCatalogAuthorityIntegrationTest {
         assertThatThrownBy(() -> first.originalAppendParent(successor.owner(), retained.version().root(),
                 next.revision(), next.snapshotId())).hasMessageContaining("revoked");
         sql(db, GRANT);
-        first.prepare(successor.owner(), successor.proposal(), objects(next).iterator());
+        var successorRows = objects(next);
+        var prior = retained.version();
+        var inherited = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications(db)
+                .members(prior, retained.owner(), 0, 256);
+        stageMembers(first, successor, prior.root(), next, successorRows, inherited);
+        first.prepare(successor.owner(), successor.proposal(), successorRows.iterator());
         try (var sdk = new PaimonCatalogWireHarness(first, successor.owner())) {
             assertThat(sdk.commit(successor.proposal())).isTrue();
         }
@@ -469,14 +551,20 @@ class PaimonCatalogAuthorityIntegrationTest {
 
     private static Candidate candidate(DataSource db, SourceCatalogDeployment d, PaimonSnapshotCommitPolicy.Head head,
             String baseSnapshotUuid) {
+        return candidate(db, d, head, baseSnapshotUuid, "");
+    }
+
+    private static Candidate candidate(DataSource db, SourceCatalogDeployment d, PaimonSnapshotCommitPolicy.Head head,
+            String baseSnapshotUuid, String suffix) {
         var intent = originalIntent(db, d, head, HASH);
         var anchor = intent.owner();
         String fingerprint = intent.fingerprint();
-        var rows = objects(head);
-        var members = PaimonSnapshotCommitPolicy.membership(head, snapshot(head, fingerprint, Map.of()),
+        String delta = deltaName(head, suffix);
+        var rows = objects(head, delta);
+        var members = PaimonSnapshotCommitPolicy.membership(head, snapshot(head, fingerprint, Map.of(), delta),
                 rows.stream().map(CatalogObjectMembership.Receipt::uri).iterator(), rows.iterator());
         var request = new CommitTableRequest(head.tableId().toString(), baseSnapshotUuid,
-                snapshot(head, fingerprint, PaimonSnapshotCommitPolicy.properties(head, members)), List.of());
+                snapshot(head, fingerprint, PaimonSnapshotCommitPolicy.properties(head, members), delta), List.of());
         var claim = new PaimonSnapshotCommitPolicy.Claim(fingerprint, PaimonSnapshotCommitPolicy.requestDigest(request));
         return new Candidate(anchor, PaimonSnapshotCommitPolicy.proposal(head, claim, members, request));
     }
@@ -541,14 +629,22 @@ class PaimonCatalogAuthorityIntegrationTest {
     }
 
     private static List<CatalogObjectMembership.Receipt> objects(PaimonSnapshotCommitPolicy.Head h) {
-        return List.of("data", "manifest/base", "manifest/delta-" + (h.snapshotId() + 1), "schema/schema-0").stream().map(name ->
+        return objects(h, deltaName(h, ""));
+    }
+
+    private static String deltaName(PaimonSnapshotCommitPolicy.Head h, String suffix) {
+        return "delta-" + (h.snapshotId() + 1) + (suffix.isEmpty() ? "" : "-" + suffix);
+    }
+
+    private static List<CatalogObjectMembership.Receipt> objects(PaimonSnapshotCommitPolicy.Head h, String delta) {
+        return List.of("data", "manifest/base", "manifest/" + delta, "schema/schema-0").stream().map(name ->
                 new CatalogObjectMembership.Receipt(h.namespaceId(), h.tableRoot() + "/" + name, "exact/" + name, 4, HASH))
                 .toList();
     }
 
     private static Snapshot snapshot(PaimonSnapshotCommitPolicy.Head head, String fingerprint,
-            Map<String, String> props) {
-        return new Snapshot(head.snapshotId() + 1, 0, "base", 4L, "delta-" + (head.snapshotId() + 1), 4L, null, null, null, fingerprint,
+            Map<String, String> props, String delta) {
+        return new Snapshot(head.snapshotId() + 1, 0, "base", 4L, delta, 4L, null, null, null, fingerprint,
                 "2.1.1-fixture", 1, Snapshot.CommitKind.APPEND, 100, 1, 1, null, null, null, props, null,
                 Snapshot.Operation.WRITE);
     }

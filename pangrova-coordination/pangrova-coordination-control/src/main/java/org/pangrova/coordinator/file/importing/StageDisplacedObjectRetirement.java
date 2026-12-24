@@ -62,6 +62,10 @@ public final class StageDisplacedObjectRetirement {
                 || !path.equals(destination.requireRevisionPath(provider.storageType(), original.revision()))) {
             throw new IllegalStateException("Stage retirement differs from the original exact destination");
         }
+        deployment.requireCurrent(destination);
+        if (!imports.reserveDisplacedVersion(manifest.importId(), digest, original, actor, owner)) {
+            throw new IllegalStateException("Stage displaced object version is held by another owner");
+        }
         var fence = new ScheduledFence(GcDomain.FILE, owner.fencingToken(), epoch -> {
             deployment.requireCurrent(destination);
             return epoch == owner.fencingToken() && !Thread.currentThread().isInterrupted()

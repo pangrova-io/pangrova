@@ -17,9 +17,31 @@ import java.util.Set;
  */
 @Internal
 public final class DatasetPhysicalServingPolicy {
+    private static final Set<ConnectorFormat> TYPED_SHUFFLE_FORMATS = Set.of(
+            ConnectorFormat.ICEBERG, ConnectorFormat.LANCE);
+
     /** Original release evidence and exact immutable Native inventory accepted by that release. */
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
-            String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts) {
+            String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+            Set<ConnectorFormat> independentS3Targets,
+            java.util.Map<ConnectorFormat, Set<String>> independentOssTargets, Set<String> icebergOssSources) {
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+                Set<ConnectorFormat> independentS3Targets,
+                java.util.Map<ConnectorFormat, Set<String>> independentOssTargets) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts,
+                    independentS3Targets, independentOssTargets, Set.of());
+        }
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+                Set<ConnectorFormat> independentS3Targets) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts,
+                    independentS3Targets, java.util.Map.of());
+        }
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts, Set.of());
+        }
         public Qualification {
             for (String digest : List.of(coordinatorArtifactSha256, acceptanceEvidenceSha256,
                     nativeInventorySha256)) {
@@ -29,9 +51,36 @@ public final class DatasetPhysicalServingPolicy {
             }
             sourceCohorts = sourceCohorts.stream().map(Set::copyOf)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            if (sourceCohorts.isEmpty() || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
+            independentS3Targets = Set.copyOf(independentS3Targets);
+            independentOssTargets = independentOssTargets.entrySet().stream().collect(
+                    java.util.stream.Collectors.toUnmodifiableMap(java.util.Map.Entry::getKey,
+                            entry -> Set.copyOf(entry.getValue())));
+            if (independentOssTargets.values().stream().anyMatch(workers -> workers.isEmpty()
+                    || workers.stream().anyMatch(worker -> !worker.matches("[A-Za-z0-9._-]{1,128}")))) {
+                throw new IllegalArgumentException("Typed OSS target requires an exact independently enrolled Worker");
+            }
+            icebergOssSources = Set.copyOf(icebergOssSources);
+            if (icebergOssSources.stream().anyMatch(worker -> !worker.matches("[A-Za-z0-9._-]{1,128}"))) {
+                throw new IllegalArgumentException("Invalid signed Iceberg OSS source Worker cohort");
+            }
+            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty() && independentOssTargets.isEmpty()
+                    && icebergOssSources.isEmpty())
+                    || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
                 throw new IllegalArgumentException("Qualified physical release requires explicit source cohorts");
             }
+        }
+
+        @Override
+        public Set<ConnectorFormat> independentS3Targets() {
+            return Set.copyOf(independentS3Targets);
+        }
+
+        @Override
+        public Set<String> icebergOssSources() { return Set.copyOf(icebergOssSources); }
+
+        @Override
+        public java.util.Map<ConnectorFormat, Set<String>> independentOssTargets() {
+            return java.util.Map.copyOf(independentOssTargets);
         }
 
         @Override
@@ -47,11 +96,50 @@ public final class DatasetPhysicalServingPolicy {
     private final Optional<Qualification> computeExportRelease;
     private final Optional<Qualification> publicMaterializedRelease;
     private final Optional<Qualification> publicS3BlobReadRelease;
+    private final Optional<Qualification> typedMaterializedRelease;
+    private final Optional<ObservedTypedCandidate> observedTypedCandidate;
+
+    /** Process-only preflight observation; deliberately not a trusted public release. */
+    private record ObservedTypedCandidate(String coordinator, String inventory, Set<ConnectorFormat> formats) {
+        private ObservedTypedCandidate {
+            if (!Sha256Digests.isSha256Hex(coordinator) || !Sha256Digests.isSha256Hex(inventory)
+                    || formats.isEmpty()) {
+                throw new IllegalArgumentException("Typed candidate requires observed exact deployment identity");
+            }
+            formats = Set.copyOf(formats);
+        }
+    }
 
     private DatasetPhysicalServingPolicy(Optional<Qualification> release, Optional<Qualification> singletonRelease,
             Optional<Qualification> terminalExportRelease, Optional<Qualification> computeExportRelease,
             Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease,
-            Optional<Qualification> publicS3BlobReadRelease) {
+            Optional<Qualification> publicS3BlobReadRelease, Optional<Qualification> typedMaterializedRelease,
+            Optional<ObservedTypedCandidate> observedTypedCandidate) {
+        if (List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
+                .anyMatch(role -> role.filter(proof -> !proof.independentS3Targets().isEmpty()
+                        || !proof.independentOssTargets().isEmpty()
+                        || !proof.icebergOssSources().isEmpty()).isPresent())) {
+            throw new IllegalArgumentException("Independent typed storage evidence cannot authorize another role");
+        }
+        this.observedTypedCandidate = observedTypedCandidate;
+        if (observedTypedCandidate.isPresent() && (typedMaterializedRelease.isPresent()
+                || release.isPresent() || singletonRelease.isPresent() || publicMaterializedRelease.isPresent()
+                || publicS3BlobReadRelease.isPresent())) {
+            throw new IllegalArgumentException("Private typed observation cannot activate public release");
+        }
+        this.typedMaterializedRelease = typedMaterializedRelease;
+        typedMaterializedRelease.ifPresent(typed -> {
+            if (typed.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1
+                    && !cohort.equals(TYPED_SHUFFLE_FORMATS))
+                    || List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                            publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
+                            .anyMatch(other -> differentArtifact(other, typed.coordinatorArtifactSha256())
+                                    || other.filter(proof -> Sha256Digests.equalSha256(proof.acceptanceEvidenceSha256(),
+                                            typed.acceptanceEvidenceSha256())).isPresent())) {
+                throw new IllegalArgumentException("Typed materialized Dataset requires its independent release");
+            }
+        });
         this.publicS3BlobReadRelease = publicS3BlobReadRelease;
         this.singletonTerminalExportRelease = singletonTerminalExportRelease;
         singletonTerminalExportRelease.ifPresent(single -> {
@@ -73,7 +161,8 @@ public final class DatasetPhysicalServingPolicy {
     public static DatasetPhysicalServingPolicy unavailable() {
         return new DatasetPhysicalServingPolicy(
                 Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -85,7 +174,8 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 Optional.of(proof), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     /** A separate positive same-release terminal export observation; it never enables public physical reads. */
@@ -101,7 +191,9 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, Optional.of(proof), computeExportRelease,
-                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease);
+                publicMaterializedRelease, singletonTerminalExportRelease,
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Independent same-release retained compute evidence, not inferred from terminal output acceptance. */
@@ -117,7 +209,9 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, terminalExportRelease, Optional.of(proof),
-                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease);
+                publicMaterializedRelease, singletonTerminalExportRelease,
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Separate full-chain release evidence for the ordinary materialized Dataset serving route. */
@@ -132,7 +226,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Materialized Dataset qualification belongs to another release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                Optional.of(proof), singletonTerminalExportRelease, publicS3BlobReadRelease);
+                Optional.of(proof), singletonTerminalExportRelease, publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Separate S3 singleton qualification; a same-format vector grant cannot stand in for it. */
@@ -151,7 +246,8 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(release, Optional.of(proof), terminalExportRelease,
                 computeExportRelease, publicMaterializedRelease, singletonTerminalExportRelease,
-                publicS3BlobReadRelease);
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Only one exact retained source at the terminal sink. No shuffle or physical serving authority. */
@@ -162,7 +258,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Singleton terminal export requires its original release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                publicMaterializedRelease, Optional.of(proof), publicS3BlobReadRelease);
+                publicMaterializedRelease, Optional.of(proof), publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** A public media window requires its own same-release evidence in addition to the retained page grant. */
@@ -180,7 +277,110 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Public S3 Blob requires its own Lance acceptance and exact inventory");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                publicMaterializedRelease, singletonTerminalExportRelease, Optional.of(proof));
+                publicMaterializedRelease, singletonTerminalExportRelease,
+                Optional.of(proof), typedMaterializedRelease, observedTypedCandidate);
+    }
+
+    /** Only independent full-chain typed export/read acceptance may open an exact VECTOR cohort. */
+    public DatasetPhysicalServingPolicy withQualifiedTypedMaterialized(String runningArtifact, Qualification proof) {
+        if (typedMaterializedRelease.isPresent()
+                || !Sha256Digests.equalSha256(runningArtifact, proof.coordinatorArtifactSha256())) {
+            throw new IllegalArgumentException("Typed materialized Dataset requires independent same-release evidence");
+        }
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease, Optional.of(proof),
+                observedTypedCandidate);
+    }
+
+    /** Only a disposable private qualification process installs an observed runtime inventory. */
+    public DatasetPhysicalServingPolicy withObservedTypedCandidate(String coordinator, String inventory,
+            Set<ConnectorFormat> formats) {
+        if (observedTypedCandidate.isPresent() || typedMaterializedRelease.isPresent()
+                || release.isPresent() || singletonRelease.isPresent() || publicMaterializedRelease.isPresent()
+                || publicS3BlobReadRelease.isPresent()) {
+            throw new IllegalArgumentException("Private typed observation is not public qualification");
+        }
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease,
+                typedMaterializedRelease, Optional.of(new ObservedTypedCandidate(coordinator, inventory, formats)));
+    }
+
+    Optional<String> observedTypedInventory() {
+        return observedTypedCandidate.map(ObservedTypedCandidate::inventory);
+    }
+
+    boolean matchesObservedTypedCandidate(String inventory, String format) {
+        return observedTypedCandidate.filter(observed -> Sha256Digests.equalSha256(observed.inventory(), inventory)
+                && observed.formats().contains(ConnectorFormat.fromFormatName(format))).isPresent();
+    }
+
+    boolean typedMaterializedEnabled() { return typedMaterializedRelease.isPresent(); }
+
+    Optional<String> typedMaterializedInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() == 1) return exportInventory(sources, typedMaterializedRelease);
+        if (!typedShuffleEnabled() || sources.size() != 2 || sources.stream().map(
+                TrainingDatasetStatementService.SourceVersion::sourceId).distinct().count() != 2) {
+            return Optional.empty();
+        }
+        try {
+            var formats = sources.stream().map(source -> ConnectorFormat.fromFormatName(source.format()))
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            if (!formats.equals(TYPED_SHUFFLE_FORMATS)) return Optional.empty();
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+        return exportInventory(sources, typedMaterializedRelease).filter(inventory ->
+                publicMaterializedInventory(sources).filter(inventory::equals).isPresent()
+                && terminalExportInventory(sources).filter(inventory::equals).isPresent()
+                && computeExportInventory(sources).filter(inventory::equals).isPresent());
+    }
+
+    boolean typedShuffleEnabled() {
+        return publicMaterializedEnabled() && typedMaterializedRelease.filter(qualification ->
+                qualification.sourceCohorts().contains(TYPED_SHUFFLE_FORMATS)).isPresent();
+    }
+
+    Optional<String> typedIndependentS3Inventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1) return Optional.empty();
+        try {
+            var format = ConnectorFormat.fromFormatName(sources.get(0).format());
+            return typedMaterializedRelease.filter(proof -> proof.independentS3Targets().contains(format))
+                    .map(Qualification::nativeInventorySha256);
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+    }
+
+    Optional<String> typedIndependentOssInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        return typedIndependentOssWorkers(sources).isEmpty() ? Optional.empty()
+                : typedMaterializedRelease.map(Qualification::nativeInventorySha256);
+    }
+
+    Set<String> typedIndependentOssWorkers(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1) return Set.of();
+        try {
+            var format = ConnectorFormat.fromFormatName(sources.get(0).format());
+            return typedMaterializedRelease.map(proof -> proof.independentOssTargets().getOrDefault(format, Set.of()))
+                    .orElseGet(Set::of);
+        } catch (IllegalArgumentException unsupported) {
+            return Set.of();
+        }
+    }
+
+    boolean typedIcebergOssSourceEnabled() {
+        return typedMaterializedRelease.filter(proof -> !proof.icebergOssSources().isEmpty()).isPresent();
+    }
+
+    Set<String> typedIcebergOssWorkers(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1 || !ConnectorFormat.ICEBERG.formatName().equals(sources.get(0).format())) {
+            return Set.of();
+        }
+        return typedMaterializedRelease.map(Qualification::icebergOssSources).orElseGet(Set::of);
+    }
+
+    Optional<String> typedIcebergOssInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        return typedIcebergOssWorkers(sources).isEmpty() ? Optional.empty()
+                : typedMaterializedRelease.map(Qualification::nativeInventorySha256);
     }
 
     boolean publicS3BlobReadEnabled() { return publicS3BlobReadRelease.isPresent(); }

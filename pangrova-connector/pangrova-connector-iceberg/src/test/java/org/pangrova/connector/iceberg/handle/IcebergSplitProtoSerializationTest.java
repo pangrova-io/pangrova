@@ -126,7 +126,7 @@ class IcebergSplitProtoSerializationTest {
         IcebergSplit split = IcebergSplit.builder("/data/file.orc", 0, 256, "ORC")
                 .tableName("catalog.schema.table")
                 .columnMappings(List.of(new ColumnMapping(1, 2, "old_id", "id")))
-                .typePromotions(List.of(new TypePromotion(2, "int", "long", "")))
+                .typePromotions(List.of(new TypePromotion(2, "int", "long", "id")))
                 .residualPredicate(new byte[]{1, 2, 3})
                 .build();
 
@@ -137,8 +137,19 @@ class IcebergSplitProtoSerializationTest {
                 .isEqualTo("id");
         assertThat(detail.getSchemaEvolution().getTypePromotions(0).getTargetType())
                 .isEqualTo("long");
+        assertThat(detail.getSchemaEvolution().getTypePromotions(0).getColumnName()).isEqualTo("id");
         assertThat(detail.getSplitConstraint().getPredicate().toByteArray())
                 .containsExactly(1, 2, 3);
+    }
+
+    @Test
+    void unnamedOrInvalidFieldTypePromotionIsRejectedBeforeTaskSerialization() {
+        assertThatThrownBy(() -> new TypePromotion(2, "int", "long", ""))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TypePromotion(2, "int", "long", "  "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TypePromotion(-1, "int", "long", "id"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

@@ -1,0 +1,675 @@
+"""Application-confirmed progress on the original exact ordered/physical cursor.
+
+An application storage transaction is the commit authority, not the SDK, Ray,
+Flight EOF or a training worker. This small SQLite reference is intended for
+local applications/testing; distributed deployments implement the same CAS
+and co-commit with their own authoritative store. It is not a server ledger.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass, replace
+from pathlib import Path
+import json
+import re
+import sqlite3
+from typing import Callable
+
+from ..dataset import DatasetRangeCheckpoint, DatasetReadError
+from ..dataset_physical import PhysicalDatasetCheckpoint
+from ._input import InputShard, PhysicalInputShard, _identity
+
+Cursor = DatasetRangeCheckpoint | PhysicalDatasetCheckpoint
+
+
+def _sha(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def _encode(cursor):
+    if isinstance(cursor, DatasetRangeCheckpoint):
+        return {"mode": "MATERIALIZED", "value": cursor.to_dict()}
+    if isinstance(cursor, PhysicalDatasetCheckpoint):
+        return {"mode": "PHYSICAL", "value": cursor.to_token()}
+    raise ValueError("Only original ordered or qualified physical checkpoints can be persisted")
+
+
+def _decode(payload):
+    if type(payload) is not dict or set(payload) != {"mode", "value"}:
+        raise ValueError("Malformed original checkpoint")
+    if payload["mode"] == "MATERIALIZED":
+        return DatasetRangeCheckpoint.from_dict(payload["value"])
+    if payload["mode"] == "PHYSICAL":
+        return PhysicalDatasetCheckpoint.from_token(payload["value"])
+    raise ValueError("Unknown original checkpoint mode")
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationCheckpoint:
+    selection_digest: str
+    shard_id: str
+    owner: str
+    generation: int
+    cursor: Cursor
+    epoch: int
+    model_state_sha256: str | None = None
+    random_state_sha256: str | None = None
+    output_key: str | None = None
+
+    def __post_init__(self):
+        if (not _sha(self.selection_digest) or not _sha(self.shard_id)
+                or type(self.owner) is not str or not self.owner or len(self.owner.encode("utf-8")) > 256
+                or any(ord(c) < 32 for c in self.owner)
+                or type(self.generation) is not int or not 0 <= self.generation < (1 << 63)
+                or type(self.epoch) is not int or not 0 <= self.epoch < (1 << 63)):
+            raise ValueError("Invalid exact application checkpoint identity")
+        _encode(self.cursor)
+        for value in (self.model_state_sha256, self.random_state_sha256, self.output_key):
+            if value is not None and not _sha(value):
+                raise ValueError("Application receipt references must be canonical digests")
+
+    @classmethod
+    def begin(cls, shard, owner: str, *, epoch=0):
+        if isinstance(shard, InputShard) and shard.request is not None:
+            cursor = DatasetRangeCheckpoint.begin(shard.request)
+        elif isinstance(shard, PhysicalInputShard):
+            cursor = shard.start
+        else:
+            raise ValueError("Unordered snapshot cannot claim resumable application ordinals")
+        return cls(shard.selection.selection_digest, shard.shard_id, owner, 0, cursor, epoch)
+
+    def require_shard(self, shard):
+        if (self.selection_digest != shard.selection.selection_digest or self.shard_id != shard.shard_id):
+            raise DatasetReadError("Checkpoint differs from the exact application shard")
+        if isinstance(self.cursor, DatasetRangeCheckpoint):
+            self.cursor.remaining_request(shard.request)
+        elif (not isinstance(shard, PhysicalInputShard) or self.cursor.plan_sha256 != shard.start.plan_sha256
+              or self.cursor.member_id != shard.start.member_id):
+            raise DatasetReadError("Checkpoint differs from the exact physical member")
+
+    def next(self, cursor: Cursor, *, model_state_sha256=None, random_state_sha256=None):
+        """Construct a candidate after application work; does not itself acknowledge anything."""
+        prior = self.cursor
+        if isinstance(prior, DatasetRangeCheckpoint):
+            if not isinstance(cursor, DatasetRangeCheckpoint) or prior.request != cursor.request:
+                raise DatasetReadError("Candidate differs from the original range")
+            prior.advance(prior.next_position, cursor.next_position)
+        elif (not isinstance(cursor, PhysicalDatasetCheckpoint) or prior.exhausted
+              or prior.plan_sha256 != cursor.plan_sha256 or prior.member_id != cursor.member_id
+              or cursor.confirmed_position < prior.confirmed_position
+              or (cursor.confirmed_position == prior.confirmed_position and not cursor.exhausted)):
+            raise DatasetReadError("Candidate differs from the original physical progression")
+        # Exclude worker/generation so a fenced replacement can use the same
+        # idempotence key for the same input interval and epoch.
+        key = _identity("pangrova.application-output.v1", self.selection_digest, self.shard_id, self.epoch,
+                        _encode(prior), _encode(cursor))
+        return replace(self, cursor=cursor, output_key=key, model_state_sha256=model_state_sha256,
+                       random_state_sha256=random_state_sha256)
+
+    def wire(self) -> str:
+        return json.dumps({"version": 1, "selection_digest": self.selection_digest, "shard_id": self.shard_id,
+                           "owner": self.owner, "generation": self.generation, "epoch": self.epoch,
+                           "cursor": _encode(self.cursor), "model_state_sha256": self.model_state_sha256,
+                           "random_state_sha256": self.random_state_sha256, "output_key": self.output_key},
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @classmethod
+    def from_wire(cls, wire: str):
+        payload = json.loads(wire)
+        expected = {"version", "selection_digest", "shard_id", "owner", "generation", "epoch",
+                    "cursor", "model_state_sha256", "random_state_sha256", "output_key"}
+        if (type(payload) is not dict or set(payload) != expected or type(payload["version"]) is not int
+                or payload["version"] != 1):
+            raise ValueError("Unknown application checkpoint format")
+        del payload["version"]
+        payload["cursor"] = _decode(payload["cursor"])
+        value = cls(**payload)
+        if value.wire() != wire:
+            raise ValueError("Application checkpoint must be canonical")
+        return value
+
+
+def _candidate_for_intent(previous, intent):
+    original = intent.candidate
+    candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
+                              random_state_sha256=original.random_state_sha256)
+    # A fenced replacement may observe the original saved attempt, never
+    # replace its input, transform, output receipt or idempotence key.
+    if candidate != replace(original, owner=previous.owner, generation=previous.generation):
+        raise DatasetReadError("Stage output intent differs from exact current application progression")
+    return candidate
+
+
+class LocalCheckpointStore:
+    """Reference same-transaction application output/position CAS and fencing.
+
+    Caller exclusively owns the database path and schema of its output.
+    Callback must not commit/rollback, start a second transaction or perform
+    irreversible external side effects. A distributed implementation uses
+    the application's durable transactional authority instead of local SQLite.
+    """
+    def __init__(self, database: Path):
+        if not isinstance(database, Path):
+            raise TypeError("Application checkpoint database must be a local Path")
+        self.database = database
+        with closing(sqlite3.connect(database)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("""CREATE TABLE IF NOT EXISTS main.pangrova_application_checkpoint (
+                        selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
+                        pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
+            # Require the one current control schema. Never migrate or adopt
+            # an incompatible application-owned table implicitly.
+            self._require_owner_schema(con)
+
+    @staticmethod
+    def _key(checkpoint):
+        return checkpoint.selection_digest, checkpoint.shard_id, checkpoint.epoch
+
+    @staticmethod
+    def _require_owner_schema(con):
+        columns = tuple((row[1], row[2].upper(), row[3], row[4], row[5])
+                        for row in con.execute("PRAGMA main.table_info(pangrova_application_checkpoint)"))
+        current = (("selection", "TEXT", 1, None, 1), ("shard", "TEXT", 1, None, 2),
+                   ("epoch", "INTEGER", 1, None, 3), ("wire", "TEXT", 1, None, 0),
+                   ("pending_stage_output", "TEXT", 0, None, 0))
+        if columns != current:
+            raise DatasetReadError("Unexpected original application checkpoint control schema")
+        owner = con.execute("""SELECT type FROM main.sqlite_schema
+                             WHERE name='pangrova_application_checkpoint' COLLATE NOCASE""").fetchone()
+        if owner != ("table",):
+            raise DatasetReadError("Original application checkpoint must be its authoritative table")
+        # Application output tables can use their own triggers. The original
+        # control table has one mutation owner, never application triggers.
+        if con.execute("""SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+                       AND tbl_name='pangrova_application_checkpoint' COLLATE NOCASE LIMIT 1""").fetchone():
+            raise DatasetReadError("Application checkpoint control-table triggers are not supported")
+
+    def _begin_mutation(self, con):
+        con.execute("BEGIN IMMEDIATE")
+        self._require_owner_schema(con)
+
+    @staticmethod
+    def _lookup(con, identity):
+        return con.execute("""SELECT wire, pending_stage_output FROM main.pangrova_application_checkpoint
+                            WHERE selection=? AND shard=? AND epoch=?""", identity).fetchone()
+
+    def _require_exact_write(self, con, changed, identity, expected):
+        if changed.rowcount != 1 or self._lookup(con, identity) != expected:
+            raise DatasetReadError("Original application checkpoint compare-and-swap did not persist exact progress")
+
+    def enroll(self, initial: ApplicationCheckpoint):
+        if initial.generation != 0 or initial.output_key is not None:
+            raise ValueError("Enrollment requires original generation-zero start")
+        if isinstance(initial.cursor, DatasetRangeCheckpoint):
+            at_start = initial.cursor.next_position == initial.cursor.request.start
+        else:
+            at_start = initial.cursor.confirmed_position == -1 and not initial.cursor.exhausted
+        if not at_start:
+            raise ValueError("Enrollment cannot invent confirmed progress")
+        identity = self._key(initial)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            expected = (initial.wire(), None)
+            changed = con.execute("""INSERT INTO main.pangrova_application_checkpoint
+                                   (selection, shard, epoch, wire) VALUES (?, ?, ?, ?)""",
+                                  (*identity, expected[0]))
+            self._require_exact_write(con, changed, identity, expected)
+
+    def read(self, key: ApplicationCheckpoint) -> ApplicationCheckpoint:
+        identity = self._key(key)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            row = self._lookup(con, identity)
+        if row is None:
+            raise DatasetReadError("Unknown application checkpoint")
+        actual = ApplicationCheckpoint.from_wire(row[0])
+        if self._key(actual) != identity:
+            raise DatasetReadError("Stored application checkpoint differs from its original row identity")
+        return actual
+
+    def _change(self, previous, candidate, write, *, expected_pending=None):
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity = self._key(previous)
+            row = self._lookup(con, identity)
+            if row is None or row[0] != previous.wire():
+                raise DatasetReadError("Application progress changed or original owner was fenced")
+            if write is not None:
+                if row[1] != expected_pending:
+                    raise DatasetReadError("Pending Stage output must be exactly reconciled before confirming progress")
+
+                # Preserve the original transaction and protect its control
+                # table from accidental application callback writes, including
+                # indirect trigger actions and temp-schema shadowing. This is
+                # a trusted application callback, not a hostile-code sandbox.
+                def owner_table(name):
+                    return type(name) is str and name.casefold() == "pangrova_application_checkpoint"
+
+                def preserve_transaction(action, first, second, _database, _trigger):
+                    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+                                  sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+                        return sqlite3.SQLITE_DENY
+                    if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+                                  sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_TEMP_TABLE,
+                                  sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TEMP_TABLE,
+                                  sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_CREATE_TEMP_VIEW,
+                                  sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_DROP_TEMP_VIEW,
+                                  sqlite3.SQLITE_CREATE_VTABLE, sqlite3.SQLITE_DROP_VTABLE):
+                        if owner_table(first):
+                            return sqlite3.SQLITE_DENY
+                    if action in (sqlite3.SQLITE_ALTER_TABLE,
+                                  sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+                                  sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+                                  sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TEMP_INDEX,
+                                  sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_DROP_TEMP_INDEX):
+                        if owner_table(second):
+                            return sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_PRAGMA and type(first) is str and first.casefold() == "writable_schema":
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                con.set_authorizer(preserve_transaction)
+                try:
+                    write(con, candidate.output_key)
+                finally:
+                    # Python 3.10 accepts None but does not reliably remove its
+                    # authorizer. Restore trusted internal SQL only after the
+                    # callback; this connection is owned and closed by us.
+                    con.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+                if not con.in_transaction:
+                    raise DatasetReadError("Application callback must preserve its original transaction")
+                if self._lookup(con, identity) != row:
+                    raise DatasetReadError("Original application checkpoint changed during its receipt callback")
+
+            # The original compare-and-swap is explicit at the actual write.
+            # Inspect its effect as well: even a pre-existing application
+            # trigger must not silently suppress or change the owner update.
+            expected = (candidate.wire(), row[1] if write is None else None)
+            if write is None:
+                changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET wire=?
+                                       WHERE selection=? AND shard=? AND epoch=? AND wire=?
+                                       AND pending_stage_output IS ?""",
+                                      (expected[0], *identity, *row))
+            else:
+                changed = con.execute("""UPDATE main.pangrova_application_checkpoint
+                                       SET wire=?, pending_stage_output=NULL
+                                       WHERE selection=? AND shard=? AND epoch=? AND wire=?
+                                       AND pending_stage_output IS ?""",
+                                      (expected[0], *identity, *row))
+            self._require_exact_write(con, changed, identity, expected)
+        return candidate
+
+    def handoff(self, previous: ApplicationCheckpoint, new_owner: str):
+        if new_owner == previous.owner:
+            raise ValueError("Handoff needs a distinct new owner")
+        return self._change(previous, replace(previous, owner=new_owner, generation=previous.generation + 1), None)
+
+    def acknowledge(self, previous: ApplicationCheckpoint, candidate: ApplicationCheckpoint,
+                    write: Callable[[sqlite3.Connection, str], None]):
+        if not callable(write) or candidate != previous.next(candidate.cursor,
+                model_state_sha256=candidate.model_state_sha256, random_state_sha256=candidate.random_state_sha256):
+            raise ValueError("Candidate must be exact application-confirmed original progress")
+        return self._change(previous, candidate, write)
+
+    @staticmethod
+    def _intent_wire(intent):
+        from ._output import StageOutputIntent
+        if not isinstance(intent, StageOutputIntent):
+            raise TypeError("Exact original Stage output intent required")
+        return json.dumps(intent.wire(), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @staticmethod
+    def _intent_candidate(previous, intent):
+        return _candidate_for_intent(previous, intent)
+
+    @staticmethod
+    def _file_attempt_wire(attempt):
+        return json.dumps(attempt.wire(), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _replace_pending(self, con, identity, row, encoded):
+        changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET pending_stage_output=?
+                              WHERE selection=? AND shard=? AND epoch=? AND wire=? AND pending_stage_output IS ?""",
+                              (encoded, *identity, *row))
+        self._require_exact_write(con, changed, identity, (row[0], encoded))
+
+    def _owned_pending(self, con, previous):
+        identity = self._key(previous)
+        row = self._lookup(con, identity)
+        if row is None or row[0] != previous.wire():
+            raise DatasetReadError("Application progress changed or original owner was fenced")
+        return identity, row
+
+    def migrate_file_output_v2(self, previous: ApplicationCheckpoint):
+        """Explicitly convert one exact saved V2 attempt under its original owner.
+
+        Stop old application writers first. The V2 unknown state becomes a
+        permanently entered V3 member, never a fresh reservation. A saved
+        positive ACK becomes the complete one-member prefix; subsequent
+        readback and Stage dispatch use only the canonical roster path.
+        This method performs no network I/O or cursor advancement.
+        """
+        from ._output import _decode_file_attempt_v2
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if row[1] is None:
+                raise DatasetReadError("No exact historical V2 FILE attempt to migrate")
+            value = json.loads(row[1])
+            if type(value) is not dict or type(value.get("version")) is not int or value["version"] != 2:
+                raise DatasetReadError("Only exact historical V2 FILE evidence may be migrated")
+            if json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) != row[1]:
+                raise DatasetReadError("Historical FILE attempt differs from exact saved evidence")
+            saved = _decode_file_attempt_v2(value)
+            if self._intent_candidate(previous, saved.intent) != saved.intent.candidate:
+                raise DatasetReadError("Drain the previous FILE owner; replacement may not migrate publication")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(saved))
+        return saved
+
+    def transition_file_output_to_stage(self, previous, saved, stage_intent):
+        # Multipart has its own original session/completion receipt. The
+        # bounded PUT roster uses only transition_file_roster_to_stage.
+        from ._output import MultipartFileOutputAttempt
+        if not isinstance(saved, MultipartFileOutputAttempt) or saved.acknowledged is None:
+            raise DatasetReadError("An actual durable FILE ACK is required")
+        intent = saved.intent
+        if (stage_intent.candidate != intent.candidate or stage_intent.transform_sha256 != intent.transform_sha256
+                or stage_intent.stage_id != intent.stage_id or stage_intent.destination_table_id != intent.destination_table_id
+                or len(stage_intent.artifacts) != 1):
+            raise DatasetReadError("Stage request differs from the saved multipart FILE attempt")
+        self._require_exact_stage_artifact(intent, saved.acknowledged, stage_intent.artifacts[0])
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if (row[1] != self._file_attempt_wire(saved)
+                    or self._intent_candidate(previous, intent) != intent.candidate):
+                raise DatasetReadError("Exact current original FILE owner and durable ACK required")
+            self._replace_pending(con, identity, row, self._intent_wire(stage_intent))
+        return True
+
+    def pending_file_roster_output(self, previous: ApplicationCheckpoint):
+        """Read the exact current application-owned roster; never infer a provider outcome."""
+        from ._output import FileOutputRosterAttempt, StageOutputIntent
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            _, row = self._owned_pending(con, previous)
+        if row[1] is None:
+            return None
+        value = json.loads(row[1])
+        if type(value) is not dict:
+            raise DatasetReadError("Stored pending output is not canonical application evidence")
+        if value.get("version") == 1:
+            stage = StageOutputIntent.from_wire(value)
+            self._intent_candidate(previous, stage)
+            if self._intent_wire(stage) != row[1]:
+                raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
+            return None
+        if value.get("version") == 2:
+            raise DatasetReadError("Historical V2 FILE attempt requires explicit migrate_file_output_v2")
+        if value.get("version") != 3:
+            raise DatasetReadError("Original bounded FILE roster attempt required")
+        attempt = FileOutputRosterAttempt.from_wire(value)
+        self._intent_candidate(previous, attempt.intent)
+        if self._file_attempt_wire(attempt) != row[1]:
+            raise DatasetReadError("Stored FILE roster differs from exact saved evidence")
+        return attempt
+
+    def claim_file_roster_next(self, previous, intent, available_paths):
+        from ._output import FileOutputRosterAttempt, FileOutputOutcomeUncertain
+        if type(available_paths) is not frozenset:
+            raise TypeError("Only original available FILE paths may enter the application roster CAS")
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if row[1] is None:
+                saved = FileOutputRosterAttempt(intent)
+            else:
+                value = json.loads(row[1])
+                if type(value) is dict and value.get("version") == 2:
+                    raise DatasetReadError("Historical V2 FILE attempt requires explicit migrate_file_output_v2")
+                if type(value) is not dict or value.get("version") != 3:
+                    raise DatasetReadError("Use the exact saved output attempt; no FILE write is admitted")
+                saved = FileOutputRosterAttempt.from_wire(value)
+                if self._file_attempt_wire(saved) != row[1] or saved.intent != intent:
+                    raise DatasetReadError("Changed original durable FILE roster")
+                if saved.entered:
+                    raise FileOutputOutcomeUncertain(saved)
+            if self._intent_candidate(previous, intent) != intent.candidate:
+                raise DatasetReadError("Drain the previous FILE owner; replacement may not start publication")
+            if saved.complete:
+                return saved, None
+            remaining = intent.outputs[len(saved.acknowledged):]
+            if any(item.location.path not in available_paths for item in remaining):
+                raise DatasetReadError("Every unentered FILE requires its original bounded payload")
+            # All supplied immutable bytes were verified before entering the CAS.
+            # Only constant-size roster identities are changed inside this transaction.
+            claimed = replace(saved, entered=True)
+            self._replace_pending(con, identity, row, self._file_attempt_wire(claimed))
+            return claimed, remaining[0]
+
+    def record_file_roster_ack(self, previous, claimed, ack):
+        if not claimed.entered or claimed.complete:
+            raise DatasetReadError("Exact entered FILE roster member required to save ACK")
+        saved = replace(claimed, acknowledged=claimed.acknowledged + (ack,), entered=False)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if row[1] != self._file_attempt_wire(claimed) or (
+                    self._intent_candidate(previous, saved.intent) != saved.intent.candidate):
+                raise DatasetReadError("Exact current FILE roster owner required to save original ACK")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(saved))
+        return saved
+
+    @staticmethod
+    def _require_exact_stage_artifact(intent, ack, artifact):
+        location = intent.location
+        if ((artifact.space.kind, artifact.space.catalog, artifact.space.schema, artifact.space.space)
+                != (location.kind, location.catalog, location.schema, location.space)
+                or artifact.source.relative_path != location.path
+                or artifact.source.immutable_version_id != ack.version
+                or artifact.source.size_bytes != intent.size or artifact.content_sha256 != intent.content_sha256
+                or artifact.mime_type != "application/octet-stream"):
+            raise DatasetReadError("Stage artifact differs from the exact verified saved FILE ACK")
+
+    def transition_file_roster_to_stage(self, previous, saved, stage_intent):
+        if saved.entered or not saved.complete:
+            raise DatasetReadError("Every original FILE must have its actual durable ACK")
+        intent = saved.intent
+        first = intent.outputs[0]
+        if (stage_intent.candidate, stage_intent.transform_sha256, stage_intent.stage_id,
+                stage_intent.destination_table_id, len(stage_intent.artifacts)) != (
+                first.candidate, first.transform_sha256, first.stage_id, first.destination_table_id, len(intent.outputs)):
+            raise DatasetReadError("Stage request differs from the exact original FILE roster")
+        for original, ack, artifact in zip(intent.outputs, saved.acknowledged, stage_intent.artifacts):
+            self._require_exact_stage_artifact(original, ack, artifact)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if (row[1] != self._file_attempt_wire(saved)
+                    or self._intent_candidate(previous, intent) != intent.candidate):
+                raise DatasetReadError("Exact original FILE roster owner and durable ACKs required")
+            self._replace_pending(con, identity, row, self._intent_wire(stage_intent))
+        return True
+
+    def submit_file_outputs(self, previous, files, stage, intent, payloads=None, *, verification_timeout=60,
+                            window_bytes=64 * 1024 * 1024):
+        """Submit an exact bounded driver roster through the original FILE and Stage owners.
+
+        `payloads` maps original relative paths to immutable bytes, only for
+        unentered files. Already acknowledged members are reopened and fully
+        verified without a new PUT. An entered member without a durable ACK
+        permanently blocks the roster; do not retry, clear or infer success.
+        All members must pass conditional readback before one original Stage
+        POST; recovery after that admission is the original GET-only path.
+        This remains application-owned CAS, not distributed exactly-once.
+        """
+        from ._file_authority import submit_file_roster_with_authority
+
+        return submit_file_roster_with_authority(
+            self, previous, files, stage, intent, payloads, verification_timeout=verification_timeout,
+            window_bytes=window_bytes)
+
+    def pending_multipart_file_output(self, previous: ApplicationCheckpoint):
+        """Retrieve only the saved original multipart session and immutable ACK."""
+        from ._output import MultipartFileOutputAttempt
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            _, row = self._owned_pending(con, previous)
+        if row[1] is None:
+            return None
+        value = json.loads(row[1])
+        if type(value) is not dict:
+            raise DatasetReadError("Stored pending output is not a canonical application attempt")
+        if value.get("version") == 1:
+            from ._output import StageOutputIntent
+            stage = StageOutputIntent.from_wire(value)
+            self._intent_candidate(previous, stage)
+            if self._intent_wire(stage) != row[1]:
+                raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
+            return None
+        if value.get("version") != 4:
+            raise DatasetReadError("Original multipart FILE attempt required")
+        attempt = MultipartFileOutputAttempt.from_wire(value)
+        self._intent_candidate(previous, attempt.intent)
+        if self._file_attempt_wire(attempt) != row[1]:
+            raise DatasetReadError("Stored multipart FILE attempt differs from exact saved evidence")
+        return attempt
+
+    def reserve_multipart_file_output(self, previous, intent, *, allow_first):
+        from ._output import FileOutputOutcomeUncertain, MultipartFileOutputAttempt
+        fresh = MultipartFileOutputAttempt(intent)
+        if self._intent_candidate(previous, intent) != intent.candidate:
+            raise DatasetReadError("Drain the original multipart FILE owner before handoff")
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if row[1] is not None:
+                value = json.loads(row[1])
+                if type(value) is not dict or value.get("version") != 4:
+                    raise DatasetReadError("Use the exact saved output attempt; no multipart FILE write is admitted")
+                saved = MultipartFileOutputAttempt.from_wire(value)
+                if self._file_attempt_wire(saved) != row[1] or saved.intent != intent:
+                    raise DatasetReadError("Changed original durable multipart FILE output attempt")
+                if saved.uncertain:
+                    raise FileOutputOutcomeUncertain(saved)
+                return saved, False
+            if not allow_first:
+                raise DatasetReadError("Read-only multipart recovery requires a durable positive completion ACK")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(fresh))
+        return fresh, True
+
+    def replace_multipart_file_attempt(self, previous, before, after):
+        from ._file_authority import require_multipart_attempt_transition
+
+        require_multipart_attempt_transition(before, after)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if (row[1] != self._file_attempt_wire(before)
+                    or self._intent_candidate(previous, after.intent) != after.intent.candidate):
+                raise DatasetReadError("Exact current multipart FILE owner and original receipt required")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(after))
+        return after
+
+    def submit_multipart_file_output(self, previous, files, stage, intent, payload=None, *,
+                                     verification_timeout=60, window_bytes=64 * 1024 * 1024):
+        """Bounded original driver multipart→verified FILE→existing Stage CAS.
+
+        The same original application row durably saves the entered begin,
+        returned session, bound manifest, every original part intent/ACK,
+        completion intent and actual completion ACK. Only a known active
+        session can resume with the same immutable payload. Unknown begin,
+        part or completion never dispatches another request or switches path.
+        The existing exact no-provider-I/O admission refusal can resume.
+        Pass payload=None only for an already saved actual completion ACK.
+        No multipart provider status or automatic unknown recovery is implied.
+        """
+        from ._file_authority import submit_multipart_file_output_with_authority
+
+        return submit_multipart_file_output_with_authority(
+            self, previous, files, stage, intent, payload, verification_timeout=verification_timeout,
+            window_bytes=window_bytes)
+
+    def pending_stage_output(self, previous: ApplicationCheckpoint):
+        """Load only the current owner's exact durable attempt; no network I/O."""
+        from ._output import StageOutputIntent
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            row = self._lookup(con, self._key(previous))
+        if row is None or row[0] != previous.wire():
+            raise DatasetReadError("Application progress changed or original owner was fenced")
+        if row[1] is None:
+            return None
+        value = json.loads(row[1])
+        if type(value) is not dict:
+            raise DatasetReadError("Stored pending output is not a canonical application attempt")
+        if value.get("version") in (2, 3, 4):
+            raise DatasetReadError("Original FILE attempt is pending; Stage requires a verified immutable ACK")
+        intent = StageOutputIntent.from_wire(value)
+        self._intent_candidate(previous, intent)
+        if self._intent_wire(intent) != row[1]:
+            raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
+        return intent
+
+    def reserve_stage_output(self, previous: ApplicationCheckpoint, intent):
+        """Durably record one attempt before the first POST, without progressing the cursor.
+
+        True means this transaction introduced the exact attempt. False means
+        only GET is allowed. A crash between this commit and the POST remains
+        uncertain, never authorization to retry a write.
+        """
+        encoded = self._intent_wire(intent)
+        candidate = self._intent_candidate(previous, intent)
+        identity = self._key(previous)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            row = self._lookup(con, identity)
+            if row is None or row[0] != previous.wire():
+                raise DatasetReadError("Application progress changed or original owner was fenced")
+            if row[1] is not None:
+                if row[1] != encoded:
+                    raise DatasetReadError("Changed original Stage output attempt")
+                return False
+            if candidate != intent.candidate:
+                raise DatasetReadError("Only the current original owner may reserve a fresh Stage output")
+            self._replace_pending(con, identity, row, encoded)
+        return True
+
+    def submit_stage_output(self, previous: ApplicationCheckpoint, stage, intent):
+        """Use the original Stage submission/recovery helper with this existing CAS row.
+
+        Ownership fences local mutation, never pretends to cancel an external
+        request already admitted by the original owner. Drain old applications
+        before handoff when immediate external-side-effect isolation is required.
+        """
+        from ._stage_authority import submit_stage_output_with_authority
+
+        return submit_stage_output_with_authority(self, previous, stage, intent)
+
+    def confirm_stage_output(self, previous: ApplicationCheckpoint, stage, intent, write):
+        """Reconcile exact original terminal receipts before local atomic progress.
+
+        write(conn, output_key, status) persists the application's verified
+        output receipt in the same existing CAS transaction. The network
+        proof is obtained first, with current Stage authorization; a later
+        handoff or changed pending intent fences this transaction.
+        """
+        from ._stage_authority import confirm_stage_output_with_authority
+        if not callable(write):
+            raise ValueError("Application receipt commit callback is required")
+        store = self
+
+        # Bind this one original application callback to the shared confirmation
+        # helper. The Local store never exposes an unverified public mutation.
+        class _LocalConfirmation:
+            def pending_stage_output(self, original):
+                return store.pending_stage_output(original)
+
+            def commit_verified_stage_output(self, original, candidate, exact, status):
+                return store._change(original, candidate, lambda con, key: write(con, key, status),
+                                     expected_pending=store._intent_wire(exact))
+
+        return confirm_stage_output_with_authority(_LocalConfirmation(), previous, stage, intent)

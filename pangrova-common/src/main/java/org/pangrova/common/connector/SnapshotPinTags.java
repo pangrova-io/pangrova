@@ -11,6 +11,8 @@ public final class SnapshotPinTags {
     public static final String MATERIALIZATION_PREFIX = "pangrova_materialization_";
     public static final String GENERATED_VALUE_OWNER_PREFIX = "generated-value-generation:";
     private static final String VERSION = "_v3_";
+    private static final String DATASET_OWNER_PREFIX = "training-dataset:";
+    private static final String DATASET_OWNER_SUFFIX = ":generation:0:attempt:dataset-v1";
     private static final HexFormat HEX = HexFormat.of();
 
     private SnapshotPinTags() {}
@@ -33,6 +35,37 @@ public final class SnapshotPinTags {
         if (name.startsWith(MATERIALIZATION_PREFIX) && !name.endsWith("_" + snapshotId)) {
             throw new IllegalStateException("Materialization reference differs from its selected snapshot");
         }
+    }
+
+    /** The Dataset-specific original pin tuple, without a dependency on a connector implementation. */
+    public record TrainingDatasetOwner(String indexId, int generation, String attemptId) {}
+
+    /**
+     * Derives the original immutable Dataset pin from its version digest.
+     * @param versionDigest exact SHA-256 version digest
+     * @return the owner tuple used by the owning connector to retain its snapshot
+     * @throws IllegalArgumentException when the digest is malformed
+     */
+    public static TrainingDatasetOwner trainingDatasetOwner(String versionDigest) {
+        if (!Sha256Digests.isSha256Hex(versionDigest)) {
+            throw new IllegalArgumentException("Dataset snapshot pin requires its exact version digest");
+        }
+        return new TrainingDatasetOwner(DATASET_OWNER_PREFIX + versionDigest, 0, "dataset-v1");
+    }
+
+    /**
+     * Parses the full persisted Dataset owner ID, rejecting other owner domains.
+     * @param ownerId complete persisted Dataset pin owner ID
+     * @return the matching immutable Dataset owner tuple
+     * @throws IllegalArgumentException when the ID is malformed or owns another feature
+     */
+    public static TrainingDatasetOwner requireTrainingDatasetOwnerId(String ownerId) {
+        if (ownerId == null || !ownerId.startsWith(DATASET_OWNER_PREFIX) || !ownerId.endsWith(DATASET_OWNER_SUFFIX)
+                || ownerId.length() != DATASET_OWNER_PREFIX.length() + 64 + DATASET_OWNER_SUFFIX.length()) {
+            throw new IllegalArgumentException("Expected a Training Dataset snapshot owner");
+        }
+        return trainingDatasetOwner(ownerId.substring(DATASET_OWNER_PREFIX.length(),
+                ownerId.length() - DATASET_OWNER_SUFFIX.length()));
     }
 
     /** Canonical neutral tuple used only by the independent generated-value generation owner. */

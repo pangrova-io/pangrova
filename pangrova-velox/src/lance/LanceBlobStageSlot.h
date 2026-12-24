@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,7 @@ struct LanceBlobStageInvocation {
   std::string catalogIdentity;
   std::string datasetUri;
   std::string storageScopeSha256;
+  uint32_t closureProfile = 0;
   bool operator==(const LanceBlobStageInvocation&) const = default;
 };
 

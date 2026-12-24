@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -16,6 +18,14 @@ import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.feature.DurableFeatureExportService;
 import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
+import org.pangrova.coordinator.feature.DatasetExternalMediaProofs;
+import org.pangrova.file.access.FileGrantAudit;
+import org.pangrova.file.access.FileSpaceAccessService;
+import org.pangrova.file.worker.WorkerFileClient;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
+import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
 import org.pangrova.coordinator.feature.FeatureSourceCompiler;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
@@ -42,6 +52,8 @@ final class QueryMaterializationFactory {
 
     private final java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole>
             publicOssBlobRest;
+    private final java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification>
+            publicOssTensor;
 
     QueryMaterializationFactory(Dependencies dependencies) {
         this(dependencies, java.util.Optional.empty());
@@ -49,10 +61,41 @@ final class QueryMaterializationFactory {
 
     QueryMaterializationFactory(Dependencies dependencies,
             java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole> publicOss) {
+        this(dependencies, publicOss, java.util.Optional.empty());
+    }
+
+    QueryMaterializationFactory(Dependencies dependencies,
+            java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole> publicOss,
+            java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicTensor) {
         this.dependencies = dependencies;
         publicOssBlobRest = java.util.Objects.requireNonNull(publicOss);
+        publicOssTensor = java.util.Objects.requireNonNull(publicTensor);
         artifactStores = new PostgresGenerationStores(dependencies.modelAuthority(),
                 CoordinatorTableWriteAuthority.create());
+    }
+
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment
+            generatedValuesOutput;
+
+    void configureGeneratedValuesOutput(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment installed) {
+        if (generatedValuesOutput != null) throw new IllegalStateException("Generated values output already set");
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
+    }
+
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment generatedReader;
+
+    void configureGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment installed) {
+        if (generatedReader != null) throw new IllegalStateException("Generated reader already set");
+        generatedReader = java.util.Objects.requireNonNull(installed);
+    }
+
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null) throw new IllegalStateException("Generated source already set");
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
     }
 
     GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
@@ -60,7 +103,8 @@ final class QueryMaterializationFactory {
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
-            if (dependencies.synchronousGeneratedWrites().isPresent()) {
+            if (generatedValuesOutput != null || icebergOssGeneratedSource != null
+                    || dependencies.synchronousGeneratedWrites().isPresent()) {
                 throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
             }
             LOG.info("event=generated_value_materialization_inactive "
@@ -72,6 +116,11 @@ final class QueryMaterializationFactory {
                 dependencies.artifactBuildStore(), submissions,
                 new SnapshotGenerationSplitPlanner(catalog), workerSelector(),
                 dependencies.config().baseIndexPath(), catalog, new OtelExecutionTraceContextFactory());
+        if (generatedValuesOutput != null) service.installVersionedOutput(generatedValuesOutput);
+        if (icebergOssGeneratedSource != null) {
+            service.installIcebergOssGeneratedSource(icebergOssGeneratedSource,
+                    dependencies.config().trainingDatasetSourceReadBytesPerTask());
+        }
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
                 dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),
@@ -98,28 +147,41 @@ final class QueryMaterializationFactory {
                 artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator, catalog);
     }
 
-    Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {
+    Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (catalog == null || dependencies.artifactBuildStore() == null
                 || dependencies.dataCatalogStores() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
-        var exportService = new DurableFeatureExportService(
-                dependencies.dataCatalogStores().catalogExports(),
-                new SnapshotGenerationSplitPlanner(catalog),
-                dependencies.config().baseIndexPath(), catalog);
+        var exportService = dependencies.metadataDataSource() == null
+                ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                        new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog)
+                : new DurableFeatureExportService(
+                        dependencies.dataCatalogStores().catalogExports(),
+                        new SnapshotGenerationSplitPlanner(catalog),
+                        dependencies.config().baseIndexPath(), catalog,
+                        new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                                artifactStores.generatedPublications(dependencies.metadataDataSource()),
+                                dependencies.artifactBuildStore(), sourceValidator,
+                                java.util.Optional.ofNullable(generatedReader),
+                                java.util.Optional.ofNullable(icebergOssGeneratedSource)),
+                        workerSelector());
         return compiler -> new FeatureViewStatementService(
                 dependencies.dataCatalogStores().features(), exportService,
                 dependencies.accessControl(), compiler);
     }
 
-    Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(CatalogRegistry catalog) {
+    Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(
+            CatalogRegistry catalog, AuditEventEmitter audit,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (catalog == null || dependencies.artifactBuildStore() == null || dependencies.metadataDataSource() == null
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
-            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()) {
+            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()
+                    || dependencies.config().datasetMediaCache().externalReplica()) {
                 throw new IllegalStateException("Qualified Dataset releases require the durable owner");
             }
             return null;
@@ -132,11 +194,55 @@ final class QueryMaterializationFactory {
                 new JdbcStorageProfileRegistry(database),
                 dependencies.releasePolicies().datasetPhysicalServing()
                         .orElseGet(DatasetPhysicalServingPolicy::unavailable),
-                dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest);
+                dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest,
+                externalMediaProofs(database, audit), publicOssTensor,
+                java.util.Optional.of(artifactStores.generatedPublications(database)));
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
-                dependencies.paimonSourceAuthority());
+                dependencies.paimonSourceAuthority(),
+                new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                        artifactStores.generatedPublications(database), dependencies.artifactBuildStore(),
+                        sourceValidator, java.util.Optional.ofNullable(generatedReader),
+                        java.util.Optional.ofNullable(icebergOssGeneratedSource)),
+                workerSelector());
+    }
+
+    private java.util.Optional<DatasetExternalMediaProofs> externalMediaProofs(
+            DataSource database, AuditEventEmitter audit) {
+        var config = dependencies.config();
+        if (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")) {
+            if (config.datasetMediaCache().externalReplica()) {
+                throw new IllegalStateException("External Dataset media replica requires original qualification");
+            }
+            return java.util.Optional.empty();
+        }
+        config.requireAuthenticatedTenancy();
+        var secret = config.internalAuthSecret();
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException(
+                    "External Stage media qualification requires the original Worker FILE role");
+        }
+        var context = FileSpaceAccessService.FileSpaceAccessContext.of("",
+                () -> dependencies.workerManager().getActiveWorkers().stream()
+                        .map(worker -> "http://" + worker.host() + ":" + worker.httpPort()).toList(),
+                new FileGrantAudit(audit::emit), secret,
+                new JdbcFileSpaceAuthority(database, new JdbcTenantStore(database)));
+        var access = new FileSpaceAccessService(new JdbcFileSpaceRegistry(database),
+                new JdbcStorageProfileRegistry(database), dependencies.accessControl(), context);
+        try {
+            var workers = WorkerFileClient.create(secret);
+            var cache = config.datasetMediaCache();
+            return java.util.Optional.of(switch (cache.mode()) {
+                case MEMORY -> new DatasetExternalMediaProofs(access, workers);
+                case JUICEFS -> DatasetExternalMediaProofs.configured(access, workers,
+                        DatasetExternalMediaProofs.ReplicaProfile.JUICEFS, cache.privateRoot().orElseThrow());
+                case ALLUXIO -> DatasetExternalMediaProofs.configured(access, workers,
+                        DatasetExternalMediaProofs.ReplicaProfile.ALLUXIO, cache.privateRoot().orElseThrow());
+            });
+        } catch (java.io.IOException invalidReplica) {
+            throw new IllegalStateException("Configured Dataset media replica is unavailable", invalidReplica);
+        }
     }
 
     private DefaultWorkerSelector workerSelector() {

@@ -1,7 +1,8 @@
 package org.pangrova.testing.integration.e2e.index.correctness;
 
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
+import org.pangrova.testing.integration.e2e.index.IndexReadiness;
+import org.pangrova.testing.integration.e2e.index.NativeIndexE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Validates: Requirements R1.1, R1.2, R1.3, R1.4</p>
  */
 @DisplayName("R_TREE Index Full-Path E2E")
-class RTreeIndexE2ETest extends SqlE2ETestBase {
+class RTreeIndexE2ETest extends NativeIndexE2ETestBase {
 
     private static final String CATALOG = "iceberg_catalog";
     private static final String SCHEMA = "default";
@@ -141,22 +142,28 @@ class RTreeIndexE2ETest extends SqlE2ETestBase {
     class ResultCorrectness {
 
         @Test
-        @DisplayName("R_TREE query with index returns superset of without-index baseline")
+        @DisplayName("Native R_TREE proves correlated-axis index skips without changing inclusive boundary rows")
         void rtreeResultCorrectness() {
-            // Capture baseline without index
-            List<TypedRow> baseline = sqlRunner.execute(
-                    "SELECT * FROM " + fqn()
-                            + " WHERE (x BETWEEN 0.0 AND 10.0) AND (y BETWEEN 0.0 AND 10.0)");
+            sqlRunner.execute("INSERT INTO " + fqn() + " VALUES (1000, 0.0, 0.0, 'inclusive boundary')");
+            // This file's independent connector x/y statistics both span zero.
+            // Separate clusters form nonintersecting R-tree leaf boxes instead.
+            String disjointPoints = java.util.stream.IntStream.range(0, 16)
+                    .mapToObj(i -> "(" + (10_000 + i)
+                            + (i < 8 ? ", -100.0, 100.0" : ", 100.0, -100.0") + ", 'disjoint')")
+                    .collect(java.util.stream.Collectors.joining(", "));
+            sqlRunner.execute("INSERT INTO " + fqn() + " VALUES " + disjointPoints);
+            String query = "SELECT id FROM " + fqn()
+                    + " WHERE (x BETWEEN -0.5 AND 0.0) AND (y BETWEEN 0.0 AND 0.5)";
+            var baseline = executeNativeScan(query);
+            assertThat(baseline.rows()).extracting(row -> row.getRaw("id")).containsExactly(1000L);
+            assertThat(baseline.skipped()).isZero();
 
-            sqlRunner.executeDdl("CREATE INDEX idx_rt_corr ON " + fqn()
-                    + "(x, y) USING R_TREE");
-
-            List<TypedRow> withIndex = sqlRunner.execute(
-                    "SELECT * FROM " + fqn()
-                            + " WHERE (x BETWEEN 0.0 AND 10.0) AND (y BETWEEN 0.0 AND 10.0)");
-
-            // Index must not cause false negatives
-            assertThat(withIndex).containsAll(baseline);
+            sqlRunner.executeDdl("CREATE INDEX idx_rt_corr ON " + fqn() + "(x, y) USING R_TREE FORCE");
+            IndexReadiness.awaitReady(sqlRunner, fqn(), "idx_rt_corr");
+            var indexed = executeNativeScan(query);
+            assertThat(indexed.rows()).containsExactlyInAnyOrderElementsOf(baseline.rows());
+            assertThat(indexed.evaluated()).isGreaterThanOrEqualTo(2);
+            assertThat(indexed.skipped()).isPositive();
         }
     }
 }

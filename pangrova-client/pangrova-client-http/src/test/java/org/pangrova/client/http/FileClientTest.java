@@ -165,6 +165,30 @@ class FileClientTest {
     }
 
     @Test
+    void transferEncodingWithContentLengthIsRejectedBeforeBodyDelivery() throws Exception {
+        try (var fixture = new Fixture(exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/head")) {
+                json(exchange, 200, stat(LOCATION.path(), DATA.length));
+                return;
+            }
+            exchange.getResponseHeaders().set("Content-Range", "bytes 0-10/11");
+            exchange.getResponseHeaders().set("ETag", "\"file-tag\"");
+            exchange.getResponseHeaders().set("Content-Length", Integer.toString(DATA.length));
+            exchange.sendResponseHeaders(206, 0);
+            try (exchange) {
+                exchange.getResponseBody().write(DATA);
+            }
+        }, operation -> {});
+                var rest = fixture.rest();
+                var files = rest.files(fixture.config(3, Duration.ofSeconds(3)))) {
+            var version = files.stat(LOCATION);
+            assertThatThrownBy(() -> files.openRange(version))
+                    .isInstanceOf(PangrovaProtocolException.class);
+            assertThat(fixture.workerCalls).hasValue(2);
+        }
+    }
+
+    @Test
     void metadataControlResponseAndLocalBoundsAreActuallyBounded() throws Exception {
         try (var fixture = new Fixture(exchange -> {
             byte[] oversized = new byte[FileWire.METADATA_BYTES + 1];

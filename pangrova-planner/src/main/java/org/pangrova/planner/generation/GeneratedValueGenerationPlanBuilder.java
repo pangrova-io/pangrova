@@ -112,14 +112,20 @@ public final class GeneratedValueGenerationPlanBuilder {
 
     private static Rel projectedSource(Plan source, int sourceCount, String model, Anchors anchors) {
         int inputFields = sourceCount + 1;
-        return Rel.newBuilder().setProject(ProjectRel.newBuilder()
+        var modelInput = Rel.newBuilder().setProject(ProjectRel.newBuilder()
                 .setInput(source.getRelations(0).getRoot().getInput())
-                .addExpressions(field(0))
-                .addExpressions(embeddingExpression(model, sourceExpression(sourceCount, anchors.concatFunction()),
-                        anchors.embedFunction()))
+                .addExpressions(sourceExpression(sourceCount, anchors.concatFunction()))
                 .setCommon(io.substrait.proto.RelCommon.newBuilder().setEmit(
                         io.substrait.proto.RelCommon.Emit.newBuilder()
-                                .addOutputMapping(inputFields).addOutputMapping(inputFields + 1))))
+                                .addOutputMapping(0).addOutputMapping(inputFields))))
+                .build();
+        return Rel.newBuilder().setProject(ProjectRel.newBuilder()
+                .setInput(modelInput)
+                .addExpressions(field(0))
+                .addExpressions(embeddingExpression(model, field(1), anchors.embedFunction()))
+                .setCommon(io.substrait.proto.RelCommon.newBuilder().setEmit(
+                        io.substrait.proto.RelCommon.Emit.newBuilder()
+                                .addOutputMapping(2).addOutputMapping(3).addOutputMapping(1))))
                 .build();
     }
 
@@ -127,10 +133,13 @@ public final class GeneratedValueGenerationPlanBuilder {
         ArtifactBuildDetail detail = ArtifactBuildDetail.newBuilder()
                 .setPlanNodeId(ARTIFACT_PLAN_NODE_ID).setReportSchemaVersion(ArtifactBuildReport.SCHEMA_VERSION)
                 .addInputFields(PHYSICAL_ROW_POSITION_COLUMN).addInputFields(GENERATED_VALUE_PROJECT_FIELD)
+                .addInputFields(org.pangrova.protocol.substrait.SubstraitRelationLayout.describe(projected)
+                        .outputSchema().getNames(2))
                 .setInvocation(CapabilityInvocation.newBuilder()
                         .setCapability(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef())
                         .addArguments(fieldArgument("row_position", 0))
-                        .addArguments(fieldArgument("generated_value", 1)))
+                        .addArguments(fieldArgument("generated_value", 1))
+                        .addArguments(fieldArgument("model_input", 2)))
                 .build();
         var envelope = RelationDetailEnvelope.newBuilder().setSchemaVersion(1).setArtifactBuild(detail).build();
         return Rel.newBuilder().setExtensionSingle(io.substrait.proto.ExtensionSingleRel.newBuilder()

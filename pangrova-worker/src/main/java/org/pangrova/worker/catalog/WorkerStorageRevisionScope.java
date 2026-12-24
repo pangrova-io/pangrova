@@ -114,15 +114,21 @@ public final class WorkerStorageRevisionScope {
     /** Check only the route received from an independently admitted index task. */
     static void requireNativeIndexStorage(String tenant, ArtifactStorageAuthority authority,
             ObjectStoreExecutionBinding storage) {
+        requireVersionedArtifactOutput(tenant, authority, storage);
+    }
+
+    /** Shared exact storage geometry only; not an enrollment or an operation-specific role. */
+    static void requireVersionedArtifactOutput(String tenant, ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage) {
         var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)
-                .orElseThrow(() -> new IllegalArgumentException("Native index requires a versioned provider"));
+                .orElseThrow(() -> new IllegalArgumentException("Artifact output requires a versioned provider"));
         if (tenant == null || tenant.isBlank() || !tenant.equals(storage.getTenantId())
                 || !authority.getCatalog().equals(storage.getCatalog())
                 || !NativeStorageScopeResolver.isUnqualifiedRoute(storage)
                 || storage.hasS3() != (provider == StorageType.S3)
                 || storage.hasOss() != (provider == StorageType.OSS)
                 || authority.getExactRevisionScopeSha256().size() != 32) {
-            throw new SecurityException("Native index scope differs from its admitted local storage");
+            throw new SecurityException("Artifact output scope differs from its admitted local storage");
         }
         NativeStorageScopeResolver.requireLocation(storage, authority.getRootUri());
         if (provider == StorageType.OSS) {

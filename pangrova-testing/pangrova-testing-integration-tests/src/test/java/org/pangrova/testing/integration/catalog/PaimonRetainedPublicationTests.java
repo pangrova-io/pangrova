@@ -30,7 +30,8 @@ final class PaimonRetainedPublicationTests {
     static Held verifyBeforeDrop(DataSource db, UUID tableUuid) throws Exception {
         var store = new JdbcPaimonRetainedPublications(db);
         var accepted = versions(db);
-        var current = accepted.stream().filter(v -> v.root().tableUuid().equals(tableUuid)).findFirst().orElseThrow();
+        var current = accepted.stream().filter(v -> v.root().tableUuid().equals(tableUuid))
+                .max(java.util.Comparator.comparingLong(PaimonRetainedPublication::snapshot)).orElseThrow();
         assertThat(store.observe(current.root(), current.revision(), current.snapshot())).isEqualTo(current);
         var owner = owner("original:" + current.fingerprint());
         store.pin(current, owner);
@@ -79,7 +80,13 @@ final class PaimonRetainedPublicationTests {
         for (var predecessor : accepted) {
             if (predecessor.equals(current)) continue;
             var oldOwner = owner("original:" + predecessor.fingerprint());
-            assertThatThrownBy(() -> store.pin(predecessor, oldOwner)).isInstanceOf(SecurityException.class);
+            if (predecessor.root().equals(current.root())) {
+                // A real staged seed is an independently accepted historical version of this same exact root.
+                store.pin(predecessor, oldOwner);
+                store.validate(predecessor, oldOwner);
+            } else {
+                assertThatThrownBy(() -> store.pin(predecessor, oldOwner)).isInstanceOf(SecurityException.class);
+            }
             store.revoke(predecessor, oldOwner);
             assertThatThrownBy(() -> store.pin(current, oldOwner)).hasMessageContaining("another publication");
             store.validate(current, owner);

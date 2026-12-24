@@ -38,7 +38,9 @@ public final class StageImportClient {
         Objects.requireNonNull(request, "Stage import request");
         var receipt = requireIdentity(transport.exchange(SUBMIT, PATH, request, transport.requestTimeout(),
                 StageImportStatus.class), request.importId());
-        if (receipt.requestedSources() != request.selection().sources().size()) {
+        if (receipt.requestedSources() != request.selection().sources().size()
+                || (receipt.requestSha256() != null
+                        && !Sha256Digests.equalSha256(receipt.requestSha256(), request.requestSha256()))) {
             throw invalidReceipt();
         }
         return receipt;
@@ -60,6 +62,17 @@ public final class StageImportClient {
 
     public StageImportStatus status(UUID importId) {
         return status(importId, transport.requestTimeout());
+    }
+
+    /** Recover a saved exact request using only the original authorized GET. Older replies are insufficient. */
+    public StageImportStatus statusFor(StageImportRequest request) {
+        Objects.requireNonNull(request, "Stage import request");
+        var receipt = status(request.importId());
+        if (receipt.requestedSources() != request.selection().sources().size()
+                || !Sha256Digests.equalSha256(request.requestSha256(), receipt.requestSha256())) {
+            throw invalidReceipt();
+        }
+        return receipt;
     }
 
     private StageImportStatus status(UUID importId, Duration timeout) {
@@ -135,6 +148,8 @@ public final class StageImportClient {
                 || previous.discoveredSources() > next.discoveredSources()
                 || (previous.terminal() && (previous.state() != next.state()
                 || !Objects.equals(previous.failureCode(), next.failureCode())))
+                || (previous.requestSha256() != null
+                && !Sha256Digests.equalSha256(previous.requestSha256(), next.requestSha256()))
                 || (previous.manifestSha256() != null
                 && !Sha256Digests.equalSha256(previous.manifestSha256(), next.manifestSha256()))) {
             throw invalidReceipt();

@@ -44,6 +44,7 @@ impl<'a> ScalarRead<'a> {
         };
         let root = exact_managed_oss_root(accepted)?;
         let base = original.exact_receipts.as_ref().ok_or("Missing original OSS BTree source")?;
+        crate::table::managed_reference::require_legacy_receipts(base)?;
         let mut receipts = vec![base.manifest.as_ref().ok_or("Missing original OSS BTree manifest")?];
         receipts.extend(&base.objects);
         if let Some(request) = observer {
@@ -87,6 +88,7 @@ impl ScalarSource<'_> {
         accepted: &AcceptedSourceSnapshotRef, decoded: usize, task: &Arc<JoinedReadTask>)
         -> Result<Arc<SnapshotReadSession>> {
         let receipts = original.exact_receipts.as_ref().ok_or("Missing BTree source")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
         let mut objects = HashMap::new();
         for receipt in &receipts.objects {
             let object = self.open(receipt).await?;

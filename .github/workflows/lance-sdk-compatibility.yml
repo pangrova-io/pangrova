@@ -200,6 +200,9 @@ jobs:
           done
           for test in \
             blob::managed_write::tests::original_blob_append_preserves_exact_parent_members_and_row_facts \
+            blob::managed_write::tests::original_typed_successor_observes_only_real_sdk_tail_and_delta_beyond_old_capacity \
+            read::row_lineage::extent_window_tests::typed_window_crosses_old_ceiling_without_allocating_original_complete_rows \
+            blob::extent_pack_read::aligned_row_range_tests::partial_power_of_two_nodes_descend_to_reusable_complete_physical_children \
             blob::managed_write::tests::official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history \
             blob::managed_write::tests::official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches; do
             log="$work/${test##*::}.log"
@@ -326,6 +329,9 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log
             ${{ runner.temp }}/lance-ordinary-dataset/original_blob_append_preserves_exact_parent_members_and_row_facts.log
+            ${{ runner.temp }}/lance-ordinary-dataset/original_typed_successor_observes_only_real_sdk_tail_and_delta_beyond_old_capacity.log
+            ${{ runner.temp }}/lance-ordinary-dataset/typed_window_crosses_old_ceiling_without_allocating_original_complete_rows.log
+            ${{ runner.temp }}/lance-ordinary-dataset/partial_power_of_two_nodes_descend_to_reusable_complete_physical_children.log
             ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history.log
             ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches.log
             ${{ runner.temp }}/lance-ordinary-dataset/prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar.log

@@ -239,6 +239,7 @@ public	stage_import_exact_publication_reservations	table	file	shared-transfer
 public	stage_import_exact_publication_verifications	table	file	shared-transfer
 public	stage_import_exact_receipt_issuances	table	file	shared-transfer
 public	stage_import_job_discovery	table	file	control
+public	stage_import_job_intake_pages	table	file	control
 public	stage_import_jobs	table	file	control
 public	stage_import_manifest_sources	table	file	object-manifest
 public	stage_import_manifests	table	file	control
@@ -265,7 +266,14 @@ public	tenant_concurrency_slots	table	coordination	control
 public	tenant_user_memberships	table	security	control
 public	tenants	table	security	control
 public	training_dataset_cleanup_holds	view	data-catalog	derived-view
+public	training_dataset_external_media_annotation_events	table	data-catalog	control
+public	training_dataset_external_media_pages	table	data-catalog	control
+public	training_dataset_external_media_proof_nodes	table	data-catalog	control
+public	training_dataset_external_media_roots	table	data-catalog	control
 public	training_dataset_lifecycle	table	data-catalog	control
+public	training_dataset_paged_quality_cohorts	table	data-catalog	control
+public	training_dataset_paged_quality_members	table	data-catalog	control
+public	training_dataset_paged_validator_coverage	table	data-catalog	control
 public	training_dataset_read_leases	table	data-catalog	control
 public	training_dataset_read_segments	table	data-catalog	object-manifest
 public	training_dataset_reclaim_headers	table	data-catalog	control

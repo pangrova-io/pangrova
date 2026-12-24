@@ -344,6 +344,52 @@ class SourcePreparationControlTest {
         }
     }
 
+    @Test
+    void duplicateCannotStartVerificationWhileOwnerCleanupIsDraining() throws Exception {
+        var cleanupEntered = new CountDownLatch(1);
+        var cleanupRelease = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var callbacks = new AtomicInteger();
+        var executor = Executors.newSingleThreadExecutor();
+        try (var fixture = new Fixture((nonce, scope, budget) -> {
+            calls.incrementAndGet();
+            budget.reserveRead(5);
+            budget.ownDestinationClient(() -> {
+                cleanupEntered.countDown();
+                await(cleanupRelease);
+            });
+            throw new IOException("source failed before cleanup");
+        }, (nonce, scope, proof) -> {
+            callbacks.incrementAndGet();
+            return proof;
+        })) {
+            var request = request("draining-duplicate", fixture.manager);
+            var first = executor.submit(() -> fixture.control.execute(request));
+            try {
+                assertThat(cleanupEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> fixture.control.execute(request))
+                        .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("draining");
+                assertThat(calls).hasValue(1);
+                assertThat(callbacks).hasValue(0);
+                assertThat(fixture.node.getUsedBytes()).isEqualTo(HEAP);
+            } finally {
+                cleanupRelease.countDown();
+            }
+            var result = first.get(5, TimeUnit.SECONDS);
+            assertThat(result.getIoJoined()).isFalse();
+            var replay = fixture.control.execute(request);
+            assertThat(replay.getIoJoined()).isTrue();
+            assertThat(replay.getError()).isEqualTo(result.getError());
+            assertThat(replay.getUsage()).isEqualTo(result.getUsage());
+            assertThat(calls).hasValue(1);
+            assertThat(callbacks).hasValue(1);
+            fixture.assertReleased();
+        } finally {
+            cleanupRelease.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private static void await(CountDownLatch latch) throws IOException {
         try {
             if (!latch.await(5, TimeUnit.SECONDS)) throw new IOException("producer release timed out");

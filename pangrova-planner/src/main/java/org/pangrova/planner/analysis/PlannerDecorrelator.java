@@ -20,6 +20,7 @@ final class PlannerDecorrelator {
 
     @SuppressWarnings("java:S1181")
     static RelNode safeDecorrelate(RelNode rel) {
+        TemporalMatchPlanning.requireNoDependentRewrites(rel);
         if (!containsLogicalCorrelate(rel)) {
             return rel;
         }

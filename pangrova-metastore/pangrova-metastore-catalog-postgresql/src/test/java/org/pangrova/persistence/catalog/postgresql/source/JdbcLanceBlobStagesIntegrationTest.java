@@ -205,9 +205,19 @@ class JdbcLanceBlobStagesIntegrationTest {
     private static org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant issue(
             Connection c, SourcePublicationReservation reservation) throws Exception {
         var now = Instant.now();
-        return JdbcLanceBlobStages.issue(c, DEPLOYMENT, reservation,
-                new ExecutionAnchor(reservation.executionId(), "coordinator", "process", 1, now, now.plusSeconds(60)),
-                GRANT, "https://worker.invalid", bytes("de".repeat(32)).toByteArray());
+        var owner = new ExecutionAnchor(reservation.executionId(), "coordinator", "process", 1,
+                now, now.plusSeconds(60));
+        var digest = bytes("de".repeat(32)).toByteArray();
+        if (JdbcLanceBlobStages.reopenLegacyStage(c, reservation).isPresent()) {
+            return JdbcLanceBlobStages.issue(c, DEPLOYMENT, reservation, owner, GRANT,
+                    "https://worker.invalid", digest);
+        }
+        assertThatThrownBy(() -> JdbcLanceBlobStages.issue(c, DEPLOYMENT, reservation, owner, GRANT,
+                "https://worker.invalid", digest)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("New managed Blob stages require");
+        assertThat(JdbcLanceBlobStages.reopenLegacyStage(c, reservation)).isEmpty();
+        return HistoricalLanceBlobStageFixture.seed(c, DEPLOYMENT, reservation, owner, GRANT,
+                "https://worker.invalid", digest);
     }
 
     private static SourcePublicationReservation reservation() {
