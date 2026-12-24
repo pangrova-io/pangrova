@@ -76,7 +76,8 @@ public final class JdbcObjectVersionCustodyFence {
                     JOIN managed_lance_blob_retention retirement USING(fingerprint)
                     JOIN managed_source_publications source USING(fingerprint)
                     WHERE retirement.retired_at IS NOT NULL AND object.state='VERIFIED'
-                        AND (retirement.terminal_state='ABORTED' OR object.role IN ('MANIFEST','TRANSACTION'))
+                        AND (retirement.terminal_state='ABORTED'
+                             OR object.role IN ('MANIFEST','TRANSACTION','SEGMENT_MANIFEST'))
                         AND object.provider=incoming.provider
                         AND md5(object.object_key)=md5(incoming.object_key)
                         AND md5(object.version_id)=md5(incoming.version_id)
