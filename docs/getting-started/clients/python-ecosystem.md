@@ -138,6 +138,14 @@ roster. Every rank reports content-addressed model/optimizer and RNG artifacts;
 idle ranks cannot manufacture shard progress. The external application must
 verify the durable artifacts and rank identities and atomically compare and
 swap the whole original step. Unknown commit acknowledgement is not retried.
+With an independently retained complete original proposal,
+`recover_collective_step(proposal, authority)` performs one read-only
+`lookup(expected_commit_sha256)` against that same application's durable
+receipt owner. The original owner must verify current authorization, actual
+commit and retained artifact evidence; the SDK checks the complete canonical
+step, including original owners and generation. An absent, inaccessible or
+different receipt is not permission to submit again. This is not a latest
+training-step lookup or a membership handoff.
 This SDK contract supplies no external durable store, no collective model
 synchronization and no Pangrova-owned training-progress authority. The existing
 local checkpoint on SQLite is still expressly single-process.

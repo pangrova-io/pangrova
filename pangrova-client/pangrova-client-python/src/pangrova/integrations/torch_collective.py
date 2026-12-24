@@ -263,3 +263,36 @@ def commit_collective_step(proposal: TorchCollectiveStep, authority: TorchApplic
     if not _sha(observed) or observed != proposal.commit_sha256:
         raise DatasetReadError("Application did not confirm the exact collective step receipt")
     return observed
+
+
+
+class TorchApplicationCheckpointLookup(Protocol):
+    """The same application's independently durable receipt reader.
+
+    Verify current authorization, the original committed global receipt and
+    its retained artifacts. Return the complete exact committed step only
+    from the original authoritative store; a proposed record is not enough.
+    An absent or inaccessible receipt must not be treated as permission to
+    submit again.
+    """
+
+    def lookup(self, expected_commit_sha256: str) -> TorchCollectiveStep: ...
+
+
+def recover_collective_step(proposal: TorchCollectiveStep,
+                            authority: TorchApplicationCheckpointLookup) -> TorchCollectiveStep:
+    """Confirm an unknown acknowledgement with one original read-only lookup.
+
+    Use the caller's independently retained complete original proposal, not
+    evidence reconstructed from a returned digest. Exact canonical equality
+    binds the original owner, epoch, generation, rank roster and progress.
+    The application supplies actual commit/authorization/artifact proof.
+    This helper never commits, retries or decides the latest training step.
+    """
+    if not isinstance(proposal, TorchCollectiveStep):
+        raise TypeError("A complete original collective proposal is required")
+    expected = proposal.wire()
+    observed = authority.lookup(proposal.commit_sha256)
+    if not isinstance(observed, TorchCollectiveStep) or observed.wire() != expected:
+        raise DatasetReadError("Application did not recover the exact committed collective step")
+    return observed

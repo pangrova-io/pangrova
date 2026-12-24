@@ -16,7 +16,7 @@ import unittest
 from pangrova.dataset import DatasetReadError
 from pangrova.integrations import ApplicationCheckpoint
 from pangrova.integrations.torch_collective import (
-    TorchCollectivePlan, TorchCollectiveStep, TorchRankReceipt, commit_collective_step,
+    TorchCollectivePlan, TorchCollectiveStep, TorchRankReceipt, commit_collective_step, recover_collective_step,
 )
 
 
@@ -150,8 +150,9 @@ def _durable_commit(database, proposal_file, lose_ack):
     print(receipt)
 
 
-def _durable_lookup(database, expected):
-    print(_DurableApplicationFixture(database).lookup(expected).wire())
+def _durable_lookup(database, proposal_file):
+    proposal = TorchCollectiveStep.from_wire(Path(proposal_file).read_text(encoding="utf-8"))
+    print(recover_collective_step(proposal, _DurableApplicationFixture(database)).wire())
 
 
 class TorchCollectiveContractTest(unittest.TestCase):
@@ -283,12 +284,12 @@ class TorchCollectiveContractTest(unittest.TestCase):
             # Independent replacement reads original durable receipt, never
             # resubmits the unknown operation or guesses from candidate bytes.
             result = subprocess.run([sys.executable, "-B", __file__, "--durable-lookup",
-                                     str(authority.database), proposal.commit_sha256],
+                                     str(authority.database), str(candidate)],
                                     capture_output=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             recovered = TorchCollectiveStep.from_wire(result.stdout.decode().rstrip("\n"))
             self.assertEqual(recovered, proposal)
-            self.assertEqual(authority.lookup(proposal.commit_sha256), proposal)
+            self.assertEqual(recover_collective_step(proposal, authority), proposal)
             for rank, receipt in enumerate(recovered.receipts):
                 for previous, current in zip(self.plan.ranks[rank], receipt.checkpoints, strict=True):
                     self.assertEqual(current.cursor.next_position, previous.cursor.next_position + 1)
@@ -391,6 +392,51 @@ class TorchCollectiveContractTest(unittest.TestCase):
         # Only the original application's own fixture lookup establishes this
         # known state; SDK does not infer success or repeat the operation.
         self.assertEqual(owner.current, proposal.commit_sha256)
+
+    def test_read_only_recovery_requires_exact_original_committed_step(self):
+        proposal = TorchCollectiveStep(self.plan, self.receipts)
+        changed_plan = replace(self.plan, generation=self.plan.generation + 1)
+        changed_owner = replace(self.plan.ranks[0][0], owner="different-owner")
+        changed_rank_plan = replace(self.plan, ranks=((changed_owner, *self.plan.ranks[0][1:]),
+                                                     self.plan.ranks[1]))
+        variants = [
+            TorchCollectiveStep(plan, tuple(_rank_receipt(plan, rank, *state)
+                                           for rank, state in enumerate(self.states)))
+            for plan in (changed_plan, changed_rank_plan)
+        ]
+
+        class Lookup:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def lookup(self, key):
+                self.calls.append(key)
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+            def compare_and_swap(self, candidate):
+                raise AssertionError("Recovery must never repeat the original commit")
+
+        owner = Lookup(TorchCollectiveStep.from_wire(proposal.wire()))
+        self.assertEqual(recover_collective_step(proposal, owner), proposal)
+        self.assertEqual(owner.calls, [proposal.commit_sha256])
+        for result in (None, proposal.commit_sha256, *variants):
+            owner = Lookup(result)
+            with self.assertRaisesRegex(DatasetReadError, "exact committed collective step"):
+                recover_collective_step(proposal, owner)
+            self.assertEqual(owner.calls, [proposal.commit_sha256])
+        for error in (DatasetReadError("Original receipt unavailable"), TimeoutError("Owner unavailable")):
+            owner = Lookup(error)
+            with self.assertRaises(type(error)) as raised:
+                recover_collective_step(proposal, owner)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(owner.calls, [proposal.commit_sha256])
+        owner = Lookup(proposal)
+        with self.assertRaises(TypeError):
+            recover_collective_step(proposal.commit_sha256, owner)
+        self.assertEqual(owner.calls, [])
 
     def test_competing_exact_same_step_only_application_owner_wins(self):
         artifacts = {sha256(data).hexdigest(): data for state in self.states for data in state}
