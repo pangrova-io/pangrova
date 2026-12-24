@@ -10,7 +10,6 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,14 +47,26 @@ public record StageSourceSelection(
         requireBounds(sources);
         sources = List.copyOf(sources);
         requireBounds(sources);
-        var names = new HashSet<String>();
         boolean exact = mode == StageSourceSelectionMode.EXPECTED_EXACT;
+        boolean canonical = true;
+        String previous = null;
         for (Source source : sources) {
-            if (!names.add(source.relativePath()) || exact != (source.immutableVersionId() != null)) {
-                throw invalid();
+            if (exact != (source.immutableVersionId() != null)) throw invalid();
+            if (previous != null) {
+                int comparison = previous.compareTo(source.relativePath());
+                if (comparison == 0) throw invalid();
+                if (comparison > 0) canonical = false;
             }
+            previous = source.relativePath();
         }
-        sources = sources.stream().sorted(Comparator.comparing(Source::relativePath)).toList();
+        if (!canonical) {
+            var sorted = new ArrayList<>(sources);
+            sorted.sort(Comparator.comparing(Source::relativePath));
+            for (int index = 1; index < sorted.size(); index++) {
+                if (sorted.get(index - 1).relativePath().equals(sorted.get(index).relativePath())) throw invalid();
+            }
+            sources = List.copyOf(sorted);
+        }
     }
 
     /** Immutable canonical source expectations. */

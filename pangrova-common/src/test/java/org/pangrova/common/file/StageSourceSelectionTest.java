@@ -102,6 +102,37 @@ class StageSourceSelectionTest {
     }
 
     @Test
+    void canonicalAndUnorderedFullRostersKeepTheExactWireIdentityWithoutMutableAliases() throws Exception {
+        var paths = new ArrayList<String>();
+        for (int index = 0; index < StageSourceSelection.MAX_SOURCES - 2; index++) {
+            paths.add(String.format(java.util.Locale.ROOT, "media/%05d.bin", index));
+        }
+        String supplementary = "media/" + Character.toString(0x10000);
+        String bmp = "media/" + Character.toString(0xE000);
+        // Java UTF-16 compares the supplementary leading surrogate before this BMP character.
+        paths.add(supplementary);
+        paths.add(bmp);
+        var sorted = paths.stream().sorted().map(path ->
+                new StageSourceSelection.Source(path, "exact-version", 0L)).toList();
+        var canonical = StageSourceSelection.expectedExact(sorted);
+        var unordered = new ArrayList<>(sorted);
+        java.util.Collections.shuffle(unordered, new java.util.Random(71));
+        var historical = StageSourceSelection.expectedExact(unordered);
+        unordered.clear();
+        assertThat(historical).isEqualTo(canonical);
+        assertThat(historical.intakeSha256()).isEqualTo(canonical.intakeSha256());
+        assertThat(canonical.relativePaths()).endsWith(supplementary, bmp);
+        assertThat(historical.requireSource(supplementary)).isEqualTo(canonical.requireSource(supplementary));
+        var json = JsonMapperFactory.create();
+        assertThat(json.readValue(json.writeValueAsBytes(historical), StageSourceSelection.class))
+                .isEqualTo(canonical);
+        var first = sorted.get(0);
+        var middle = sorted.get(10);
+        assertThatThrownBy(() -> StageSourceSelection.expectedExact(List.of(first, middle, first)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void wireRejectsMissingFieldsOldAliasesAndNumericCoercion() {
         var json = JsonMapperFactory.create();
         for (String value : List.of(
