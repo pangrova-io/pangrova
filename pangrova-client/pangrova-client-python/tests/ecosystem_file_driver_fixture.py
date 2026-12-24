@@ -21,7 +21,7 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
     return run()
 
 
-def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage, *, tls_dir=None):
+def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage, *, tls_dir=None, multipart=False):
     """Actual TLS Worker + original Coordinator fixture, exact distinct FILE identities."""
     from contextlib import contextmanager
     from datetime import datetime, timedelta, timezone
@@ -51,10 +51,16 @@ def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage
                  "lost_ack": False, "deny_write": False, "deny_read": False, "bad_head": False,
                  "bad_get": False, "stage_lost": False,
                  "before_put": None, "before_ack": None, "put_records": [],
-                 "lost_ack_path": None, "bad_head_path": None, "bad_get_path": None}
+                 "lost_ack_path": None, "bad_head_path": None, "bad_get_path": None,
+                 "multipart_begin": 0, "multipart_parts": [], "multipart_complete": 0,
+                 "lost_begin": False, "lost_part": None, "lost_complete": False,
+                 "refuse_part": None, "before_begin_ack": None, "before_complete_ack": None}
         originals = {item.location.path: item for item in expected_intents}
         local = {path: directory / f"actual-put-bytes-{index}" for index, path in enumerate(originals)}
-        versions = {path: "actual-single-put-v1" if len(originals) == 1 else f"actual-put-v{index+1}"
+        if multipart and len(originals) != 1:
+            raise ValueError("Multipart fixture has one exact original bounded output")
+        versions = {path: ("actual-multipart-v1" if multipart else "actual-single-put-v1")
+                    if len(originals) == 1 else f"actual-put-v{index+1}"
                     for index, path in enumerate(originals)}
         etags = {path: '"' + item.content_sha256 + '"' for path, item in originals.items()}
 
@@ -86,6 +92,36 @@ def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage
 
             def do_PUT(self):
                 query = parse_qs(urlsplit(self.path).query)
+                if multipart and urlsplit(self.path).path == "/v1/file-space/multipart/part":
+                    path = self.require_grant(query.get("descriptor", [None])[0],
+                                              query.get("signature", [None])[0], "write")
+                    if path is None:
+                        return
+                    count = int(self.headers["Content-Length"])
+                    number = int(query["partNumber"][0])
+                    if query.get("uploadId") != ["fixture-original-upload"] or query.get("length") != [str(count)]:
+                        self.send_error(400)
+                        return
+                    data = self.rfile.read(count)
+                    if state["refuse_part"] == number:
+                        state["refuse_part"] = None
+                        raw = json.dumps({"error_code": "FILE-0008", "error_type": "USER_ERROR",
+                                          "message": "not admitted"}).encode()
+                        self.send_response(429)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    if number != len(state["multipart_parts"]) + 1:
+                        self.send_error(409)
+                        return
+                    state["multipart_parts"].append((number, data))
+                    if state["lost_part"] == number:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.close_connection = True
+                        return
+                    self.result({"partNumber": number, "etag": f"part-{number}", "size": count})
+                    return
                 path = self.require_grant(self.headers.get("X-Pangrova-File-Descriptor"),
                                           self.headers.get("X-Pangrova-File-Signature"), "write")
                 if urlsplit(self.path).path != "/v1/file-space/object" or path is None:
@@ -112,6 +148,43 @@ def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage
 
             def do_POST(self):
                 query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                resource = urlsplit(self.path).path
+                if multipart and resource in ("/v1/file-space/multipart/begin", "/v1/file-space/multipart/complete"):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    path = self.require_grant(body.get("descriptor"), body.get("signature"), "write")
+                    if path is None:
+                        return
+                    if resource.endswith("/begin"):
+                        state["multipart_begin"] += 1
+                        if body.get("contentType") != "application/octet-stream" or state["multipart_begin"] != 1:
+                            self.send_error(400)
+                            return
+                        if state["before_begin_ack"] is not None:
+                            state["before_begin_ack"]()
+                        if state["lost_begin"]:
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                            self.close_connection = True
+                            return
+                        self.result({"uploadId": "fixture-original-upload", "descriptor": body["descriptor"],
+                                     "signature": body["signature"], "partSize": 3,
+                                     "expiresAtEpochMillis": int((datetime.now(timezone.utc)
+                                                                  + timedelta(minutes=5)).timestamp()*1000)})
+                        return
+                    expected = [{"partNumber": number, "etag": f"part-{number}", "size": len(data)}
+                                for number, data in state["multipart_parts"]]
+                    if body.get("uploadId") != "fixture-original-upload" or body.get("parts") != expected:
+                        self.send_error(400)
+                        return
+                    state["multipart_complete"] += 1
+                    local[path].write_bytes(b"".join(data for _, data in state["multipart_parts"]))
+                    if state["before_complete_ack"] is not None:
+                        state["before_complete_ack"]()
+                    if state["lost_complete"]:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.close_connection = True
+                        return
+                    self.result(self.metadata(path))
+                    return
                 path = self.require_grant(query.get("descriptor"), query.get("signature"), "head")
                 if urlsplit(self.path).path != "/v1/file-space/head" or path is None:
                     return

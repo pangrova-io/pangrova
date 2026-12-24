@@ -14,7 +14,7 @@ from time import monotonic
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..dataset import DatasetReadError
-from ..files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion
+from ..files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion, MultipartReceipt
 from ..stage import StageClient, StageImportRequest, StageSource
 from ._checkpoint import ApplicationCheckpoint, _sha
 from ._input import _identity
@@ -116,7 +116,7 @@ _MAX_DRIVER_PUT_BYTES = 64 * 1024 * 1024
 
 @dataclass(frozen=True, slots=True)
 class FileOutputIntent:
-    """One bounded application-owned octet-stream attempt, not a provider grant.
+    """One bounded application-owned octet-stream artifact, not a provider grant.
 
     The caller owns the dedicated Stage output namespace. The basename is
     bound to its exact application progress and payload digest, never a
@@ -293,11 +293,64 @@ class FileOutputRosterAttempt:
         return restored
 
 
-class FileOutputOutcomeUncertain(DatasetReadError):
-    """No positive FILE ACK was durably saved. Never repeat this PUT automatically."""
+@dataclass(frozen=True, slots=True)
+class MultipartFileOutputAttempt:
+    """The original app's bounded multipart session and durable completion ACK.
 
-    def __init__(self, attempt: FileOutputAttempt | FileOutputRosterAttempt):
-        super().__init__("Original FILE PUT outcome is UNKNOWN; no automatic retry, path reuse or clearing")
+    No session receipt means begin was entered but its outcome is unknown.
+    Attempted part/completion without a positive receipt never authorizes
+    another external request. The upload token is sensitive application state.
+    """
+    intent: FileOutputIntent
+    receipt: MultipartReceipt | None = None
+    acknowledged: FileVersion | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.intent, FileOutputIntent):
+            raise ValueError("Exact original bounded multipart FILE intent required")
+        receipt, ack = self.receipt, self.acknowledged
+        if receipt is not None and (not isinstance(receipt, MultipartReceipt)
+                or receipt.location != self.intent.location or receipt.total_bytes != self.intent.size
+                or receipt.content_type != "application/octet-stream"
+                or (receipt.source_manifest is not None
+                    and receipt.source_manifest.sha256 != self.intent.content_sha256)):
+            raise ValueError("Multipart session differs from the frozen original FILE intent")
+        if ack is not None and (receipt is None or not receipt.completion_attempted
+                or not isinstance(ack, FileVersion) or ack.location != self.intent.location
+                or ack.size != self.intent.size or ack.content_type not in (None, "application/octet-stream")):
+            raise ValueError("Multipart completion ACK differs from the frozen original FILE attempt")
+
+    @property
+    def uncertain(self):
+        return self.receipt is None or (
+            self.acknowledged is None and
+            (self.receipt.part_attempted is not None or self.receipt.completion_attempted))
+
+    def wire(self):
+        return {"version": 4, "kind": "multipart_stage_output", "intent": self.intent.wire(),
+                "receipt": self.receipt.to_dict() if self.receipt is not None else None,
+                "acknowledged": self.acknowledged.to_dict() if self.acknowledged is not None else None}
+
+    @classmethod
+    def from_wire(cls, value):
+        if (type(value) is not dict or set(value) != {"version", "kind", "intent", "receipt", "acknowledged"}
+                or type(value["version"]) is not int or value["version"] != 4
+                or value["kind"] != "multipart_stage_output"):
+            raise ValueError("Invalid saved multipart FILE attempt")
+        restored = cls(FileOutputIntent.from_wire(value["intent"]),
+                       MultipartReceipt.from_dict(value["receipt"]) if value["receipt"] is not None else None,
+                       FileVersion.from_dict(value["acknowledged"]) if value["acknowledged"] is not None else None)
+        if restored.wire() != value:
+            raise ValueError("Saved multipart FILE attempt is not exact canonical evidence")
+        return restored
+
+
+class FileOutputOutcomeUncertain(DatasetReadError):
+    """No positive FILE ACK was durably saved. Never repeat the original write automatically."""
+
+    def __init__(self, attempt: FileOutputAttempt | FileOutputRosterAttempt | MultipartFileOutputAttempt):
+        operation = "multipart" if isinstance(attempt, MultipartFileOutputAttempt) else "PUT"
+        super().__init__(f"Original FILE {operation} outcome is UNKNOWN; no automatic retry, path reuse or clearing")
         self.attempt = attempt
 
 

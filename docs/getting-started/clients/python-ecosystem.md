@@ -338,6 +338,22 @@ This remains bounded local driver output, not multipart, framework-worker
 writing, cross-host CAS, exactly-once or provider authorship. No second
 server authority is introduced.
 
+The same bounded driver can explicitly use the original FILE multipart owner
+with `submit_multipart_file_output(previous, files, stage, intent, payload)`
+and the same exact `FileOutputIntent` (nonempty immutable bytes, at most
+64 MiB). The original application CAS saves the concrete begin/session,
+part admission receipts, completion evidence and actual ACK; the original
+opaque upload token must remain private caller-owned state. Use
+`pending_multipart_file_output` to resume only a known active original
+session with its exact unentered payload, or pass `None` once the actual
+completion ACK is durably saved. Only a definite original pre-I/O admission
+refusal can resume; unknown begin, part, completion or missing saved ACK
+permanently fails closed. Every completed value is conditionally reopened
+and fully digest-checked before the same Stage v1 request. After that
+transition, recover via the original `pending_stage_output` and
+`submit_stage_output` GET-only flow. This is bounded local driver output,
+not automatic unknown provider replay, arbitrary streaming or multi-host CAS.
+
 These are adapters for already verified ordinary Stage output receipts,
 not framework payload writers. They do not infer FILE write success,
 automatically upload/model-transform payloads, establish independent
