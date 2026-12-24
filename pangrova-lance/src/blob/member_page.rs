@@ -406,7 +406,9 @@ pub(super) struct SelectionBudget {
 pub(super) struct SelectedMember {
     pub member: Option<Member>,
     pub proof: proof::Proof,
+    #[cfg(test)]
     pub read_pages: usize,
+    #[cfg(test)]
     pub read_bytes: usize,
 }
 
@@ -495,7 +497,9 @@ pub(super) fn select_member(root: SelectionRoot, root_link: &Link, path: &str, b
             root.commitment, tree, path, member.as_ref(), &proof) {
         return None;
     }
-    Some(SelectedMember { member, proof, read_pages, read_bytes })
+    Some(SelectedMember { member, proof,
+        #[cfg(test)] read_pages,
+        #[cfg(test)] read_bytes })
 }
 
 #[derive(Clone)]

@@ -23,6 +23,7 @@ pub(super) struct Child {
     pub proof: [u8; 32],
 }
 
+#[cfg(test)]
 pub(super) struct LeafObservation<'a> {
     pub scope: [u8; 32],
     pub field: u32,
@@ -134,6 +135,7 @@ impl Extent {
             && (root.level == 1 || rows > span(root.level - 1)?)).then_some(root)
     }
 
+    #[cfg(test)]
     pub fn require_leaf(&self, ordinal: usize, observed: &LeafObservation<'_>) -> bool {
         self.level == 1 && observed.scope == self.scope && observed.field == self.field
             && self.children.get(ordinal).is_some_and(|child| {

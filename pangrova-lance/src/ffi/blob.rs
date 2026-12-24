@@ -26,7 +26,7 @@ use crate::{
     storage::joined_owner::{complete_command, native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     blob::retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
-    blob::managed_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
+    blob::managed_write::{digest_object_window,
         ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation, ManagedBlobExtentParentExpectation, ObservedManagedBlobCandidate,
         require_parent_segment_manifest,
         ResolvedManagedBlobSource, RetainedBlobAppendInput},
@@ -39,6 +39,9 @@ use crate::{
     schema::semantic_schema_v3::SemanticSchemaIdentityV3,
     storage::execution_context::StorageContext,
 };
+
+#[cfg(test)]
+use crate::blob::managed_write::observe_managed_blob_candidate_with_parent;
 
 const MAX_BACKEND_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PAGE: u32 = 4 * 1024 * 1024;

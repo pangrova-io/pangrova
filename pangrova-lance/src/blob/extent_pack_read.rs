@@ -5,7 +5,7 @@ use prost::Message;
 use sha2::{Digest,Sha256};
 use crate::{canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef,LanceBlobExtentRoot,LanceReadObjectReceipt,LanceBlobMemberProof,LanceBlobSelection,LanceBlobExtentPriorNeed},
     storage::exact_object::ExactObject,table::managed_reference::blob_extent_scope,write::write_identity::hex_digest};
-use super::{extent_directory::{self as dir,Directory,Identity,Kind,Seal,Entry,PriorRow,Peak,RowLeaf,Payload},
+use super::{extent_directory::{self as dir,Directory,Identity,Kind,Seal,Entry,PriorRow,Peak,RowLeaf},
     hierarchical_extent::{Extent,Child},
     member_root::{self,Member,Proof},
     member_page::{self,Link,MemberPriorRef,Page,PriorPage,SelectedMember,SelectionBudget,SelectionContext,

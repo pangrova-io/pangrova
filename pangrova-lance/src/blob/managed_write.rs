@@ -1192,6 +1192,7 @@ pub(crate) fn require_parent_segment_manifest(bytes: &[u8], field: i32, rows: u6
 /// Independent official SDK read of a complete exact candidate. This owner
 /// neither uses the original live SDK stage nor rebuilds its transaction.
 /// The caller supplies already admitted immutable provider object receipts.
+#[cfg(test)]
 pub(crate) async fn observe_managed_blob_candidate_with_parent(
     root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
     receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,

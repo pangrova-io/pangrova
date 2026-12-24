@@ -10,8 +10,10 @@ const NODE: &[u8] = b"pangrova.lance.managed-blob.member-node.candidate.v1\0";
 const ROOT: &[u8] = b"pangrova.lance.managed-blob.member-root.candidate.v1\0";
 const DEPTH: usize = 256;
 const MAX_MEMBERS: u64 = 2_097_152; // existing original closure seal count bound
+#[cfg(test)]
 const MAX_NEW: u64 = 256;
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
 const MAX_APPEND_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) type Hash = [u8; 32];
 
@@ -130,6 +132,7 @@ pub(super) fn commitment_for(scope: Hash, version: u64, intent: Hash, count: u64
 }
 
 impl Root {
+    #[cfg(test)]
     pub(super) fn tree_digest(&self) -> Hash { self.tree }
     pub(super) fn commitment(&self) -> Hash {
         hash(&[ROOT,&self.scope,&self.version.to_be_bytes(),&self.intent,
@@ -178,11 +181,13 @@ pub(super) fn verify_committed_member(scope:Hash,version:u64,intent:Hash,count:u
 
 /// Pure original member append proof. Current private transaction authority
 /// would separately pin the actual original scope, parent/version and intent.
+#[cfg(test)]
 pub(super) struct Append {
     current: Root,
     new_count: u64,
     new_bytes: u64,
 }
+#[cfg(test)]
 impl Append {
     pub(super) fn begin(parent: &Root, expected: Hash, successor: u64, intent: Hash) -> Option<Self> {
         if parent.commitment()!=expected || parent.version==0 || parent.version.checked_add(1)?!=successor {
