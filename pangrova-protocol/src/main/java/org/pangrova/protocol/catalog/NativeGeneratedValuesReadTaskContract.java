@@ -12,6 +12,7 @@ import org.pangrova.protocol.v2.QualifiedGeneratedValuesRead;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -27,6 +28,15 @@ public final class NativeGeneratedValuesReadTaskContract {
     /** Validate the original task, typed publication members, exact per-task extent and independent maximum. */
     public static QualifiedGeneratedValuesRead requireOriginal(TaskRequest request, String tenant, String planNodeId,
             WorkerExecutionIdentity worker, ArtifactStorageAuthority authority, long maximumBytes) {
+        if (request.getOperatorBindingsList().stream().filter(binding -> binding.getArtifactsList().stream()
+                .anyMatch(ArtifactBinding::hasOriginalGeneratedValuesStorage)).count() != 1) throw mismatch();
+        return requireOriginal(request, tenant, planNodeId, worker, authority, maximumBytes, new TaskReadBudget());
+    }
+
+    /** One accumulator across all exact original remote overlay nodes of the same admitted task. */
+    public static QualifiedGeneratedValuesRead requireOriginal(TaskRequest request, String tenant, String planNodeId,
+            WorkerExecutionIdentity worker, ArtifactStorageAuthority authority, long maximumBytes,
+            TaskReadBudget budget) {
         CanonicalTaskRequests.validateForAdmission(request);
         Objects.requireNonNull(authority);
         if (tenant == null || tenant.isBlank() || planNodeId == null || planNodeId.isBlank()
@@ -46,7 +56,8 @@ public final class NativeGeneratedValuesReadTaskContract {
         if (operator.hasModel() || operator.hasOutputArtifact() || operator.getArtifactsCount() != 1
                 || !matchesCapability(request.getTaskKind(), operator.getCapability())
                 || operator.getResources().getObjectStoreWriteBytes() != 0) throw mismatch();
-        var extent = extent(operator.getArtifacts(0), authority);
+        var extent = budget.add(operator.getArtifacts(0), authority,
+                Math.min(maximumBytes, request.getResourceGrant().getObjectStoreReadBytes()));
         if (extent.bytes() != operator.getResources().getObjectStoreReadBytes()
                 || extent.rows() != operator.getResources().getFillKeys()
                 || extent.bytes() > maximumBytes
@@ -86,6 +97,30 @@ public final class NativeGeneratedValuesReadTaskContract {
         if (rows <= 0 || bytes <= 0) throw mismatch();
         return new Extent(rows, bytes);
     }
+
+    /** Distinct versioned immutable objects simultaneously held by this task's original read role. */
+    public static final class TaskReadBudget {
+        private final Set<ReadObject> retained = new HashSet<>();
+        private long bytes;
+        private long maximum = Long.MAX_VALUE;
+
+        /** Validate the original exact pair first, then charge the same physical cache identity only once. */
+        public Extent add(ArtifactBinding artifact, ArtifactStorageAuthority authority, long maximumBytes) {
+            if (maximumBytes <= 0) throw mismatch();
+            var extent = extent(artifact, authority);
+            maximum = Math.min(maximum, maximumBytes);
+            for (var object : artifact.getSplitObjectsList()) {
+                if (retained.add(new ReadObject(authority, object))) {
+                    bytes = Math.addExact(bytes, object.getSizeBytes());
+                }
+            }
+            if (bytes > maximum) throw mismatch();
+            return extent;
+        }
+    }
+
+    // The original versioned Worker cache also binds the complete exact authority and ArtifactObject.
+    private record ReadObject(ArtifactStorageAuthority authority, ArtifactObject object) {}
 
     public record Extent(long rows, long bytes) {}
 

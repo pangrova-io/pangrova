@@ -71,14 +71,16 @@ public final class GeneratedValuesReadWorkerPlacement {
                 return false;
             }
             try {
+                var budget = new NativeGeneratedValuesReadTaskContract.TaskReadBudget();
                 return operators.stream().filter(GeneratedValuesReadWorkerPlacement::requiresRole)
-                        .allMatch(this::qualified);
+                        .allMatch(operator -> qualified(operator, budget));
             } catch (IllegalArgumentException | ArithmeticException rejected) {
                 return false;
             }
         }
 
-        private boolean qualified(OperatorBinding operator) {
+        private boolean qualified(OperatorBinding operator,
+                NativeGeneratedValuesReadTaskContract.TaskReadBudget budget) {
             if (operator.hasModel() || operator.hasOutputArtifact() || operator.getArtifactsCount() != 1
                     || operator.getResources().getObjectStoreWriteBytes() != 0
                     || (!operator.getCapability().equals(org.pangrova.protocol.capability.BuiltInCapabilityCatalog
@@ -89,7 +91,7 @@ public final class GeneratedValuesReadWorkerPlacement {
             }
             var artifact = operator.getArtifacts(0);
             var authority = resolver.resolve(artifact.getArtifactId(), artifact.getGeneration());
-            var extent = NativeGeneratedValuesReadTaskContract.extent(artifact, authority);
+            var extent = budget.add(artifact, authority, maximumBytes);
             return extent.bytes() > 0 && extent.bytes() <= maximumBytes
                     && extent.bytes() == operator.getResources().getObjectStoreReadBytes()
                     && extent.rows() == operator.getResources().getFillKeys();

@@ -53,6 +53,14 @@ class GeneratedValuesReadWorkerPlacementTest {
                 worker.workerExecutionIdentity(), Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()),
                 256, (id, generation) -> authority));
         assertThat(placement.matches("tenant", List.of(operator), worker)).isTrue();
+        var same = operator.toBuilder().setPlanNodeId("same").build();
+        assertThat(placement.matches("tenant", List.of(operator, same), worker)).isTrue();
+        var independent = PublishedGenerationBindingChecksum.sign(artifact.toBuilder().clearBindingChecksum()
+                .setArtifactId("generated-values-" + "55".repeat(32)).clearSplitObjects()
+                .addSplitObjects(object("GENERATED_VALUES", 0, "66"))
+                .addSplitObjects(object("ROW_LOCATORS", 1, "66")).build());
+        var second = same.toBuilder().setArtifacts(0, independent).build();
+        assertThat(placement.matches("tenant", List.of(operator, second), worker)).isFalse();
         assertThat(placement.matches("foreign", List.of(operator), worker)).isFalse();
         assertThat(placement.matches("tenant", List.of(operator), worker("reader", "second", 8443))).isFalse();
         assertThat(placement.matches("tenant", List.of(operator), worker("reader", "first", 0))).isFalse();
@@ -66,7 +74,11 @@ class GeneratedValuesReadWorkerPlacementTest {
     }
 
     private static ArtifactObject object(String role, int ordinal) {
-        String key = "generated/attempt-" + "44".repeat(32) + "/" + role + "-" + SHA + ".bin";
+        return object(role, ordinal, "44");
+    }
+
+    private static ArtifactObject object(String role, int ordinal, String attempt) {
+        String key = "generated/attempt-" + attempt.repeat(32) + "/" + role + "-" + SHA + ".bin";
         return ArtifactObject.newBuilder().setObjectId(role).setOpaqueUri("s3://bucket/" + key)
                 .setObjectRole(role).setSourceObjectId("source-object").setOrdinal(ordinal).setRowCount(1)
                 .setSizeBytes(100).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT)

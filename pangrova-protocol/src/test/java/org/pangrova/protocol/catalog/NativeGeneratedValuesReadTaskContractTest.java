@@ -61,6 +61,23 @@ class NativeGeneratedValuesReadTaskContractTest {
                         "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a")));
     }
 
+    @Test
+    void oneRoleChargesDistinctObjectsAcrossOverlayNodesButReusesIdenticalExactObjects() {
+        var first = artifact();
+        var second = artifact("44");
+        var budget = new NativeGeneratedValuesReadTaskContract.TaskReadBudget();
+        assertThat(budget.add(first, first.getOriginalGeneratedValuesStorage(), 256).bytes()).isEqualTo(200);
+        assertThat(budget.add(first, first.getOriginalGeneratedValuesStorage(), 256).bytes()).isEqualTo(200);
+        assertThatThrownBy(() -> budget.add(second, second.getOriginalGeneratedValuesStorage(), 256))
+                .isInstanceOf(IllegalArgumentException.class);
+        var original = task(first, TaskKind.TASK_KIND_READ, false);
+        var multiple = original.toBuilder().addOperatorBindings(original.getOperatorBindings(0).toBuilder()
+                .setPlanNodeId("second").setArtifacts(0, second)).build();
+        assertThatThrownBy(() -> NativeGeneratedValuesReadTaskContract.requireOriginal(
+                multiple, "tenant", "overlay", WORKER, first.getOriginalGeneratedValuesStorage(), 400))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static org.pangrova.protocol.v2.TaskRequest task(ArtifactBinding artifact, TaskKind kind, boolean background) {
         var builder = CanonicalTaskRequestTestFixture.builder("task", "job", kind, new byte[]{1});
         builder.setAttempt(builder.getAttempt().toBuilder().setWorkerExecutionIdentity(WORKER.toProto()))
@@ -73,7 +90,11 @@ class NativeGeneratedValuesReadTaskContractTest {
     }
 
     private static ArtifactBinding artifact() {
-        String id = "generated-values-" + "22".repeat(32);
+        return artifact("22");
+    }
+
+    private static ArtifactBinding artifact(String identity) {
+        String id = "generated-values-" + identity.repeat(32);
         String relative = "v2/tenants/" + Sha256Digests.sha256Hex("tenant").substring(0, 32)
                 + "/artifacts/" + id + "/generation-" + SHA;
         String root = "s3://bucket/" + relative;

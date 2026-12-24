@@ -6,9 +6,11 @@ import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
+import org.pangrova.protocol.v2.QualifiedGeneratedValuesRead;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -53,7 +55,8 @@ public final class NativeGeneratedValuesReadQualification {
         if (!withoutLocal.equals(original)) {
             throw new SecurityException("Generated read cannot append to a different original task");
         }
-        var bindings = new LinkedHashMap<CatalogExecutionBinding, ObjectStoreExecutionBinding>();
+        var budget = new NativeGeneratedValuesReadTaskContract.TaskReadBudget();
+        var reads = new ArrayList<PreparedRead>();
         for (var operator : original.getOperatorBindingsList()) {
             if (operator.getArtifactsList().stream().noneMatch(ArtifactBinding::hasOriginalGeneratedValuesStorage)) {
                 continue;
@@ -61,8 +64,14 @@ public final class NativeGeneratedValuesReadQualification {
             String node = operator.getPlanNodeId();
             var admitted = Objects.requireNonNull(resolver.requireOriginal(original, node));
             var marker = NativeGeneratedValuesReadTaskContract.requireOriginal(original, admitted.tenant(),
-                    node, owner.workerExecutionIdentity(), admitted.authority(), admitted.maximumBytes());
+                    node, owner.workerExecutionIdentity(), admitted.authority(), admitted.maximumBytes(), budget);
+            reads.add(new PreparedRead(admitted, marker));
+        }
+        // The complete original remote task role must fit before resolving any provider credentials.
+        var bindings = new LinkedHashMap<CatalogExecutionBinding, ObjectStoreExecutionBinding>();
+        for (var read : reads) {
             requireCurrent(original);
+            var admitted = read.admitted();
             var storage = Objects.requireNonNull(admitted.readOnlyStorage().get());
             WorkerStorageRevisionScope.requireVersionedArtifactOutput(admitted.tenant(), admitted.authority(), storage);
             var previous = bindings.get(storage.getCatalog());
@@ -71,7 +80,8 @@ public final class NativeGeneratedValuesReadQualification {
                 throw new SecurityException("Generated read scopes disagree on the independent catalog route");
             }
             var existing = previous == null ? storage : previous;
-            bindings.put(storage.getCatalog(), existing.toBuilder().addQualifiedGeneratedValuesReads(marker).build());
+            bindings.put(storage.getCatalog(), existing.toBuilder()
+                    .addQualifiedGeneratedValuesReads(read.marker()).build());
         }
         if (bindings.isEmpty() || prepared.getWorkerLocalStorageBindingsList().stream()
                 .anyMatch(binding -> bindings.containsKey(binding.getCatalog()))) {
@@ -80,6 +90,8 @@ public final class NativeGeneratedValuesReadQualification {
         requireCurrent(original);
         return prepared.toBuilder().addAllWorkerLocalStorageBindings(bindings.values()).build();
     }
+
+    private record PreparedRead(OriginalRead admitted, QualifiedGeneratedValuesRead marker) {}
 
     /** Pure role-neutral projection of the independently supplied provider profile. */
     public static ObjectStoreExecutionBinding readOnlyBinding(String tenant, CatalogExecutionBinding catalog,
