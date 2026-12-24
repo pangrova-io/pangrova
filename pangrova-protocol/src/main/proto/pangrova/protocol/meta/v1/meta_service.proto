@@ -57,8 +57,11 @@ message ReadCurrentExecutionAnchorResponse {
 }
 
 // Internal coordinator-only port. A read result never authorizes later publication.
-service ExecutionAnchorReadService {
+service ExecutionOwnerService {
   rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+  rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
+  rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
+  rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
 }
 
 // Worker registry: one exact durable owner, typed actions, no requester role claim.
@@ -255,6 +258,7 @@ message WorkerMemberObservation {
   WorkerRegistration registration = 1;
   WorkerLease lease = 2;
   AnchorInstant registered_at = 3;
+  optional bool transport_fenced = 5; // Required presence; current root identity, not lease retirement.
 }
 message GetWorkerRequest {
   ReadRoute route = 1;
@@ -333,6 +337,7 @@ message WorkerWatchEvent {
   WorkerWatchPosition position = 1;
   WorkerLease lease = 2;
   optional bool registration_changed = 3; // No full static inventory or soft telemetry fanout.
+  optional bool transport_fenced = 4; // Required presence; root revoke preserves original lease.
 }
 message WorkerWatchPage {
   WorkerReadCut cut = 1;
@@ -375,10 +380,14 @@ message VerifyWorkerTelemetryPeerResponse {
 // One typed mutation entry point and one original shared receipt authority.
 // Registry discovery is Coordinator-scoped, not an authority to dispatch.
 service WorkerRegistryService {
+  // Ordinary actions only; 16KiB original request limit before decode.
   rpc MutateWorker(WorkerMutationRequest) returns (WorkerMutationResponse);
+  // Original large static registration actions only, same owner and receipt.
+  rpc MutateWorkerRegistration(WorkerMutationRequest) returns (WorkerMutationResponse);
   rpc ResolveWorkerOperation(ResolveWorkerOperationRequest) returns (ResolveWorkerOperationResponse);
   rpc GetWorker(GetWorkerRequest) returns (GetWorkerResponse);
   rpc VerifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest) returns (VerifyWorkerTelemetryPeerResponse);
+  rpc VerifyWorkerPrivatePeer(VerifyWorkerPrivatePeerRequest) returns (VerifyWorkerPrivatePeerResponse);
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WatchWorkersResponse);
 }
@@ -392,6 +401,8 @@ enum RootEnrollmentRole {
   ROOT_ENROLLMENT_ROLE_ADMINISTRATOR = 3;
   ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER = 4;
   ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER = 5;
+  ROOT_ENROLLMENT_ROLE_SHUFFLE = 6;
+  ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER = 7;
 }
 message RootEnrollActor {
   bytes certificate_sha256 = 1;
@@ -430,7 +441,11 @@ message RootSnapshotRoleChange {
   oneof action {
     RootSnapshotRoleIssue issue = 2;
     RootSnapshotRoleRevoke revoke = 3;
+    RootSnapshotRecoveryRoleIssue issue_recovery = 4;
+    RootSnapshotScopedArchiveRoleIssue issue_scoped_archive = 6;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 7;
   }
+  ReadRoute target_route = 5;
 }
 message RootSnapshotTarget {
   bytes cluster_incarnation = 1;
@@ -451,7 +466,11 @@ message RootSnapshotGrantChange {
   oneof action {
     RootSnapshotGrantIssue issue = 5;
     RootSnapshotGrantRevoke revoke = 6;
+    RootSnapshotRecoveryGrantIssue issue_recovery = 7;
+    RootSnapshotScopedArchiveGrantIssue issue_scoped_archive = 9;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 10;
   }
+  ReadRoute target_route = 8;
 }
 message RootRecoveryMutationRequest {
   ReadRoute route = 1;
@@ -466,6 +485,7 @@ message RootRecoveryMutationRequest {
     RootRenewRecoveryAnchor renew = 7;
     RootSnapshotRoleChange role = 8;
     RootSnapshotGrantChange grant = 9;
+    ProvisionRootScope provision_scope = 12;
   }  // Exact immutable original administrator identity from the self-only
   // current root actor read. Mandatory for actor/anchor operation identity.
   optional bytes original_admin_certificate_sha256 = 10;
@@ -513,6 +533,7 @@ message RootRecoveryMutationResponse {
     RootRecoveryAnchorMutationReceipt anchor = 2;
     RootSnapshotControlReceipt snapshot = 3;
     RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
   }
 }
 message ResolveRootRecoveryOperationRequest {
@@ -533,6 +554,7 @@ message ResolveRootRecoveryOperationResponse {
     RootRecoveryAnchorMutationReceipt anchor = 2;
     RootRecoveryOperationMissing missing = 3;
     RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
   }
 }
 message ReadRootRecoveryActorRequest {
@@ -556,6 +578,8 @@ message ReadRootRecoveryActorResponse {
 }
 service RootRecoveryControlService {
   rpc ReadRootRecoveryActor(ReadRootRecoveryActorRequest) returns (ReadRootRecoveryActorResponse);
+  rpc ReadRootScopeStatus(ReadRootScopeStatusRequest) returns (ReadRootScopeStatusResponse);
+  rpc ReadRootSnapshotSlot(ReadRootSnapshotSlotRequest) returns (ReadRootSnapshotSlotResponse);
   rpc MutateRootRecovery(RootRecoveryMutationRequest) returns (RootRecoveryMutationResponse);
   rpc ResolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest) returns (ResolveRootRecoveryOperationResponse);
 }
@@ -736,4 +760,1020 @@ service MetaBackupProviderService {
   // Root persists exact original ACK before permitting this read-only call.
   rpc VerifyReservedBackup(MetaBackupVerifyRequest) returns (MetaBackupVerifyResponse);
   rpc ReadExactBackupRange(MetaBackupReadClaim) returns (stream MetaBackupReadFrame);
+}
+
+
+// Coordinator self-membership uses the original enrolled mTLS process only.
+// No caller-supplied role, singleton lease, or cache-readiness assertion.
+message CoordinatorProcessIdentity {
+  string coordinator_id = 1;
+  string incarnation = 2;
+}
+message CoordinatorProcessFence {
+  CoordinatorProcessIdentity identity = 1;
+  optional uint64 generation = 2;
+  optional int64 token = 3;
+}
+message CoordinatorRegistration {
+  CoordinatorProcessIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional string capabilities = 4;
+}
+message CoordinatorRegister {
+  CoordinatorRegistration registration = 1;
+  CoordinatorProcessFence expected = 2;
+  optional int64 lease_millis = 3;
+}
+message CoordinatorRenew {
+  CoordinatorProcessFence expected = 1;
+  optional int64 lease_millis = 2;
+}
+message CoordinatorBeginDrain { CoordinatorProcessFence expected = 1; }
+message CoordinatorRetire { CoordinatorProcessFence expected = 1; }
+message CoordinatorMembershipMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  AnchorInstant absolute_deadline = 4;
+  bytes original_certificate_sha256 = 5;
+  optional uint64 original_enrollment_revision = 6;
+  oneof action {
+    CoordinatorRegister register = 7;
+    CoordinatorRenew renew = 8;
+    CoordinatorBeginDrain begin_drain = 9;
+    CoordinatorRetire retire = 10;
+    CoordinatorMarkReady mark_ready = 11;
+    CoordinatorCommitInvalidation commit_invalidation = 12;
+  }
+}
+enum CoordinatorMemberLifecycle {
+  COORDINATOR_MEMBER_LIFECYCLE_UNSPECIFIED = 0;
+  COORDINATOR_MEMBER_REGISTERED = 1;
+  COORDINATOR_MEMBER_READY = 2;
+  COORDINATOR_MEMBER_DRAINING = 3;
+  COORDINATOR_MEMBER_RETIRED = 4;
+}
+message CoordinatorMembershipReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence fence = 5;
+  CoordinatorMemberLifecycle lifecycle = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 registration_revision = 8;
+  AnchorInstant expires_at = 9;
+  optional int64 member_version = 10;
+}
+message CoordinatorMembershipOutcome {
+  enum Rejection {
+    REJECTION_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    FENCED = 5;
+    INVALID_TRANSITION = 6;
+    CAPACITY = 7;
+    BASELINE_SUPERSEDED = 8;
+  }
+  Rejection reason = 1;
+}
+message CoordinatorMembershipMutationResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipOutcome rejected = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+message ReadCoordinatorEnrollmentRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message CurrentCoordinatorEnrollment {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  CoordinatorProcessIdentity identity = 4;
+  RaftLogId root_applied = 5;
+  AnchorInstant observed_at = 6;
+}
+message ReadCoordinatorEnrollmentResponse {
+  oneof result {
+    CurrentCoordinatorEnrollment enrollment = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+message ResolveCoordinatorMembershipRequest {
+  CoordinatorMembershipMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message CoordinatorMembershipMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveCoordinatorMembershipResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipMissing missing = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+service CoordinatorMembershipService {
+  rpc ReadCoordinatorEnrollment(ReadCoordinatorEnrollmentRequest) returns (ReadCoordinatorEnrollmentResponse);
+  rpc MutateCoordinatorMembership(CoordinatorMembershipMutationRequest) returns (CoordinatorMembershipMutationResponse);
+  rpc ResolveCoordinatorMembership(ResolveCoordinatorMembershipRequest) returns (ResolveCoordinatorMembershipResponse);
+  rpc ReadCoordinatorCatalogBaseline(ReadCoordinatorCatalogBaselineRequest) returns (ReadCoordinatorCatalogBaselineResponse);
+  rpc ReadCoordinatorCatalogInvalidation(ReadCoordinatorCatalogInvalidationRequest) returns (ReadCoordinatorCatalogInvalidationResponse);
+  rpc ReadCoordinatorCatalogConfigPolicy(ReadCoordinatorCatalogConfigPolicyRequest) returns (ReadCoordinatorCatalogConfigPolicyResponse);
+}
+
+
+// Authenticated root directory observation. Scope activation is explicit;
+// this does not authorize dispatch, mutation or following an arbitrary peer.
+message ResolveScopeRouteRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message ResolvedScopeRoute {
+  ReadRoute route = 1;
+  RaftLogId root_applied = 2;
+  RaftLogId group_membership = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant expires_at = 5;
+}
+message ResolveScopeRouteResponse {
+  oneof result {
+    ResolvedScopeRoute route = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+service RootDirectoryReadService {
+  rpc ResolveScopeRoute(ResolveScopeRouteRequest) returns (ResolveScopeRouteResponse);
+}
+
+
+// Immutable complete original catalog roster observation. The exact current
+// selected group must still hold the same dense invalidation watermark at
+// readiness commit; the seal is not general authorization.
+message CoordinatorCatalogBaseline {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition newest = 5;
+  optional uint64 registration_revision = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 catalog_count = 8;
+  bytes catalog_roster_sha256 = 9;
+}
+message CoordinatorMarkReady {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogBaseline baseline = 2;
+  bytes completed_seal = 3;
+}
+message CoordinatorCatalogInvalidationProgress {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition from = 5;
+  WorkerWatchPosition to = 6;
+  bytes events_sha256 = 7;
+  optional uint32 event_count = 8;
+  optional uint64 registration_revision = 9;
+  bytes registration_sha256 = 10;
+}
+message CoordinatorCommitInvalidation {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogInvalidationProgress progress = 2;
+  bytes completed_seal = 3;
+}
+message ReadCoordinatorCatalogBaselineRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_page_records = 4;
+  optional uint32 max_response_bytes = 5;
+  oneof start {
+    StartWorkerList fresh = 6;
+    bytes page_token = 7;
+  }
+}
+message CoordinatorCatalogRecord {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  optional uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  // Exact canonical original compact descriptor (immutable config ref, not
+  // the provider credentials or an inferred configuration).
+  bytes canonical_catalog_cell = 5;
+}
+message CoordinatorCatalogBaselineComplete {
+  CoordinatorCatalogBaseline baseline = 1;
+  bytes completed_seal = 2;
+}
+message CoordinatorCatalogBaselinePage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogRecord catalogs = 2;
+  oneof continuation {
+    bytes next_page_token = 3;
+    CoordinatorCatalogBaselineComplete complete = 4;
+  }
+}
+message ReadCoordinatorCatalogBaselineResponse {
+  oneof result {
+    CoordinatorCatalogBaselinePage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+message ReadCoordinatorCatalogInvalidationRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_response_bytes = 4;
+}
+message CoordinatorCatalogInvalidationRecord {
+  WorkerWatchPosition position = 1;
+  string catalog_name = 2;
+  string catalog_incarnation = 3;
+  optional uint64 descriptor_revision = 4;
+  bytes descriptor_sha256 = 5;
+  bytes canonical_event = 6;
+}
+message CoordinatorCatalogInvalidationPage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogInvalidationRecord events = 2;
+  CoordinatorCatalogInvalidationProgress progress = 3;
+  bytes completed_seal = 4;
+  repeated CoordinatorCatalogRecord affected_catalogs = 5;
+}
+message ReadCoordinatorCatalogInvalidationResponse {
+  oneof result {
+    CoordinatorCatalogInvalidationPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// Explicit typed initial scope capacity, never a raw key/value write.
+// Root admin creates a Provisioning scope; this receipt does not authorize
+// ordinary use. Separate recovered group proof activates the exact route.
+message RootCoordinatorScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired = 3;
+  optional uint64 max_credentials = 4;
+  optional uint64 max_bytes = 5;
+}
+message RootWorkerScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired_identities = 3;
+  optional uint64 max_bytes = 4;
+  optional uint64 max_watch_events = 5;
+}
+message RootExecutionOwnerScopePolicy {
+  optional uint64 max_anchors = 1;
+  optional uint64 max_protections = 2;
+  optional uint64 max_windows = 3;
+  optional uint32 max_windows_per_execution = 4;
+  optional uint64 max_bytes = 5;
+  optional int64 max_lease_millis = 6;
+}
+message RootSourceFramePolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint32 purpose_mask = 4;
+}
+message RootCatalogConfigProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+}
+message RootSourceAuthorityCheckpoint {
+  MetaBackupObjectRevision exact_manifest = 1;
+  bytes semantic_roster_sha256 = 2;
+  bytes origin_authority_sha256 = 3;
+  optional uint64 records = 4;
+  optional uint64 bytes = 5;
+  optional uint64 authorization_revision = 6;
+  optional uint64 max_key_bytes = 7;
+  optional uint64 max_value_bytes = 8;
+  optional uint64 reference_records = 9;
+  optional uint64 reference_bytes = 10;
+  optional uint32 pages = 11;
+}
+message RootSecuritySourceScopePolicy {
+  optional uint64 max_records = 1;
+  optional uint64 max_bytes = 2;
+  optional uint64 max_watch_events = 3;
+  optional uint64 catalog_baseline_max_records = 4;
+  optional uint64 catalog_baseline_max_bytes = 5;
+  RootSourceFramePolicy frame_provider = 6;
+  bytes native_release_signer_sha256 = 7;
+  bytes frame_provider_signer_sha256 = 8;
+  bytes bootstrap_authority_signer_sha256 = 9;
+  RootSourceAuthorityCheckpoint initial_authority = 10;
+  RootCatalogConfigProviderPolicy catalog_config_provider = 11;
+  bytes catalog_config_signer_sha256 = 12;
+}
+message RootScopeReceiptPolicy {
+  optional uint32 max_roster_anchors = 1;
+  optional uint32 max_receipt_payload = 2;
+  optional uint64 max_count = 3;
+  optional uint64 max_bytes = 4;
+}
+message RootScopeArchivePolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint64 min_hot_replay_millis = 4;
+  optional uint64 min_archive_protection_millis = 5;
+  optional uint64 max_object_bytes = 6;
+  optional uint32 max_leaf_bytes = 7;
+}
+message ProvisionRootScope {
+  RootScopeReceiptPolicy receipt = 1;
+  RootScopeArchivePolicy archive = 2;
+  oneof policy {
+    RootCoordinatorScopePolicy coordinator = 3;
+    RootWorkerScopePolicy worker = 4;
+    RootExecutionOwnerScopePolicy execution_owner = 5;
+    RootSecuritySourceScopePolicy security_source_publication = 6;
+  }
+}
+message RootScopeProvisionReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  ReadRoute provisioned_route = 5;
+}
+message ReadRootScopeStatusRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message RootScopePendingRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId membership = 3;
+  bytes group_descriptor_sha256 = 4;
+}
+message RootScopeActiveRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId activated = 3;
+  RaftLogId recoverable_floor = 4;
+  bytes proof_sha256 = 5;
+  AnchorInstant retained_through = 6;
+}
+message RootScopeStatus {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+  oneof state {
+    RootScopePendingRecovery pending = 3;
+    RootScopeActiveRecovery active = 4;
+  }
+}
+message ReadRootScopeStatusResponse {
+  oneof result {
+    RootScopeStatus status = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message RootScopeRecoveryAttempt {
+  bytes pending_scope_id = 1;
+  RaftLogId created = 2;
+}
+message RootSnapshotRecoveryRoleIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RootRecoveryActorFence anchor = 2;
+  AnchorInstant expires_at = 3;
+}
+message RootSnapshotRecoveryGrantIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId maximum_target = 2;
+  AnchorInstant expires_at = 3;
+}
+
+// Exact original global ExecutionAnchor owner. A read is not a mutation grant.
+message ExecutionExpectedOwner {
+  string owner_id = 1;
+  string owner_incarnation = 2;
+  optional int64 fencing_token = 3;
+  optional int64 version = 4;
+}
+message ExecutionAcquireFresh { optional int64 lease_millis = 1; }
+message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
+message ExecutionYieldOwner { ExecutionExpectedOwner expected = 1; }
+message ExecutionRenewOwned { optional int64 lease_millis = 1; }
+message ExecutionYieldOwned {}
+message ExecutionClaimExpired { optional int64 lease_millis = 1; optional uint32 max_batch = 2; }
+message ExecutionOwnerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  CoordinatorProcessFence owner = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    ExecutionAcquireFresh acquire_fresh = 7;
+    ExecutionReplaceExpired replace_expired = 8;
+    ExecutionYieldOwner yield_owner = 9;
+    ExecutionRenewOwned renew_owned = 10;
+    ExecutionYieldOwned yield_owned = 11;
+    ExecutionClaimExpired claim_expired = 12;
+  }
+}
+message ExecutionOwnerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  oneof outcome {
+    PersistedExecutionOwnership anchor = 6;
+    ExecutionRenewedOwned renewed_owned = 7;
+    ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
+    ExecutionYieldedOwned yielded_owned = 9;
+    ExecutionClaimedExpired claimed_expired = 10;
+  }
+}
+message ExecutionRenewedOwned { repeated CurrentExecutionAnchor anchors = 1; }
+message ExecutionOwnedLeaseCapacity {}
+message ExecutionYieldedOwned { optional uint32 count = 1; }
+message ExecutionClaimedExpired { repeated CurrentExecutionAnchor anchors = 1; }
+message ExecutionOwnerRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    PROTECTED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+message ExecutionOwnerMutationResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerRejected rejected = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+message ResolveExecutionOwnerRequest {
+  ExecutionOwnerMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ExecutionOwnerMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveExecutionOwnerResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerMissing missing = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+message ReadExecutionOwnershipRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message PersistedExecutionOwnership {
+  CurrentExecutionAnchor anchor = 1;
+  optional int64 version = 2;
+  optional uint32 recovery_drain_state = 3;
+}
+message ExecutionOwnershipObservation {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  oneof value {
+    PersistedExecutionOwnership owner = 5;
+    CurrentAnchorAbsent missing = 6;
+  }
+}
+message ReadExecutionOwnershipResponse {
+  oneof result {
+    ExecutionOwnershipObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+message RootSnapshotRoleSlot {}
+message ReadRootSnapshotSlotRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  RootScopeRecoveryAttempt expected_attempt = 6;
+}
+message RootSnapshotOrdinaryVersion {}
+message RootSnapshotQualifiedVersion {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
+message RootSnapshotRoleVersion { optional uint32 capabilities = 1; }
+message RootSnapshotGrantVersion {
+  RootSnapshotTarget target = 1;
+  RaftLogId maximum_target = 2;
+  bytes role_sha256 = 3;
+}
+message RootSnapshotSlotVersion {
+  bytes record_sha256 = 1;
+  RaftLogId issued = 2;
+  RaftLogId changed = 3;
+  AnchorInstant expires_at = 4;
+  optional bool active = 5;
+  bytes certificate_sha256 = 6;
+  oneof usage {
+    RootSnapshotOrdinaryVersion ordinary = 7;
+    RootScopeRecoveryAttempt pending = 8;
+    RootSnapshotQualifiedVersion qualified = 9;
+    RootScopedArchiveAuthority scoped_ordinary = 12;
+  }
+  oneof details {
+    RootSnapshotRoleVersion role = 10;
+    RootSnapshotGrantVersion grant = 11;
+  }
+}
+message RootSnapshotSlotObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  // Both absent means the exact selected slot had no record at this cut.
+  // This never proves that an in-flight previous proposal cannot commit.
+  RootSnapshotSlotVersion current = 6;
+  RootSnapshotSlotVersion pending = 7;
+  RootSnapshotSlotVersion ordinary_scoped = 8;
+}
+message ReadRootSnapshotSlotResponse {
+  oneof result {
+    RootSnapshotSlotObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+
+// Actual selected original catalog config provider role, independently
+// signed at inactive source provisioning. This read does not grant storage
+// access, return credentials or authorize arbitrary provider reads.
+message ReadCoordinatorCatalogConfigPolicyRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message CoordinatorCatalogConfigPolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes scope_sha256 = 2;
+  string key_prefix = 3;
+  bytes provider_policy_sha256 = 4;
+  bytes source_scope_policy_sha256 = 5;
+  bytes qualification_sha256 = 6;
+  bytes acceptance_sha256 = 7;
+  WorkerReadCut cut = 8;
+}
+message ReadCoordinatorCatalogConfigPolicyResponse {
+  oneof result {
+    CoordinatorCatalogConfigPolicy policy = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Source bootstrap only: exact original signed typed M policy import. Each
+// page is a canonical SourceBootstrapImportPage, never arbitrary KV or I data.
+// Separate bounded ingress limit on the same actual root mTLS listener.
+service SourceBootstrapService {
+  rpc InstallCatalogConfigQualification(InstallCatalogConfigQualificationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveCatalogConfigQualification(ResolveCatalogConfigQualificationRequest) returns (ResolveSourceBootstrapResponse);
+  rpc MutateSourceBootstrap(SourceBootstrapMutationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveSourceBootstrap(ResolveSourceBootstrapRequest) returns (ResolveSourceBootstrapResponse);
+}
+message SourceBootstrapImport {
+  bytes signed_canonical_page = 1;
+}
+message SourceBootstrapComplete {
+  bytes signed_canonical_evidence = 1;
+}
+message SourceBootstrapMutationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    SourceBootstrapImport import_page = 7;
+    SourceBootstrapComplete verify_complete = 8;
+  }
+}
+message SourceBootstrapPageReceipt { bytes progress_sha256 = 1; }
+message SourceBootstrapCompleteReceipt { bytes receipt_sha256 = 1; }
+message SourceBootstrapMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  oneof outcome {
+    SourceBootstrapPageReceipt page = 5;
+    SourceBootstrapCompleteReceipt complete = 6;
+    CatalogConfigQualificationReceipt catalog_qualification = 7;
+  }
+}
+message SourceBootstrapMutationResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+message ResolveSourceBootstrapRequest {
+  SourceBootstrapMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveSourceBootstrapResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+
+
+// Explicit ordinary scoped archive authority is distinct from the protected
+// current and pending floor INSTALL witnesses; never a scope wildcard.
+message RootScopedArchiveAuthority {
+  RaftLogId activated = 1;
+  bytes qualification_sha256 = 2;
+  bytes policy_config_sha256 = 3;
+}
+message RootSnapshotScopedArchiveRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+  RootScopedArchiveAuthority witness = 4;
+  bytes expected_policy_sha256 = 5;
+}
+message RootSnapshotScopedArchiveGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+  RootScopedArchiveAuthority witness = 3;
+}
+message RootSnapshotScopedArchiveRevoke {
+  RootScopedArchiveAuthority witness = 1;
+}
+
+// Separate private receiver identity observation. The actual original signed
+// FILE/Stage operation role and exact task ownership remain receiver checks.
+// No local static enrollment map or soft heartbeat is an authority.
+enum WorkerPrivatePeerPurpose {
+  WORKER_PRIVATE_PEER_PURPOSE_UNSPECIFIED = 0;
+  WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY = 1;
+  WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE = 2;
+}
+message VerifyWorkerPrivatePeerRequest {
+  ReadRoute route = 1;
+  bytes original_leaf_sha256 = 2;
+  WorkerProcessIdentity expected = 3; // optional exact original operation identity
+  AnchorInstant absolute_deadline = 4;
+  WorkerPrivatePeerPurpose purpose = 5;
+}
+message WorkerPrivatePeerObservation {
+  WorkerReadCut cut = 1;
+  WorkerLease lease = 2;
+  bytes original_leaf_sha256 = 3;
+  optional uint64 root_authority_epoch = 4;
+  RaftLogId root_applied = 5;
+  optional uint64 root_enrollment_revision = 6;
+  bytes capability_inventory_sha256 = 7;
+  CoordinatorProcessFence coordinator = 8;
+  WorkerPrivatePeerPurpose purpose = 9;
+}
+message VerifyWorkerPrivatePeerResponse {
+  oneof result {
+    WorkerPrivatePeerObservation observation = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Current root admin group provisioning only. Activation is deliberately
+// absent: the real authenticated all-voter collector is the sole producer.
+service RootGroupProvisionService {
+  rpc MutateRootGroup(RootGroupMutationRequest) returns (RootGroupMutationResponse);
+  rpc ResolveRootGroup(ResolveRootGroupRequest) returns (ResolveRootGroupResponse);
+  rpc ReadRootGroupStatus(ReadRootGroupStatusRequest) returns (ReadRootGroupStatusResponse);
+}
+message RootGroupProvision {
+  bytes signed_canonical_manifest = 1;
+}
+message RootGroupRefresh {
+  bytes group_id = 1;
+  bytes signed_canonical_refresh = 2;
+}
+message RootGroupMutationRequest {
+  ReadRoute root_route = 1;
+  bytes operation_id = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    RootGroupProvision provision = 7;
+    RootGroupRefresh refresh = 8;
+  }
+}
+message RootGroupMutationReceipt {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    PROVISIONED = 1;
+    REFRESHED = 2;
+    ACTIVATED = 3;
+  }
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  bytes group_id = 4;
+  RaftLogId created = 5;
+  RaftLogId changed = 6;
+  bytes commitment_sha256 = 7;
+  Outcome outcome = 8;
+}
+message RootGroupMutationResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+message ResolveRootGroupRequest {
+  RootGroupMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveRootGroupResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+message ReadRootGroupStatusRequest {
+  ReadRoute root_route = 1;
+  bytes group_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message RootGroupKnownAbsent {}
+message RootGroupPending {
+  RaftLogId created = 1;
+  RaftLogId changed = 2;
+  bytes manifest_sha256 = 3;
+  bytes authorization_sha256 = 4;
+  AnchorInstant expires_at = 5;
+}
+message RootGroupQualified {
+  RaftLogId created = 1;
+  RaftLogId activated = 2;
+  RaftLogId initial_membership = 3;
+  RaftLogId bootstrap_committed = 4;
+  bytes manifest_sha256 = 5;
+  bytes body_sha256 = 6;
+  bytes descriptor_sha256 = 7;
+  bytes proof_sha256 = 8;
+}
+message RootGroupObservation {
+  bytes group_id = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof state {
+    RootGroupKnownAbsent absent = 4;
+    RootGroupPending pending = 5;
+    RootGroupQualified qualified = 6;
+  }
+}
+message ReadRootGroupStatusResponse {
+  oneof result {
+    RootGroupObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+
+// Original independent signed catalog configuration role, only under the
+// selected pending source root administrator. No provider credentials.
+message InstallCatalogConfigQualificationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes operation_id = 3;
+  bytes original_admin_certificate_sha256 = 4;
+  optional uint64 original_admin_enrollment_revision = 5;
+  AnchorInstant absolute_deadline = 6;
+  bytes intent_sha256 = 7;
+  bytes scope_policy_sha256 = 8;
+  bytes signer_public_key = 9;
+  bytes canonical_original_acceptance = 10;
+  bytes detached_signature = 11;
+}
+message ResolveCatalogConfigQualificationRequest {
+  InstallCatalogConfigQualificationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message CatalogConfigQualificationReceipt {
+  bytes policy_sha256 = 1;
+  bytes acceptance_sha256 = 2;
+}
+
+// Sole original source authority over exact typed canonical original domain
+// bodies. Each oneof selects one model parser. No caller-supplied accepted
+// actor, observed clock, activation version, archive proof or raw Raft command.
+service SourceAuthorityService {
+  rpc MutateSourceAuthority(SourceAuthorityMutationRequest) returns (SourceAuthorityMutationResponse);
+  rpc ResolveSourceAuthority(ResolveSourceAuthorityRequest) returns (ResolveSourceAuthorityResponse);
+}
+message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
+message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
+message SourceSubjectOperationIntent { bytes canonical_original_body = 1; }
+message SourceSessionOperationIntent { bytes canonical_original_body = 1; }
+message SourceQueryFreezeOperationIntent { bytes canonical_original_body = 1; }
+message SourceCatalogOperationIntent { bytes canonical_original_body = 1; }
+message SourcePrepareOperationIntent { bytes canonical_original_body = 1; }
+message SourceStageOperationIntent { bytes canonical_original_body = 1; }
+message SourceTaskOperationIntent { bytes canonical_original_body = 1; }
+message SourceQualificationOperationIntent { bytes canonical_original_body = 1; }
+message SourceAuthorityMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  bytes intent_sha256 = 4;
+  oneof action {
+    SourceAcceptOperationIntent accept = 10;
+    SourceRevokeOperationIntent revoke = 11;
+    SourceSubjectOperationIntent subject = 12;
+    SourceSessionOperationIntent session = 13;
+    SourceQueryFreezeOperationIntent freeze_query = 14;
+    SourceCatalogOperationIntent catalog = 15;
+    SourcePrepareOperationIntent prepare = 16;
+    SourceStageOperationIntent stage = 17;
+    SourceTaskOperationIntent task = 18;
+    SourceQualificationOperationIntent qualify = 19;
+  }
+}
+message SourceAcceptedOutcome {
+  bytes native_root_sha256 = 1;
+  optional uint64 version = 2;
+  optional uint64 head_revision = 3;
+  bytes manifest_sha256 = 4;
+}
+message SourceRevokedInsertOutcome {
+  optional uint32 removed_count = 1;
+  optional uint64 authorization_revision = 2;
+  AnchorInstant recorded_at = 3;
+}
+message SourceSubjectAttestedOutcome { bytes attestation_sha256 = 1; }
+message SourceSqlProperty {
+  oneof value {
+    string catalog = 1;
+    string schema = 2;
+    string timezone = 3;
+    string locale = 4;
+  }
+}
+message SourceSqlSessionOutcome {
+  bytes session_id = 1;
+  optional uint64 revision = 2;
+  AnchorInstant expires_at = 3;
+  repeated SourceSqlProperty properties = 4;
+  optional bool closed = 5;
+}
+message SourceQueryFrozenOutcome { bytes admission_sha256 = 1; }
+message SourceCatalogChangedOutcome {
+  optional bytes descriptor_sha256 = 1;
+  optional uint64 revision = 2;
+}
+message SourceAllocatedOutcome { bytes allocation_sha256 = 1; }
+message SourcePreparedOutcome {
+  bytes allocation_sha256 = 1;
+  bytes stage_sha256 = 2;
+  bytes candidate_sha256 = 3;
+}
+message SourceStageProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  optional uint32 ordinal = 3;
+  bytes state_sha256 = 4;
+}
+message SourceTaskProgressOutcome {
+  optional uint32 action = 1;
+  bytes state_sha256 = 2;
+}
+message SourceQualifiedOutcome {
+  bytes stable_scope_sha256 = 1;
+  bytes native_acceptance_sha256 = 2;
+  bytes frame_authority_sha256 = 3;
+}
+message SourceCatalogConfigProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  bytes transfer_sha256 = 3;
+}
+message SourceAuthorityMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  oneof outcome {
+    SourceAcceptedOutcome accepted = 10;
+    SourceRevokedInsertOutcome revoked_insert = 11;
+    SourceSubjectAttestedOutcome subject_attested = 12;
+    SourceSqlSessionOutcome sql_session = 13;
+    SourceQueryFrozenOutcome query_frozen = 14;
+    SourceCatalogChangedOutcome catalog_changed = 15;
+    SourceAllocatedOutcome allocated = 16;
+    SourcePreparedOutcome prepared = 17;
+    SourceStageProgressOutcome stage_progress = 18;
+    SourceTaskProgressOutcome task_progress = 19;
+    SourceQualifiedOutcome qualified = 20;
+    SourceCatalogConfigProgressOutcome catalog_config_progress = 21;
+  }
+}
+message SourceAuthorityEntered {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    STAGE = 1;
+    TASK = 2;
+    CATALOG_CONFIG = 3;
+  }
+  Kind kind = 1;
+  SourceAuthorityMutationReceipt receipt = 2;
+}
+message SourceAuthorityUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    UNSUPPORTED = 5;
+    CLOCK_REGRESSION = 6;
+    NO_QUORUM = 7;
+    DEADLINE = 8;
+    ARCHIVE_UNAVAILABLE = 9;
+    UNAVAILABLE = 10;
+  }
+  Reason reason = 1;
+}
+message SourceAuthorityMutationResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1;
+    SourceAuthorityEntered entered = 2; // only new committed I/O transition
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+message ResolveSourceAuthorityRequest {
+  SourceAuthorityMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message SourceAuthorityMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveSourceAuthorityResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1; // never entered on replay
+    SourceAuthorityMissing missing = 2;
+    SourceAuthorityUnavailable unavailable = 3;
+  }
 }

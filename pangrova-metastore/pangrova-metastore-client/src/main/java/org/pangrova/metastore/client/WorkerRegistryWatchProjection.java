@@ -140,7 +140,7 @@ public final class WorkerRegistryWatchProjection {
         public ByteString digest() { return digest; }
     }
 
-    public record Member(StaticRecord registration, Lease lease) {
+    public record Member(StaticRecord registration, Lease lease, boolean transportFenced) {
         public Member {
             Objects.requireNonNull(registration);
             Objects.requireNonNull(lease);
@@ -152,11 +152,12 @@ public final class WorkerRegistryWatchProjection {
         public String workerId() { return lease.fence().identity().workerId(); }
     }
 
-    public record Event(Position position, Lease lease, boolean staticChanged) {
+    public record Event(Position position, Lease lease, boolean staticChanged, boolean transportFenced) {
         public Event {
             Objects.requireNonNull(position);
             Objects.requireNonNull(lease);
-            if (position.log().index() != lease.revision()
+            if (transportFenced ? staticChanged || Long.compareUnsigned(lease.revision(), position.log().index()) >= 0
+                    : position.log().index() != lease.revision()
                     || staticChanged != (lease.staticRevision() == lease.revision())) {
                 throw new IllegalArgumentException("watch event and original lease revision differ");
             }
@@ -319,16 +320,25 @@ public final class WorkerRegistryWatchProjection {
                 String key = lease.fence().identity().workerId();
                 Member previous = candidate.get(key);
                 StaticRecord registration;
-                if (event.staticChanged()) {
+                if (event.transportFenced()) {
+                    // Root revocation changes transport eligibility only; the
+                    // original historical lease and static bytes stay exact.
+                    if (previous == null || previous.transportFenced() || !previous.lease().equals(lease)) {
+                        return fail();
+                    }
+                    registration = previous.registration();
+                } else if (event.staticChanged()) {
+                    if (previous != null && previous.transportFenced()
+                            && previous.lease().fence().equals(lease.fence())) return fail();
                     if (!validStaticTransition(previous, lease)) return fail();
                     StaticIdentity identity = StaticIdentity.of(lease);
                     registration = staticRecords.get(identity);
                     if (registration == null || !used.add(identity)) return fail();
                 } else {
-                    if (!validLeaseTransition(previous, lease)) return fail();
+                    if (!validLeaseTransition(previous, lease) || previous.transportFenced()) return fail();
                     registration = previous.registration();
                 }
-                Member member = new Member(registration, lease);
+                Member member = new Member(registration, lease, event.transportFenced());
                 if (previous != null) {
                     bytes = Math.subtractExact(bytes, previous.registration().canonicalSize());
                 }

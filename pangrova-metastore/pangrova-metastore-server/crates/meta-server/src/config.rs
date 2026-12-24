@@ -10,7 +10,7 @@ use openraft::{Config,SnapshotPolicy};
 use std::{collections::BTreeSet,ffi::OsStr,io,net::SocketAddr,path::Path,sync::Arc,time::Duration};
 use tokio::sync::Semaphore;
 
-use crate::config_model::{StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local};
+use crate::config_model::{AuthorityFiles,StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local};
 pub use crate::config_model::OperatorConfig;
 fn other(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn finite(ms:u64)->io::Result<Duration>{
@@ -20,20 +20,37 @@ fn finite(ms:u64)->io::Result<Duration>{
 }
 fn nonzero(v:usize)->io::Result<usize>{if v==0{return Err(invalid("zero host/group quota"))}Ok(v)}
 pub struct ValidatedHost{
-    user_listener:Option<crate::runtime::UserListenerConfig>,
-    pub(crate) backup_provider:crate::root_provider_assembly::ProviderConfig,
+    authority:ValidatedAuthority,
     pub(crate) peer_bind:SocketAddr,pub(crate) tls:PeerTlsMaterial,
     pub(crate) groups:Vec<ValidatedGroup>,pub(crate) max_groups:usize,
     pub(crate) blocking_workers:usize,pub(crate) peer_requests:usize,pub(crate) max_per_connection:usize,
     pub(crate) connect:Duration,pub(crate) peer_rpc:Duration,pub(crate) startup:Duration,pub(crate) shutdown:Duration,
-    pub(crate) recovery_operation:Duration,pub(crate) ack_persistence:Duration,pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) provider_io_workers:usize,
+    pub(crate) recovery_operation:Duration,pub(crate) ack_persistence:Duration,pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) root_directory_requests:usize,pub(crate) provider_io_workers:usize,
+}
+enum ValidatedAuthority{
+    Root{user_listener:Option<crate::runtime::UserListenerConfig>,backup_provider:Option<crate::root_provider_assembly::ProviderConfig>},
+    Remote{authority:Option<ValidatedRemoteAuthority>},
+}
+pub struct ValidatedRemoteAuthority{
+    pub seeds:Vec<meta_service::remote_directory_client::RootDirectorySeed>,
+    /// Public original operator signer pin, not a private/admin credential.
+    pub operator_signer_sha256:[u8;32],
 }
 impl ValidatedHost{
     pub fn startup_timeout(&self)->Duration{self.startup}
     pub fn shutdown_timeout(&self)->Duration{self.shutdown}
     pub fn recovery_timeout(&self)->Duration{self.recovery_operation}
     pub fn take_user_listener(&mut self)->io::Result<crate::runtime::UserListenerConfig>{
-        self.user_listener.take().ok_or_else(||invalid("operator user listener already consumed"))
+        let ValidatedAuthority::Root{user_listener,..}=&mut self.authority else{return Err(invalid("remote-only host has no root user listener"))};
+        user_listener.take().ok_or_else(||invalid("operator user listener already consumed"))
+    }
+    pub(crate) fn take_root_provider(&mut self)->io::Result<crate::root_provider_assembly::ProviderConfig>{
+        let ValidatedAuthority::Root{backup_provider,..}=&mut self.authority else{return Err(invalid("remote-only host cannot use root administrator credentials"))};
+        backup_provider.take().ok_or_else(||invalid("root provider configuration already consumed"))
+    }
+    pub fn take_remote_authority(&mut self)->io::Result<ValidatedRemoteAuthority>{
+        let ValidatedAuthority::Remote{authority}=&mut self.authority else{return Err(invalid("root host cannot substitute remote placement authority"))};
+        authority.take().ok_or_else(||invalid("remote authority configuration already consumed"))
     }
 }
 pub(crate) struct PeerTlsMaterial{pub ca:Vec<u8>,pub certificate:Vec<u8>,pub key:Vec<u8>}
@@ -48,7 +65,7 @@ impl OperatorConfig{
         if self.groups.is_empty()||self.groups.len()>nonzero(host.max_groups)?||self.peer_bind.port()==0{
             return Err(invalid("empty/oversized local group roster or zero peer endpoint"))
         }
-        for permits in [host.blocking_workers,host.peer_requests,host.max_per_connection,host.peer_recovery_requests,host.peer_role_requests,host.provider_io_workers]{
+        for permits in [host.blocking_workers,host.peer_requests,host.max_per_connection,host.peer_recovery_requests,host.peer_role_requests,host.root_directory_requests,host.provider_io_workers]{
             if nonzero(permits)?>Semaphore::MAX_PERMITS{return Err(invalid("host quota exceeds actual semaphore limit"))}
         }
         if host.max_per_connection>host.peer_requests{return Err(invalid("per-connection quota exceeds host peer quota"))}
@@ -80,30 +97,29 @@ impl OperatorConfig{
         // Host configured admission is conservative charged payload, not a
         // promise about exact process RSS/allocator or RocksDB cache memory.
         // Use the actual hard canonical frame cap, including snapshot/header.
-        let peer_bytes=host.peer_requests.checked_add(host.peer_recovery_requests).and_then(|n|n.checked_mul(meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES))
-            .and_then(|n|n.checked_add(host.peer_role_requests.checked_mul(16*1024)?)).and_then(|n|n.checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024)?))
-            .ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
+        let directory_response=meta_service::remote_directory_client::max_directory_response_bytes()?;
+        let peer_connections=[host.peer_requests,host.peer_recovery_requests,host.peer_role_requests,host.root_directory_requests].into_iter().try_fold(0usize,|n,v|n.checked_add(v).ok_or_else(||invalid("peer connection capacity overflow")))?;
+        let peer_bytes=meta_service::bounded_transport::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
+            .checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024).ok_or_else(||invalid("provider I/O payload quota overflow"))?).ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
         buffered=buffered.checked_add(peer_bytes).ok_or_else(||invalid("host buffered payload bound overflow"))?;
-        let user=&self.user_listener;
+        let tls=PeerTlsMaterial{ca:read_local(&self.tls.ca_pem,TLS_FILE_MAX,false)?,
+            certificate:read_local(&self.tls.certificate_pem,TLS_FILE_MAX,false)?,key:read_local(&self.tls.private_key_pem,TLS_FILE_MAX,true)?};
+        let authority=match self.authority{
+            AuthorityFiles::Root{user_listener:user,backup_provider:p}=>{
         if user.bind.port()==0||user.bind.port()==self.peer_bind.port()||user.requests==0||
             user.requests>Semaphore::MAX_PERMITS||user.admin_requests==0||user.admin_requests>Semaphore::MAX_PERMITS||user.provider_control_requests==0||user.provider_control_requests>Semaphore::MAX_PERMITS||user.per_connection==0||user.per_connection>user.requests||
             user.tls.certificate_pem==self.tls.certificate_pem||user.tls.private_key_pem==self.tls.private_key_pem{
             return Err(invalid("distinct bounded user/peer listener required"))
         }
-        let user_bytes=user.requests.checked_add(user.admin_requests).and_then(|n|n.checked_add(user.provider_control_requests)).and_then(|n|n.checked_mul(16*1024)).ok_or_else(||invalid("user buffer quota overflow"))?;
+        if meta_service::coordinator_membership_service::required_catalog_memory(user.admission.catalog_sessions,user.admission.catalog_capture_records,user.admission.catalog_capture_bytes)?>user.admission.catalog_total_bytes{return Err(invalid("actual catalog capture memory exceeds host quota"))}
+        let user_bytes=user.admission.charged_bytes(user.requests,user.admin_requests,user.provider_control_requests,user.per_connection)?;
         buffered=buffered.checked_add(user_bytes).ok_or_else(||invalid("host combined buffered payload quota overflow"))?;
-        if queue_slots>host.max_raft_queue_slots||buffered>host.max_buffered_payload_bytes{
-            return Err(invalid("aggregate group/peer resource reservation exceeds host budget"))
-        }
-        let tls=PeerTlsMaterial{ca:read_local(&self.tls.ca_pem,TLS_FILE_MAX,false)?,
-            certificate:read_local(&self.tls.certificate_pem,TLS_FILE_MAX,false)?,key:read_local(&self.tls.private_key_pem,TLS_FILE_MAX,true)?};
         let user_tls=PeerTlsMaterial{ca:read_local(&user.tls.ca_pem,TLS_FILE_MAX,false)?,
             certificate:read_local(&user.tls.certificate_pem,TLS_FILE_MAX,false)?,
             key:read_local(&user.tls.private_key_pem,TLS_FILE_MAX,true)?};
         if user_tls.certificate==tls.certificate||user_tls.key==tls.key{return Err(invalid("separate actual user/peer TLS identity required"))}
         let user_listener=crate::runtime::UserListenerConfig{bind:user.bind,tls:user_tls,max_groups:host.max_groups,
-            requests:user.requests,admin_requests:user.admin_requests,provider_control_requests:user.provider_control_requests,per_connection:user.per_connection,max_message_bytes_total:user_bytes,startup:finite(host.startup_ms)?};
-        let p=self.backup_provider;
+            requests:user.requests,admin_requests:user.admin_requests,provider_control_requests:user.provider_control_requests,per_connection:user.per_connection,max_message_bytes_total:user_bytes,startup:finite(host.startup_ms)?,admission:user.admission};
         let cert:[u8;32]=hex(&p.certificate_sha256_hex)?.try_into().map_err(|_|invalid("exact provider SHA-256"))?;
         if cert==[0;32]||p.https_uri.len()>512||p.dns_name.is_empty()||p.dns_name.len()>253{return Err(invalid("invalid fixed original provider endpoint"))}
         let endpoint=tonic::transport::Endpoint::from_shared(p.https_uri.clone()).map_err(|_|invalid("invalid fixed original provider endpoint"))?;
@@ -115,9 +131,38 @@ impl OperatorConfig{
             return Err(invalid("separate actual original backup admin TLS credential required"))
         }
         let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls};
+        ValidatedAuthority::Root{user_listener:Some(user_listener),backup_provider:Some(backup_provider)}
+
+            },
+            AuthorityFiles::Remote{root_seeds,operator_signer_sha256_hex}=>{
+                let operator_signer_sha256:[u8;32]=hex(&operator_signer_sha256_hex)?.try_into().map_err(|_|invalid("exact original operator signer SHA-256 pin"))?;
+                if operator_signer_sha256==[0;32]{return Err(invalid("zero original operator signer pin"))}
+                if root_seeds.is_empty()||root_seeds.len()>5{return Err(invalid("invalid bounded original root seed roster"))}
+                let mut seeds:Vec<meta_service::remote_directory_client::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
+                for raw in root_seeds{
+                    let group_id=hex(&raw.group_id_hex)?;
+                    if groups.iter().any(|g|g.placement.group_id==group_id){return Err(invalid("remote-only host cannot own a root discovery group"))}
+                    let placement=GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id,node_id:raw.node_id,storage_generation:raw.storage_generation};
+                    let seed=meta_service::remote_directory_client::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
+                        certificate_sha256:hex(&raw.certificate_sha256_hex)?.try_into().map_err(|_|invalid("exact root seed SHA-256"))?,
+                        https:raw.https_uri,dns_name:raw.dns_name};
+                    seed.validate()?;
+                    if seeds.iter().any(|x|x.placement.group_id!=seed.placement.group_id||x.placement.node_id==seed.placement.node_id||x.certificate_sha256==seed.certificate_sha256||x.https==seed.https){return Err(invalid("root discovery roster must name one group and distinct pinned peers"))}
+                    seeds.push(seed);
+                }
+                // Separate bounded outbound strong placement lookups; do not
+                // let blocked discovery consume ordinary consensus permits.
+                buffered=buffered.checked_add(host.root_directory_requests.checked_mul(directory_response)
+                    .ok_or_else(||invalid("remote discovery outbound byte quota overflow"))?).ok_or_else(||invalid("host remote discovery payload quota overflow"))?;
+                ValidatedAuthority::Remote{authority:Some(ValidatedRemoteAuthority{seeds,operator_signer_sha256})}
+            },
+        };
+        if queue_slots>host.max_raft_queue_slots||buffered>host.max_buffered_payload_bytes{
+            return Err(invalid("aggregate group/peer resource reservation exceeds host budget"))
+        }
         let recovery_operation=finite(host.recovery_operation_ms)?;let ack_persistence=finite(host.ack_persistence_ms)?;
         if recovery_operation<=finite(host.peer_rpc_ms)?||ack_persistence>recovery_operation{return Err(invalid("invalid recovery/ACK duration relative to ordinary peer bound"))}
-        Ok(ValidatedHost{user_listener:Some(user_listener),backup_provider,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
+        Ok(ValidatedHost{authority,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,root_directory_requests:host.root_directory_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
             blocking_workers:host.blocking_workers,peer_requests:host.peer_requests,max_per_connection:host.max_per_connection,
             connect:finite(host.connect_ms)?,peer_rpc:finite(host.peer_rpc_ms)?,startup:finite(host.startup_ms)?,shutdown:finite(host.shutdown_ms)?})
     }
@@ -182,12 +227,21 @@ mod tests{
             let path=root.join(name);let mut options=fs::OpenOptions::new();options.write(true).create_new(true);
             #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
             options.open(&path).unwrap().write_all(name.as_bytes()).unwrap();
-            if section=="user_listener"{fixture[section]["tls"][field]=serde_json::json!(path)}else{fixture[section][field]=serde_json::json!(path)}
+            if section=="user_listener"{fixture["authority"][section]["tls"][field]=serde_json::json!(path)}else{fixture["authority"][section][field]=serde_json::json!(path)}
         }
         let validate=|value:&serde_json::Value|OperatorConfig::parse(&serde_json::to_vec(value).unwrap()).unwrap().validate();
         let valid=validate(&fixture).unwrap();
         assert_eq!(valid.groups.len(),1);assert_eq!(valid.groups[0].placement.node_id,0);
         assert!(!root.join("group-zero").exists()); // never create on config validation
+        let mut remote=fixture.clone();
+        remote["authority"]=serde_json::json!({"kind":"remote","operator_signer_sha256_hex":"22".repeat(32),"root_seeds":[{
+            "group_id_hex":"726f6f74","node_id":1,"storage_generation":1,"process_incarnation_hex":"726f6f742d31",
+            "certificate_sha256_hex":"11".repeat(32),"https_uri":"https://localhost:9405","dns_name":"localhost"}]});
+        let mut validated=validate(&remote).unwrap();
+        assert!(validated.take_user_listener().is_err());assert!(validated.take_root_provider().is_err());
+        let remote_authority=validated.take_remote_authority().unwrap();assert_eq!(remote_authority.seeds.len(),1);assert_eq!(remote_authority.operator_signer_sha256,[0x22;32]);assert!(validated.take_remote_authority().is_err());
+        remote["authority"]["backup_provider"]=fixture["authority"]["backup_provider"].clone();
+        assert!(OperatorConfig::parse(&serde_json::to_vec(&remote).unwrap()).is_err());
         let mut duplicate=fixture.clone();duplicate["groups"].as_array_mut().unwrap().push(fixture["groups"][0].clone());
         assert!(validate(&duplicate).is_err());
         let mut low=fixture.clone();low["host"]["max_buffered_payload_bytes"]=serde_json::json!(1);

@@ -24,12 +24,17 @@ fn encode(outcome:ReadOutcome)->wire::ReadCurrentExecutionAnchorResponse{
   ReadOutcome::Observation{route,execution_id,applied_revision,observed_at,live}=>W::Observation(wire::CurrentAnchorObservation{route:Some(wire_route(route)),execution_id,applied_revision:Some(applied_revision),observed_at:Some(wire_time(observed_at)),value:Some(match live{None=>Value::Absent(wire::CurrentAnchorAbsent{}),Some(a)=>Value::Live(wire::CurrentExecutionAnchor{execution_id:a.execution_id,owner_id:a.owner_id,owner_incarnation:a.owner_incarnation,fencing_token:Some(a.fencing_token),acquired_at:Some(wire_time(a.acquired_at)),expires_at:Some(wire_time(a.expires_at))})})}),
  };wire::ReadCurrentExecutionAnchorResponse{result:Some(result)}
 }
-pub struct AnchorService{root:Arc<RunningGroup>,groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
-impl AnchorService{
+pub struct ExecutionOwnerService{root:Arc<RunningGroup>,groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
+impl ExecutionOwnerService{
+ pub fn into_server(self)->wire::execution_owner_service_server::ExecutionOwnerServiceServer<Self>{wire::execution_owner_service_server::ExecutionOwnerServiceServer::new(self).max_decoding_message_size(16*1024).max_encoding_message_size(super::execution_owner_codec::BULK_REPLY_BYTES)}
  /// The supervisor supplies only its authenticated, already recovered
  /// actual group handles. A stale/missing local group is unavailable; never
  /// redirect to an arbitrary requester-provided endpoint. Fresh root
  /// routing is rechecked by the actual read, including the registry group.
+ fn execution_deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{
+  let now=self.clock.now().map_err(|_|ReadFailure::Unavailable)?;
+  ReadDeadline::start(now,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})
+ }
  pub fn new(root:Arc<RunningGroup>,groups:Vec<Arc<RunningGroup>>,max_groups:usize,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>)->io::Result<Self>{
   let cluster=&root.placement().cluster_incarnation;
   if max_groups==0||groups.is_empty()||groups.len()>max_groups||admission.is_closed(){return Err(io::Error::other("invalid exact anchor host authority"))}
@@ -38,13 +43,9 @@ impl AnchorService{
   for group in [&root]{if map.get(&group.placement().group_id).is_none_or(|owned|!Arc::ptr_eq(owned,group)){return Err(io::Error::other("authority group not the exact owned host group"))}}
   Ok(Self{root,groups:map,clock,admission})
  }
- pub fn into_server(self)->wire::execution_anchor_read_service_server::ExecutionAnchorReadServiceServer<Self>{
-  wire::execution_anchor_read_service_server::ExecutionAnchorReadServiceServer::new(self).max_decoding_message_size(16*1024).max_encoding_message_size(16*1024)
- }
-
 }
 #[tonic::async_trait]
-impl wire::execution_anchor_read_service_server::ExecutionAnchorReadService for AnchorService{
+impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOwnerService{
  async fn read_current_execution_anchor(&self,request:Request<wire::ReadCurrentExecutionAnchorRequest>)->Result<Response<wire::ReadCurrentExecutionAnchorResponse>,Status>{
   let cert=super::peer_service::certificate(&request)?;let w=request.into_inner();let route=route(required(w.route,"route presence")?)?;
   let request=ReadRequest{route:route.clone(),execution_id:w.execution_id,absolute_deadline:time(required(w.absolute_deadline,"absolute deadline presence")?)?,minimum_applied_revision:w.minimum_applied_revision};
@@ -58,4 +59,27 @@ impl wire::execution_anchor_read_service_server::ExecutionAnchorReadService for 
   let outcome=target.read_current_execution_anchor(&self.root,registry,request,cert,deadline,self.clock.clone()).await;
   Ok(Response::new(encode(outcome)))
  }
+ async fn mutate_execution_owner(&self,request:Request<wire::ExecutionOwnerMutationRequest>)->Result<Response<wire::ExecutionOwnerMutationResponse>,Status>{
+  use super::execution_owner_codec as c;use wire::execution_owner_mutation_response::Result as W;use meta_protocol::{command_model::TypedResponse,execution_owner_model::ExecutionOwnerRejection};
+  let certificate=super::peer_service::certificate(&request)?;let(route,intent,digest)=c::mutation(request.into_inner())?;
+  let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=self.execution_deadline(intent.absolute_deadline)?;
+   match self.root.mutate_execution_owner(route,intent,digest,certificate,d,self.clock.clone()).await?{TypedResponse::ExecutionOwner(r)=>Ok(W::Receipt(c::receipt(r)?)),TypedResponse::ExecutionOwnerRejected{reason,..}=>Ok(W::Rejected(c::rejection(reason))),TypedResponse::NotAdmitted{..}=>Ok(W::Rejected(c::rejection(ExecutionOwnerRejection::Capacity))),_=>Err(ReadFailure::Unavailable)}
+  }.await.unwrap_or_else(|e|W::Unavailable(c::unavailable(e)));Ok(Response::new(wire::ExecutionOwnerMutationResponse{result:Some(result)}))
+ }
+ async fn resolve_execution_owner(&self,request:Request<wire::ResolveExecutionOwnerRequest>)->Result<Response<wire::ResolveExecutionOwnerResponse>,Status>{
+  use super::{execution_owner_codec as c,worker_registry_codec::applied};use wire::resolve_execution_owner_response::Result as W;use meta_raft::state_machine::ExecutionOperationStatus;
+  let certificate=super::peer_service::certificate(&request)?;let w=request.into_inner();let absolute=time(required(w.status_deadline,"status deadline")?)?;let(route,intent,digest)=c::mutation(required(w.original,"original execution mutation")?)?;let operation_id=intent.operation_id.clone();
+  let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=self.execution_deadline(absolute)?;
+   match self.root.resolve_execution_owner(route,intent,digest,certificate,d,self.clock.clone()).await?{ExecutionOperationStatus::Receipt(r)=>Ok(W::Receipt(c::receipt(r)?)),ExecutionOperationStatus::KnownMissing{applied:log,observed}=>Ok(W::Missing(wire::ExecutionOwnerMissing{operation_id,intent_sha256:digest.to_vec(),applied:Some(applied(log)),observed_at:Some(wire_time(observed))})),ExecutionOperationStatus::Unavailable=>Err(ReadFailure::Unavailable)}
+  }.await.unwrap_or_else(|e|W::Unavailable(c::unavailable(e)));Ok(Response::new(wire::ResolveExecutionOwnerResponse{result:Some(result)}))
+ }
+ async fn read_execution_ownership(&self,request:Request<wire::ReadExecutionOwnershipRequest>)->Result<Response<wire::ReadExecutionOwnershipResponse>,Status>{
+  use super::{execution_owner_codec as c,worker_registry_codec::applied};use wire::{read_execution_ownership_response::Result as W,execution_ownership_observation::Value};
+  let certificate=super::peer_service::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"execution owner route")?)?;let execution_id=w.execution_id;let absolute=time(required(w.absolute_deadline,"execution deadline")?)?;
+  if r.scope_id!=meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE||meta_protocol::state_model::execution_owner_scope(&execution_id).map_err(|_|invalid("execution identity"))?!=r.scope_id{return Err(invalid("exact execution scope"))}
+  let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=self.execution_deadline(absolute)?;let v=self.root.read_execution_ownership(r.clone(),execution_id.clone(),certificate,d,self.clock.clone()).await?;
+   let value=match v.anchor{None=>Value::Missing(wire::CurrentAnchorAbsent{}),Some(a)=>Value::Owner(wire::PersistedExecutionOwnership{anchor:Some(c::anchor(a.anchor)),version:Some(a.version),recovery_drain_state:Some(a.recovery_drain_state.into())})};Ok(W::Observation(wire::ExecutionOwnershipObservation{route:Some(wire_route(r)),execution_id,applied:Some(applied(v.applied)),observed_at:Some(wire_time(v.observed)),value:Some(value)}))
+  }.await.unwrap_or_else(|e|W::Unavailable(c::unavailable(e)));Ok(Response::new(wire::ReadExecutionOwnershipResponse{result:Some(result)}))
+ }
+
 }

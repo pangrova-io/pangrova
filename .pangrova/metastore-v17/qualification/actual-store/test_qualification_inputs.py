@@ -78,6 +78,17 @@ MANDATORY=(
     "state_machine::root_recovery_local::tests::root_backup_reader_exact_cumulative_bound_and_no_extra_seek",
     "state_machine::root_recovery_local::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage",
     "state_machine::read_deadline::tests::actual_recovery_bound_never_resets_or_widens_ordinary",
+    "state_machine::root_recovery_local::tests::actual_root_backup_three_physical_voters_and_exact_log_prefix",
+    "state_machine::root_recovery_local::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge",
+    "state_machine::execution_domain_native::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal",
+    "state_machine::worker_state_native_qualification::worker_watch_native_qualification::actual_root_revocation_fences_worker_transport_without_retiring_lease",
+    "signed_cluster_qualification::actual_signed_three_root_voters_ready_restart_before_release",
+    "bounded_transport::tests::actual_socket_capacity_before_tls_decode",
+    "worker_registry_transport::tests::original_generated_server_rejects_large_ordinary_before_handler",
+    "catalog_baseline_service::capture_memory_tests::aggregate_catalog_memory_precharges_bounded_retained_and_transient",
+    "catalog_baseline_service::capture_memory_tests::cancellation_does_not_release_actual_blocking_capture_capacity",
+    "remote_directory_client::tests::actual_remote_directory_reply_full_identity_and_monotonic_cut",
+    "execution_owner_codec::bulk_wire_tests::original_canonical_bulk_always_has_bounded_real_mutate_and_resolve_reply",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

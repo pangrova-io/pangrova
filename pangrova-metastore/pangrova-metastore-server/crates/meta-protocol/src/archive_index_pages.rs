@@ -57,19 +57,184 @@ impl OriginalPath{
   self.path.proof(&ArchiveDomain{scope:&self.scope,limits,transfer:Some(transfer)})?;Ok(())
  }
 }
+/// Single original selected archive root/transfer relationship validator.
+/// Pure structure only; it cannot grant provider access.
+impl ArchiveRoot{
+ pub fn require_original_transfer(&self,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<Hash,CodecError>{
+  let commitment=self.commitment(limits)?;transfer.encode(0,limits.max_object_bytes)?;
+  if self.scope_id!=transfer.scope_id||self.count>transfer.prior_committed_sequence()?||transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(CodecError::Inconsistent)}Ok(commitment)
+ }
+}
 pub fn read_path(root:&ArchiveRoot,transfer:&ArchiveTransferState,scope:&[u8],operation:&[u8],reader:&mut impl OriginalIndexReader,limits:ArchiveLimits,read_limits:PathReadLimits)->Result<OriginalPath,CodecError>{
- let commitment=root.commitment(limits)?;transfer.encode(0,limits.max_object_bytes)?;
- if root.scope_id!=scope||transfer.scope_id!=scope||root.count>transfer.prior_committed_sequence()?||transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(CodecError::Inconsistent)}
+ let commitment=root.require_original_transfer(transfer,limits)?;
+ if root.scope_id!=scope{return Err(CodecError::Inconsistent)}
  let domain=ArchiveDomain{scope,limits,transfer:Some(transfer)};
  let path=physical::read_path(&domain,node(root).as_ref(),&identity(scope,operation)?,reader,read_limits)?;
  let path=OriginalPath::from_shared(commitment,scope.to_vec(),path,limits)?;
  if path.operation!=operation{return Err(CodecError::Inconsistent)}Ok(path)
 }
+
+/// Prior exact physical bytes are witnesses, never provider authority. The
+/// server starts from its own currently authorized selected ArchiveRoot and
+/// verifies each actual original ancestor before allowing the next exact
+/// immutable ref. A caller namespace/key or logical membership alone cannot
+/// grant a physical read.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum ReadNext{Sibling(u16),Receipt}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ReadAncestor{pub bytes:Vec<u8>,pub next:ReadNext}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct OriginalReadWitness{pub root_commitment:Hash,pub ancestors:Vec<ReadAncestor>}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum OriginalReadUse{Range{offset:u64,length:u64},FixedRetention}
+enum ResolvedArchiveRead{Page(NodeRef,Hash),Receipt(ArchiveLeaf)}
+#[derive(Clone,Debug,Eq,PartialEq)]pub struct OriginalReadEdge{pub object:ImmutableObjectRef,pub next:ReadNext,pub offset:u64,pub length:u64}
+impl OriginalReadWitness{
+ fn check_bounds(limits:PathReadLimits)->Result<(),CodecError>{
+  if limits.max_page_reads==0||limits.max_page_reads>DEPTH+1||limits.max_total_bytes==0||limits.max_total_bytes>(DEPTH as u64+1)*MAX_PAGE_BYTES as u64{return Err(CodecError::Bounds)}Ok(())
+ }
+ fn bytes_bound(&self,limits:PathReadLimits)->Result<u64,CodecError>{
+  Self::check_bounds(limits)?;
+  if self.ancestors.len()>limits.max_page_reads||self.ancestors.len()>DEPTH+1{return Err(CodecError::Bounds)}
+  let mut total=0u64;
+  for (i,a) in self.ancestors.iter().enumerate(){
+   if a.bytes.is_empty()||a.bytes.len()>MAX_PAGE_BYTES||matches!(a.next,ReadNext::Receipt)&&i+1!=self.ancestors.len(){return Err(CodecError::Bounds)}
+   total=total.checked_add(a.bytes.len() as u64).ok_or(CodecError::Bounds)?;
+   if total>limits.max_total_bytes{return Err(CodecError::Bounds)}
+  }Ok(total)
+ }
+ pub fn encode(&self,limits:PathReadLimits)->Result<Vec<u8>,CodecError>{
+  let bytes=self.bytes_bound(limits)?;
+  let mut out=Vec::with_capacity(usize::try_from(bytes).map_err(|_|CodecError::Bounds)?.checked_add(34+7*self.ancestors.len()).ok_or(CodecError::Bounds)?);
+  out.extend(self.root_commitment);out.extend(u16::try_from(self.ancestors.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());
+  for a in &self.ancestors{out.extend(u32::try_from(a.bytes.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());out.extend(&a.bytes);match a.next{ReadNext::Sibling(h)=>{if usize::from(h)>=DEPTH{return Err(CodecError::Bounds)}out.push(1);out.extend(h.to_be_bytes())},ReadNext::Receipt=>out.push(2)}}
+  Ok(out)
+ }
+ pub fn decode(raw:&[u8],limits:PathReadLimits)->Result<Self,CodecError>{
+  Self::check_bounds(limits)?;
+  if raw.len() as u64>limits.max_total_bytes.checked_add(34+7*limits.max_page_reads as u64).ok_or(CodecError::Bounds)?{return Err(CodecError::Bounds)}
+  let mut r=Cursor::new(raw);let root_commitment=hash(&mut r)?;let n=usize::from(r.u16()?);if n>limits.max_page_reads{return Err(CodecError::Bounds)}
+  let mut total=0u64;let mut ancestors=Vec::with_capacity(n);
+  for i in 0..n{let len=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;total=total.checked_add(len as u64).ok_or(CodecError::Bounds)?;
+   if len==0||len>MAX_PAGE_BYTES||total>limits.max_total_bytes{return Err(CodecError::Bounds)}
+   let bytes=r.take(len)?.to_vec();let next=match r.u8()?{1=>{let h=r.u16()?;if usize::from(h)>=DEPTH{return Err(CodecError::Bounds)}ReadNext::Sibling(h)},2 if i+1==n=>ReadNext::Receipt,_=>return Err(CodecError::NonCanonical)};
+   ancestors.push(ReadAncestor{bytes,next});
+  }r.finish()?;Ok(Self{root_commitment,ancestors})
+ }
+ /// Strict no-I/O proof against the exact current root/namespace selected by
+ /// the already-authorized host. Receipt reads are limited to the original
+ /// exact leaf range; page reads use the entire original authenticated page.
+ fn resolve_target(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits)->Result<ResolvedArchiveRead,CodecError>{
+  self.bytes_bound(budget)?;
+  if root.require_original_transfer(transfer,limits)?!=self.root_commitment{return Err(CodecError::Inconsistent)}
+  let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let mut current=node(root).ok_or(CodecError::Inconsistent)?;let mut prefix=[0;32];
+  for a in &self.ancestors{
+   let verified=physical::verify_subtree_bytes(&domain,&current,Some(prefix),&a.bytes,budget.max_total_bytes)?;
+   match a.next{ReadNext::Sibling(h)=>{let h=usize::from(h);if h>=usize::from(current.height){return Err(CodecError::Inconsistent)}current=verified.sibling(h).ok_or(CodecError::Inconsistent)?.clone();prefix=verified.sibling_prefix(h)?;},ReadNext::Receipt=>{let leaf=ArchiveLeaf::decode(verified.body().ok_or(CodecError::Inconsistent)?,limits)?;return Ok(ResolvedArchiveRead::Receipt(leaf));}}
+  }domain.require_object(&current.object)?;Ok(ResolvedArchiveRead::Page(current,prefix))
+ }
+ pub fn require_target(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  target.validate(limits.max_object_bytes)?;let (original,offset,length)=match self.resolve_target(root,transfer,limits,budget)?{ResolvedArchiveRead::Page(n,_)=>(n.object.clone(),0,n.object.size_bytes as u64),ResolvedArchiveRead::Receipt(leaf)=>(leaf.object,leaf.offset,leaf.length)};
+  if &original!=target||matches!(usage,OriginalReadUse::Range{offset:o,length:l} if (o,l)!=(offset,length)){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ /// Derive only candidate proof edges from a just-read exact page. The client
+ /// may keep bounded parent links/raw bytes as untrusted proof material; the
+ /// real provider independently verifies the complete witness on every read.
+ /// No clone of ancestor path per sibling and no local authorization cache.
+ pub fn discover_edges(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,page:&ImmutableObjectRef,bytes:&[u8],limits:ArchiveLimits,budget:PathReadLimits)->Result<Vec<OriginalReadEdge>,CodecError>{
+  let ResolvedArchiveRead::Page(node,prefix)=self.resolve_target(root,transfer,limits,budget)?else{return Err(CodecError::Inconsistent)};if node.object!=*page{return Err(CodecError::Inconsistent)}
+  if self.bytes_bound(budget)?.checked_add(bytes.len() as u64).is_none_or(|n|n>budget.max_total_bytes){return Err(CodecError::Bounds)}
+  let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let verified=physical::verify_subtree_bytes(&domain,&node,Some(prefix),bytes,budget.max_total_bytes)?;let leaf=ArchiveLeaf::decode(verified.body().ok_or(CodecError::Inconsistent)?,limits)?;
+  let mut edges=Vec::new();for h in 0..usize::from(node.height){if let Some(n)=verified.sibling(h){edges.push(OriginalReadEdge{object:n.object.clone(),next:ReadNext::Sibling(h as u16),offset:0,length:n.object.size_bytes as u64});}}edges.push(OriginalReadEdge{object:leaf.object,next:ReadNext::Receipt,offset:leaf.offset,length:leaf.length});Ok(edges)
+ }
+
+}
+
+
+/// Concrete service must authenticate the current original business actor
+/// and reselect the exact archive root/namespace before each provider read.
+/// The portable witness is only reachability evidence; never authority.
+pub trait WitnessedArchiveReader {
+ fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&OriginalReadWitness)->Result<Vec<u8>,CodecError>;
+}
+struct WitnessTraversal<'a,R>{
+ root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits,
+ provider:&'a mut R,witness:OriginalReadWitness,last:Option<(NodeRef,Vec<u8>)>,
+ pages:usize,charged:u64,
+}
+impl<'a,R:WitnessedArchiveReader> WitnessTraversal<'a,R>{
+ fn new(root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits,provider:&'a mut R)->Result<Self,CodecError>{
+  OriginalReadWitness::check_bounds(budget)?;
+  Ok(Self{root,transfer,limits,budget,provider,witness:OriginalReadWitness{root_commitment:root.commitment(limits)?,ancestors:Vec::new()},last:None,pages:0,charged:0})
+ }
+ fn append_last(&mut self,object:&ImmutableObjectRef,next:ReadNext,offset:u64,length:u64)->Result<(),CodecError>{
+  let (node,bytes)=self.last.take().ok_or(CodecError::Inconsistent)?;
+  // At most DEPTH siblings in one original page. Keep only the one selected
+  // edge (not a cloned ancestor chain for every sibling). Height is explicit,
+  // so identical immutable objects reused at distinct subtree heights cannot
+  // select the wrong physical proof.
+  let edges=self.witness.discover_edges(self.root,self.transfer,&node.object,&bytes,self.limits,self.budget)?;
+  let mut matches=edges.iter().filter(|e|e.object==*object&&e.next==next&&e.offset==offset&&e.length==length);
+  if matches.next().is_none()||matches.next().is_some(){return Err(CodecError::Inconsistent)}
+  self.witness.ancestors.push(ReadAncestor{bytes,next});
+  self.witness.require_target(self.root,self.transfer,object,OriginalReadUse::Range{offset,length},self.limits,self.budget)
+ }
+ fn read_leaf(&mut self,leaf:&ArchiveLeaf)->Result<Vec<u8>,CodecError>{
+  self.append_last(&leaf.object,ReadNext::Receipt,leaf.offset,leaf.length)?;
+  // The original canonical leaf bounds the receipt bytes before I/O.
+  leaf.encode(self.limits)?;
+  let bytes=self.provider.read_exact(&leaf.object,OriginalReadUse::Range{offset:leaf.offset,length:leaf.length},&self.witness)?;
+  leaf.verify_receipt_bytes(&bytes,self.limits)?;Ok(bytes)
+ }
+}
+impl<R:WitnessedArchiveReader> OriginalIndexReader for WitnessTraversal<'_,R>{
+ fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
+  // No bare object lookup in this current-authority adapter.
+  Err(CodecError::Inconsistent)
+ }
+ fn read_subtree(&mut self,node:&NodeRef,expected_prefix:Option<Hash>)->Result<Vec<u8>,CodecError>{
+  let length=u64::try_from(node.object.size_bytes).map_err(|_|CodecError::Bounds)?;
+  let pages=self.pages.checked_add(1).ok_or(CodecError::Bounds)?;
+  let charged=self.charged.checked_add(length).ok_or(CodecError::Bounds)?;
+  if pages>self.budget.max_page_reads||charged>self.budget.max_total_bytes{return Err(CodecError::Bounds)}
+  if pages==1{if self.last.is_some()||!self.witness.ancestors.is_empty(){return Err(CodecError::Inconsistent)}}
+  else{self.append_last(&node.object,ReadNext::Sibling(node.height),0,length)?;}
+  let ResolvedArchiveRead::Page(selected,prefix)=self.witness.resolve_target(self.root,self.transfer,self.limits,self.budget)?else{return Err(CodecError::Inconsistent)};
+  if selected!=*node||expected_prefix.is_some_and(|p|p!=prefix){return Err(CodecError::Inconsistent)}
+  let bytes=self.provider.read_exact(&node.object,OriginalReadUse::Range{offset:0,length},&self.witness)?;
+  let _verified=physical::verify_subtree_bytes(&ArchiveDomain{scope:&self.root.scope_id,limits:self.limits,transfer:Some(self.transfer)},node,expected_prefix,&bytes,length)?;
+  self.pages=pages;self.charged=charged;self.last=Some((node.clone(),bytes.clone()));Ok(bytes)
+ }
+}
+/// Same original immutable path parser for terminal receipt retirement or
+/// replay. Caller must have selected the actual current scope with ReadIndex
+/// and current original authority and recheck the same root before mutation.
+pub fn read_original_path<R:WitnessedArchiveReader>(root:&ArchiveRoot,transfer:&ArchiveTransferState,scope:&[u8],operation:&[u8],reader:&mut R,limits:ArchiveLimits,budget:PathReadLimits)->Result<OriginalPath,CodecError>{
+ let mut traversal=WitnessTraversal::new(root,transfer,limits,budget,reader)?;
+ read_path(root,transfer,scope,operation,&mut traversal,limits,budget)
+}
+/// Exact hot-miss proof construction: no provider I/O on a proven empty root,
+/// authenticated path absence only, conflicting old digest without unrelated
+/// receipt read, and actual original immutable exact-range bytes on replay.
+/// Any missing/stale/short/corrupt external page or receipt remains error.
+pub fn read_admission_evidence<R:WitnessedArchiveReader>(root:&ArchiveRoot,transfer:&ArchiveTransferState,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,reader:&mut R,limits:ArchiveLimits,budget:PathReadLimits)->Result<retention::ArchiveAdmissionEvidence,CodecError>{
+ kind.require_scope(scope)?;
+ let mut traversal=WitnessTraversal::new(root,transfer,limits,budget,reader)?;
+ let proof=read_path(root,transfer,scope,operation,&mut traversal,limits,budget)?.proof()?;
+ let archived_receipt_bytes=match lookup(root,scope,operation,kind,intent_sha256,Some(&proof),limits)?{
+  LookupDecision::Unavailable=>return Err(CodecError::Inconsistent),
+  LookupDecision::ProvenNonmembership|LookupDecision::Conflict=>None,
+  LookupDecision::Historical(leaf)=>Some(traversal.read_leaf(&leaf)?),
+ };
+ retention::ArchiveAdmissionEvidence::from_proof(&retention::ArchiveAdmissionProof{membership:proof,archived_receipt_bytes},limits)
+}
+
 fn change(root:&ArchiveRoot,path:&OriginalPath,leaf:&ArchiveLeaf,limits:ArchiveLimits)->Result<physical::PageChange,CodecError>{
  if root.commitment(limits)?!=path.root_commitment||root.scope_id!=path.scope||path.scope!=leaf.scope_id||path.operation!=leaf.operation_id||path.leaf.is_some(){return Err(CodecError::Inconsistent)}
  let domain=ArchiveDomain{scope:&path.scope,limits,transfer:None};let body=leaf.encode(limits)?;
  physical::prepare_change(&domain,node(root).as_ref(),&path.path,None,Some(&body))
 }
+
 pub fn prepare_page(root:&ArchiveRoot,path:&OriginalPath,leaf:&ArchiveLeaf,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{Ok(change(root,path,leaf,limits)?.bytes().ok_or(CodecError::Inconsistent)?.to_vec())}
 pub fn verify_page_insert(root:&ArchiveRoot,path:&OriginalPath,leaf:&ArchiveLeaf,live_receipt:&[u8],new_index_object:ImmutableObjectRef,verified_page_bytes:&[u8],coverage:ArchiveInsertCoverage,limits:ArchiveLimits)->Result<ArchiveRootCandidate,CodecError>{
  let change=change(root,path,leaf,limits)?;
@@ -82,38 +247,38 @@ pub fn verify_page_insert(root:&ArchiveRoot,path:&OriginalPath,leaf:&ArchiveLeaf
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{authenticated_index::test_support::Tree,command_model::{TypedResponse,RenewalRejection},state_model::PersistedRenewalReceipt};
+ use crate::{authenticated_index::test_support::Tree};
  use std::collections::BTreeMap;
  fn reads()->PathReadLimits{PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1)*MAX_PAGE_BYTES as u64}}
  fn limits()->ArchiveLimits{ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:16,max_leaf_bytes:8192}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:format!("v-{}",key.replace('/',"-")),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
  fn namespace()->super::super::transfer::ArchiveNamespace{super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()}}
- fn transfer(highwater:u64)->ArchiveTransferState{ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle}}
- fn key(sequence:u64,kind:super::super::transfer::SlotKind)->String{namespace().key(b"cluster",b"scope",sequence,kind).unwrap()}
+ fn transfer(highwater:u64)->ArchiveTransferState{ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),namespace:namespace(),highwater,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle}}
+ fn key(sequence:u64,kind:super::super::transfer::SlotKind)->String{namespace().key(b"cluster",crate::root_directory_model::EXECUTION_OWNER_SCOPE,sequence,kind).unwrap()}
  fn leaf(op:&[u8],sequence:u64)->(ArchiveLeaf,Vec<u8>){
-  let receipt=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:op.to_vec(),intent_sha256:[3;32],applied_revision:8,reason:RenewalRejection::Capacity},absolute_deadline:InstantValue{epoch_second:100,nano:0}});
-  let bytes=receipt.encode(limits().max_receipt_payload).unwrap();let leaf=ArchiveLeaf{scope_id:b"scope".to_vec(),operation_id:op.to_vec(),kind:ReceiptKind::RenewOwned,intent_sha256:[3;32],absolute_deadline:receipt.absolute_deadline().unwrap(),applied_revision:8,object:object(&key(sequence,super::super::transfer::SlotKind::Receipt),&bytes),offset:0,length:bytes.len() as u64,receipt_sha256:sha(&bytes)};(leaf,bytes)
+  let receipt=crate::execution_owner_model::fixture_bulk_capacity(op.to_vec(),[3;32],8,InstantValue{epoch_second:100,nano:0});
+  let bytes=receipt.encode(limits().max_receipt_payload).unwrap();let leaf=ArchiveLeaf{scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),operation_id:op.to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:receipt.absolute_deadline().unwrap(),applied_revision:8,object:object(&key(sequence,super::super::transfer::SlotKind::Receipt),&bytes),offset:0,length:bytes.len() as u64,receipt_sha256:sha(&bytes)};(leaf,bytes)
  }
  #[derive(Default)]struct Fixture{pages:BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,reads:usize}
  impl OriginalIndexReader for Fixture{fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.reads+=1;let (exact,bytes)=self.pages.get(&object.object_key).ok_or(CodecError::Inconsistent)?;if exact!=object{return Err(CodecError::Inconsistent)}Ok(bytes.clone())}}
  fn insert(root:&ArchiveRoot,fixture:&mut Fixture,op:&[u8],i:usize)->ArchiveRoot{
-  let (leaf,raw)=leaf(op,i as u64+1);let path=read_path(root,&transfer(i as u64),b"scope",op,fixture,limits(),reads()).unwrap();assert!(path.leaf.is_none());
+  let (leaf,raw)=leaf(op,i as u64+1);let path=read_path(root,&transfer(i as u64),crate::root_directory_model::EXECUTION_OWNER_SCOPE,op,fixture,limits(),reads()).unwrap();assert!(path.leaf.is_none());
   let bytes=prepare_page(root,&path,&leaf,limits()).unwrap();let object=object(&key(i as u64+1,super::super::transfer::SlotKind::Index),&bytes);
   let candidate=verify_page_insert(root,&path,&leaf,&raw,object.clone(),&bytes,fixture_coverage(&leaf.object,&object,limits()),limits()).unwrap();
   fixture.pages.insert(object.object_key.clone(),(object,bytes));candidate.next
  }
  #[test]fn persistent_one_page_insert_and_exact_bounded_lookup(){
-  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(b"scope".to_vec()).unwrap();let mut tree=Tree::new(DOMAIN);
+  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();let mut tree=Tree::new(DOMAIN);
   for i in 0..16{let op=format!("op-{i}");root=insert(&root,&mut fixture,op.as_bytes(),i);
-   let(leaf,_)=leaf(op.as_bytes(),i as u64+1);tree.set(operation_key(b"scope",op.as_bytes()).unwrap(),Some(leaf.index_leaf(limits()).unwrap())).unwrap();assert_eq!(root.tree_sha256,tree.root());}
+   let(leaf,_)=leaf(op.as_bytes(),i as u64+1);tree.set(operation_key(crate::root_directory_model::EXECUTION_OWNER_SCOPE,op.as_bytes()).unwrap(),Some(leaf.index_leaf(limits()).unwrap())).unwrap();assert_eq!(root.tree_sha256,tree.root());}
   assert_eq!(fixture.pages.len(),16);assert_eq!(root.count,16);fixture.reads=0;
-  assert!(read_path(&root,&transfer(16),b"scope",b"op-0",&mut fixture,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:1}).is_err());assert_eq!(fixture.reads,0);
-  for i in 0..16{let op=format!("op-{i}");fixture.reads=0;let path=read_path(&root,&transfer(16),b"scope",op.as_bytes(),&mut fixture,limits(),reads()).unwrap();
+  assert!(read_path(&root,&transfer(16),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"op-0",&mut fixture,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:1}).is_err());assert_eq!(fixture.reads,0);
+  for i in 0..16{let op=format!("op-{i}");fixture.reads=0;let path=read_path(&root,&transfer(16),crate::root_directory_model::EXECUTION_OWNER_SCOPE,op.as_bytes(),&mut fixture,limits(),reads()).unwrap();
    let canonical=path.encode(limits()).unwrap();let path=OriginalPath::decode(&canonical,limits()).unwrap();assert_eq!(path.encode(limits()).unwrap(),canonical);
    assert_eq!(path.leaf.as_ref().unwrap().operation_id,op.as_bytes());assert!(fixture.reads<=DEPTH+1);
-   let p=path.proof().unwrap();assert!(matches!(lookup(&root,b"scope",op.as_bytes(),ReceiptKind::RenewOwned,[3;32],Some(&p),limits()).unwrap(),LookupDecision::Historical(_)));}
-  let absent=read_path(&root,&transfer(16),b"scope",b"not-present",&mut fixture,limits(),reads()).unwrap();assert!(absent.leaf.is_none());
-  assert_eq!(lookup(&root,b"scope",b"not-present",ReceiptKind::RenewOwned,[3;32],Some(&absent.proof().unwrap()),limits()).unwrap(),LookupDecision::ProvenNonmembership);
+   let p=path.proof().unwrap();assert!(matches!(lookup(&root,crate::root_directory_model::EXECUTION_OWNER_SCOPE,op.as_bytes(),ReceiptKind::ExecutionOwner,[3;32],Some(&p),limits()).unwrap(),LookupDecision::Historical(_)));}
+  let absent=read_path(&root,&transfer(16),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"not-present",&mut fixture,limits(),reads()).unwrap();assert!(absent.leaf.is_none());
+  assert_eq!(lookup(&root,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"not-present",ReceiptKind::ExecutionOwner,[3;32],Some(&absent.proof().unwrap()),limits()).unwrap(),LookupDecision::ProvenNonmembership);
  }
  #[test]fn full_reachable_retention_exact_multi_step_and_missing_original_denies(){
   use coverage::{CoverageBudget,CoverageCursor,CoverageStep,OriginalCoverageReader};
@@ -124,33 +289,91 @@ mod tests{
    let retained=if o.object_key==key(1,super::super::transfer::SlotKind::Index){InstantValue{epoch_second:400,nano:0}}else{InstantValue{epoch_second:500,nano:0}};
    super::super::safety::FixedRetentionEvidence::from_provider_observation(o,InstantValue{epoch_second:210,nano:0},required,retained,limits().max_object_bytes)
   }}
-  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(b"scope".to_vec()).unwrap();
+  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
   for i in 0..16{root=insert(&root,&mut fixture,format!("cover-{i}").as_bytes(),i);}
   assert_eq!(root.min_retained_through,Some(InstantValue{epoch_second:300,nano:0}));
   let mut reader=Retained{fixture,fail_receipt:false,retention_calls:0};let required=InstantValue{epoch_second:350,nano:0};let now=InstantValue{epoch_second:210,nano:0};
-  let transfer=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater:16,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};
+  let transfer=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),namespace:namespace(),highwater:16,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};
   let mut cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();let budget=CoverageBudget{max_pages:2,max_page_bytes:2*MAX_PAGE_BYTES as u64,max_retention_calls:4,max_logical_receipt_bytes:2*MAX_PAGE_BYTES as u64};let mut steps=0;
-  loop{steps+=1;match cursor.step(&root,&transfer,&mut reader,now,limits(),budget).unwrap(){CoverageStep::More{cursor:next,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);let checkpoint=next.checkpoint_bytes(&transfer,limits()).unwrap();let reference=object("archive/checkpoint",&checkpoint);cursor=CoverageCursor::restore_selected_checkpoint(&root,&transfer,&reference,&checkpoint,limits()).unwrap();},CoverageStep::Complete{coverage,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);assert_eq!(coverage.exact_count(),16);assert_eq!(coverage.minimum(),InstantValue{epoch_second:400,nano:0});assert_eq!(coverage.expected_root(),root.commitment(limits()).unwrap());let renewed=coverage.candidate_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());break;}}}
+  loop{steps+=1;match cursor.step(&root,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).unwrap(){CoverageStep::More{cursor:next,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);let checkpoint=next.checkpoint_bytes(&transfer,limits()).unwrap();let reference=object("archive/checkpoint",&checkpoint);cursor=CoverageCursor::restore_selected_checkpoint(&root,&transfer,&reference,&checkpoint,limits()).unwrap();},CoverageStep::Complete{coverage,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);assert_eq!(coverage.exact_count(),16);assert_eq!(coverage.minimum(),InstantValue{epoch_second:400,nano:0});assert_eq!(coverage.expected_root(),root.commitment(limits()).unwrap());let renewed=coverage.candidate_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());break;}}}
   assert!(steps>=8);assert_eq!(reader.retention_calls,32);
   let mut changed=transfer.clone();changed.highwater+=1;let prior_reads=reader.fixture.reads;
-  assert!(cursor.step(&root,&changed,&mut reader,now,limits(),budget).is_err());assert_eq!(reader.fixture.reads,prior_reads);
+  assert!(cursor.step(&root,&changed,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());assert_eq!(reader.fixture.reads,prior_reads);
   changed=transfer.clone();changed.namespace.scope_sha256=[2;32];assert!(CoverageCursor::begin(&root,&changed,required,limits()).is_err());
-  let before_bad=reader.fixture.reads;assert!(read_path(&root,&changed,b"scope",b"new",&mut reader,limits(),reads()).is_err());assert_eq!(reader.fixture.reads,before_bad);
-  let selected_path=read_path(&root,&transfer,b"scope",b"new",&mut reader,limits(),reads()).unwrap();selected_path.require_original_namespace(&transfer,limits()).unwrap();assert!(selected_path.require_original_namespace(&changed,limits()).is_err());
+  let before_bad=reader.fixture.reads;assert!(read_path(&root,&changed,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"new",&mut reader,limits(),reads()).is_err());assert_eq!(reader.fixture.reads,before_bad);
+  let selected_path=read_path(&root,&transfer,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"new",&mut reader,limits(),reads()).unwrap();selected_path.require_original_namespace(&transfer,limits()).unwrap();assert!(selected_path.require_original_namespace(&changed,limits()).is_err());
 
-  let mut wrong=root.clone();wrong.min_retained_through=Some(InstantValue{epoch_second:301,nano:0});assert!(cursor.step(&wrong,&transfer,&mut reader,now,limits(),budget).is_err());
-  reader.fail_receipt=true;let cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();assert!(cursor.step(&root,&transfer,&mut reader,now,limits(),budget).is_err());
+  let mut wrong=root.clone();wrong.min_retained_through=Some(InstantValue{epoch_second:301,nano:0});assert!(cursor.step(&wrong,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());
+  reader.fail_receipt=true;let cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();assert!(cursor.step(&root,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());
+ }
+ #[test]fn captured_page_witness_produces_only_exact_typed_child_or_receipt_edges(){
+  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();for i in 0..8{root=insert(&root,&mut fixture,format!("proof-{i}").as_bytes(),i);}
+  let transfer=transfer(8);let node=node(&root).unwrap();let raw=fixture.read_original(&node.object).unwrap();let bounds=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:2*1024*1024};let direct=OriginalReadWitness{root_commitment:root.commitment(limits()).unwrap(),ancestors:vec![]};
+  let edges=direct.discover_edges(&root,&transfer,&node.object,&raw,limits(),bounds).unwrap();assert!(edges.iter().any(|e|e.next==ReadNext::Receipt));
+  for edge in edges{let proof=OriginalReadWitness{root_commitment:direct.root_commitment,ancestors:vec![ReadAncestor{bytes:raw.clone(),next:edge.next.clone()}]};proof.require_target(&root,&transfer,&edge.object,OriginalReadUse::Range{offset:edge.offset,length:edge.length},limits(),bounds).unwrap();let mut wrong=edge.object.clone();wrong.version_id="different".into();assert!(proof.require_target(&root,&transfer,&wrong,OriginalReadUse::FixedRetention,limits(),bounds).is_err());}
+  let mut corrupt=raw;corrupt[0]^=1;assert!(direct.discover_edges(&root,&transfer,&node.object,&corrupt,limits(),bounds).is_err());
+ }
+
+ #[test]fn witnessed_actual_multi_page_hot_miss_receipt_range_and_fail_closed(){
+  struct Provider<'a>{root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,objects:&'a BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,pages:usize,receipts:usize,corrupt_receipt:bool,deny:bool}
+  impl WitnessedArchiveReader for Provider<'_>{
+   fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&OriginalReadWitness)->Result<Vec<u8>,CodecError>{
+    if self.deny{return Err(CodecError::Inconsistent)}
+    witness.require_target(self.root,self.transfer,object,usage,limits(),reads())?;
+    let OriginalReadUse::Range{offset,length}=usage else{return Err(CodecError::Inconsistent)};
+    let(exact,bytes)=self.objects.get(&object.object_key).ok_or(CodecError::Inconsistent)?;
+    if exact!=object||sha(bytes)!=object.content_sha256{return Err(CodecError::Checksum)}
+    let start=usize::try_from(offset).map_err(|_|CodecError::Bounds)?;let end=start.checked_add(usize::try_from(length).map_err(|_|CodecError::Bounds)?).ok_or(CodecError::Bounds)?;
+    let mut out=bytes.get(start..end).ok_or(CodecError::Bounds)?.to_vec();
+    if object.object_key.ends_with("/receipt"){self.receipts+=1;if self.corrupt_receipt{out[0]^=1;}}else{self.pages+=1;}
+    Ok(out)
+   }
+  }
+  let scope=crate::root_directory_model::EXECUTION_OWNER_SCOPE;let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(scope.to_vec()).unwrap();
+  let zero=transfer(0);let mut nothing=Provider{root:&root,transfer:&zero,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:true};
+  let proof=read_admission_evidence(&root,&zero,scope,b"empty",ReceiptKind::ExecutionOwner,[3;32],&mut nothing,limits(),reads()).unwrap();
+  assert_eq!(retention::resolve_admission(&root,scope,b"empty",ReceiptKind::ExecutionOwner,[3;32],None,Some(&proof.decode_for_policy(limits()).unwrap()),limits()).unwrap(),retention::AdmissionDecision::ProvenNewOperation);
+  for i in 0..16usize{
+   let op=format!("witness-{i}");
+   let(mut leaf,raw)=leaf(op.as_bytes(),i as u64+1);
+   let mut chunk=b"immutable prefix".to_vec();leaf.offset=chunk.len()as u64;chunk.extend(&raw);chunk.extend(b"immutable suffix");
+   leaf.object=object(&key(i as u64+1,super::super::transfer::SlotKind::Receipt),&chunk);
+   let path=read_path(&root,&transfer(i as u64),scope,op.as_bytes(),&mut fixture,limits(),reads()).unwrap();
+   let page=prepare_page(&root,&path,&leaf,limits()).unwrap();let index=object(&key(i as u64+1,super::super::transfer::SlotKind::Index),&page);
+   root=verify_page_insert(&root,&path,&leaf,&raw,index.clone(),&page,fixture_coverage(&leaf.object,&index,limits()),limits()).unwrap().next;
+   fixture.pages.insert(index.object_key.clone(),(index,page));fixture.pages.insert(leaf.object.object_key.clone(),(leaf.object,chunk));
+  }
+  let t=transfer(16);let mut p=Provider{root:&root,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
+  let e=read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).unwrap();
+  assert!(p.pages>1);assert_eq!(p.receipts,1);
+  let decision=retention::resolve_admission(&root,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],None,Some(&e.decode_for_policy(limits()).unwrap()),limits()).unwrap();
+  assert!(matches!(decision,retention::AdmissionDecision::ExactReplay(r) if r.operation_id().unwrap()==b"witness-0"));
+  let e=read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[4;32],&mut p,limits(),reads()).unwrap();
+  assert_eq!(p.receipts,1);assert_eq!(retention::resolve_admission(&root,scope,b"witness-0",ReceiptKind::ExecutionOwner,[4;32],None,Some(&e.decode_for_policy(limits()).unwrap()),limits()).unwrap(),retention::AdmissionDecision::Conflict);
+  let e=read_admission_evidence(&root,&t,scope,b"new-operation",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).unwrap();
+  assert_eq!(retention::resolve_admission(&root,scope,b"new-operation",ReceiptKind::ExecutionOwner,[3;32],None,Some(&e.decode_for_policy(limits()).unwrap()),limits()).unwrap(),retention::AdmissionDecision::ProvenNewOperation);assert_eq!(p.receipts,1);
+  assert!(read_original_path(&root,&t,scope,b"new-operation",&mut p,limits(),reads()).unwrap().leaf.is_none());
+  let count=p.pages;assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:1}).is_err());assert_eq!(p.pages,count);
+  p.corrupt_receipt=true;assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).is_err());
+  p.deny=true;assert!(read_admission_evidence(&root,&t,scope,b"new-operation",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).is_err());
+  drop(p);let removed=fixture.pages.remove(&key(1,super::super::transfer::SlotKind::Receipt)).unwrap();
+  let mut p=Provider{root:&root,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
+  assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).is_err());drop(p);
+  fixture.pages.insert(removed.0.object_key.clone(),removed);
+  let mut stale=root.clone();stale.min_retained_through=Some(InstantValue{epoch_second:301,nano:0});
+  let mut stale_provider=Provider{root:&stale,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
+  assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut stale_provider,limits(),reads()).is_err());assert_eq!(stale_provider.pages,0);
  }
  #[test]fn missing_corrupt_old_page_and_stale_evidence_never_admit(){
-  let mut fixture=Fixture::default();let empty=ArchiveRoot::empty(b"scope".to_vec()).unwrap();let stale=read_path(&empty,&transfer(0),b"scope",b"new",&mut fixture,limits(),reads()).unwrap();
+  let mut fixture=Fixture::default();let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();let stale=read_path(&empty,&transfer(0),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"new",&mut fixture,limits(),reads()).unwrap();
   let first=insert(&empty,&mut fixture,b"first",0);let second=insert(&first,&mut fixture,b"second",1);
   let (new,raw)=leaf(b"new",3);assert!(prepare_page(&second,&stale,&new,limits()).is_err());
-  let path=read_path(&second,&transfer(2),b"scope",b"new",&mut fixture,limits(),reads()).unwrap();let page=prepare_page(&second,&path,&new,limits()).unwrap();let mut wrong=object("archive/new",&page);wrong.content_sha256[0]^=1;
+  let path=read_path(&second,&transfer(2),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"new",&mut fixture,limits(),reads()).unwrap();let page=prepare_page(&second,&path,&new,limits()).unwrap();let mut wrong=object("archive/new",&page);wrong.content_sha256[0]^=1;
   assert!(verify_page_insert(&second,&path,&new,&raw,wrong.clone(),&page,fixture_coverage(&new.object,&wrong,limits()),limits()).is_err());
-  let old=fixture.pages.remove(&key(1,super::super::transfer::SlotKind::Index)).unwrap();assert!(read_path(&second,&transfer(2),b"scope",b"first",&mut fixture,limits(),reads()).is_err());
+  let old=fixture.pages.remove(&key(1,super::super::transfer::SlotKind::Index)).unwrap();assert!(read_path(&second,&transfer(2),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"first",&mut fixture,limits(),reads()).is_err());
   fixture.pages.insert(key(1,super::super::transfer::SlotKind::Index),old); // exact fixture key only
   let root_object=&second.index.as_ref().unwrap().object;fixture.pages.get_mut(&root_object.object_key).unwrap().1[0]^=1;
-  assert!(read_path(&second,&transfer(2),b"scope",b"second",&mut fixture,limits(),reads()).is_err());
+  assert!(read_path(&second,&transfer(2),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"second",&mut fixture,limits(),reads()).is_err());
  }
 }
 

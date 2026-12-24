@@ -25,14 +25,15 @@ use meta_state_machine::{WorkerSnapshotProof,require_member,require_retired_rela
 use super::apply_core::{ApplyCore,Inner};
 use meta_storage::{ArtifactStore,SnapshotData as PhysicalSnapshot,StagingFile};
 use super::snapshot_install_data::{SnapshotData,Provenance,SnapshotArchiveAuthority,SnapshotGrantIdentity,FinalGrantCheck};
-use meta_protocol::snapshot_install_grant::{self,SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT};
+use meta_protocol::snapshot_install_grant::{self,FEATURE_SNAPSHOT_INSTALL_GRANT};
+use meta_protocol::scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse};
 use meta_state_machine::ApplyLimits;
 use crate::recovery_floor_guard::{self,Gate as RecoveryGate,GroupRecoveryRuntime};
 use super::{root_recovery_local::{RootCaptureFacts,RootRecoveryArchiveSession,read_released_floor_authority},read_deadline::ReadDeadline};
 use meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage;
 
 struct FloorArtifact{
-    facts:RootCaptureFacts,grant:SnapshotGrantIdentity,session:Option<std::sync::Mutex<Box<dyn RootRecoveryArchiveSession>>>,deadline:ReadDeadline,
+    facts:RootCaptureFacts,grants:Vec<SnapshotGrantIdentity>,session:Option<std::sync::Mutex<Box<dyn RootRecoveryArchiveSession>>>,deadline:ReadDeadline,
     last_observed:meta_protocol::command_model::InstantValue,
 }
 struct CapturedSnapshot{data:PhysicalSnapshot,floor:Option<FloorArtifact>,already_selected:bool}
@@ -51,7 +52,7 @@ impl FloorHydrationPlan{
             let mut capture=owner.hydrate_floor(context,facts,apply,deadline)?;
             let floor=capture.floor.as_mut().ok_or_else(||err("actual floor hydration proof missing"))?;
             let mut session=floor.session.take().ok_or_else(||err("floor provider session already consumed"))?.into_inner().map_err(|_|err("floor provider session poisoned"))?;
-            if session.local_grants()?.as_slice()!=[floor.grant.clone()]{return Err(err("floor current provider role changed before selection"))}
+            if session.local_grants()?!=floor.grants{return Err(err("floor current provider role changed before selection"))}
             let now=session.current_clock()?;
             if now.nano%1000!=0||now>=floor.facts.expires_at||floor.deadline.check(now,Some(floor.last_observed)).is_err(){return Err(err("floor provider authority expired before selection"))}
             floor.last_observed=now;drop(session);
@@ -77,7 +78,13 @@ pub struct SnapshotRuntimeLimits {
     pub uniqueness_records:usize,
     pub uniqueness_bytes:usize,
 }
+enum NewGroupMarker{
+ Root(meta_protocol::root_genesis::RootGenesisCommitment),
+ Target(meta_protocol::group_provision_model::GroupBootstrapMarker),
+ #[cfg(test)] Diagnostic,
+}
 struct SnapshotOwner{
+    crypto:Arc<rustls::crypto::CryptoProvider>,
     artifacts:ArtifactStore,
     cluster:Vec<u8>,
     group:Vec<u8>,
@@ -102,15 +109,16 @@ impl SnapshotOwner {
             let id=manifest.last_applied.ok_or(CodecError::Inconsistent)?;
             match &w.value{WatchRelativeValue::Event(e)=>if !e.position.log.at_or_before(id){return Err(CodecError::Inconsistent)},WatchRelativeValue::Watermark(m)=>m.require_applied(id)?}
         }
-        if let RelativeValue::SnapshotInstallGrant(grant)=&rec.value{
-            if manifest.last_applied.is_none_or(|id|!grant.last_change_log.at_or_before(id))||grant.target.cluster_incarnation!=self.cluster||grant.target.group_id!=self.group{return Err(CodecError::Inconsistent)}
+        if let RelativeValue::SnapshotInstallGrant(cell)=&rec.value{
+            if manifest.last_applied.is_none_or(|id|!cell.revision.at_or_before(id)){return Err(CodecError::Inconsistent)}
+            for v in cell.current.iter().chain(cell.pending.iter()).chain(cell.ordinary.iter()){let grant=&v.record;if grant.target.cluster_incarnation!=self.cluster||grant.target.group_id!=self.group{return Err(CodecError::Inconsistent)}}
         }
         if let RelativeValue::Directory(directory)=&rec.value{
             if let meta_protocol::root_directory_model::DirectoryRelativeValue::GenesisHistory(history)=&directory.value{
                 history.require_applied(manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;
             }
         }
-        if let RelativeValue::SnapshotArchiveAdminRole(role)=&rec.value{if manifest.last_applied.is_none_or(|id|!role.last_change.at_or_before(id)){return Err(CodecError::Inconsistent)}}
+        if let RelativeValue::SnapshotArchiveAdminRole(cell)=&rec.value{if manifest.last_applied.is_none_or(|id|!cell.revision.at_or_before(id)){return Err(CodecError::Inconsistent)}}
         if let RelativeValue::Route{binding,..}=&rec.value {
             if binding.cluster_incarnation!=self.cluster||binding.group_id!=self.group{return Err(CodecError::Inconsistent)}
         }
@@ -121,10 +129,26 @@ impl SnapshotOwner {
         view.read(family,key).map_err(ioerr)?.ok_or_else(||err("snapshot generation missing exact referenced record"))
     }
 
+    fn recovery_version_closure(&self,view:&ReadView<'_>,g:u64,manifest:&SnapshotManifest,route:&meta_protocol::command_model::MetaScopeRoute,usage:&RecoveryVersionUse)->io::Result<()> {
+        use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState},root_scope_model::{scope_recovery_pending_key,ScopeRecoveryPending},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified},group_recovery_floor::{group_recovery_floor_key,GroupRecoveryFloor}};
+        let prior=manifest.last_applied.ok_or_else(||err("recovery version missing full applied boundary"))?;
+        match usage{RecoveryVersionUse::Ordinary=>{if route.scope_id!=root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(err("ordinary root role/grant cannot authorize a non-root scope"))}Ok(())},RecoveryVersionUse::ScopedOrdinary(witness)=>{
+            let q=ScopeRecoveryQualified::decode(&Self::get(view,Family::State,&scope_recovery_qualified_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let(_,policy)=ArchiveRetentionPolicy::decode(&Self::get(view,Family::State,&state_model::archive_retention_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let(_,budget)=ReceiptBudget::decode(&Self::get(view,Family::State,&state_model::receipt_budget_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;witness.require_current(&q,&r,&policy,&budget,prior).map_err(ioerr)
+        },RecoveryVersionUse::Pending(attempt)=>{
+            let raw=Self::get(view,Family::State,&scope_recovery_pending_key(g).map_err(ioerr)?)?;let p=ScopeRecoveryPending::decode(&raw).map_err(ioerr)?;
+            if p.route.scope_id!=attempt.pending_scope_id||p.created!=attempt.created||p.route.group_id!=route.group_id||p.route.cluster_incarnation!=route.cluster_incarnation||!p.created.at_or_before(prior){return Err(err("snapshot pending grant/role does not match original pending scope"))}
+            let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&attempt.pending_scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if r.state!=RouteState::Provisioning||r.binding().map_err(ioerr)?!=p.route{return Err(err("snapshot pending recovery scope not provisioning"))}Ok(())
+        },RecoveryVersionUse::Qualified{attempt,floor,activation,proof_sha256}=>{
+            let f=GroupRecoveryFloor::decode(&Self::get(view,Family::State,&group_recovery_floor_key(g).map_err(ioerr)?)?).map_err(ioerr)?;f.require_applied(prior).map_err(ioerr)?;if f.floor()!=*floor||f.recorded_at!=*activation||f.proof_sha256!=*proof_sha256||f.group_id!=route.group_id||f.cluster_incarnation!=route.cluster_incarnation{return Err(err("snapshot qualified role/grant not bound exact current recovery floor"))}
+            let q=ScopeRecoveryQualified::decode(&Self::get(view,Family::State,&scope_recovery_qualified_key(g,&attempt.pending_scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if q.created!=attempt.created||q.floor_applied!=*floor||q.activated!=*activation||q.proof_sha256!=*proof_sha256||q.membership!=f.membership{return Err(err("snapshot qualified recovery version differs from exact activation witness"))}
+            let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&attempt.pending_scope_id).map_err(ioerr)?)?).map_err(ioerr)?;q.require_route(&r,prior).map_err(ioerr)
+        }}
+    }
+
     fn cross_check(&self,view:&ReadView<'_>,generation:u64,manifest:&SnapshotManifest,
         rec:&ValidatedRelativeRecord,apply:ApplyLimits)->io::Result<()>{
         let scope=&rec.scope_id;
-        super::authority_snapshot::closure(view,generation,manifest,rec)?;
+        super::authority_snapshot::closure(view,generation,manifest,rec,self.crypto.as_ref())?;
         for (key,kind) in [
             (state_model::route_key(generation,scope).map_err(ioerr)?,1u8),
             (state_model::clock_key(generation,scope).map_err(ioerr)?,5u8),
@@ -136,7 +160,7 @@ impl SnapshotOwner {
             if required.scope_id!=*scope||relative.first()!=Some(&kind){return Err(err("snapshot original route/clock/budget scope mismatch"))}
             if let RelativeValue::ReceiptBudget(budget)=required.value{
                 apply.require_committed_budget(&budget)?;
-                if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE&&budget.max_receipt_payload<184{
+                if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE&&budget.max_receipt_payload<meta_protocol::worker_model::MIN_WORKER_RECEIPT_PAYLOAD as u32{
                     return Err(err("committed worker receipt policy cannot admit mandatory outcomes"));
                 }
             }
@@ -154,21 +178,24 @@ impl SnapshotOwner {
             let watch=WatchWatermark::decode(&watch_raw).map_err(ioerr)?;
             watch.require_applied(manifest.last_applied.ok_or_else(||err("worker journal missing applied boundary"))?).map_err(ioerr)?;
         }
-        if let RelativeValue::SnapshotArchiveAdminRole(role)=&rec.value{
-            let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;
-            let(_,route,_)=state_model::decode_route(&Self::get(view,Family::State,&route_key)?).map_err(ioerr)?;
-            if role.active&&role.route!=route{return Err(err("snapshot active admin role must be invalidated on original scope route change"))}
-            let key=state_model::anchor_key(generation,scope,&role.actor.execution_id).map_err(ioerr)?;
-            let(_,a)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
-            if a.anchor.fencing_token<role.actor.fencing_token||(a.anchor.fencing_token==role.actor.fencing_token&&(a.anchor.owner_id!=role.actor.owner_id||a.anchor.owner_incarnation!=role.actor.owner_incarnation)){return Err(err("snapshot admin role actor highwater missing"))}
+        if let RelativeValue::SnapshotArchiveAdminRole(cell)=&rec.value{
+            let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;let(_,route,_)=state_model::decode_route(&Self::get(view,Family::State,&route_key)?).map_err(ioerr)?;
+            for version in cell.current.iter().chain(cell.pending.iter()).chain(cell.ordinary.iter()){
+                let role=&version.record;if role.active&&role.route!=route{return Err(err("snapshot active admin role must be invalidated on original scope route change"))}
+                self.recovery_version_closure(view,generation,manifest,&route,&version.usage)?;
+                if role.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(err("snapshot archive role lacks exact reserved root anchor"))}let owner_scope=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE;
+                let key=state_model::anchor_key(generation,owner_scope,&role.actor.execution_id).map_err(ioerr)?;let(_,a)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+                if a.anchor.fencing_token<role.actor.fencing_token||(a.anchor.fencing_token==role.actor.fencing_token&&(a.anchor.owner_id!=role.actor.owner_id||a.anchor.owner_incarnation!=role.actor.owner_incarnation)){return Err(err("snapshot admin role actor highwater missing"))}
+            }
         }
-        if let RelativeValue::SnapshotInstallGrant(grant)=&rec.value{
-            let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;
-            let(_,route,_)=state_model::decode_route(&Self::get(view,Family::State,&route_key)?).map_err(ioerr)?;
-            if grant.active&&route!=grant.route{return Err(err("snapshot active install grant must be invalidated on original scope route change"))}
-            let anchor_key=state_model::anchor_key(generation,scope,&grant.actor.execution_id).map_err(ioerr)?;
-            let(_,anchor)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&anchor_key)?).map_err(ioerr)?;
-            if anchor.anchor.execution_id!=grant.actor.execution_id||anchor.anchor.fencing_token<grant.actor.fencing_token||(anchor.anchor.fencing_token==grant.actor.fencing_token&&(anchor.anchor.owner_id!=grant.actor.owner_id||anchor.anchor.owner_incarnation!=grant.actor.owner_incarnation)){return Err(err("snapshot grant original actor highwater missing"))}
+        if let RelativeValue::SnapshotInstallGrant(cell)=&rec.value{
+            let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;let(_,route,_)=state_model::decode_route(&Self::get(view,Family::State,&route_key)?).map_err(ioerr)?;
+            for version in cell.current.iter().chain(cell.pending.iter()).chain(cell.ordinary.iter()){
+                let grant=&version.record;if grant.active&&route!=grant.route{return Err(err("snapshot active install grant must be invalidated on original scope route change"))}self.recovery_version_closure(view,generation,manifest,&route,&version.usage)?;
+                if grant.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(err("snapshot install grant lacks exact reserved root anchor"))}let owner_scope=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE;
+                let anchor_key=state_model::anchor_key(generation,owner_scope,&grant.actor.execution_id).map_err(ioerr)?;let(_,anchor)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&anchor_key)?).map_err(ioerr)?;
+                if anchor.anchor.execution_id!=grant.actor.execution_id||anchor.anchor.fencing_token<grant.actor.fencing_token||(anchor.anchor.fencing_token==grant.actor.fencing_token&&(anchor.anchor.owner_id!=grant.actor.owner_id||anchor.anchor.owner_incarnation!=grant.actor.owner_incarnation)){return Err(err("snapshot grant original actor highwater missing"))}
+            }
         }
         if matches!(&rec.value,RelativeValue::Route{..}){
         // Every provisioned logical scope has one explicit current archive
@@ -198,7 +225,6 @@ impl SnapshotOwner {
             let history=meta_protocol::root_genesis::RootGenesisHistory::decode(&Self::get(view,Family::State,&meta_protocol::root_genesis::root_genesis_history_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
             if history.marker.retention_released.is_some()&&backup.attempt.is_some(){return Err(err("initial root backup remains unresolved after retention release"))}
             if let Some(a)=&backup.attempt{
-                a.capture.require_manifest(&a.canonical_manifest,self.limits,&self.cluster,&self.group).map_err(ioerr)?;
                 if !a.capture.applied.at_or_before(applied)||a.capture.applied.index>=r{return Err(err("root backup capture must precede original reservation"))}
                 let key=state_model::anchor_key(generation,scope,&a.holder.actor.execution_id).map_err(ioerr)?;
                 let (_,original)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
@@ -317,14 +343,52 @@ impl SnapshotOwner {
     }
 
     fn scan<W:io::Write>(&self,view:&ReadView<'_>,generation:u64,manifest:&SnapshotManifest,
-        apply:ApplyLimits,sink:W)->io::Result<(W,SnapshotContent)>{
+        apply:ApplyLimits,sink:W,allow_partial_reopen:bool)->io::Result<(W,SnapshotContent)>{
         let(start,end)=state_model::generation_range(generation).map_err(ioerr)?;
         let mut writer=SnapshotWriter::new(sink,self.limits);
+        if let Some(raw)=view.read(Family::HardState,meta_protocol::group_provision_model::GROUP_BOOTSTRAP_KEY).map_err(ioerr)?{
+            if !allow_partial_reopen||view.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?.is_some()||view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.is_some(){return Err(err("nonroot target bootstrap cannot publish snapshot before original recovery qualification"))}
+            let marker=meta_protocol::group_provision_model::GroupBootstrapMarker::decode(&raw).map_err(ioerr)?;
+            let body=marker.body().map_err(ioerr)?;
+            if body.target_group_id!=self.group||body.root_route.cluster_incarnation!=self.cluster||body.capability_set&!self.limits.supported_features!=0||body.max_group_records>self.limits.max_records||body.max_group_bytes>self.limits.max_stream_bytes{return Err(err("nonroot target immutable body differs from actual placement limits"))}
+            let cap_key=meta_protocol::root_scope_model::group_capacity_key(generation).map_err(ioerr)?;
+            let cap_raw=view.read(Family::State,&cap_key).map_err(ioerr)?;
+            match (marker.committed_at,cap_raw.as_ref()){
+                (None,None)=>{if manifest.membership.log_id.is_some(){marker.require_initial_membership(&manifest.membership,self.limits.membership).map_err(ioerr)?;}},
+                (Some(at),Some(raw))=>{
+                    if manifest.last_applied.is_none_or(|v|!at.at_or_before(v)){return Err(err("nonroot target committed proof exceeds selected applied"))}
+                    marker.require_initial_membership(&manifest.membership,self.limits.membership).map_err(ioerr)?;
+                    let(r,cap)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(raw).map_err(ioerr)?;
+                    let empty=meta_protocol::root_scope_model::GroupScopeCapacity{max_records:body.max_group_records,max_bytes:body.max_group_bytes,reserved_records:0,reserved_bytes:0,reserved_hot_receipts:0};
+                    let expected=empty.admit(1,u64::try_from(cap_key.len().checked_add(raw.len()).ok_or_else(||err("target capacity bound overflow"))?).map_err(ioerr)?,0).map_err(ioerr)?;
+                    if r!=at.index||expected.as_ref()!=Some(&cap){return Err(err("nonroot target initial capacity differs from exact immutable body"))}
+                }
+                _=>return Err(err("nonroot target marker/capacity cardinality mismatch")),
+            }
+            for (family,physical) in [(SnapshotFamily::State,StateFamily::State),(SnapshotFamily::Auxiliary,StateFamily::Auxiliary)]{
+                let mut cursor=view.state_cursor(physical,ScanStart::Inclusive(&start),Some(&end)).map_err(ioerr)?;
+                let page=cursor.next_page(2,apply.scan_bytes).map_err(ioerr)?;
+                if page.has_more||page.records.len()!=usize::from(family==SnapshotFamily::State&&cap_raw.is_some()){return Err(err("nonroot target bootstrap generation contains unqualified business state"))}
+                for row in page.records{
+                    if row.key!=cap_key||cap_raw.as_ref()!=Some(&row.value){return Err(err("unexpected nonroot target selected row"))}
+                    let relative=self.relative(generation,&row.key)?;
+                    let record=self.typed(manifest,family,&relative,&row.value,apply).map_err(ioerr)?;
+                    writer.push(family,&relative,&row.value,&mut|_,_,_|Ok(record.required_features))?;
+                }
+            }
+            return writer.finish()
+        }
         // Original execution_anchor execution_id is globally unique; V362
         // additionally gives each non-null quality_parent_id at most one
         // child. Prove exact (not probabilistic) uniqueness across the
         // bounded whole generation, even across logical scope prefixes.
-        let mut executions=BTreeSet::new();let mut parents=BTreeSet::new();
+        let mut executions=BTreeSet::new();let mut parents=BTreeSet::new();let mut tokens=BTreeSet::new();
+        let token_key=meta_protocol::execution_owner_model::token_key(generation).map_err(ioerr)?;
+        let global_token=view.read(Family::State,&token_key).map_err(ioerr)?.map(|raw|{
+            let (revision,highwater)=meta_protocol::execution_owner_model::ExecutionTokenHighwater::decode(&raw).map_err(ioerr)?;
+            if revision==0||manifest.last_applied.is_none_or(|id|revision>id.index){return Err(err("global execution fencing counter exceeds exact selected applied"))}
+            Ok::<_,io::Error>(highwater)
+        }).transpose()?;
         let mut budgets:BTreeMap<Vec<u8>,(ReceiptBudget,u64,u64)>=BTreeMap::new();
         let mut grant_slots:BTreeMap<Vec<u8>,usize>=BTreeMap::new();
         let mut workers=WorkerSnapshotProof::new(self.runtime.uniqueness_records,self.runtime.uniqueness_bytes)?;
@@ -335,14 +399,15 @@ impl SnapshotOwner {
             workers.budget(worker_scope,budget)?;
         }
 
-        let watch_key=watch_model::watermark_key(generation,worker_scope).map_err(ioerr)?;
+        let load_watch=|scope:&[u8]|->io::Result<Option<WatchClosure>>{
+        let watch_key=watch_model::watermark_key(generation,scope).map_err(ioerr)?;
         let watch_raw=view.read(Family::State,&watch_key).map_err(ioerr)?;
-        let mut watch=if let Some(raw)=watch_raw{
+        Ok(if let Some(raw)=watch_raw{
             let watermark=WatchWatermark::decode(&raw).map_err(ioerr)?;
             watermark.require_applied(manifest.last_applied.ok_or_else(||err("watch journal missing full applied identity"))?).map_err(ioerr)?;
             if watermark.max_events>self.limits.max_records||watermark.max_bytes>self.limits.max_stream_bytes{return Err(err("watch policy exceeds complete snapshot capacity"))}
-            let mut closure=WatchClosure::new(worker_scope,watermark).map_err(ioerr)?;
-            let (lo,hi)=watch_model::event_range(generation,worker_scope).map_err(ioerr)?;
+            let mut closure=WatchClosure::new(scope,watermark).map_err(ioerr)?;
+            let (lo,hi)=watch_model::event_range(generation,scope).map_err(ioerr)?;
             let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(ioerr)?;
             loop{
                 let page=cursor.next_page(apply.scan_records,apply.scan_bytes).map_err(ioerr)?;
@@ -350,15 +415,26 @@ impl SnapshotOwner {
                 for row in page.records{
                     let relative=self.relative(generation,&row.key)?;
                     let event=WatchEvent::decode(&row.value).map_err(ioerr)?;
-                    if watch_model::event_key(generation,worker_scope,event.position.sequence).map_err(ioerr)?!=row.key{return Err(err("watch event key differs from canonical event"))}
+                    if watch_model::event_key(generation,scope,event.position.sequence).map_err(ioerr)?!=row.key{return Err(err("watch event key differs from canonical event"))}
                     self.typed(manifest,SnapshotFamily::Auxiliary,&relative,&row.value,apply).map_err(ioerr)?;
+                    if let watch_model::WatchChange::WorkerTransportFenced{lease,certificate_sha256,..}=&event.change{
+                        let actor_key=meta_protocol::root_directory_model::actor_enrollment_key(generation,*certificate_sha256).map_err(ioerr)?;
+                        let process_key=meta_protocol::root_directory_model::RootActorProcess::worker_identity_key(generation,&lease.fence.identity).map_err(ioerr)?;
+                        let actor=view.read(Family::State,&actor_key).map_err(ioerr)?.ok_or_else(||err("transport-fenced watch event lacks durable root enrollment"))?;
+                        let process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("transport-fenced watch event lacks permanent process identity"))?;
+                        event.require_worker_transport_revocation(&actor,&process).map_err(ioerr)?;
+                    }
                     closure.event(&event).map_err(ioerr)?;
                 }
                 if !page.has_more{break}
             }
             closure.finish_events().map_err(ioerr)?;
             Some(closure)
-        }else{None};
+        }else{None})
+        };
+        let mut watch=load_watch(worker_scope)?;
+        let source_scope=meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE;
+        let mut catalog_watch=load_watch(source_scope)?;
         // This first typed state machine can only grow original receipts;
         // nonreceipt state is preserved/renewed with fixed canonical lengths.
         // Commit scope maxima must collectively fit the group's local
@@ -366,6 +442,10 @@ impl SnapshotOwner {
         // business limit; an undersized voter refuses placement.
         let mut future_records=0u64;let mut future_bytes=0u64;let mut future_hot=0u64;
         let mut authority=super::authority_snapshot::Accounting::load(view,generation)?;
+        let mut execution=super::execution_owner_snapshot::ExecutionAccounting::load(view,generation)?;
+        let mut source=super::source_generation_snapshot::SourceGeneration::load(view,generation,manifest,self.crypto.as_ref(),allow_partial_reopen)?;
+        if source.is_some()!=catalog_watch.is_some(){return Err(err("source scope and original catalog watch watermark cardinality mismatch"))}
+
         let mut unique_records=0usize;let mut unique_bytes=0usize;
         for (family,storage_family) in [(SnapshotFamily::State,StateFamily::State),
             (SnapshotFamily::Auxiliary,StateFamily::Auxiliary)]{
@@ -378,6 +458,16 @@ impl SnapshotOwner {
                     let rec=self.typed(manifest,family,&key,&row.value,apply).map_err(ioerr)?;
                     self.cross_check(view,generation,manifest,&rec,apply)?;
                     if let RelativeValue::Anchor(anchor)=&rec.value{
+                        // Root recovery and ordinary executions consume ONE
+                        // global fence sequence. Both positive range and exact
+                        // uniqueness must survive restart/import; a reverse
+                        // index match alone does not prove token uniqueness.
+                        let highwater=global_token.ok_or_else(||err("execution anchor lacks sole selected global fencing counter"))?;
+                        highwater.require_issued(anchor.anchor.fencing_token).map_err(|_|err("snapshot execution fencing token exceeds sole selected global highwater"))?;
+                        unique_records=unique_records.checked_add(1).ok_or_else(||err("snapshot token uniqueness count overflow"))?;
+                        unique_bytes=unique_bytes.checked_add(std::mem::size_of::<u64>()).ok_or_else(||err("snapshot token uniqueness bytes overflow"))?;
+                        if unique_records>self.runtime.uniqueness_records||unique_bytes>self.runtime.uniqueness_bytes{return Err(err("snapshot exact global token uniqueness proof capacity exhausted"))}
+                        highwater.require_unique_current(anchor.anchor.fencing_token,&mut tokens).map_err(|_|err("snapshot duplicate globally issued execution fencing token"))?;
                         for(id,set)in std::iter::once((&anchor.anchor.execution_id,&mut executions))
                             .chain(anchor.quality_parent.as_ref().map(|(parent,_)|(parent,&mut parents))) {
                             unique_records=unique_records.checked_add(1).ok_or_else(||err("snapshot uniqueness count overflow"))?;
@@ -388,9 +478,17 @@ impl SnapshotOwner {
                             if !set.insert(id.clone()){return Err(err("snapshot duplicate execution id or quality parent"))}
                         }
                     }
-                    let authority_owned=authority.record(&rec.value,row.key.len(),row.value.len())?;
-                    if !authority_owned && !matches!(&rec.value,RelativeValue::Receipt(_))
+                    let authority_owned=authority.record(generation,&rec.value,row.key.len(),row.value.len())?;
+                    execution.record(view,generation,manifest,&rec,row.key.len(),row.value.len(),apply.scan_records,apply.scan_bytes)?;
+                    if let RelativeValue::SourceAuthority(record)=&rec.value{
+                        source.as_mut().ok_or_else(||err("source authority row without selected original scope"))?.observe(record,&key,&row.value,catalog_watch.as_mut().ok_or_else(||err("source watch absent"))?)?;
+                    }
+                    if let RelativeValue::SourceScope(_)=&rec.value{if source.is_none(){return Err(err("source scope row without selected policy"))}}
+                    let execution_owned=rec.scope_id==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE&&(matches!(&rec.value,RelativeValue::Anchor(_)|RelativeValue::OwnerIndex{..})||matches!(&rec.value,RelativeValue::ExecutionOwner(r) if !matches!(r.value,meta_protocol::execution_owner_model::ExecutionRelativeValue::Budget(_))));
+
+                    if !authority_owned && !execution_owned && !super::source_generation_snapshot::owns(&rec) && !matches!(&rec.value,RelativeValue::Receipt(_))
                         && !matches!(&rec.value,RelativeValue::SnapshotInstallGrant(_)|RelativeValue::SnapshotArchiveAdminRole(_))
+                        && !matches!(&rec.value,RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::ScopeRecoveryQualified(_)))
                         && !matches!(&rec.value,RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Event(_)))
                         && !matches!(&rec.value,RelativeValue::Worker(worker) if !matches!(&worker.value,WorkerRelativeValue::Budget(_))){
                         future_records=future_records.checked_add(1).ok_or_else(||err("snapshot future record count overflow"))?;
@@ -426,6 +524,8 @@ impl SnapshotOwner {
                                 let (records,bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(&rec.scope_id).map_err(ioerr)?;
                                 future_records=future_records.checked_add(records).ok_or_else(||err("scoped admin future grant records overflow"))?;
                                 future_bytes=future_bytes.checked_add(bytes).ok_or_else(||err("complete future admin grant bytes overflow"))?;
+                                if rec.scope_id!=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{let key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(generation,&rec.scope_id).map_err(ioerr)?;let max=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::max_encoded_bytes().map_err(ioerr)?;future_records=future_records.checked_add(1).ok_or_else(||err("scope qualification future count overflow"))?;future_bytes=future_bytes.checked_add(u64::try_from(key.len().checked_add(max).ok_or_else(||err("scope qualification future bytes overflow"))?).map_err(ioerr)?).ok_or_else(||err("scope qualification future bytes overflow"))?;}
+
                             }
                             if budgets.len()>=self.grant_scope_capacity{return Err(err("complete scoped snapshot grant roster exceeds selector capacity"))}
                             if budgets.insert(rec.scope_id.clone(),(*budget,0,0)).is_some(){
@@ -452,12 +552,13 @@ impl SnapshotOwner {
                             let amount=worker.storage_bytes;
                             match &worker.value{
                                 WorkerRelativeValue::Registration(v)=>{
+                                    if !meta_state_machine::verify_inventory(&v.registration.capability_inventory)?{return Err(err("snapshot Worker original capability inventory invalid"))}
                                     let key=worker_model::lease_key(generation,scope,&v.fence.identity).map_err(ioerr)?;
                                     let lease=WorkerLeaseRecord::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
                                     let current=require_member(v.clone(),lease)?;
                                     workers.registration(scope,&current,amount)?;
                                 }
-                                WorkerRelativeValue::Lease(lease)=>{workers.lease(scope,amount)?;watch.as_mut().ok_or_else(||err("worker lease lacks exact durable watch journal"))?.current_lease(lease).map_err(ioerr)?;},
+                                WorkerRelativeValue::Lease(lease)=>{workers.lease(scope,amount)?;let process_key=meta_protocol::root_directory_model::RootActorProcess::worker_identity_key(generation,&lease.fence.identity).map_err(ioerr)?;let raw_process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("current worker lease lacks permanent root identity"))?;let(_,process)=meta_protocol::root_directory_model::RootActorProcess::decode(&raw_process).map_err(ioerr)?;let actor_key=meta_protocol::root_directory_model::actor_enrollment_key(generation,process.certificate_sha256).map_err(ioerr)?;let raw_actor=view.read(Family::State,&actor_key).map_err(ioerr)?.ok_or_else(||err("current worker lease lacks exact root enrollment"))?;watch.as_mut().ok_or_else(||err("worker lease lacks exact durable watch journal"))?.current_worker_lease(lease,&raw_actor,&raw_process).map_err(|_|err("worker transport fence/current lease watch closure invalid"))?;},
                                 WorkerRelativeValue::Retired(_)=>workers.retired(scope,amount)?,
                                 WorkerRelativeValue::Budget(_)=>(),
                             }
@@ -467,7 +568,7 @@ impl SnapshotOwner {
                             if *count>meta_protocol::snapshot_install_grant::MAX_SCOPE_GRANT_SLOTS{return Err(err("snapshot original install grant slots exceed bounded scope policy"))}
                         }
                         RelativeValue::Watch(w)=>match &w.value{
-                            WatchRelativeValue::Event(_)=>if watch.is_none(){return Err(err("watch event lacks original watermark"))},
+                            WatchRelativeValue::Event(_)=>if (w.scope_id==worker_scope&&watch.is_none())||(w.scope_id==source_scope&&catalog_watch.is_none()){return Err(err("watch event lacks original watermark"))},
                             WatchRelativeValue::Watermark(watermark)=>{future_records=future_records.checked_add(watermark.max_events).ok_or_else(||err("watch future record overflow"))?;future_bytes=future_bytes.checked_add(watermark.max_bytes).ok_or_else(||err("watch future byte overflow"))?;}
                         },
                         _=>(),
@@ -478,6 +579,16 @@ impl SnapshotOwner {
             }
         }
         if let Some(watch)=watch{watch.finish().map_err(ioerr)?;}
+        if let Some(watch)=catalog_watch{watch.finish().map_err(ioerr)?;}
+        if let Some(b)=execution.finish()?{
+            future_records=future_records.checked_add(b.future_records().map_err(ioerr)?).ok_or_else(||err("execution future records overflow"))?;
+            future_bytes=future_bytes.checked_add(b.max_bytes).ok_or_else(||err("execution future bytes overflow"))?;
+        }
+        if let Some(source)=source{
+            let (n,b)=source.finish()?;let (fixed_n,fixed_b)=super::source_generation_snapshot::future_fixed(generation)?;
+            future_records=future_records.checked_add(n).and_then(|v|v.checked_add(fixed_n)).ok_or_else(||err("source future records overflow"))?;
+            future_bytes=future_bytes.checked_add(b).and_then(|v|v.checked_add(fixed_b)).ok_or_else(||err("source future bytes overflow"))?;
+        }
         let (worker_records,worker_bytes)=workers.finish()?;
         let (authority_records,authority_bytes)=authority.finish()?;
         future_records=future_records.checked_add(authority_records).ok_or_else(||err("authority capacity count overflow"))?;
@@ -552,7 +663,7 @@ impl SnapshotOwner {
             membership:stored_from_library(&selected.applied.1),
             content:SnapshotContent{records:0,bytes:0,sha256:[0;32],required_features:0}};
         let mut stage=self.artifacts.new_stage(self.limits.max_stream_bytes)?;
-        let (_,content)=self.scan(&view,selected.generation,&manifest,inner.apply_limits,stage.writer())?;
+        let (_,content)=self.scan(&view,selected.generation,&manifest,inner.apply_limits,stage.writer(),false)?;
         manifest.content=content;
         let raw=manifest.encode(self.limits).map_err(ioerr)?;
         drop(view);
@@ -573,7 +684,7 @@ impl SnapshotOwner {
         };
         let now=context.clock.now()?;cut.require_time(now)?;
         let role_key=meta_protocol::snapshot_admin_role::role_key(selected.generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
-        let role=meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole::decode(&Self::get(&view,Family::State,&role_key)?).map_err(ioerr)?;
+        let cell=RecoveryRoleSlots::decode(&Self::get(&view,Family::State,&role_key)?).map_err(ioerr)?;let role=&cell.current.as_ref().ok_or_else(||err("root ordinary recovery role absent"))?.record;
         let facts=read_released_floor_authority(inner,&view,&selected,&context.placement,role.credential_sha256,now,self.limits.membership)?;
         if facts.floor.as_ref()!=Some(&cut.floor)||!facts.group.replica_nodes.iter().any(|n|n.voter&&n.placement==context.placement&&
             n.process_incarnation==context.local.process_incarnation&&n.peer_certificate_sha256==context.local.certificate_sha256){
@@ -603,15 +714,15 @@ impl SnapshotOwner {
         let floor=facts.floor.as_ref().ok_or_else(||err("actual recovery floor absent"))?;
         let now=context.clock.now()?;
         let deadline=deadline.shorten_recovery_to(now,facts.expires_at).map_err(|_|err("actual floor recovery deadline"))?;
-        let grant=facts.local_grant_identity(&context.placement)?;
+        let grants=facts.local_grant_identities(&context.placement)?;
         let mut session=context.authority.open_floor_recovery(&context.placement,&context.local,floor,deadline)?;
-        if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("current floor provider session local grant differs"))}
+        if session.local_grants()?!=grants{return Err(err("current floor provider session local grant differs"))}
         let (manifest_ref,content_ref)=floor.backup.original_refs();
         let manifest_bound=u64::try_from(max_encoded_envelope_bytes(self.limits.max_manifest_bytes).map_err(ioerr)?).map_err(ioerr)?;
         manifest_ref.validate(manifest_bound).map_err(ioerr)?;content_ref.validate(self.limits.max_stream_bytes).map_err(ioerr)?;
         let manifest=session.read_original(manifest_ref).map_err(ioerr)?;
         floor.backup.require_selected_manifest(&manifest,self.limits).map_err(ioerr)?;
-        let required=floor.backup.minimum_retained_through();
+        let required=floor.minimum_retained_through();
         if required<facts.required_horizon{return Err(err("original floor retention below current policy"))}
         let m_retention=session.fixed_retention(manifest_ref,required).map_err(ioerr)?;
         let c_retention=session.fixed_retention(content_ref,required).map_err(ioerr)?;
@@ -626,7 +737,7 @@ impl SnapshotOwner {
             let proof=VerifiedBackupCoverage::verify(raw,&self.cluster,&self.group,manifest_ref.clone(),m_retention.clone(),raw,
                 content_ref.clone(),c_retention.clone(),&mut *file,required,observed,self.limits,archive.max_receipt_payload,archive.max_roster_anchors)?;
             if proof.applied()!=floor.floor()||proof.original_refs()!=floor.backup.original_refs()||
-                proof.minimum_retained_through()<floor.backup.minimum_retained_through(){return Err(err("rehydrated original floor proof differs"))}
+                proof.minimum_retained_through()<floor.minimum_retained_through(){return Err(err("rehydrated original floor proof differs"))}
             Ok(())
         };
         let data=match self.artifacts.open_selected(manifest.clone(),self.limits.max_stream_bytes,verify){
@@ -647,11 +758,11 @@ impl SnapshotOwner {
             },
             Err(e)=>return Err(e),
         };
-        if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("floor provider grant changed during exact recovery"))}
+        if session.local_grants()?!=grants{return Err(err("floor provider grant changed during exact recovery"))}
         let completed=context.clock.now()?;let provider_now=session.current_clock()?;
         if completed>=facts.expires_at||provider_now.nano%1000!=0||provider_now<observed||deadline.check(completed,Some(observed)).is_err()||
             deadline.check(provider_now,Some(observed)).is_err(){return Err(err("floor actual provider recovery no longer live"))}
-        Ok(CapturedSnapshot{data,floor:Some(FloorArtifact{facts,grant,session:Some(std::sync::Mutex::new(session)),deadline,last_observed:completed.max(provider_now)}),already_selected:false})
+        Ok(CapturedSnapshot{data,floor:Some(FloorArtifact{facts,grants,session:Some(std::sync::Mutex::new(session)),deadline,last_observed:completed.max(provider_now)}),already_selected:false})
     }
     fn selected_snapshot(&self,inner:&Inner)->io::Result<Option<SnapshotOf<MetaConfig,SnapshotData>>>{
         let raw=inner.db.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?;
@@ -660,7 +771,7 @@ impl SnapshotOwner {
             let data=self.artifacts.open_selected(manifest,self.limits.max_stream_bytes,|file,m|{
                 self.validate_artifact(file,m,inner.apply_limits).map(|_|())
             })?;
-            Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&parsed)?,snapshot:SnapshotData::local(data,inner.db.clone())})
+            Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&parsed)?,snapshot:SnapshotData::local(data,inner.db.clone(),inner.live_recovery.get(),self.limits)})
         }).transpose()
     }
 
@@ -674,7 +785,7 @@ impl SnapshotOwner {
                 return Err(err("selected physical floor was superseded"))
             }
             let manifest=SnapshotManifest::decode(data.manifest(),self.limits).map_err(ioerr)?;
-            return Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone())})
+            return Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone(),inner.live_recovery.get(),self.limits)})
         }
         let proof_cut=if let Some(captured)=&floor{
             if captured.session.is_some(){return Err(err("provider session cannot enter physical snapshot selector"))}
@@ -726,12 +837,9 @@ impl SnapshotOwner {
                     Ok(())
                 }).map_err(ioerr)?
             }else{inner.db.commit(batch).map_err(ioerr)?};
-            if outcome!=CommitOutcome::Applied{
-                if proof_cut.is_some(){return Err(err("current recovery floor/membership changed before physical snapshot publication"))}
-                return inner.corrupt("snapshot selection concurrently changed")
-            }
+            if outcome!=CommitOutcome::Applied{return inner.corrupt("snapshot selection concurrently changed")}
         }
-        Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone())})
+        Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone(),inner.live_recovery.get(),self.limits)})
     }
 
     fn flush_stage(&self,inner:&Inner,batch:&mut AtomicBatch,count:&mut usize,bytes:&mut usize)->io::Result<()>{
@@ -872,23 +980,23 @@ impl SnapshotOwner {
             let(route_rev,route,_)=state_model::decode_route(&route_raw).map_err(ioerr)?;
             let grant_key=snapshot_install_grant::grant_key(selected.generation,scope,self.placement.node_id).map_err(ioerr)?;
             let grant_raw=Self::get(view,Family::State,&grant_key)?;
-            let grant=SnapshotInstallGrant::decode(&grant_raw).map_err(ioerr)?;
-            let anchor_key=state_model::anchor_key(selected.generation,scope,&identity.actor.execution_id).map_err(ioerr)?;
+            let cell=RecoveryGrantSlots::decode(&grant_raw).map_err(ioerr)?;let mut exact=None;for v in cell.current.iter().chain(cell.ordinary.iter()){if v.record.last_change_log.index==identity.revision&&v.record_sha256().map_err(ioerr)?==identity.sha256{if exact.replace(v).is_some(){return Err(err("ambiguous exact snapshot grant identity"))}}}let version=exact.ok_or_else(||err("snapshot exact selected grant absent"))?;match &version.usage{RecoveryVersionUse::Ordinary if route.scope_id==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::ScopedOrdinary(_) if route.scope_id!=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::Qualified{floor,..} if *floor==incoming=>(),_=>return Err(err("snapshot grant use does not authorize exact ordinary or recovery target"))}let grant=&version.record;
+            if identity.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(err("snapshot exact grant actor not reserved root anchor"))}let owner_scope=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE;let anchor_key=state_model::anchor_key(selected.generation,owner_scope,&identity.actor.execution_id).map_err(ioerr)?;
             let anchor_raw=Self::get(view,Family::State,&anchor_key)?;
             let(anchor_rev,anchor)=meta_protocol::state_model::AnchorState::decode(&anchor_raw).map_err(ioerr)?;
             let clock_key=state_model::clock_key(selected.generation,scope).map_err(ioerr)?;
             let clock_raw=Self::get(view,Family::State,&clock_key)?;
             let(clock_rev,clock_floor)=state_model::decode_clock(&clock_raw).map_err(ioerr)?;
             if route!=identity.route||route_rev>prior.index||anchor_rev>prior.index||clock_rev>prior.index
-                ||grant.last_change_log.index!=identity.revision||<[u8;32]>::from(sha2::Sha256::digest(&grant_raw))!=identity.sha256{
+                ||grant.last_change_log.index!=identity.revision||version.record_sha256().map_err(ioerr)?!=identity.sha256{
                 return Err(err("snapshot exact co-located original grant preimage changed"))
             }
-            let Some((role,role_sha,_))=meta_state_machine::require_current_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages)? else{return Err(err("snapshot current original co-located admin role unavailable"))};
+            let selected_role=match &version.usage{RecoveryVersionUse::Ordinary=>meta_state_machine::require_current_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::ScopedOrdinary(_)=>meta_state_machine::require_current_scoped_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages,true)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::Qualified{..}=>meta_state_machine::require_qualified_recovery_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,prior,incoming,self.limits.membership,clock_floor,now,&mut admin_preimages)?,_=>None};let Some((role,role_sha))=selected_role else{return Err(err("snapshot current original co-located admin role unavailable"))};
             if role_sha!=grant.original_authority_sha256{return Err(err("snapshot grant original authority role was revoked or superseded"))}
             grant.require_current(&route,&self.placement,&identity.actor,identity.credential_sha256,&anchor,prior,incoming,clock_floor,now).map_err(ioerr)?;
             let expires=grant.expires_at.min(anchor.anchor.expires_at).min(role.expires_at);minimum=Some(minimum.map_or(expires,|d|d.min(expires)));
             for(key,raw)in[(&route_key,&route_raw),(&grant_key,&grant_raw),(&anchor_key,&anchor_raw),(&clock_key,&clock_raw)]{
-                batch.compare(Family::State,key,Some(raw)).map_err(ioerr)?;
+                admin_preimages.add_selected_state(key.clone(),raw.clone())?;
             }
         }
         admin_preimages.stage(batch)?;
@@ -983,7 +1091,7 @@ impl SnapshotOwner {
         }
         if incoming==old.applied.0 {
             if self.library_meta(&manifest)?.last_membership!=old.applied.1{return Err(err("same applied snapshot membership conflict"))}
-            let (_,existing)=self.scan(&view,old.generation,&manifest,inner.apply_limits,io::sink())?;
+            let (_,existing)=self.scan(&view,old.generation,&manifest,inner.apply_limits,io::sink(),false)?;
             if existing!=manifest.content{return Err(err("same applied snapshot state content conflict"))}
             let selected_raw=view.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?;
             if selected_raw.as_deref()==Some(raw.as_slice()){
@@ -1025,7 +1133,7 @@ impl SnapshotOwner {
         let mut old_manifest=manifest.clone();
         old_manifest.last_applied=old.applied.0.as_ref().map(log_from_library);
         old_manifest.membership=stored_from_library(&old.applied.1);
-        let(_,old_content)=self.scan(&view,old.generation,&old_manifest,inner.apply_limits,io::sink())?;
+        let(_,old_content)=self.scan(&view,old.generation,&old_manifest,inner.apply_limits,io::sink(),false)?;
         if retired_records.checked_add(old_content.records.max(manifest.content.records)).is_none_or(|n|n>self.runtime.max_inactive_records)
             ||retired_bytes.checked_add(old_content.bytes.max(manifest.content.bytes)).is_none_or(|n|n>self.runtime.max_inactive_bytes){
             return Err(err("snapshot inactive generation capacity insufficient; preserve old state"))
@@ -1086,7 +1194,7 @@ impl SnapshotOwner {
         // Full independently re-read staged generation: exact hash/count,
         // every typed value and original local reference closure.
         let view=inner.db.read_view().map_err(ioerr)?;
-        let(_,actual)=self.scan(&view,next,&manifest,inner.apply_limits,io::sink())?;
+        let(_,actual)=self.scan(&view,next,&manifest,inner.apply_limits,io::sink(),false)?;
         if actual!=manifest.content{return inner.corrupt("staged generation differs from canonical content")}
         // The sole selected-state owner consumes the original proof after
         // complete staging/readback, checks exact current co-located durable
@@ -1133,8 +1241,6 @@ impl SnapshotOwner {
     }
 }
 
-/// One exact captured root backup's canonical preflight and subsequent
-/// deterministic command source. Private fields cannot be caller fabricated.
 #[derive(Clone)]
 pub struct RootBackupPlan{
  facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,
@@ -1149,7 +1255,7 @@ impl RootBackupPlan{
   let bound=micros(facts.required_horizon).checked_add(micros(deadline.absolute_deadline())-micros(facts.observed_at)).ok_or_else(||err("root backup protection horizon overflow"))?;
   let required=InstantValue{epoch_second:i64::try_from(bound.div_euclid(1_000_000)).map_err(ioerr)?,nano:u32::try_from(bound.rem_euclid(1_000_000)*1000).map_err(ioerr)?};
   if required<=facts.required_horizon{return Err(err("root backup operation has no remaining protection margin"))}
-  let capture=meta_protocol::receipt_archive_model::root_backup::BackupCapture::from_manifest(raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
+  let capture=meta_protocol::receipt_archive_model::root_backup::BackupCapture::from_manifest(facts.purpose.clone(),raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
   let(sequence,_)=capture.preview_target(&facts.transfer,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest,facts.archive_limits().max_object_bytes).map_err(ioerr)?;
   Ok(Self{facts,activation_version,capture,manifest:raw.to_vec(),sequence,release_qualified:true})
  }
@@ -1180,6 +1286,7 @@ impl RootBackupPlan{
  pub fn ready_at(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.ready_at}
  pub fn route(&self)->&meta_protocol::command_model::MetaScopeRoute{&self.facts.route}
  pub fn archive_limits(&self)->meta_protocol::receipt_archive_model::ArchiveLimits{self.facts.archive_limits()}
+ pub fn verification_limits(&self)->(usize,usize){self.facts.verification_limits()}
  pub(crate) fn command(&self,action:&meta_protocol::receipt_archive_model::root_backup::RootBackupAction,now:meta_protocol::command_model::InstantValue)->io::Result<meta_protocol::command_model::TypedCommand>{
   use meta_protocol::receipt_archive_model::control::{ArchiveAction,ArchiveControlCommand};
   Ok(meta_protocol::command_model::TypedCommand::ArchiveControl(ArchiveControlCommand::new(self.facts.route.clone(),self.activation_version,now,
@@ -1242,7 +1349,8 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
     apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits)->io::Result<()>{
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;
     let worker_enabled=entry.supported_features&worker_model::FEATURE_WORKER_REGISTRY!=0;
-    if worker_enabled!=(entry.supported_features&FEATURE_WATCH_JOURNAL!=0){return Err(err("worker and mandatory watch feature must activate together"))}
+    let source_enabled=entry.supported_features&meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION!=0;
+    if (worker_enabled||source_enabled)!=(entry.supported_features&FEATURE_WATCH_JOURNAL!=0){return Err(err("Worker/source domains and mandatory watch feature must activate together"))}
     if entry.supported_features&(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT)!=(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT){return Err(err("current scope requires archive and original snapshot-install grant features"))}
     grant_scope_capacity(batch,snapshot)?;
     let normal_overhead=if worker_enabled{worker_model::MAX_WORKER_STATIC_PAYLOAD.checked_add(128*1024).ok_or_else(||err("archive worker entry bound overflow"))?}else{128*1024};
@@ -1264,29 +1372,15 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
             ||a.max_payload_bytes!=b.max_payload_bytes||entry.supported_features!=snapshot.supported_features{
             return Err(err("snapshot and actual entry canonical limits disagree"))
         }
-        // Exact physical floor publication: selected snapshot compare+put,
-        // active generation compare, recovery floor compare, full applied
-        // membership compare, all in the same one sync batch.
-        let selection_key=SNAPSHOT_SELECTION_KEY.len();
-        let manifest_value=max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(ioerr)?;
-        let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(1).map_err(ioerr)?.len();
-        let floor_value=meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?;
-        let member_key=meta_protocol::state_model::APPLIED_MEMBERSHIP_KEY.len();
-        let member_value=max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(ioerr)?;
-        let selector_key=meta_protocol::state_model::ACTIVE_GENERATION_KEY.len();
-        let selector_value=meta_protocol::state_model::encode_active_generation(1).map_err(ioerr)?.len();
-        let floor_publish_total=[selection_key,manifest_value,selection_key,manifest_value,floor_key,floor_value,member_key,member_value,selector_key,selector_value]
-            .into_iter().try_fold(0usize,|n,v|n.checked_add(v)).ok_or_else(||err("floor publication physical capacity overflow"))?;
-        if !batch.covers(5,selection_key.max(floor_key).max(member_key).max(selector_key),manifest_value.max(floor_value).max(member_value).max(selector_value),floor_publish_total){
-            return Err(err("physical batch cannot cover exact recovery floor publication"))
-        }
         let key=snapshot.max_key_bytes.checked_add(9).ok_or_else(||err("snapshot key bound overflow"))?;
         let mut min_value=state_model::max_state_value_bytes().map_err(ioerr)?
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
         min_value=min_value.max(max_encoded_envelope_bytes(64*1024).map_err(ioerr)?);
-        if entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?);}
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
-        let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0});
+        let root_enabled=entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0;
+        if root_enabled{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?);}
+        if source_enabled{min_value=min_value.max(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(ioerr)?);}
+        let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0}).max(if source_enabled{meta_protocol::source_scope_policy::max_source_key_bytes()}else{0}).max(meta_protocol::execution_owner_model::max_window_key_bytes());
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;
         let min_mutation=min_key.checked_mul(2).and_then(|n|n.checked_add(min_value))
             .ok_or_else(||err("snapshot mutation bound overflow"))?;
@@ -1303,6 +1397,11 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
         let max_manifest=max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(ioerr)?;
         let select_bytes=key.checked_add(max_manifest.max(snapshot.max_value_bytes)).and_then(|v|v.checked_mul(10)).and_then(|v|v.checked_add(key.checked_add(meta_protocol::root_genesis::RootGenesisCommitment::max_encoded_bytes().ok()?)?.checked_mul(2)?))
             .ok_or_else(||err("snapshot selector budget overflow"))?;
+        let target_marker=meta_protocol::group_provision_model::GroupBootstrapMarker::max_encoded_bytes().map_err(ioerr)?;
+        let floor_bound=meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?;
+        let membership=max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(ioerr)?;
+        let floor_publish_bytes=key.checked_mul(6).and_then(|v|v.checked_add(max_manifest.checked_mul(2)?)).and_then(|v|v.checked_add(floor_bound)).and_then(|v|v.checked_add(snapshot.max_value_bytes)).and_then(|v|v.checked_add(membership)).and_then(|v|v.checked_add(target_marker)).ok_or_else(||err("floor selector publication bound overflow"))?;
+        if !batch.covers(6,key,max_manifest.max(snapshot.max_value_bytes).max(membership).max(target_marker).max(floor_bound),floor_publish_bytes){return Err(err("physical batch cannot cover exact floor publication and target marker"))}
         let gc_entries=runtime.gc_records.checked_mul(2).and_then(|n|n.checked_add(2)).ok_or_else(||err("GC operation bound overflow"))?;
         let gc_total=runtime.gc_bytes.checked_add(key.checked_add(max_manifest).and_then(|v|v.checked_mul(2)).ok_or_else(||err("GC selector bound overflow"))?).ok_or_else(||err("GC byte bound overflow"))?;
         if !batch.covers(entries,key,snapshot.max_value_bytes,runtime.stage_bytes)
@@ -1417,8 +1516,34 @@ impl SnapshotReceive{
     }
 }
 /// Retains only a private same-owner startup progress capability across Raft::build.
+#[derive(Clone)]
 pub(crate) struct StartupStateReader(ApplyCore);
 impl StartupStateReader{
+    /// Last local ordinary-effect admission under the existing proposal gate.
+    /// No provider, network lookup, ReadIndex or new authority is reachable.
+    pub(crate) async fn require_current_ordinary_floor(&self,expected:GroupDb)->io::Result<()>{
+        self.0.run(move|inner|{
+            if !inner.db.same_instance(&expected){return Err(err("ordinary proposal state and log owners differ"))}
+            let context=inner.live_recovery.get().ok_or_else(||err("ordinary proposal lacks actual live recovery context"))?;
+            let view=inner.db.read_view().map_err(ioerr)?;let now=context.clock.now()?;
+            super::authority_read::require_live_ordinary_floor(inner,&view,now)?.map(|_|()).map_err(|_|io::Error::new(io::ErrorKind::PermissionDenied,"ordinary proposal current recovery floor unavailable"))
+        }).await
+    }
+
+    pub(crate) async fn target_bootstrap_marker(&self,expected:GroupDb)->io::Result<Option<meta_protocol::group_provision_model::GroupBootstrapMarker>>{
+        self.0.run(move|inner|{
+            use meta_protocol::group_provision_model::{GROUP_BOOTSTRAP_KEY,GroupBootstrapMarker};
+            if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
+            let view=inner.db.read_view().map_err(ioerr)?;
+            let selected=inner.selected(&view)?;
+            let Some(raw)=view.read(Family::HardState,GROUP_BOOTSTRAP_KEY).map_err(ioerr)? else{return Ok(None)};
+            if view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.is_some(){return inner.corrupt("root and target markers coexist")}
+            let marker=GroupBootstrapMarker::decode(&raw).map_err(ioerr)?;
+            if marker.committed_at.is_some_and(|id|selected.applied.0.as_ref().map(log_from_library).is_none_or(|a|!id.at_or_before(a))){return inner.corrupt("target marker beyond selected actual applied")}
+            Ok(Some(marker))
+        }).await
+    }
+
     // Only capacity classification for a narrowly authenticated revoke.
     // This does not authorize the mutation: Apply repeats actual actor,
     // expected row revision and current root policy as before.
@@ -1582,20 +1707,20 @@ impl StateMachine{
                 if let Some(id)=snapshot.meta.last_log_id.as_ref(){horizon.check_id(id)?;}
                 if let Some(id)=snapshot.meta.last_membership.log_id().as_ref(){horizon.check_id(id)?;}
             }
-            if recovery.placement!=owner.placement||recovery.recovery_timeout.is_zero(){return Err(err("live state recovery context differs from actual placement"))}
+            if recovery.placement!=owner.placement||recovery.recovery_timeout.is_zero()||!Arc::ptr_eq(&owner.crypto,&recovery.crypto){return Err(err("live state recovery context differs from actual placement"))}
             inner.live_recovery.set(recovery).map_err(|_|err("live state recovery context already armed"))?;
             inner.live.set(horizon).map_err(|_|err("live Raft state horizon already armed"))
         }).await
     }
     pub async fn claim(db:GroupDb,batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
         apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,
-        placement:&GroupPlacementIdentity)->io::Result<Self>{
+        placement:&GroupPlacementIdentity,crypto:Arc<rustls::crypto::CryptoProvider>)->io::Result<Self>{
         let identity=physical_identity(placement)?;
         db.require_identity(&identity).map_err(ioerr)?;
         require_configuration(batch,entry,apply,snapshot,runtime)?;
-        let snapshots=Arc::new(SnapshotOwner{artifacts:ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes)?,
+        let snapshots=Arc::new(SnapshotOwner{crypto:crypto.clone(),artifacts:ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes)?,
             cluster:placement.cluster_incarnation.clone(),group:placement.group_id.clone(),placement:placement.clone(),grant_scope_capacity:grant_scope_capacity(batch,snapshot)?,limits:snapshot,runtime});
-        let core=ApplyCore::claim(db,batch,entry,apply,snapshot,permits)?;
+        let core=ApplyCore::claim(db,batch,entry,apply,snapshot,permits,placement.clone(),crypto.clone())?;
         let owner=snapshots.clone();
         core.run(move|inner|{
             let view=inner.db.read_view().map_err(ioerr)?;
@@ -1607,7 +1732,7 @@ impl StateMachine{
                 membership:stored_from_library(&selected.applied.1),
                 content:SnapshotContent{records:0,bytes:0,sha256:[0;32],required_features:0}};
             owner.namespace_check(&view,inner.apply_limits).map_err(|e|{inner.db.quarantine();e})?;
-            owner.scan(&view,selected.generation,&active_manifest,inner.apply_limits,io::sink())
+            owner.scan(&view,selected.generation,&active_manifest,inner.apply_limits,io::sink(),true)
                 .map_err(|e|{inner.db.quarantine();e})?;
             drop(view);
             if let Some(snapshot)=owner.selected_snapshot(inner).map_err(|e|{inner.db.quarantine();e})?{
@@ -1630,7 +1755,7 @@ impl StateMachine{
         batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
         apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,
         verified:&meta_protocol::bootstrap_model::VerifiedRootBootstrap,actual_leaf:[u8;32],actual_process_incarnation:&[u8],
-        now:meta_protocol::command_model::InstantValue)->io::Result<(GroupDb,Self)>{
+        now:meta_protocol::command_model::InstantValue,crypto:Arc<rustls::crypto::CryptoProvider>)->io::Result<(GroupDb,Self)>{
         use meta_protocol::root_genesis::RootGenesisCommitment;
         use sha2::{Digest,Sha256};
         verified.require_current(now).map_err(ioerr)?;
@@ -1638,9 +1763,9 @@ impl StateMachine{
         if entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY==0{return Err(err("fresh root requires original committed root feature"))}
         let expected=verified.manifest().expected_membership(entry.membership).map_err(ioerr)?;
         let initial_membership_sha256=Sha256::digest(expected.encode(entry.membership).map_err(ioerr)?).into();
-        let marker=RootGenesisCommitment{signed_manifest_sha256:verified.body_sha256(),
+        let marker=RootGenesisCommitment{operator_signer_sha256:verified.signer_sha256(),signed_manifest_sha256:verified.body_sha256(),
             root_genesis_sha256:verified.manifest().root_genesis_sha256,initial_membership_sha256,unreleased_max_log_entries:verified.manifest().unreleased_max_log_entries,unreleased_max_log_bytes:verified.manifest().unreleased_max_log_bytes,committed_at:None,ready:None,retention_released:None};
-        Self::create_with_marker(directory,placement,batch,entry,apply,snapshot,runtime,permits,Some(marker)).await
+        Self::create_with_marker(directory,placement,batch,entry,apply,snapshot,runtime,permits,NewGroupMarker::Root(marker),crypto).await
     }
 
     /// Test-only true physical fixture, not a production unsigned creation
@@ -1649,14 +1774,34 @@ impl StateMachine{
     #[cfg(test)]
     pub(crate) async fn create_new(directory:&GroupDirectory,placement:&GroupPlacementIdentity,
         batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
-        apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>)->io::Result<(GroupDb,Self)>{
-        Self::create_with_marker(directory,placement,batch,entry,apply,snapshot,runtime,permits,None).await
+        apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,crypto:Arc<rustls::crypto::CryptoProvider>)->io::Result<(GroupDb,Self)>{
+        Self::create_with_marker(directory,placement,batch,entry,apply,snapshot,runtime,permits,NewGroupMarker::Diagnostic,crypto).await
     }
 
+    /// Fresh nonroot physical creation only with the independently qualified
+    /// current root pending witness and exact original enrolled voter.
+    pub(crate) async fn create_new_target(directory:&GroupDirectory,placement:&GroupPlacementIdentity,
+        batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
+        apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,
+        verified:&meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,actual_leaf:[u8;32],actual_process_incarnation:&[u8],
+        now:meta_protocol::command_model::InstantValue,crypto:Arc<rustls::crypto::CryptoProvider>)->io::Result<(GroupDb,Self)>{
+        let p=verified.pending();let marker=verified.marker();let body=marker.body().map_err(ioerr)?;
+        let manifest=&p.original.manifest;
+        let node=manifest.descriptor.require_peer(placement.node_id,placement.storage_generation,actual_leaf).map_err(ioerr)?;
+        let not_before=p.refreshed.as_ref().map_or(manifest.not_before,|(_,r)|r.not_before);
+        if now<not_before||now>=p.expires_at()||node.placement!=*placement||!node.voter||node.process_incarnation!=actual_process_incarnation||
+            body.target_group_id!=placement.group_id||body.root_route.cluster_incarnation!=placement.cluster_incarnation||
+            marker.committed_at.is_some()||body.max_group_records>snapshot.max_records||body.max_group_bytes>snapshot.max_stream_bytes||
+            body.capability_set&!entry.supported_features!=0||body.capability_set&!snapshot.supported_features!=0{
+            return Err(err("fresh target must match exact current original signed physical qualification"))
+        }
+        marker.require_initial_membership(&manifest.expected_membership(entry.membership).map_err(ioerr)?,entry.membership).map_err(ioerr)?;
+        Self::create_with_marker(directory,placement,batch,entry,apply,snapshot,runtime,permits,NewGroupMarker::Target(marker.clone()),crypto).await
+    }
     async fn create_with_marker(directory:&GroupDirectory,placement:&GroupPlacementIdentity,
         batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
         apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,
-        marker:Option<meta_protocol::root_genesis::RootGenesisCommitment>)->io::Result<(GroupDb,Self)>{
+        marker:NewGroupMarker,crypto:Arc<rustls::crypto::CryptoProvider>)->io::Result<(GroupDb,Self)>{
         use meta_protocol::root_genesis::ROOT_GENESIS_KEY;
         // Exclusive creation only. A crash before atomic provisioning leaves
         // an invalid unopened DB, never an automatic repair or empty fallback.
@@ -1665,13 +1810,17 @@ impl StateMachine{
         let generation=state_model::encode_active_generation(1).map_err(ioerr)?;
         let initial=stored_from_library(&StoredMembershipOf::<MetaConfig>::default()).encode(entry.membership).map_err(ioerr)?;
         let mut provision=AtomicBatch::new(batch);
-        for key in [ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY,LAST_APPLIED_KEY,APPLIED_MEMBERSHIP_KEY,SNAPSHOT_SELECTION_KEY,ROOT_GENESIS_KEY]{
+        for key in [ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY,LAST_APPLIED_KEY,APPLIED_MEMBERSHIP_KEY,SNAPSHOT_SELECTION_KEY,ROOT_GENESIS_KEY,meta_protocol::group_provision_model::GROUP_BOOTSTRAP_KEY]{
             provision.compare(Family::HardState,key,None).map_err(ioerr)?;
         }
         provision.put(Family::HardState,ACTIVE_GENERATION_KEY,&generation).map_err(ioerr)?;
         provision.put(Family::HardState,GENERATION_HIGH_WATER_KEY,&generation).map_err(ioerr)?;
         provision.put(Family::HardState,APPLIED_MEMBERSHIP_KEY,&initial).map_err(ioerr)?;
-        if let Some(marker)=marker{provision.put(Family::HardState,ROOT_GENESIS_KEY,&marker.encode().map_err(ioerr)?).map_err(ioerr)?;}
+        match marker{
+            NewGroupMarker::Root(marker)=>provision.put(Family::HardState,ROOT_GENESIS_KEY,&marker.encode().map_err(ioerr)?).map_err(ioerr)?,
+            NewGroupMarker::Target(marker)=>provision.put(Family::HardState,meta_protocol::group_provision_model::GROUP_BOOTSTRAP_KEY,&marker.encode().map_err(ioerr)?).map_err(ioerr)?,
+            #[cfg(test)] NewGroupMarker::Diagnostic=>(),
+        }
         let owned=directory.clone();let permit=permits.clone().acquire_owned().await.map_err(ioerr)?;
         let db=tokio::task::spawn_blocking(move||{
             let _permit=permit;
@@ -1681,7 +1830,7 @@ impl StateMachine{
             }
             Ok(db)
         }).await.map_err(ioerr)??;
-        let sm=Self::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits,placement).await?;
+        let sm=Self::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits,placement,crypto).await?;
         Ok((db,sm))
     }
     /// One bounded owned maintenance action. Service scheduling remains
@@ -1717,6 +1866,8 @@ impl StateMachine{
         }).await
     }
     #[cfg(test)]
+    pub(crate) fn qualification_crypto(&self)->Arc<rustls::crypto::CryptoProvider>{self.snapshots.crypto.clone()}
+    #[cfg(test)]
     pub(crate) fn qualification_placement(&self)->GroupPlacementIdentity{self.snapshots.placement.clone()}
     #[cfg(test)]
     pub(crate) async fn qualification_records(&self)->io::Result<Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>>{
@@ -1729,7 +1880,7 @@ impl StateMachine{
                 last_applied:selected.applied.0.as_ref().map(log_from_library),
                 membership:stored_from_library(&selected.applied.1),
                 content:SnapshotContent{records:0,bytes:0,sha256:[0;32],required_features:0}};
-            let(bytes,content)=owner.scan(&view,selected.generation,&manifest,inner.apply_limits,Vec::new())?;
+            let(bytes,content)=owner.scan(&view,selected.generation,&manifest,inner.apply_limits,Vec::new(),false)?;
             manifest.content=content;
             let mut records=Vec::new();
             read_snapshot(bytes.as_slice(),&manifest,&owner.cluster,&owner.group,owner.limits,

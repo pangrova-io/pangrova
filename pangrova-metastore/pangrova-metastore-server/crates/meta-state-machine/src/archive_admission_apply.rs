@@ -63,11 +63,10 @@ pub fn decide_selected(view:&ReadView<'_>,generation:u64,previous:u64,identity:O
 /// route can only reach that planner after exact proven new op. Existing hot
 /// or archived exact response is returned unchanged, never re-executed.
 pub(crate) fn gate_normal(view:&ReadView<'_>,generation:u64,previous:Option<u64>,revision:u64,command:&meta_protocol::command_model::TypedCommand,batch:&mut AtomicBatch)->io::Result<Option<meta_protocol::command_model::TypedResponse>>{
- use meta_protocol::{command_model::{TypedCommand,TypedResponse,RenewalRejection},state_model::OperationReceipt,worker_model::{WorkerReceipt,WorkerOutcome,WorkerRejection}};
+ use meta_protocol::{command_model::{TypedCommand,TypedResponse},state_model::OperationReceipt,worker_model::{WorkerReceipt,WorkerOutcome,WorkerRejection}};
  let (route,activation,scope,operation,kind,digest,evidence,deadline)=match command{
-  TypedCommand::RenewOwned(c)=>{c.validate().map_err(ioerr)?;if c.observed_at.nano%1000!=0{return Err(err("untrusted non-microsecond accepted renewal time"))}(&c.route,c.activation_version,&c.intent.scope_id,&c.intent.operation_id,ReceiptKind::RenewOwned,c.intent_sha256,c.archive_evidence.as_ref(),c.intent.absolute_deadline)},
   TypedCommand::Worker(c)=>{c.validate().map_err(ioerr)?;(&c.route,c.activation_version,&c.intent.scope_id,&c.intent.operation_id,ReceiptKind::Worker,c.intent_sha256,c.archive_evidence.as_ref(),c.intent.absolute_deadline)},
-  TypedCommand::ArchiveControl(_)|TypedCommand::RootActor(_)|TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)|TypedCommand::RootScope(_)|TypedCommand::CoordinatorMembership(_)|TypedCommand::RootRecoveryAnchor(_)=>return Err(err("control must use its own typed action stage")),
+  TypedCommand::ArchiveControl(_)|TypedCommand::RootActor(_)|TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)|TypedCommand::RootScope(_)|TypedCommand::CoordinatorMembership(_)|TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ExecutionOwner(_)|TypedCommand::ScopeRecoveryRelease(_)|TypedCommand::RootEmergency(_)|TypedCommand::SourceAuthority(_)|TypedCommand::SourceBootstrap(_)|TypedCommand::RootGroup(_)=>return Err(err("control must use its own typed action stage")),
  };
  let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;let Some(raw)=view.read(Family::State,&route_key).map_err(ioerr)? else{return Ok(None)};
  let (route_rev,current,current_activation)=state_model::decode_route(&raw).map_err(ioerr)?;let previous=previous.ok_or_else(||err("current archive scope before explicit applied baseline"))?;prior(route_rev,previous)?;
@@ -78,12 +77,72 @@ pub(crate) fn gate_normal(view:&ReadView<'_>,generation:u64,previous:Option<u64>
  let response=match result{
   AdmissionDecision::ExactReplay(receipt)=>{
    if receipt.absolute_deadline().map_err(ioerr)?!=deadline{return Err(err("exact archive operation digest changed original deadline"))}
-   match (command,receipt){(TypedCommand::RenewOwned(_),OperationReceipt::Renewal(r))=>r.response,
-    (TypedCommand::Worker(c),OperationReceipt::Worker(r))=>{if matches!(&r.outcome,WorkerOutcome::Member{fence,..} if fence.identity!=c.intent.identity){return Err(err("archive Worker replay original identity mismatch"))}TypedResponse::Worker(r)},
+   match (command,receipt){
+    (TypedCommand::Worker(c),OperationReceipt::Worker(r))=>{if r.identity!=c.intent.identity{return Err(err("archive Worker replay original identity mismatch"))}TypedResponse::Worker(r)},
     _=>return Err(err("exact archive replay changed operation kind")),}
   }
-  AdmissionDecision::Conflict=>match command{TypedCommand::RenewOwned(_)=>TypedResponse::Rejected{operation_id:operation.clone(),intent_sha256:digest,applied_revision:revision,reason:RenewalRejection::Conflict},TypedCommand::Worker(_)=>TypedResponse::Worker(WorkerReceipt{operation_id:operation.clone(),intent_sha256:digest,absolute_deadline:deadline,applied_revision:revision,outcome:WorkerOutcome::Rejected(WorkerRejection::Conflict)}),_=>return Err(err("invalid archive normal conflict kind"))},
+  AdmissionDecision::Conflict=>match command{TypedCommand::Worker(c)=>TypedResponse::Worker(WorkerReceipt{operation_id:operation.clone(),intent_sha256:digest,absolute_deadline:deadline,applied_revision:revision,identity:c.intent.identity.clone(),outcome:WorkerOutcome::Rejected(WorkerRejection::Conflict)}),_=>return Err(err("invalid archive normal conflict kind"))},
   AdmissionDecision::NotAdmittedUnavailable=>TypedResponse::ArchiveUnavailable{operation_id:operation.clone(),intent_sha256:digest,applied_revision:revision},
   AdmissionDecision::ProvenNewOperation=>return Err(err("new operation cannot be terminal")),
  };Ok(Some(response))
+}
+
+
+/// Read-only exact selected archive cut for an already authenticated
+/// original operation after its actual consensus ReadIndex. This does not
+/// authenticate a caller or confer any provider permission. External reads
+/// occur outside the FSM gate; the same current actor/route/root is checked
+/// again before proposal/resolve. No alternate store or absence inference.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SelectedArchiveRead{
+ pub route:meta_protocol::command_model::MetaScopeRoute,
+ pub activation_version:u64,
+ pub generation:u64,
+ pub applied:meta_protocol::storage_model::PersistedLogId,
+ pub root:ArchiveRoot,
+ pub transfer:meta_protocol::receipt_archive_model::transfer::ArchiveTransferState,
+ pub limits:meta_protocol::receipt_archive_model::ArchiveLimits,
+ pub hot_receipt:Option<Vec<u8>>,
+ operation_id:Vec<u8>,
+ exact_preimages:Vec<(Vec<u8>,Vec<u8>)>,
+}
+impl SelectedArchiveRead{
+ pub fn operation_id(&self)->&[u8]{&self.operation_id}
+ pub fn root_commitment(&self)->Result<[u8;32],meta_protocol::storage_model::CodecError>{self.root.commitment(self.limits)}
+ /// Only the exact original selected root and bounded policy permit replaying
+ /// a fetched witness. A new hot receipt or changed transfer/root requires a
+ /// fresh authoritative decision, never an inferred new operation.
+ pub fn same_archive_cut(&self,other:&Self)->bool{
+  self.route==other.route&&self.activation_version==other.activation_version&&self.generation==other.generation&&
+  self.operation_id==other.operation_id&&self.hot_receipt==other.hot_receipt&&self.exact_preimages==other.exact_preimages&&self.applied.at_or_before(other.applied)
+ }
+}
+pub fn select_current_archive_read(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,requested:&meta_protocol::command_model::MetaScopeRoute,operation:&[u8])->io::Result<Option<SelectedArchiveRead>>{
+ use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE},scope_recovery_release::{self,ScopeRecoveryQualified},receipt_archive_model::transfer::ArchiveTransferState};
+ let scope=&requested.scope_id;let rev=applied.index;
+ let route_key=state_model::route_key(g,scope).map_err(ioerr)?;
+ let Some(route_raw)=view.read(Family::State,&route_key).map_err(ioerr)?else{return Ok(None)};
+ let(rr,route,activation_version)=state_model::decode_route(&route_raw).map_err(ioerr)?;prior(rr,rev)?;if &route!=requested{return Ok(None)}
+ let directory_key=root_directory_model::scope_key(g,scope).map_err(ioerr)?;
+ let directory_raw=need(view,Family::State,&directory_key)?;let directory=ScopeRoute::decode(&directory_raw).map_err(ioerr)?;prior(directory.directory_revision,rev)?;
+ if directory.state!=RouteState::Active||directory.transfer_id.is_some()||directory.binding().map_err(ioerr)?!=route{return Ok(None)}
+ let mut exact_preimages=vec![(route_key,route_raw),(directory_key,directory_raw)];
+ if scope.as_slice()!=ROOT_DIRECTORY_SCOPE{
+  let key=scope_recovery_release::scope_recovery_qualified_key(g,scope).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;
+  let q=ScopeRecoveryQualified::decode(&raw).map_err(ioerr)?;if q.require_route(&directory,applied).is_err(){return Ok(None)}exact_preimages.push((key,raw));
+ }
+ let budget_key=state_model::receipt_budget_key(g,scope).map_err(ioerr)?;let budget_raw=need(view,Family::State,&budget_key)?;let(br,budget)=ReceiptBudget::decode(&budget_raw).map_err(ioerr)?;prior(br,rev)?;
+ let policy_key=state_model::archive_retention_key(g,scope).map_err(ioerr)?;let policy_raw=need(view,Family::State,&policy_key)?;let(pr,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(ioerr)?;prior(pr,rev)?;
+ let (cr,clock)=state_model::decode_clock(&need(view,Family::State,&state_model::clock_key(g,scope).map_err(ioerr)?)?).map_err(ioerr)?;prior(cr,rev)?;
+ if policy.scope_id!=*scope||policy.safe_before>clock||policy.safe_through_revision>rev{return Err(err("selected archive policy scope/clock mismatch"))}
+ if policy.safe_through_revision>0{meta_protocol::receipt_archive_model::retention::advance_terminal_watermark(&policy,rev,clock).map_err(ioerr)?;}
+ let limits=policy.limits(&budget).map_err(ioerr)?;
+ let root_key=state_model::archive_root_key(g,scope).map_err(ioerr)?;let root_raw=need(view,Family::State,&root_key)?;let(ar,root)=ArchiveRoot::decode(&root_raw,limits).map_err(ioerr)?;prior(ar,rev)?;
+ let transfer_key=state_model::archive_transfer_key(g,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(tr,rev)?;
+ root.require_original_transfer(&transfer,limits).map_err(ioerr)?;
+ if root.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("selected archive root/namespace ownership mismatch"))}
+ let hot_receipt=view.read(Family::Auxiliary,&state_model::receipt_key(g,scope,operation).map_err(ioerr)?).map_err(ioerr)?;
+ if let Some(raw)=&hot_receipt{let receipt=decode_operation_receipt(raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;prior(receipt.applied_revision().map_err(ioerr)?,rev)?;let _exact_bytes=state_model::operation_receipt_storage_bytes(scope,&receipt,limits.max_receipt_payload).map_err(ioerr)?;if receipt.operation_id().map_err(ioerr)?!=operation||receipt.encode(limits.max_receipt_payload).map_err(ioerr)?!=*raw{return Err(err("selected original hot receipt key/body mismatch"))}}
+ exact_preimages.extend([(budget_key,budget_raw),(policy_key,policy_raw),(root_key,root_raw),(transfer_key,transfer_raw)]);
+ Ok(Some(SelectedArchiveRead{route,activation_version,generation:g,applied,root,transfer,limits,hot_receipt,operation_id:operation.to_vec(),exact_preimages}))
 }

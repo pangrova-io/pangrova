@@ -40,10 +40,22 @@ pub struct OperatorConfig{
     pub(crate) storage_root:PathBuf,
     pub(crate) peer_bind:SocketAddr,
     pub(crate) tls:PeerTlsFiles,
-    pub(crate) user_listener:UserListenerFiles,
-    pub(crate) backup_provider:BackupProviderFiles,
+    pub(crate) authority:AuthorityFiles,
     pub(crate) host:HostConfig,
     pub(crate) groups:Vec<GroupConfig>,
+}
+#[derive(Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum AuthorityFiles{
+    Root{user_listener:UserListenerFiles,backup_provider:BackupProviderFiles},
+    Remote{root_seeds:Vec<RootSeedFiles>,operator_signer_sha256_hex:String},
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootSeedFiles{
+    pub(crate) group_id_hex:String,pub(crate) node_id:u64,pub(crate) storage_generation:u64,
+    pub(crate) process_incarnation_hex:String,pub(crate) certificate_sha256_hex:String,
+    pub(crate) https_uri:String,pub(crate) dns_name:String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +65,7 @@ pub(crate) struct PeerTlsFiles{pub(crate) ca_pem:PathBuf,pub(crate) certificate_
 pub(crate) struct UserListenerFiles{
     pub(crate) bind:SocketAddr,pub(crate) tls:PeerTlsFiles,
     pub(crate) requests:usize,pub(crate) per_connection:usize,pub(crate) admin_requests:usize,pub(crate) provider_control_requests:usize,
+    pub(crate) admission:crate::user_admission::UserAdmissionLimits,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,7 +79,7 @@ pub(crate) struct HostConfig{
     pub(crate) max_groups:usize,pub(crate) blocking_workers:usize,pub(crate) peer_requests:usize,pub(crate) max_per_connection:usize,
     pub(crate) max_raft_queue_slots:usize,pub(crate) max_buffered_payload_bytes:usize,
     pub(crate) connect_ms:u64,pub(crate) peer_rpc_ms:u64,pub(crate) startup_ms:u64,pub(crate) shutdown_ms:u64,
-    pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) provider_io_workers:usize,
+    pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) root_directory_requests:usize,pub(crate) provider_io_workers:usize,
     pub(crate) recovery_operation_ms:u64,pub(crate) ack_persistence_ms:u64,
 }
 #[derive(Deserialize)]
@@ -129,7 +142,7 @@ pub(crate) mod tests {
             "host":{"max_groups":2,"blocking_workers":4,"peer_requests":4,"max_per_connection":2,
                 "max_raft_queue_slots":128,"max_buffered_payload_bytes":1073741824,
                 "connect_ms":1000,"peer_rpc_ms":2000,"startup_ms":60000,"shutdown_ms":60000,
-                "peer_recovery_requests":2,"peer_role_requests":2,"provider_io_workers":2,"recovery_operation_ms":120000,"ack_persistence_ms":5000},
+                "peer_recovery_requests":2,"peer_role_requests":2,"root_directory_requests":4,"provider_io_workers":2,"recovery_operation_ms":120000,"ack_persistence_ms":5000},
             "groups":[{"group_id_hex":"67","node_id":0,"storage_generation":1,"directory_component":"group-zero",
                 "storage":{"batch_entries":512,"batch_key_bytes":4096,"batch_value_bytes":3145728,"batch_total_bytes":33554432,
                     "log_entries":128,"log_bytes":8388608,"log_page_entries":2,"log_page_bytes":3145728,"recovery_ms":60000,
@@ -145,9 +158,13 @@ pub(crate) mod tests {
                     "snapshot_logs_since_last":64,"snapshot_max_chunk_size":65536,"max_in_snapshot_log_to_keep":16,"purge_batch_size":8,
                     "api_channel_size":16,"api_batch_capacity":2,"api_batch_linger_ms":0,"notification_channel_size":16,"state_machine_channel_size":16}}]
         });
-        fixture["user_listener"]=serde_json::json!({"bind":"127.0.0.1:9403","tls":{"ca_pem":"/owned/user-ca.pem",
-            "certificate_pem":"/owned/user-cert.pem","private_key_pem":"/owned/user-key.pem"},"requests":4,"per_connection":2,"admin_requests":2,"provider_control_requests":2});
-        fixture["backup_provider"]=serde_json::json!({"https_uri":"https://localhost:9404","dns_name":"localhost","certificate_sha256_hex":"11".repeat(32),"ca_pem":"/owned/provider-ca.pem","admin_certificate_pem":"/owned/admin-cert.pem","admin_private_key_pem":"/owned/admin-key.pem"});
+        fixture["authority"]=serde_json::json!({"kind":"root"});
+        fixture["authority"]["user_listener"]=serde_json::json!({"bind":"127.0.0.1:9403","tls":{"ca_pem":"/owned/user-ca.pem",
+            "certificate_pem":"/owned/user-cert.pem","private_key_pem":"/owned/user-key.pem"},"requests":4,"per_connection":2,"admin_requests":2,"provider_control_requests":2,
+            "admission":{"max_connections":4,"worker_list_sessions":4,"worker_scan_bytes":8388608,"catalog_sessions":2,
+              "catalog_capture_records":512,"catalog_capture_bytes":8388608,"catalog_total_bytes":100663296,"catalog_workflow_millis":60000,
+              "source_requests":2,"source_bootstrap_requests":1,"group_provision_requests":1}});
+        fixture["authority"]["backup_provider"]=serde_json::json!({"https_uri":"https://localhost:9404","dns_name":"localhost","certificate_sha256_hex":"11".repeat(32),"ca_pem":"/owned/provider-ca.pem","admin_certificate_pem":"/owned/admin-cert.pem","admin_private_key_pem":"/owned/admin-key.pem"});
         fixture
     }
     #[test]fn actual_exact_operator_json_and_strict_rejections(){

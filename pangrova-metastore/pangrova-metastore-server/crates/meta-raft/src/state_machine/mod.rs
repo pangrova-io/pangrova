@@ -1,7 +1,7 @@
 mod apply_core;
 mod snapshot_lifecycle;
 mod snapshot_install_data;
-pub use snapshot_install_data::{SnapshotData,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
+pub use snapshot_install_data::{SnapshotAdvertisementSource,SnapshotData,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
 pub use snapshot_lifecycle::{StateMachine,SnapshotBuilder,SnapshotRuntimeLimits};
 pub use meta_state_machine::ApplyLimits;
 pub(crate) use snapshot_lifecycle::{physical_identity,StartupStateReader,SnapshotReceiver,SnapshotReceive};
@@ -20,13 +20,14 @@ mod worker_state_native_qualification;
 
 #[cfg(test)]
 pub(crate) mod archive_fixture;
-#[cfg(test)]
 mod worker_read;
 
 mod authority_read;
 pub(crate) use authority_read::{read_authorized_current_anchor,local_root_peer_descriptor,local_root_genesis_ack,read_directory_group,read_directory_scope};
 
 mod authority_snapshot;
+mod execution_owner_snapshot;
+mod source_generation_snapshot;
 
 #[cfg(test)]
 pub(crate) mod snapshot_install_qualification;
@@ -36,7 +37,7 @@ pub(crate) mod snapshot_admin_qualification;
 
 mod root_recovery_local;
 pub use root_recovery_local::{RootRecoveryArchiveSession,RootRecoveryBackupReader,LocalRootRecoveryIdentity,RootBackupSessionFacts};
-pub(crate) use root_recovery_local::qualify_root_recovery;
+pub(crate) use root_recovery_local::{qualify_root_recovery,qualify_scope_recovery};
 
 pub(crate) mod root_control_read;
 pub(crate) mod root_backup_read;
@@ -53,3 +54,43 @@ pub use snapshot_lifecycle::{RootBackupPlan,RootRecoveryCapture};
 
 #[derive(Clone,Debug)]
 pub struct RootBackupActionResult{pub id:meta_protocol::storage_model::PersistedLogId,pub outcome:meta_protocol::receipt_archive_model::control::ArchiveControlOutcome}
+
+pub use authority_read::DirectoryPlacementObservation;
+pub(crate) use authority_read::{DirectoryPlacementMode,read_authorized_directory_placement,local_group_bootstrap_ack};
+
+#[cfg(test)]
+pub(crate) mod execution_domain_native;
+
+#[cfg(test)]
+pub(crate) use root_recovery_local::tests as root_native_fixture;
+
+pub(crate) mod worker_registry_read;
+pub(crate) mod worker_peer_read;
+pub use worker_registry_read::{WorkerReadActorIdentity,WorkerPointRequest,WorkerAuthorizedPoint,WorkerListRequest,WorkerListSession,WorkerRegistryPage,WorkerWatchRequest,WorkerAuthorizedWatch};
+pub use worker_peer_read::{WorkerTelemetryRequest,WorkerPrivatePeerRequest,WorkerPeerIdentityObservation};
+pub use worker_read::{WorkerReadRevision,WorkerPoint,WorkerObservation,WorkerListLimits,WorkerPage,WorkerWatchPage};
+pub(crate) mod worker_mutation_read;
+pub use worker_mutation_read::WorkerOperationStatus;
+pub(crate) mod coordinator_membership_read;
+pub use coordinator_membership_read::{CurrentCoordinatorEnrollment,CoordinatorOperationStatus};
+pub(crate) mod coordinator_catalog_read;
+pub use coordinator_catalog_read::{CatalogCacheActor,CatalogBaselineCapture,CatalogBaselineRecord,CatalogInvalidationCapture,CatalogConfigPolicyObservation};
+pub(crate) mod execution_owner_read;
+pub use execution_owner_read::{ExecutionOperationStatus,ExecutionOwnership};
+pub(crate) mod root_scope_read;
+pub(crate) mod root_snapshot_slot_read;
+pub(crate) mod root_group_read;
+pub use root_group_read::{RootGroupStatus,RootGroupObservation};
+pub(crate) mod source_bootstrap_read;
+pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualificationOriginal};
+pub(crate) mod source_authority_read;
+pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus};
+
+pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};
+pub use root_snapshot_slot_read::{RootSnapshotSlot,RootSnapshotSlotObservation,RootSnapshotSlotVersion,RootSnapshotVersionDetails};
+
+#[cfg(test)] mod archive_positive_native_qualification;
+#[cfg(test)] mod scoped_archive_qualification;
+
+pub(crate) mod directory_route_read;
+pub use directory_route_read::ResolvedScopeRoute;

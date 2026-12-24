@@ -1,0 +1,280 @@
+//! Scoped original security cells for the first exact INSERT publication
+//! and REVOKE TABLE INSERT tranche. No copied per-table ACL, generic KV,
+//! detached authorization, protected service credentials or implicit grant.
+//! All cells are owned by the one co-located security/publication scope.
+use crate::{
+    command_model::{framed,read_frame,text,InstantValue},
+    storage_model::{self,CodecError,Cursor,Kind},
+};
+use std::collections::BTreeSet;
+
+pub const FEATURE_SOURCE_PUBLICATION:u64=256;
+pub const MAX_ACL_CELL_BYTES:usize=1024*1024;
+const MAX_ROLE_ROSTER:usize=4096;
+const MAX_TEXT:usize=1024;
+const MAX_GRANT_CHILDREN:usize=4096;
+const MAX_CATALOGS:usize=4096;
+
+fn string(out:&mut Vec<u8>,s:&str)->Result<(),CodecError>{
+    text(s)?;if s.contains('\0')||s.len()>MAX_TEXT{return Err(CodecError::Bounds);}framed(out,s.as_bytes())
+}
+fn read_string(r:&mut Cursor<'_>)->Result<String,CodecError>{
+    let s=String::from_utf8(read_frame(r,MAX_TEXT)?).map_err(|_|CodecError::Utf8)?;
+    string(&mut Vec::new(),&s)?;Ok(s)
+}
+fn option_text(out:&mut Vec<u8>,s:&Option<String>)->Result<(),CodecError>{
+    match s{None=>out.push(0),Some(s)=>{out.push(1);string(out,s)?;}}Ok(())
+}
+fn read_option_text(r:&mut Cursor<'_>)->Result<Option<String>,CodecError>{
+    match r.u8()?{0=>Ok(None),1=>Ok(Some(read_string(r)?)),_=>Err(CodecError::NonCanonical)}
+}
+fn texts(out:&mut Vec<u8>,values:&[String],max:usize)->Result<(),CodecError>{
+    if values.len()>max||values.windows(2).any(|w|w[0].as_bytes()>=w[1].as_bytes()){return Err(CodecError::Bounds);}
+    out.extend((values.len() as u16).to_be_bytes());
+    for s in values{string(out,s)?;}Ok(())
+}
+fn read_texts(r:&mut Cursor<'_>,max:usize)->Result<Vec<String>,CodecError>{
+    let n=r.u16()? as usize;if n>max{return Err(CodecError::Bounds);}
+    let mut values=Vec::with_capacity(n);for _ in 0..n{values.push(read_string(r)?);}
+    texts(&mut Vec::new(),&values,max)?;Ok(values)
+}
+fn boolean(r:&mut Cursor<'_>)->Result<bool,CodecError>{match r.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct TableIdentity{pub tenant:String,pub catalog:String,pub schema:String,pub table:String}
+impl TableIdentity{
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        for v in [&self.tenant,&self.catalog,&self.schema,&self.table]{string(p,v)?;if v=="*"{return Err(CodecError::NonCanonical);}}
+        Ok(())
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{tenant:read_string(r)?,catalog:read_string(r)?,schema:read_string(r)?,table:read_string(r)?};
+        v.append(&mut Vec::new())?;Ok(v)
+    }
+}
+
+/// Tenant namespace and membership are separate authoritative cells; neither
+/// active tenant existence nor current membership alone implies a grant.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct TenantAuthority{pub tenant:String,pub active:bool,pub allowed_catalogs:Vec<String>,pub allowed_schemas:Vec<String>}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct TenantMembership{pub tenant:String,pub principal:String,pub role:String}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct DirectRoleAssignments{pub principal:String,pub roles:Vec<String>}
+
+/// The original exact privilege/object-type names retained; no collapse of
+/// another privilege into INSERT. Unrecognized future values fail closed.
+const PRIVILEGES:&[&str]=&["OWNER","ALL","SELECT","INSERT","UPDATE","DELETE","TRUNCATE","DROP","ALTER",
+    "CREATE_TABLE","CREATE_VIEW","DROP_SCHEMA","CREATE_SCHEMA","ALTER_SCHEMA","CREATE_CATALOG","DROP_CATALOG","ALTER_CATALOG",
+    "MANAGE_STORAGE_PROFILE","VIEW_STORAGE_PROFILE","READ_STORAGE_PROFILE","CREATE_VOLUME","CREATE_EXTERNAL_VOLUME","READ_VOLUME",
+    "WRITE_VOLUME","MANAGE_VOLUME","CREATE_STAGE","USAGE_STAGE","READ_STAGE","WRITE_STAGE","USAGE_MODEL","MANAGE_MODEL",
+    "RENAME_TABLE","SHOW_SCHEMAS","SHOW_TABLES","SHOW_COLUMNS","EXECUTE_QUERY","KILL_QUERY","VIEW_QUERY","SET_SESSION"];
+const OBJECT_TYPES:&[&str]=&["CATALOG","SCHEMA","TABLE","STORAGE_PROFILE","MODEL","VOLUME","STAGE"];
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct OriginalGrant{
+    pub id:u64,pub privilege:String,pub object_type:String,
+    pub catalog:Option<String>,pub schema:Option<String>,pub table:Option<String>,pub column:Option<String>,
+    pub with_grant_option:bool,pub cascade_revoke:bool,pub granted_by:Option<String>,pub granted_at:InstantValue,pub parent_grant_id:Option<u64>,
+}
+impl OriginalGrant{
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if self.id==0||self.id>i64::MAX as u64||!PRIVILEGES.contains(&self.privilege.as_str())
+            ||!OBJECT_TYPES.contains(&self.object_type.as_str())||self.parent_grant_id.is_some_and(|n|n==0||n>=self.id){return Err(CodecError::Inconsistent);}
+        p.extend(self.id.to_be_bytes());string(p,&self.privilege)?;string(p,&self.object_type)?;
+        for s in [&self.catalog,&self.schema,&self.table,&self.column]{option_text(p,s)?;}
+        p.push(u8::from(self.with_grant_option));p.push(u8::from(self.cascade_revoke));option_text(p,&self.granted_by)?;self.granted_at.validate()?;self.granted_at.append(p);
+        match self.parent_grant_id{None=>p.push(0),Some(id)=>{p.push(1);p.extend(id.to_be_bytes());}}
+        Ok(())
+    }
+    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{id:r.u64()?,privilege:read_string(r)?,object_type:read_string(r)?,catalog:read_option_text(r)?,
+            schema:read_option_text(r)?,table:read_option_text(r)?,column:read_option_text(r)?,
+            with_grant_option:boolean(r)?,cascade_revoke:boolean(r)?,granted_by:read_option_text(r)?,granted_at:InstantValue::read(r)?,parent_grant_id:match r.u8()?{0=>None,1=>Some(r.u64()?),_=>return Err(CodecError::NonCanonical)}};
+        v.append(&mut Vec::new())?;Ok(v)
+    }
+    fn implies_insert(&self)->bool{matches!(self.privilege.as_str(),"INSERT"|"ALL"|"OWNER")}
+    fn column_scoped(&self)->bool{self.column.as_deref().is_some_and(|c|c!="*")}
+    fn covers_table(&self,t:&TableIdentity)->bool{
+        // Original PrivilegeGrant.coversTable for known registered table
+        // object types; no storage profile, model, Volume or Stage coverage.
+        !self.column_scoped()&&matches!(self.object_type.as_str(),"CATALOG"|"SCHEMA"|"TABLE")
+            &&matches_wild(&self.catalog,&t.catalog)&&matches_wild(&self.schema,&t.schema)&&matches_wild(&self.table,&t.table)
+    }
+    fn exact_revoke_target(&self,t:&TableIdentity)->bool{
+        self.privilege=="INSERT"&&self.object_type=="TABLE"&&self.catalog.as_deref()==Some(&t.catalog)
+            &&self.schema.as_deref()==Some(&t.schema)&&self.table.as_deref()==Some(&t.table)&&self.column.is_none()
+    }
+}
+fn matches_wild(pattern:&Option<String>,value:&str)->bool{
+    pattern.as_deref().is_none_or(|p|p=="*"||p==value)
+}
+/// Canonical complete current original grant roster of this existing role.
+/// Its empty roster is explicit; a missing role is not evidence of emptiness.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct RoleGrants{pub role:String,pub grants:Vec<OriginalGrant>}
+impl RoleGrants{
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        string(p,&self.role)?;
+        if self.grants.len()>MAX_ROLE_ROSTER||self.grants.windows(2).any(|w|w[0].id>=w[1].id){return Err(CodecError::Bounds);}
+        p.extend((self.grants.len() as u16).to_be_bytes());for g in &self.grants{g.append(p)?;}Ok(())
+    }
+}
+/// Complete original direct child grant index. A missing record is UNKNOWN,
+/// never evidence permitting a RESTRICT revoke.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct GrantChildren{pub parent:u64,pub children:Vec<u64>}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum AclCell{
+    Tenant(TenantAuthority),Membership(TenantMembership),DirectRoles(DirectRoleAssignments),
+    RoleGrants(RoleGrants),GrantChildren(GrantChildren),AuthorizationRevision(u64),
+}
+impl AclCell{
+    fn payload(&self)->Result<Vec<u8>,CodecError>{
+        let mut p=Vec::new();
+        match self{
+            Self::Tenant(t)=>{p.push(1);string(&mut p,&t.tenant)?;p.push(u8::from(t.active));texts(&mut p,&t.allowed_catalogs,MAX_CATALOGS)?;texts(&mut p,&t.allowed_schemas,MAX_CATALOGS)?;}
+            Self::Membership(m)=>{p.push(2);string(&mut p,&m.tenant)?;string(&mut p,&m.principal)?;string(&mut p,&m.role)?;}
+            Self::DirectRoles(a)=>{p.push(3);string(&mut p,&a.principal)?;texts(&mut p,&a.roles,MAX_ROLE_ROSTER)?;}
+            Self::RoleGrants(g)=>{p.push(4);g.append(&mut p)?;}
+            Self::AuthorizationRevision(rev)=>{if *rev==0||*rev>i64::MAX as u64{return Err(CodecError::Bounds);}p.push(6);p.extend(rev.to_be_bytes());}
+            Self::GrantChildren(c)=>{
+                if c.parent==0||c.parent>i64::MAX as u64||c.children.len()>MAX_GRANT_CHILDREN
+                   ||c.children.iter().any(|n|*n<=c.parent||*n>i64::MAX as u64)||c.children.windows(2).any(|w|w[0]>=w[1]){return Err(CodecError::Inconsistent);}
+                p.push(5);p.extend(c.parent.to_be_bytes());p.extend((c.children.len()as u16).to_be_bytes());for n in &c.children{p.extend(n.to_be_bytes());}
+            }
+        }Ok(p)
+    }
+    pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
+        if revision==0{return Err(CodecError::Bounds);}
+        storage_model::encode(Kind::SourceAcl,revision,FEATURE_SOURCE_PUBLICATION,&self.payload()?,MAX_ACL_CELL_BYTES)
+    }
+    pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+        let (revision,features,p)=storage_model::decode(Kind::SourceAcl,bytes,FEATURE_SOURCE_PUBLICATION,MAX_ACL_CELL_BYTES)?;
+        if features!=FEATURE_SOURCE_PUBLICATION{return Err(CodecError::Feature);}
+        let mut r=Cursor::new(p);let v=match r.u8()?{
+            1=>Self::Tenant(TenantAuthority{tenant:read_string(&mut r)?,active:boolean(&mut r)?,allowed_catalogs:read_texts(&mut r,MAX_CATALOGS)?,allowed_schemas:read_texts(&mut r,MAX_CATALOGS)?}),
+            2=>Self::Membership(TenantMembership{tenant:read_string(&mut r)?,principal:read_string(&mut r)?,role:read_string(&mut r)?}),
+            3=>Self::DirectRoles(DirectRoleAssignments{principal:read_string(&mut r)?,roles:read_texts(&mut r,MAX_ROLE_ROSTER)?}),
+            4=>{let role=read_string(&mut r)?;let n=r.u16()? as usize;if n>MAX_ROLE_ROSTER{return Err(CodecError::Bounds);}
+                let mut grants=Vec::with_capacity(n);for _ in 0..n{grants.push(OriginalGrant::read(&mut r)?);}Self::RoleGrants(RoleGrants{role,grants})}
+            6=>Self::AuthorizationRevision(r.u64()?),
+            5=>{let parent=r.u64()?;let n=r.u16()? as usize;if n>MAX_GRANT_CHILDREN{return Err(CodecError::Bounds);}
+                let mut children=Vec::with_capacity(n);for _ in 0..n{children.push(r.u64()?);}Self::GrantChildren(GrantChildren{parent,children})}
+            _=>return Err(CodecError::Kind)};
+        r.finish()?;if v.encode(revision)?!=bytes{return Err(CodecError::NonCanonical);}Ok((revision,v))
+    }
+    pub fn identity(&self)->AclIdentity{
+        match self{Self::Tenant(t)=>AclIdentity::Tenant(t.tenant.clone()),
+            Self::Membership(m)=>AclIdentity::Membership(m.tenant.clone(),m.principal.clone()),
+            Self::DirectRoles(a)=>AclIdentity::DirectRoles(a.principal.clone()),
+            Self::RoleGrants(g)=>AclIdentity::RoleGrants(g.role.clone()),
+            Self::GrantChildren(c)=>AclIdentity::GrantChildren(c.parent),
+            Self::AuthorizationRevision(_)=>AclIdentity::AuthorizationRevision}
+    }
+
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum AclIdentity{Tenant(String),Membership(String,String),DirectRoles(String),RoleGrants(String),GrantChildren(u64),AuthorizationRevision}
+impl AclIdentity{
+    fn canonical(&self)->Result<Vec<u8>,CodecError>{
+        let mut p=Vec::new();match self{
+            Self::Tenant(t)=>{p.push(1);string(&mut p,t)?;},
+            Self::Membership(t,u)=>{p.push(2);string(&mut p,t)?;string(&mut p,u)?;},
+            Self::DirectRoles(u)=>{p.push(3);string(&mut p,u)?;},
+            Self::RoleGrants(r)=>{p.push(4);string(&mut p,r)?;},
+            Self::GrantChildren(id)=>{if *id==0||*id>i64::MAX as u64{return Err(CodecError::Bounds);}p.push(5);p.extend(id.to_be_bytes());},
+            Self::AuthorizationRevision=>p.push(6),
+        }Ok(p)
+    }
+    pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{
+        let mut p=crate::state_model::generation_prefix(generation)?;p.extend([30,1]);
+        framed(&mut p,crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE)?;framed(&mut p,&self.canonical()?)?;Ok(p)
+    }
+}
+
+/// Pinned exact original cells read in the *same* apply snapshot. No caller
+/// can construct an authority by supplying a subset of direct role grants.
+pub struct RevokeAclPlan{pub role:RoleGrants,pub removed_grants:Vec<u64>,pub parent_updates:Vec<GrantChildren>}
+pub struct CurrentAcl<'a>{
+    pub tenant:&'a TenantAuthority,pub membership:&'a TenantMembership,
+    pub direct_roles:&'a DirectRoleAssignments,pub role_grants:&'a [&'a RoleGrants],
+}
+impl CurrentAcl<'_>{
+    fn require_roles(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
+        t.append(&mut Vec::new())?;
+        AclCell::Tenant(self.tenant.clone()).payload()?;AclCell::Membership(self.membership.clone()).payload()?;
+        AclCell::DirectRoles(self.direct_roles.clone()).payload()?;
+        if !self.tenant.active||self.tenant.tenant!=t.tenant||self.membership.tenant!=t.tenant||self.membership.principal!=principal
+            ||self.direct_roles.principal!=principal||self.direct_roles.roles.is_empty()
+            ||(!self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.contains(&t.catalog))
+            ||(!self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.contains(&t.schema))
+            ||self.role_grants.len()!=self.direct_roles.roles.len(){return Err(CodecError::Inconsistent);}
+        let mut ids=BTreeSet::new();
+        for (role,grants) in self.direct_roles.roles.iter().zip(self.role_grants){
+            if role!=&grants.role{return Err(CodecError::Inconsistent);}
+            grants.append(&mut Vec::new())?;
+            if grants.grants.iter().any(|g|!ids.insert(g.id)){return Err(CodecError::Inconsistent);}
+        }Ok(())
+    }
+    /// First catalog DDL tranche: actual original catalog-level grant
+    /// (not TABLE/SCHEMA or a coordinator service role). Catalog CREATE
+    /// may intentionally name a new catalog outside existing tenant schema
+    /// restrictions; original current tenant membership is still mandatory.
+    pub fn require_catalog(&self,principal:&str,tenant:&str,name:&str,privilege:&str)->Result<(),CodecError>{
+        if !matches!(privilege,"CREATE_CATALOG"|"ALTER_CATALOG"|"DROP_CATALOG"){return Err(CodecError::Kind);}
+        let table=TableIdentity{tenant:tenant.into(),catalog:name.into(),schema:"catalog".into(),table:"catalog".into()};
+        // Use the exact same role/membership validation without imposing
+        // user-table schema visibility on account/catalog administration.
+        let mut tenant_view=self.tenant.clone();tenant_view.allowed_catalogs.clear();tenant_view.allowed_schemas.clear();
+        let selected=CurrentAcl{tenant:&tenant_view,membership:self.membership,direct_roles:self.direct_roles,role_grants:self.role_grants};
+        selected.require_roles(principal,&table)?;
+        if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.object_type=="CATALOG"&&!g.column_scoped()
+            &&matches_wild(&g.catalog,name)&&g.schema.as_deref().is_none_or(|x|x=="*")&&g.table.as_deref().is_none_or(|x|x=="*")
+            &&(matches!(g.privilege.as_str(),"OWNER"|"ALL")||g.privilege==privilege)){return Err(CodecError::Inconsistent);}
+        Ok(())
+    }
+    pub fn require_insert(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
+        self.require_roles(principal,t)?;
+        if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies_insert()&&g.covers_table(t)){
+            return Err(CodecError::Inconsistent);
+        }Ok(())
+    }
+    /// Original RESTRICT exact TABLE INSERT revocation. Other operation kinds,
+    /// groups, broader scope or cascade are explicitly not implemented in this
+    /// tranche. No grant option or owner authority can be fabricated.
+    pub fn selected_revoke_insert(&self,principal:&str,t:&TableIdentity,target:&RoleGrants)->Result<Vec<u64>,CodecError>{
+        self.require_roles(principal,t)?;target.append(&mut Vec::new())?;
+        let grants=self.role_grants.iter().flat_map(|r|&r.grants).filter(|g|g.covers_table(t));
+        let supports=grants.clone().any(|g|g.implies_insert()&&(g.privilege=="OWNER"||g.with_grant_option));
+        let owns=grants.clone().any(|g|g.privilege=="OWNER");
+        if !supports{return Err(CodecError::Inconsistent);}
+        Ok(target.grants.iter().filter(|g|g.exact_revoke_target(t)&&(owns||g.granted_by.as_deref()==Some(principal))).map(|g|g.id).collect())
+    }
+    pub fn plan_revoke_insert(&self,principal:&str,t:&TableIdentity,target:&RoleGrants,children:&[GrantChildren],parents:&[GrantChildren])
+        ->Result<RevokeAclPlan,CodecError>{
+        let selected=self.selected_revoke_insert(principal,t,target)?;
+        if children.len()!=selected.len(){return Err(CodecError::Inconsistent);}
+        for (id,c) in selected.iter().zip(children){
+            AclCell::GrantChildren(c.clone()).payload()?;
+            if id!=&c.parent||!c.children.is_empty(){return Err(CodecError::Inconsistent);}
+        }
+        let required_parents:BTreeSet<u64>=target.grants.iter().filter(|g|selected.binary_search(&g.id).is_ok()).filter_map(|g|g.parent_grant_id).collect();
+        if parents.len()!=required_parents.len(){return Err(CodecError::Inconsistent);}
+        let mut parent_updates=Vec::with_capacity(parents.len());
+        for (id,c) in required_parents.into_iter().zip(parents){
+            AclCell::GrantChildren(c.clone()).payload()?;
+            if id!=c.parent{return Err(CodecError::Inconsistent);}
+            let mut next=c.clone();
+            for grant in target.grants.iter().filter(|g|g.parent_grant_id==Some(id)&&selected.binary_search(&g.id).is_ok()){
+                let index=next.children.binary_search(&grant.id).map_err(|_|CodecError::Inconsistent)?;
+                next.children.remove(index);
+            }
+            parent_updates.push(next);
+        }
+        let mut next=target.clone();next.grants.retain(|g|selected.binary_search(&g.id).is_err());
+        Ok(RevokeAclPlan{role:next,removed_grants:selected,parent_updates})
+    }
+}

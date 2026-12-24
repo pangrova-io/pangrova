@@ -53,6 +53,7 @@ impl<R:PeerEndpointResolver> PeerEndpointResolver for Arc<R>{
 /// peer factory. Root bootstrap and committed restart use their existing
 /// verifier/resolver; the host never constructs a parallel network owner.
 pub trait RootRecoveryPeerClient:Send+Sync{
+ fn recover_scope<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,completed:PersistedLogId,backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>>+Send+'a>>;
  fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
  deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>;
  fn recover<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
@@ -60,6 +61,7 @@ pub trait RootRecoveryPeerClient:Send+Sync{
  deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>>+Send+'a>>;
 }
 impl<R:PeerEndpointResolver> RootRecoveryPeerClient for PeerNetworkFactory<R>{
+ fn recover_scope<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,completed:PersistedLogId,backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>>+Send+'a>>{Box::pin(self.collect_scope_recovery(peer,membership,completed,backup,manifest,deadline))}
  fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
  deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>{
   Box::pin(self.read_backup_provider_role(peer,membership,certificate,deadline))
@@ -217,6 +219,30 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
                 snapshot_manifest_sha256:manifest_sha,immutable_archive_proof_sha256:commitment,retained_through})
         }).await.map_err(|_|unavailable())?
     }
+    pub async fn collect_scope_recovery(&self,remote:&meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,
+        completed:PersistedLogId,backup:&meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&[u8],
+        deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>{
+        if !remote.voter||remote.placement.node_id==self.settings.local.node_id{return Err(unavailable())}
+        backup.require_selected_manifest(manifest,self.settings.limits.snapshot).map_err(|_|unavailable())?;
+        let commitment=backup.commitment().map_err(|_|unavailable())?;
+        let end=deadline.monotonic_end();
+        let mut connection=PeerConnection{settings:self.settings.clone(),target:remote.placement.node_id,membership_address:remote.peer_endpoint.clone(),channel:None};
+        tokio::time::timeout_at(end,async{
+            let(endpoint,mut client)=connection.client().await?;
+            if endpoint.remote!=remote.placement||endpoint.remote_role!=PeerRole::Voter||endpoint.membership_log_id!=membership||endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
+            let route=wire_route(&endpoint);
+            let mut req=Request::new(wire::PeerRootRecoveryRequest{route:Some(route.clone()),completed_at:Some(encode_id(meta_raft::codec::log_to_library(completed))),backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::anchor_service::wire_time(deadline.absolute_deadline()))});
+            req.set_timeout(remaining(end)?);
+            let ack=client.read_scope_recovery(req).await.map_err(|_|unavailable())?.into_inner();
+            connection.require_current(&endpoint).await?;remaining(end)?;
+            let reverse=wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision};
+            let local_applied=meta_raft::codec::log_from_library(&crate::peer_service::id(required(ack.local_applied)?).map_err(|_|unavailable())?);
+            let retained_through=super::anchor_service::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
+            let roster:[u8;32]=ack.complete_grant_roster_sha256.try_into().map_err(|_|unavailable())?;let count=u16::try_from(required(ack.complete_grant_roster_count)?).map_err(|_|unavailable())?;
+            if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||ack.peer_certificate_sha256!=remote.peer_certificate_sha256||ack.immutable_backup_sha256!=commitment||!completed.at_or_before(local_applied)||retained_through<backup.required_horizon()||roster==[0;32]||!(2..=64).contains(&count){return Err(unavailable())}
+            Ok(meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck{node_id:remote.placement.node_id,storage_generation:remote.placement.storage_generation,process_incarnation:remote.process_incarnation.clone(),peer_certificate_sha256:remote.peer_certificate_sha256,local_applied,complete_grant_roster_sha256:roster,complete_grant_roster_count:count,immutable_backup_sha256:commitment,retained_through})
+        }).await.map_err(|_|unavailable())?
+    }
     pub fn new(local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,
         identity:Identity,guard:PeerFrameGuard,limits:PeerTransportLimits,connect_timeout:Duration,permits:Arc<Semaphore>)->io::Result<Self>{
         local.encode().map_err(|_|unavailable())?;
@@ -323,6 +349,10 @@ impl<R:PeerEndpointResolver> PeerConnection<R>{
         let permits=self.settings.permits.clone();
         let producer=tokio::spawn(async move{
             use wire::peer_snapshot_frame::Value;
+            // Recheck the exact physical floor immediately before the
+            // header leaves the original owner, not only before hashing.
+            let permit=permits.clone().acquire_owned().await.map_err(|_|unavailable())?;
+            source=tokio::task::spawn_blocking(move||{let _permit=permit;source.require_current()?;Ok::<_,io::Error>(source)}).await.map_err(|_|unavailable())??;
             tx.send(wire::PeerSnapshotFrame{value:Some(Value::Header(header))}).await.map_err(|_|unavailable())?;
             loop{
                 let permit=permits.clone().acquire_owned().await.map_err(|_|unavailable())?;

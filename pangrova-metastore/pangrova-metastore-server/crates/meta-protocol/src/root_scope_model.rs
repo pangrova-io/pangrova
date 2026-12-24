@@ -26,24 +26,33 @@ impl ScopeRecoveryPending {
 }
 pub fn scope_recovery_pending_key(generation:u64)->Result<Vec<u8>,CodecError>{let mut k=crate::state_model::generation_prefix(generation)?;k.extend([42,1]);framed(&mut k,ROOT_DIRECTORY_SCOPE)?;Ok(k)}
 #[derive(Clone,Debug)]
-pub enum RegistryProvisionPolicy{Coordinator(CoordinatorRegistryBudget),Worker{budget:WorkerRegistryBudget,watch_events:u64}}
+pub enum RegistryProvisionPolicy{Coordinator(CoordinatorRegistryBudget),Worker{budget:WorkerRegistryBudget,watch_events:u64},ExecutionOwner(crate::execution_owner_model::ExecutionOwnerBudget),SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy)}
 impl RegistryProvisionPolicy{
- pub fn scope_id(&self)->&'static[u8]{match self{Self::Coordinator(_)=>COORDINATOR_REGISTRY_SCOPE,Self::Worker{..}=>WORKER_REGISTRY_SCOPE}}
- pub fn feature_set(&self)->u64{FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|match self{Self::Coordinator(_)=>FEATURE_COORDINATOR,Self::Worker{..}=>FEATURE_WORKER_REGISTRY|FEATURE_WATCH_JOURNAL}}
+ pub fn scope_id(&self)->&'static[u8]{match self{Self::Coordinator(_)=>COORDINATOR_REGISTRY_SCOPE,Self::Worker{..}=>WORKER_REGISTRY_SCOPE,Self::ExecutionOwner(_)=>crate::root_directory_model::EXECUTION_OWNER_SCOPE,Self::SecuritySourcePublication(_)=>crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE}}
+ pub fn feature_set(&self)->u64{FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|match self{Self::Coordinator(_)=>FEATURE_COORDINATOR,Self::Worker{..}=>FEATURE_WORKER_REGISTRY|FEATURE_WATCH_JOURNAL,Self::ExecutionOwner(_)=>crate::command_model::FEATURE_RENEW_OWNED|FEATURE_COORDINATOR,Self::SecuritySourcePublication(_)=>crate::source_publication_model::REQUIRED_FEATURES}}
  fn encode(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
   Self::Coordinator(b)=>{if b.members!=0||b.retired!=0||b.credentials!=0||b.bytes!=0{return Err(CodecError::Inconsistent)}p.push(1);framed(p,&b.encode(0)?)?;}
   Self::Worker{budget,watch_events}=>{if budget.used_members!=0||budget.used_retired_identities!=0||budget.used_bytes!=0{return Err(CodecError::Inconsistent)}p.push(2);framed(p,&budget.encode(0)?)?;WatchWatermark::initial(*watch_events)?;p.extend(watch_events.to_be_bytes());}
+  Self::ExecutionOwner(b)=>{if b.anchors!=0||b.protections!=0||b.windows!=0||b.bytes!=0{return Err(CodecError::Inconsistent)}p.push(3);framed(p,&b.encode(0)?)?;}
+  Self::SecuritySourcePublication(policy)=>{p.push(4);policy.append(p)?;}
  }Ok(())}
  fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{match c.u8()?{
   1=>{let(rev,b)=CoordinatorRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Coordinator(b))},
-  2=>{let(rev,budget)=WorkerRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Worker{budget,watch_events:c.u64()?})},_=>Err(CodecError::Kind)}}
+  2=>{let(rev,budget)=WorkerRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Worker{budget,watch_events:c.u64()?})},3=>{let(rev,budget)=crate::execution_owner_model::ExecutionOwnerBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::ExecutionOwner(budget))},4=>Ok(Self::SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy::read(c)?)),_=>Err(CodecError::Kind)}}
 }
 #[derive(Clone,Debug)]
 pub struct RootScopeSpec{pub policy:RegistryProvisionPolicy,pub receipt_budget:ReceiptBudget,pub archive_namespace:ArchiveNamespace,pub min_hot_replay_millis:u64,pub min_archive_protection_millis:u64,pub max_object_bytes:u64,pub max_leaf_bytes:u32}
 impl RootScopeSpec{
  pub fn archive(&self,cluster:&[u8],clock:InstantValue)->Result<ArchiveGenesis,CodecError>{ArchiveGenesis::new(cluster.to_vec(),self.policy.scope_id().to_vec(),self.archive_namespace.clone(),clock,self.min_hot_replay_millis,self.min_archive_protection_millis,self.max_object_bytes,self.max_leaf_bytes)}
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  self.policy.encode(p)?;if self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<256||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+  self.policy.encode(p)?;
+  if let RegistryProvisionPolicy::SecuritySourcePublication(policy)=&self.policy{
+   if policy.frame_provider.provider==self.archive_namespace.provider&&policy.frame_provider.scope_sha256==self.archive_namespace.scope_sha256{
+    let a=&policy.frame_provider.key_prefix;let b=&self.archive_namespace.key_prefix;
+    if a==b||a.starts_with(&format!("{b}/"))||b.starts_with(&format!("{a}/")){return Err(CodecError::Inconsistent)}
+   }
+  }
+  if self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<256||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
   self.archive(b"structure-only",InstantValue{epoch_second:0,nano:0})?.retention.limits(&self.receipt_budget)?;
   framed(p,&self.receipt_budget.encode(0)?)?;p.push(self.archive_namespace.provider as u8);p.extend(self.archive_namespace.scope_sha256);framed(p,self.archive_namespace.key_prefix.as_bytes())?;
   p.extend(self.min_hot_replay_millis.to_be_bytes());p.extend(self.min_archive_protection_millis.to_be_bytes());p.extend(self.max_object_bytes.to_be_bytes());p.extend(self.max_leaf_bytes.to_be_bytes());Ok(())
@@ -71,7 +80,7 @@ impl RootScopeCommand{
 pub struct RootScopeReceipt{pub operation_id:Vec<u8>,pub intent_sha256:[u8;32],pub applied_revision:u64,pub absolute_deadline:InstantValue,pub created_route:MetaScopeRoute}
 impl RootScopeReceipt{
  pub const MAX_PAYLOAD_BYTES:usize=2+128+32+12+3*(2+128)+24;
- pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;self.created_route.validate()?;if self.applied_revision==0||self.intent_sha256==[0;32]||self.created_route.directory_revision!=self.applied_revision||self.created_route.owner_epoch!=1||self.created_route.authority_epoch!=1||![COORDINATOR_REGISTRY_SCOPE,WORKER_REGISTRY_SCOPE].contains(&self.created_route.scope_id.as_slice()){return Err(CodecError::Inconsistent)}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);self.created_route.append(&mut p)?;encode(Kind::RootScopeReceipt,self.applied_revision,FEATURE_ROOT_DIRECTORY,&p,max)}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;self.created_route.validate()?;if self.applied_revision==0||self.intent_sha256==[0;32]||self.created_route.directory_revision!=self.applied_revision||self.created_route.owner_epoch!=1||self.created_route.authority_epoch!=1||![COORDINATOR_REGISTRY_SCOPE,WORKER_REGISTRY_SCOPE,crate::root_directory_model::EXECUTION_OWNER_SCOPE,crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE].contains(&self.created_route.scope_id.as_slice()){return Err(CodecError::Inconsistent)}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);self.created_route.append(&mut p)?;encode(Kind::RootScopeReceipt,self.applied_revision,FEATURE_ROOT_DIRECTORY,&p,max)}
  pub fn decode(bytes:&[u8],max:usize)->Result<Self,CodecError>{let(rev,f,p)=decode(Kind::RootScopeReceipt,bytes,FEATURE_ROOT_DIRECTORY,max)?;if f!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{operation_id:read_frame(&mut c,128)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,applied_revision:rev,absolute_deadline:InstantValue::read(&mut c)?,created_route:MetaScopeRoute::read(&mut c)?};c.finish()?;if v.encode(max)?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)}
 }
 #[cfg(test)]

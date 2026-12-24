@@ -12,16 +12,17 @@ mod archive_admission_apply;
 mod archive_apply;
 mod archive_control_apply;
 mod watch_stage;
-pub use archive_admission_apply::{decide_selected,OperationIdentity};
+pub use archive_admission_apply::{decide_selected,OperationIdentity,select_current_archive_read,SelectedArchiveRead};
 
 mod root_actor_apply;
 
 pub mod root_genesis_apply;
 
 mod snapshot_admin_apply;
-pub use snapshot_admin_apply::{require_current_admin,AdminPreimages};
+pub use snapshot_admin_apply::{require_current_admin,require_current_scoped_admin,require_qualified_recovery_admin,AdminPreimages};
 
 mod root_backup_apply;
+pub mod scope_recovery_roster_apply;
 pub use root_backup_apply::{require_capture_grants,require_floor_read_grants};
 mod root_admin_apply;
 mod root_scope_apply;
@@ -29,3 +30,31 @@ mod root_scope_apply;
 mod coordinator_membership_apply;
 
 mod root_recovery_anchor_apply;
+pub mod scope_recovery_apply;
+
+pub mod execution_owner_apply;
+
+pub mod source_authority_apply;
+pub use source_authority_apply::qualify_source_transport;
+
+pub mod source_bootstrap_apply;
+
+pub mod source_scope_activation;
+
+pub mod source_snapshot;
+
+pub mod source_bootstrap_root_apply;
+
+pub mod root_group_apply;
+
+pub mod root_emergency_apply;
+
+pub mod catalog_baseline_scan;
+
+pub mod catalog_invalidation_scan;
+
+pub use execution_owner_apply::{require_execution_policy,require_bulk_renewal_policy};
+pub use worker_apply::verify_inventory;
+
+mod recovery_horizon;
+pub use recovery_horizon::{source_custody_completion,requires_live_ordinary_floor};

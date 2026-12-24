@@ -44,23 +44,32 @@ pub enum CoordinatorLifecycle{Registered,Ready,Draining,Retired}
 pub enum ControlRole{Leader,Standby,Stopped}
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum OperationalStatus{Online,Draining,Offline}
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum CoordinatorInvalidationMark{Empty,Position(crate::watch_model::WatchPosition)}
+impl CoordinatorInvalidationMark{
+ pub(crate) fn validate(self)->Result<(),CodecError>{if let Self::Position(p)=self{if p.sequence==0||p.sequence>i64::MAX as u64||p.log.index==0{return Err(CodecError::Inconsistent)}}Ok(())}
+ pub fn sequence(self)->i64{match self{Self::Empty=>0,Self::Position(p)=>p.sequence as i64}}
+ pub fn position(self)->Option<crate::watch_model::WatchPosition>{match self{Self::Empty=>None,Self::Position(p)=>Some(p)}}
+}
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct CoordinatorMember{
  pub registration:CoordinatorRegistration,pub fence:CoordinatorFence,pub lifecycle:CoordinatorLifecycle,
  pub registered_at_ms:i64,pub last_heartbeat_ms:i64,pub expires_at:InstantValue,pub version:i64,pub registration_revision:u64,
  /// V3 stored original poller watermark. Re-registration preserves it.
  /// New incarnation must prove a current cache baseline before using it.
- pub invalidation_watermark:Option<i64>,pub invalidation_qualified:bool,
+ pub invalidation_mark:Option<CoordinatorInvalidationMark>,pub invalidation_qualified:bool,
 }
 impl CoordinatorMember{
  pub fn validate(&self)->Result<(),CodecError>{
   self.registration.digest()?;self.fence.validate()?;micros(self.expires_at)?;
   if self.fence.identity!=self.registration.identity||self.version<=0||self.registration_revision==0||
-     self.last_heartbeat_ms<self.registered_at_ms||self.invalidation_watermark.is_some_and(|v|v<0)||
-     (self.invalidation_qualified&&self.invalidation_watermark.is_none())||
+     self.last_heartbeat_ms<self.registered_at_ms||self.invalidation_mark.is_some_and(|v|v.validate().is_err())||
+     (self.invalidation_qualified&&self.invalidation_mark.is_none())||
      (self.lifecycle==CoordinatorLifecycle::Ready&&!self.invalidation_qualified)
   {return Err(CodecError::Inconsistent)}Ok(())
  }
+ pub fn invalidation_watermark(&self)->Option<i64>{self.invalidation_mark.map(CoordinatorInvalidationMark::sequence)}
+ pub fn watch_position(&self)->Option<crate::watch_model::WatchPosition>{self.invalidation_mark.and_then(CoordinatorInvalidationMark::position)}
  pub fn operational_status(&self)->OperationalStatus{match self.lifecycle{CoordinatorLifecycle::Draining=>OperationalStatus::Draining,CoordinatorLifecycle::Retired=>OperationalStatus::Offline,_=>OperationalStatus::Online}}
  fn bump(&mut self)->Result<(),CodecError>{self.version=self.version.checked_add(1).ok_or(CodecError::Bounds)?;Ok(())}
  fn exact_live(&self,expected:&CoordinatorFence,now:InstantValue)->Result<(),CodecError>{
@@ -85,7 +94,7 @@ pub fn project_snapshot(member:&CoordinatorMember,control:Option<&ControlLoopObs
    (if c.holder==member.fence.identity&&c.expires_at>now&&member.expires_at>now{ControlRole::Leader}else{ControlRole::Standby},c.epoch)},None=>(ControlRole::Standby,0)}
  };
  Ok(CoordinatorSnapshot{coordinator_id:member.registration.identity.coordinator_id.clone(),host:member.registration.host.clone(),http_port:member.registration.http_port,role,epoch,
- last_heartbeat_ms:member.last_heartbeat_ms,registered_at_ms:member.registered_at_ms,last_processed_invalidation_id:member.invalidation_watermark.unwrap_or(-1),incarnation:member.registration.identity.incarnation.clone(),status:member.operational_status(),capabilities:member.registration.capabilities.clone(),version:member.version})
+ last_heartbeat_ms:member.last_heartbeat_ms,registered_at_ms:member.registered_at_ms,last_processed_invalidation_id:member.invalidation_watermark().unwrap_or(-1),incarnation:member.registration.identity.incarnation.clone(),status:member.operational_status(),capabilities:member.registration.capabilities.clone(),version:member.version})
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct CoordinatorPolicy{pub max_lease_ms:i64}
@@ -101,7 +110,7 @@ pub fn register(route:&MetaScopeRoute,current:Option<&CoordinatorMember>,expecte
  let plan=match current{
   None=>{if expected.is_some()||prior_identity_seen{return Err(CodecError::Inconsistent)}
     let fence=CoordinatorFence{identity:registration.identity.clone(),generation:1,token:1};
-    RegistrationPlan{member:CoordinatorMember{registration,fence,lifecycle:CoordinatorLifecycle::Registered,registered_at_ms:ms,last_heartbeat_ms:ms,expires_at:expiry,version:1,registration_revision:applied_revision,invalidation_watermark:None,invalidation_qualified:false},displaced:None}}
+    RegistrationPlan{member:CoordinatorMember{registration,fence,lifecycle:CoordinatorLifecycle::Registered,registered_at_ms:ms,last_heartbeat_ms:ms,expires_at:expiry,version:1,registration_revision:applied_revision,invalidation_mark:None,invalidation_qualified:false},displaced:None}}
   Some(old)=>{
     old.validate()?;if expected!=Some(&old.fence)||old.fence.identity.coordinator_id!=registration.identity.coordinator_id||ms<old.last_heartbeat_ms||applied_revision<=old.registration_revision{return Err(CodecError::Inconsistent)}
     if old.fence.identity==registration.identity{
@@ -116,7 +125,7 @@ pub fn register(route:&MetaScopeRoute,current:Option<&CoordinatorMember>,expecte
     }else{
       if prior_identity_seen{return Err(CodecError::Inconsistent)}
       let fence=CoordinatorFence{identity:registration.identity.clone(),generation:old.fence.generation.checked_add(1).ok_or(CodecError::Bounds)?,token:old.fence.token.checked_add(1).ok_or(CodecError::Bounds)?};
-      RegistrationPlan{member:CoordinatorMember{registration,fence,lifecycle:CoordinatorLifecycle::Registered,registered_at_ms:ms,last_heartbeat_ms:ms,expires_at:expiry,version:old.version.checked_add(1).ok_or(CodecError::Bounds)?,registration_revision:applied_revision,invalidation_watermark:old.invalidation_watermark,invalidation_qualified:false},displaced:Some(old.fence.clone())}
+      RegistrationPlan{member:CoordinatorMember{registration,fence,lifecycle:CoordinatorLifecycle::Registered,registered_at_ms:ms,last_heartbeat_ms:ms,expires_at:expiry,version:old.version.checked_add(1).ok_or(CodecError::Bounds)?,registration_revision:applied_revision,invalidation_mark:old.invalidation_mark,invalidation_qualified:false},displaced:Some(old.fence.clone())}
     }
   }
  };plan.member.validate()?;Ok(plan)
@@ -128,16 +137,16 @@ pub fn renew(current:&CoordinatorMember,expected:&CoordinatorFence,now:InstantVa
 /// registered incarnation needs a current exact baseline, not a stale
 /// watermark from its replaced process.
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct VerifiedInvalidationBaseline{pub fence:CoordinatorFence,pub registration_sha256:[u8;32],pub registration_revision:u64,pub processed_revision:i64,pub baseline_applied_revision:u64}
+pub struct VerifiedInvalidationBaseline{pub fence:CoordinatorFence,pub registration_sha256:[u8;32],pub registration_revision:u64,pub position:CoordinatorInvalidationMark,pub baseline_applied_revision:u64}
 pub fn mark_ready(current:&CoordinatorMember,expected:&CoordinatorFence,now:InstantValue,baseline:&VerifiedInvalidationBaseline)->Result<CoordinatorMember,CodecError>{
  current.exact_live(expected,now)?;
- if current.lifecycle!=CoordinatorLifecycle::Registered||baseline.fence!=*expected||baseline.registration_sha256!=current.registration.digest()?||baseline.registration_revision!=current.registration_revision||baseline.processed_revision<0||
-  baseline.baseline_applied_revision<current.registration_revision||current.invalidation_watermark.is_some_and(|w|baseline.processed_revision<w){return Err(CodecError::Inconsistent)}
- let mut next=current.clone();next.lifecycle=CoordinatorLifecycle::Ready;next.invalidation_watermark=Some(baseline.processed_revision);next.invalidation_qualified=true;next.bump()?;next.validate()?;Ok(next)
+ if !matches!(current.lifecycle,CoordinatorLifecycle::Registered|CoordinatorLifecycle::Ready)||baseline.fence!=*expected||baseline.registration_sha256!=current.registration.digest()?||baseline.registration_revision!=current.registration_revision||baseline.position.validate().is_err()||baseline.position.position().is_some_and(|p|p.log.index>baseline.baseline_applied_revision)||
+  baseline.baseline_applied_revision<current.registration_revision||current.invalidation_mark.is_some_and(|w|baseline.position.sequence()<w.sequence()||(baseline.position.sequence()==w.sequence()&&baseline.position!=w)){return Err(CodecError::Inconsistent)}
+ let mut next=current.clone();next.lifecycle=CoordinatorLifecycle::Ready;next.invalidation_mark=Some(baseline.position);next.invalidation_qualified=true;next.bump()?;next.validate()?;Ok(next)
 }
-pub fn update_invalidation(current:&CoordinatorMember,expected:&CoordinatorFence,now:InstantValue,processed:i64)->Result<CoordinatorMember,CodecError>{
- current.exact_live(expected,now)?;if !current.invalidation_qualified||processed<0||current.invalidation_watermark.is_some_and(|w|processed<w){return Err(CodecError::Inconsistent)}
- let mut next=current.clone();next.invalidation_watermark=Some(processed);next.bump()?;Ok(next)
+pub fn update_invalidation(current:&CoordinatorMember,expected:&CoordinatorFence,now:InstantValue,processed:CoordinatorInvalidationMark)->Result<CoordinatorMember,CodecError>{
+ current.exact_live(expected,now)?;if !current.invalidation_qualified||processed.validate().is_err()||current.invalidation_mark.is_some_and(|w|processed.sequence()<w.sequence()||(processed.sequence()==w.sequence()&&processed!=w)||match (w.position(),processed.position()){(Some(old),Some(new))=>!old.log.at_or_before(new.log),(Some(_),None)=>true,_=>false}){return Err(CodecError::Inconsistent)}
+ let mut next=current.clone();next.invalidation_mark=Some(processed);next.bump()?;next.validate()?;Ok(next)
 }
 pub fn begin_drain(current:&CoordinatorMember,expected:&CoordinatorFence,now:InstantValue)->Result<CoordinatorMember,CodecError>{
  current.exact_live(expected,now)?;if !matches!(current.lifecycle,CoordinatorLifecycle::Registered|CoordinatorLifecycle::Ready){return Err(CodecError::Inconsistent)}
@@ -190,8 +199,8 @@ impl CoordinatorEnrollment{
 }
 fn append_identity(v:&CoordinatorIdentity,p:&mut Vec<u8>)->Result<(),CodecError>{v.validate()?;framed(p,v.coordinator_id.as_bytes())?;framed(p,v.incarnation.as_bytes())}
 fn read_identity(r:&mut Cursor<'_>)->Result<CoordinatorIdentity,CodecError>{let v=CoordinatorIdentity{coordinator_id:read_text(r)?,incarnation:read_text(r)?};v.validate()?;Ok(v)}
-fn append_fence(v:&CoordinatorFence,p:&mut Vec<u8>)->Result<(),CodecError>{v.validate()?;append_identity(&v.identity,p)?;p.extend(v.generation.to_be_bytes());p.extend(v.token.to_be_bytes());Ok(())}
-fn read_fence(r:&mut Cursor<'_>)->Result<CoordinatorFence,CodecError>{let v=CoordinatorFence{identity:read_identity(r)?,generation:r.u64()?,token:r.u64()? as i64};v.validate()?;Ok(v)}
+pub(crate) fn append_fence(v:&CoordinatorFence,p:&mut Vec<u8>)->Result<(),CodecError>{v.validate()?;append_identity(&v.identity,p)?;p.extend(v.generation.to_be_bytes());p.extend(v.token.to_be_bytes());Ok(())}
+pub(crate) fn read_fence(r:&mut Cursor<'_>)->Result<CoordinatorFence,CodecError>{let v=CoordinatorFence{identity:read_identity(r)?,generation:r.u64()?,token:r.u64()? as i64};v.validate()?;Ok(v)}
 fn bool_byte(r:&mut Cursor<'_>)->Result<bool,CodecError>{match r.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
 fn append_registration(v:&CoordinatorRegistration,p:&mut Vec<u8>)->Result<(),CodecError>{
  v.digest()?;append_identity(&v.identity,p)?;framed(p,v.host.as_bytes())?;p.extend(v.http_port.to_be_bytes());
@@ -204,19 +213,19 @@ fn append_member(v:&CoordinatorMember,p:&mut Vec<u8>)->Result<(),CodecError>{
  v.validate()?;append_registration(&v.registration,p)?;append_fence(&v.fence,p)?;
  p.push(match v.lifecycle{CoordinatorLifecycle::Registered=>1,CoordinatorLifecycle::Ready=>2,CoordinatorLifecycle::Draining=>3,CoordinatorLifecycle::Retired=>4});
  p.extend(v.registered_at_ms.to_be_bytes());p.extend(v.last_heartbeat_ms.to_be_bytes());v.expires_at.append(p);p.extend(v.version.to_be_bytes());p.extend(v.registration_revision.to_be_bytes());
- match v.invalidation_watermark{None=>p.push(0),Some(w)=>{p.push(1);p.extend(w.to_be_bytes());}}
+ match v.invalidation_mark{None=>p.push(0),Some(CoordinatorInvalidationMark::Empty)=>p.push(1),Some(CoordinatorInvalidationMark::Position(w))=>{p.push(2);p.extend(w.sequence.to_be_bytes());w.log.append_payload(p);}}
  p.push(u8::from(v.invalidation_qualified));Ok(())
 }
 fn read_member(r:&mut Cursor<'_>)->Result<CoordinatorMember,CodecError>{
  let registration=read_registration(r)?;let fence=read_fence(r)?;let lifecycle=match r.u8()?{1=>CoordinatorLifecycle::Registered,2=>CoordinatorLifecycle::Ready,3=>CoordinatorLifecycle::Draining,4=>CoordinatorLifecycle::Retired,_=>return Err(CodecError::NonCanonical)};
- let v=CoordinatorMember{registration,fence,lifecycle,registered_at_ms:r.u64()? as i64,last_heartbeat_ms:r.u64()? as i64,expires_at:InstantValue::read(r)?,version:r.u64()? as i64,registration_revision:r.u64()?,invalidation_watermark:if bool_byte(r)?{Some(r.u64()? as i64)}else{None},invalidation_qualified:bool_byte(r)?};v.validate()?;Ok(v)
+ let v=CoordinatorMember{registration,fence,lifecycle,registered_at_ms:r.u64()? as i64,last_heartbeat_ms:r.u64()? as i64,expires_at:InstantValue::read(r)?,version:r.u64()? as i64,registration_revision:r.u64()?,invalidation_mark:match r.u8()?{0=>None,1=>Some(CoordinatorInvalidationMark::Empty),2=>Some(CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:r.u64()?,log:crate::storage_model::PersistedLogId::read_payload(r)?})),_=>return Err(CodecError::NonCanonical)},invalidation_qualified:bool_byte(r)?};v.validate()?;Ok(v)
 }
 /// One persisted coordinator row; no second registry or credential cache.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CoordinatorMembershipCell{pub member:CoordinatorMember,pub enrollment:CoordinatorEnrollment}
 impl CoordinatorMembershipCell{
  pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
-  if revision==0||self.member.registration_revision>revision||millis(self.member.expires_at)?<=self.member.last_heartbeat_ms{return Err(CodecError::Inconsistent)}
+  if revision==0||self.member.registration_revision>revision||self.member.watch_position().is_some_and(|p|p.log.index>revision)||millis(self.member.expires_at)?<=self.member.last_heartbeat_ms{return Err(CodecError::Inconsistent)}
   let mut p=Vec::new();append_member(&self.member,&mut p)?;self.enrollment.append(&mut p)?;
   encode(Kind::CoordinatorMember,revision,FEATURE_COORDINATOR,&p,MAX_COORDINATOR_RECORD_PAYLOAD)
  }
@@ -311,15 +320,17 @@ pub enum CoordinatorMembershipAction{
  Renew{expected:CoordinatorFence,lease_millis:i64},
  BeginDrain{expected:CoordinatorFence},
  Retire{expected:CoordinatorFence},
+ MarkReady{expected:CoordinatorFence,baseline:crate::coordinator_cache_baseline::CoordinatorCacheBaseline},
+ CommitInvalidation{expected:CoordinatorFence,progress:crate::coordinator_cache_baseline::CoordinatorInvalidationProgress},
 }
 impl CoordinatorMembershipAction{
- pub fn actor(&self)->&CoordinatorIdentity{match self{Self::Register{registration,..}=>&registration.identity,Self::Renew{expected,..}|Self::BeginDrain{expected}|Self::Retire{expected}=>&expected.identity}}
+ pub fn actor(&self)->&CoordinatorIdentity{match self{Self::Register{registration,..}=>&registration.identity,Self::Renew{expected,..}|Self::BeginDrain{expected}|Self::Retire{expected}|Self::MarkReady{expected,..}|Self::CommitInvalidation{expected,..}=>&expected.identity}}
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
   Self::Register{registration,expected,lease_millis}=>{if *lease_millis<=0||expected.as_ref().is_some_and(|f|f.identity.coordinator_id!=registration.identity.coordinator_id){return Err(CodecError::Inconsistent)}p.push(1);append_registration(registration,p)?;match expected{None=>p.push(0),Some(f)=>{p.push(1);append_fence(f,p)?}}p.extend(lease_millis.to_be_bytes());},
   Self::Renew{expected,lease_millis}=>{if *lease_millis<=0{return Err(CodecError::Bounds)}p.push(2);append_fence(expected,p)?;p.extend(lease_millis.to_be_bytes());},
-  Self::BeginDrain{expected}=>{p.push(3);append_fence(expected,p)?;},Self::Retire{expected}=>{p.push(4);append_fence(expected,p)?;},
+  Self::BeginDrain{expected}=>{p.push(3);append_fence(expected,p)?;},Self::Retire{expected}=>{p.push(4);append_fence(expected,p)?;},Self::MarkReady{expected,baseline}=>{p.push(5);append_fence(expected,p)?;baseline.append(p)?;},Self::CommitInvalidation{expected,progress}=>{p.push(6);append_fence(expected,p)?;progress.append(p)?;},
  }Ok(())}
- fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match c.u8()?{1=>Self::Register{registration:read_registration(c)?,expected:if bool_byte(c)?{Some(read_fence(c)?)}else{None},lease_millis:c.u64()? as i64},2=>Self::Renew{expected:read_fence(c)?,lease_millis:c.u64()? as i64},3=>Self::BeginDrain{expected:read_fence(c)?},4=>Self::Retire{expected:read_fence(c)?},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match c.u8()?{1=>Self::Register{registration:read_registration(c)?,expected:if bool_byte(c)?{Some(read_fence(c)?)}else{None},lease_millis:c.u64()? as i64},2=>Self::Renew{expected:read_fence(c)?,lease_millis:c.u64()? as i64},3=>Self::BeginDrain{expected:read_fence(c)?},4=>Self::Retire{expected:read_fence(c)?},5=>Self::MarkReady{expected:read_fence(c)?,baseline:crate::coordinator_cache_baseline::CoordinatorCacheBaseline::read(c)?},6=>Self::CommitInvalidation{expected:read_fence(c)?,progress:crate::coordinator_cache_baseline::CoordinatorInvalidationProgress::read(c)?},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CoordinatorMembershipIntent{pub operation_id:Vec<u8>,pub certificate_sha256:[u8;32],pub enrollment_revision:u64,pub absolute_deadline:InstantValue,pub action:CoordinatorMembershipAction}
@@ -338,7 +349,7 @@ impl CoordinatorMembershipCommand{
  pub fn decode_payload(p:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut c=Cursor::new(p);let v=Self{route:MetaScopeRoute::read(&mut c)?,canonical_intent:read_frame(&mut c,MAX_COORDINATOR_RECORD_PAYLOAD)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(&mut c)?,archive_evidence:crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut c,max)?,activation_version};c.finish()?;v.intent()?;Ok(v)}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum CoordinatorMembershipRejection{PermissionDenied,StaleRoute,ClockRegression,Conflict,Fenced,InvalidTransition,Capacity}
+pub enum CoordinatorMembershipRejection{PermissionDenied,StaleRoute,ClockRegression,Conflict,Fenced,InvalidTransition,Capacity,BaselineSuperseded}
 /// Immutable exact membership receipt. Full static digest and revision are
 /// distinct from registration payload and current lease state. This receipt
 /// records the original result, never an assertion of present liveness.
@@ -358,7 +369,7 @@ mod tests{
  fn policy()->CoordinatorPolicy{CoordinatorPolicy{max_lease_ms:60_000}}
  fn ready(id:&str,inc:&str)->CoordinatorMember{
   let r=register(&route(COORDINATOR_REGISTRY_SCOPE),None,None,reg(id,inc),false,t(1),30_000,policy(),1).unwrap().member;
-  let b=VerifiedInvalidationBaseline{fence:r.fence.clone(),registration_sha256:r.registration.digest().unwrap(),registration_revision:r.registration_revision,processed_revision:5,baseline_applied_revision:6};mark_ready(&r,&r.fence,t(2),&b).unwrap()
+  let b=VerifiedInvalidationBaseline{fence:r.fence.clone(),registration_sha256:r.registration.digest().unwrap(),registration_revision:r.registration_revision,position:CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:5,log:crate::storage_model::PersistedLogId{term:1,node_id:1,index:5}}),baseline_applied_revision:6};mark_ready(&r,&r.fence,t(2),&b).unwrap()
  }
  #[test]fn two_active_queries_singleton_role_separate(){
    let a=ready("a","i1");let b=ready("b","i2");
@@ -368,11 +379,11 @@ mod tests{
    assert_eq!(project_snapshot(&a,Some(&control),t(3)).unwrap().role,ControlRole::Leader);assert_eq!(project_snapshot(&b,Some(&control),t(3)).unwrap().role,ControlRole::Standby);
  }
  #[test]fn replacement_preserves_watermark_not_readiness(){
-   let old=ready("a","i1");let old=update_invalidation(&old,&old.fence,t(3),12).unwrap();
+   let old=ready("a","i1");let old=update_invalidation(&old,&old.fence,t(3),CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:12,log:crate::storage_model::PersistedLogId{term:1,node_id:1,index:12}})).unwrap();
    let p=register(&route(COORDINATOR_REGISTRY_SCOPE),Some(&old),Some(&old.fence),reg("a","i2"),false,t(4),30_000,policy(),4).unwrap();
-   assert_eq!(p.displaced,Some(old.fence.clone()));assert_eq!(p.member.invalidation_watermark,Some(12));assert!(!p.member.invalidation_qualified);
+   assert_eq!(p.displaced,Some(old.fence.clone()));assert_eq!(p.member.invalidation_watermark(),Some(12));assert!(!p.member.invalidation_qualified);
    let r=route(b"query-scope");let stale=VerifiedCoordinatorActor{fence:old.fence.clone(),membership_route:route(COORDINATOR_REGISTRY_SCOPE),authorized_route:r.clone()};assert!(check_actor(&p.member,&stale,&route(COORDINATOR_REGISTRY_SCOPE),&r,t(5),CoordinatorPurpose::NewQuery,None).is_err());
-   let wrong=VerifiedInvalidationBaseline{fence:p.member.fence.clone(),registration_sha256:p.member.registration.digest().unwrap(),registration_revision:p.member.registration_revision,processed_revision:11,baseline_applied_revision:20};assert!(mark_ready(&p.member,&p.member.fence,t(5),&wrong).is_err());
+   let wrong=VerifiedInvalidationBaseline{fence:p.member.fence.clone(),registration_sha256:p.member.registration.digest().unwrap(),registration_revision:p.member.registration_revision,position:CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:11,log:crate::storage_model::PersistedLogId{term:1,node_id:1,index:11}}),baseline_applied_revision:20};assert!(mark_ready(&p.member,&p.member.fence,t(5),&wrong).is_err());
    assert!(register(&route(COORDINATOR_REGISTRY_SCOPE),Some(&p.member),Some(&p.member.fence),reg("a","i1"),true,t(5),30_000,policy(),5).is_err());
  }
  #[test]fn drain_retire_and_expiry_not_physical_exit(){
@@ -411,10 +422,10 @@ mod tests{
    let foreign=MetaScopeRoute{cluster_incarnation:b"foreign".to_vec(),..r.clone()};
    a.authorized_route=foreign.clone();
    assert!(check_actor(&m,&a,&member_route,&foreign,t(3),CoordinatorPurpose::NewQuery,None).is_err());
-   assert!(update_invalidation(&m,&m.fence,t(3),4).is_err());assert!(renew(&m,&m.fence,t(0),30_000,policy()).is_err());
+   assert!(update_invalidation(&m,&m.fence,t(3),CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:4,log:crate::storage_model::PersistedLogId{term:1,node_id:1,index:4}})).is_err());assert!(renew(&m,&m.fence,t(0),30_000,policy()).is_err());
  }
  #[test]fn same_process_static_aba_cannot_reuse_old_readiness_proof(){
-  let a=ready("a","i1");let old=VerifiedInvalidationBaseline{fence:a.fence.clone(),registration_sha256:a.registration.digest().unwrap(),registration_revision:a.registration_revision,processed_revision:5,baseline_applied_revision:6};
+  let a=ready("a","i1");let old=VerifiedInvalidationBaseline{fence:a.fence.clone(),registration_sha256:a.registration.digest().unwrap(),registration_revision:a.registration_revision,position:CoordinatorInvalidationMark::Position(crate::watch_model::WatchPosition{sequence:5,log:crate::storage_model::PersistedLogId{term:1,node_id:1,index:5}}),baseline_applied_revision:6};
   let r=route(COORDINATOR_REGISTRY_SCOPE);let mut changed=a.registration.clone();changed.host="other-host".into();
   let b=register(&r,Some(&a),Some(&a.fence),changed,false,t(3),30_000,policy(),7).unwrap().member;
   let restored=register(&r,Some(&b),Some(&b.fence),a.registration.clone(),false,t(4),30_000,policy(),8).unwrap().member;

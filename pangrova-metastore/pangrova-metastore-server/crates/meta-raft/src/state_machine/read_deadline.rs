@@ -17,6 +17,19 @@ impl ReadDeadline{
  pub fn start_recovery(start_wall:InstantValue,absolute:InstantValue,local_cap:Duration)->Result<Self,DeadlineFailure>{
   Self::start_bounded(start_wall,absolute,local_cap)
  }
+ /// Explicit finite cache-bootstrap workflow; regular reads remain 5s.
+ pub fn start_catalog_workflow(start_wall:InstantValue,absolute:InstantValue,cap_millis:u64)->Result<Self,DeadlineFailure>{
+  if cap_millis==0||cap_millis>60_000{return Err(DeadlineFailure::Exceeded)}
+  let cap_wall=meta_protocol::state_model::plus_millis(start_wall,cap_millis as i64).map_err(|_|DeadlineFailure::ClockRegressed)?;
+  Self::start_bounded(start_wall,absolute.min(cap_wall),Duration::from_millis(cap_millis))
+ }
+ /// Each fresh actual ReadIndex is at most five seconds and cannot extend
+ /// the original catalog workflow's monotonic or wall bound.
+ pub fn catalog_read_slice(self,wall:InstantValue)->Result<Self,DeadlineFailure>{
+  self.check(wall,None)?;let cap_wall=meta_protocol::state_model::plus_millis(wall,5000).map_err(|_|DeadlineFailure::ClockRegressed)?;
+  let absolute=self.absolute.min(cap_wall);let budget=Self::wall_budget(wall,absolute,Duration::from_secs(5).min(self.remaining_monotonic()))?;
+  let end=Instant::now().checked_add(budget).ok_or(DeadlineFailure::Exceeded)?.min(self.end);Ok(Self{start_wall:self.start_wall,absolute,end})
+ }
  fn wall_budget(wall:InstantValue,absolute:InstantValue,cap:Duration)->Result<Duration,DeadlineFailure>{
   if wall.validate().is_err()||absolute.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
   let n=(i128::from(absolute.epoch_second)-i128::from(wall.epoch_second))*1_000_000_000+i128::from(absolute.nano)-i128::from(wall.nano);

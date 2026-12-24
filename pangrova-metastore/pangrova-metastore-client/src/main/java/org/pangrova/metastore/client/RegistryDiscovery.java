@@ -136,7 +136,8 @@ public final class RegistryDiscovery implements AutoCloseable {
                     Map<StaticIdentity, StaticRecord> statics = new HashMap<>();
                     for (var event : page.getEventsList()) {
                         Lease lease = lease(event.getLease());
-                        events.add(new Event(position(event.getPosition()), lease, event.getRegistrationChanged()));
+                        events.add(new Event(position(event.getPosition()), lease, event.getRegistrationChanged(),
+                                event.getTransportFenced()));
                         if (event.getRegistrationChanged()) {
                             var staticRecord = reopen(event.getLease(), page.getCut(), deadline).registration();
                             StaticIdentity key = StaticIdentity.of(lease);
@@ -203,7 +204,7 @@ public final class RegistryDiscovery implements AutoCloseable {
         RegistryReplyCodec.requireMember(value, cut);
         var stat = new StaticRecord(value.getLease().getFence(), value.getLease().getRegistrationRevision(),
                 value.getRegisteredAt(), value.getRegistration());
-        return new Member(stat, lease(value.getLease()));
+        return new Member(stat, lease(value.getLease()), value.getTransportFenced());
     }
 
     private static Fence fence(WorkerProcessFence value) {

@@ -3,7 +3,7 @@
 //! authenticated original role ingress must be wired before serving.
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
-use meta_protocol::{storage_model::PersistedLogId,command_model::TypedResponse,receipt_archive_model::{ArchiveRoot,control::{ArchiveControlCommand,ArchiveAction,ArchiveControlOutcome,ArchiveControlRejection},retention::{ArchiveRetentionPolicy,advance_verified_watermark,advance_terminal_watermark,MAX_TERMINAL_HOT_RECEIPTS,MAX_TERMINAL_HOT_BYTES},transfer::ArchiveTransferState,safety::{ArchiveSafetyBarrier,VerifiedRetentionBarrier,ArchiveRecoveryBarrierIdentity}},state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt,OperationReceipt},snapshot_model::SnapshotLimits};
+use meta_protocol::{storage_model::PersistedLogId,command_model::TypedResponse,receipt_archive_model::{ArchiveRoot,control::{ArchiveControlCommand,ArchiveAction,ArchiveControlOutcome,ArchiveControlRejection},retention::{ArchiveRetentionPolicy,advance_verified_watermark,advance_terminal_watermark,MAX_TERMINAL_HOT_RECEIPTS,MAX_TERMINAL_HOT_BYTES},transfer::ArchiveTransferState,safety::{ArchiveSafetyBarrier,VerifiedRetentionBarrier,ArchiveRecoveryBarrierIdentity}},state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt},snapshot_model::SnapshotLimits};
 use sha2::{Digest,Sha256};
 use super::archive_apply::{VerifiedRetirement,StagedRetirement,RetirementRejection,stage_terminal_retirement};
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -54,14 +54,15 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // All non-ACK actions need current selected original anchor. For ACK the
  // actual ingress separately authenticates the frozen original starter;
  // never infer ACK from a later provider HEAD or reissue PUT.
- let anchor_key=state_model::anchor_key(generation,scope,&actor.actor.execution_id).map_err(ioerr)?;
+ if actor.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
+ let anchor_key=state_model::anchor_key(generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,&actor.actor.execution_id).map_err(ioerr)?;
  let anchor_raw=if original_ack{None}else{match view.read(Family::State,&anchor_key).map_err(ioerr)?{Some(v)=>Some(v),None=>return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}};
  let anchor=match &anchor_raw{None=>None,Some(raw)=>{let(rev,a)=AnchorState::decode(raw).map_err(ioerr)?;prior(rev,previous)?;if a.anchor.execution_id!=actor.actor.execution_id{return Err(err("archive anchor key identity mismatch"))}if actor.require_current(&a,clock).is_err(){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}Some(a)}};
  let mut admin_preimages=super::AdminPreimages::default();
  let admin=if !original_ack{
   let a=anchor.as_ref().ok_or_else(||err("archive current scoped admin actor missing"))?;
   let caps=if matches!(&action,ArchiveAction::RootBackup(_)){meta_protocol::snapshot_admin_role::RETENTION|meta_protocol::snapshot_admin_role::INSTALL}else{meta_protocol::snapshot_admin_role::RETENTION};
-  let Some((role,role_sha,facts))=super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)? else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
+  let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages,false)?};let Some((role,role_sha,facts))=selected_admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
   if role_sha!=actor.scoped_role_sha256{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
   Some((role,facts))
  }else{None};
@@ -70,6 +71,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
     &[(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)],
     &transfer_key,&clock_key,anchor_raw.as_ref().map(|r|(&anchor_key,r)),batch,snapshot_limits,limits.max_object_bytes);
  }
+ if action.requires_live_ordinary_floor()&&!super::recovery_horizon::require_current(view,generation,previous_id,&route,clock,snapshot_limits.membership,batch)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
  // Late exact original ACK and explicit recovery claim remain allowed to
  // preserve UNKNOWN even if the retention actor/barrier is unavailable.
  // No new external I/O/VERIFY/watermark is admitted without current safety.
@@ -78,7 +80,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // terminal receipt roster, which has no external hold/drain/UNKNOWN owner.
  // This background command never scans other scopes or truncates a roster.
  if let Some(backup)=match &action{ArchiveAction::IssueSafetyBarrier{backup}|ArchiveAction::RebindRecoveryBarrier{backup,..}=>Some(backup),_=>None}{
-  if budget.used_count>MAX_TERMINAL_HOT_RECEIPTS||budget.used_bytes>MAX_TERMINAL_HOT_BYTES{return Ok(deny(revision,sequence,RetentionNotSafe))}
+  if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||budget.used_count>MAX_TERMINAL_HOT_RECEIPTS||budget.used_bytes>MAX_TERMINAL_HOT_BYTES{return Ok(deny(revision,sequence,RetentionNotSafe))}
   let Some(selected)=view.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).map_err(ioerr)? else{return Ok(deny(revision,sequence,RetentionNotSafe))};
   let until=backup.required_horizon();let backup_id=backup.applied();
   // Explicit active recovery, never ordinary issuer with active exception.
@@ -95,7 +97,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
     let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
     let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
     let original=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
-    if original.operation_id().map_err(ioerr)?!=active.operation_id||original.applied_revision().map_err(ioerr)?>policy.safe_through_revision||original.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
+    if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||original.applied_revision().map_err(ioerr)?>policy.safe_through_revision||original.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
     let a=anchor.as_ref().ok_or_else(||err("archive recovery missing current anchor"))?;
     let next=match transfer.rebind_recovery(&actor,&old.actor,a,clock,stored_clock,*s,&root,&raw,until,receipt.as_ref(),index.as_ref(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
     let raw_next=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
@@ -109,37 +111,20 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
    ||until<policy.required_archive_horizon(clock).map_err(ioerr)?
    ||backup.require(&route.cluster_incarnation,&route.group_id,backup_id.index,until,clock).is_err()
    ||root.min_retained_through.is_some_and(|m|m<until){return Ok(deny(revision,sequence,RetentionNotSafe))}
-  let mut digest=Sha256::new();digest.update(b"PANGROVA-TERMINAL-RECEIPT-ROSTER-V1\0");digest.update((scope.len() as u64).to_be_bytes());digest.update(scope);
-  digest.update(previous_id.term.to_be_bytes());digest.update(previous_id.node_id.to_be_bytes());digest.update(previous_id.index.to_be_bytes());
+  let mut accumulator=meta_protocol::receipt_archive_model::safety::TerminalHotRoster::new(scope,previous_id,budget).map_err(ioerr)?;
   let(start,end)=state_model::receipt_range(generation,scope).map_err(ioerr)?;
   let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&start),Some(&end)).map_err(ioerr)?;
-  let(mut count,mut bytes)=(0u64,0u64);
-  loop{
-   let page=cursor.next_page(apply_limits.scan_records,apply_limits.scan_bytes).map_err(ioerr)?;
-   if page.records.is_empty()&&page.has_more{return Err(err("terminal roster cursor made no progress"))}
-   for row in page.records{
-    let receipt=decode_operation_receipt(&row.value,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
-    match &receipt{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>{},OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)=>return Ok(deny(revision,sequence,RetentionNotSafe))}
-    let operation=receipt.operation_id().map_err(ioerr)?;
-    if state_model::receipt_key(generation,scope,operation).map_err(ioerr)?!=row.key||receipt.applied_revision().map_err(ioerr)?>previous
-     ||receipt.encode(limits.max_receipt_payload).map_err(ioerr)?!=row.value{return Err(err("terminal issuer exact receipt identity mismatch"))}
-    let size=state_model::operation_receipt_storage_bytes(scope,&receipt,limits.max_receipt_payload).map_err(ioerr)?;
-    count=count.checked_add(1).ok_or_else(||err("terminal issuer count overflow"))?;
-    bytes=bytes.checked_add(size).ok_or_else(||err("terminal issuer bytes overflow"))?;
-    if count>budget.used_count||bytes>budget.used_bytes{return Err(err("terminal issuer roster exceeds committed counter"))}
-    let relative=row.key.get(9..).ok_or_else(||err("terminal issuer malformed receipt key"))?;
-    digest.update((relative.len() as u64).to_be_bytes());digest.update(relative);
-    digest.update((row.value.len() as u64).to_be_bytes());digest.update(&row.value);
-   }
+  loop{let page=cursor.next_page(apply_limits.scan_records,apply_limits.scan_bytes).map_err(ioerr)?;
+   if page.records.is_empty()&&page.has_more{return Err(err("mixed terminal roster cursor made no progress"))}
+   for row in page.records{let relative=row.key.get(9..).ok_or_else(||err("mixed terminal roster malformed receipt key"))?;accumulator.observe(relative,&row.value).map_err(ioerr)?;}
    if !page.has_more{break}
   }
-  if count!=budget.used_count||bytes!=budget.used_bytes{return Err(err("terminal issuer incomplete committed receipt roster"))}
-  let roster:[u8;32]=digest.finalize().into();
+  let roster=accumulator.finish().map_err(ioerr)?;if roster.terminal_count==0{return Ok(deny(revision,sequence,RetentionNotSafe))}let count=roster.count;let bytes=roster.bytes;let terminal_count=roster.terminal_count;let terminal_bytes=roster.terminal_bytes;let roster=roster.digest;
   let mut drain=Sha256::new();drain.update(b"PANGROVA-TERMINAL-DRAIN-V1\0");drain.update(rebound.as_ref().unwrap_or(&transfer_raw));let drain:[u8;32]=drain.finalize().into();
   let mut unknown=Sha256::new();unknown.update(b"PANGROVA-TERMINAL-UNKNOWN-V1\0");unknown.update(roster);unknown.update(drain);let unknown=unknown.finalize().into();
   let epoch=safety.epoch.checked_add(1).ok_or_else(||err("archive safety epoch exhausted"))?;
   let maximum=advance_terminal_watermark(&policy,previous,clock).map_err(ioerr)?;
-  let next=ArchiveSafetyBarrier{scope_id:scope.clone(),epoch,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at:applied,route_sha256:sha(&route_raw),hot_roster_count:count,hot_roster_bytes:bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:backup_id.index,safe_before:maximum.safe_before,required_archive_through:until,backup:backup.clone(),hold_epoch:epoch,hold_root_sha256:roster,drain_frontier_sha256:drain,unknown_frontier_sha256:unknown,recovery:recovery_binding})};
+  let next=ArchiveSafetyBarrier{scope_id:scope.clone(),epoch,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at:applied,route_sha256:sha(&route_raw),hot_roster_count:count,hot_roster_bytes:bytes,terminal_roster_count:terminal_count,terminal_roster_bytes:terminal_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:backup_id.index,safe_before:maximum.safe_before,required_archive_through:until,backup:backup.clone(),hold_epoch:epoch,hold_root_sha256:roster,drain_frontier_sha256:drain,unknown_frontier_sha256:unknown,recovery:recovery_binding})};
   let raw=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
   for(key,old)in [(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)]{batch.compare(Family::State,key,Some(old)).map_err(ioerr)?;}
   batch.compare(Family::State,&anchor_key,anchor_raw.as_deref()).map_err(ioerr)?;
@@ -159,7 +144,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   ArchiveAction::Begin{operation_id,target}=>{
    if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))}
    let key=state_model::receipt_key(generation,scope,&operation_id).map_err(ioerr)?;let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
-   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if matches!(&r,OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)){return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
+   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&r).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
    if rr>policy.safe_through_revision||r.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
    let n=transfer.begin(actor,anchor.as_ref().ok_or_else(||err("archive begin missing selected anchor"))?,clock,&root,&raw,target,limits);hot=Some((key,raw));n
   }

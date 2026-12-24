@@ -157,6 +157,9 @@ pub struct AtomicBatch {
 }
 
 impl AtomicBatch {
+    /// Existing fixed physical admission configuration, not an allocator or
+    /// mutable policy. Typed scopes use it before accepting bounded work.
+    pub fn limits(&self) -> BatchLimits { self.limits }
     pub fn new(limits: BatchLimits) -> Self {
         Self {
             limits,

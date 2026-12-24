@@ -104,12 +104,21 @@ impl VerifiedRootBootstrap{
         }
         let(body,signature)=signed.split_at(signed.len()-SIGNATURE_BYTES);
         let manifest=RootBootstrapManifest::decode(body)?;manifest.require_time(now)?;
-        let mut matches=provider.signature_verification_algorithms.mapping.iter().filter(|(scheme,_)|*scheme==rustls::SignatureScheme::ED25519);
-        let (_,algorithms)=matches.next().ok_or(CodecError::Inconsistent)?;
-        if matches.next().is_some()||algorithms.len()!=1{return Err(CodecError::Inconsistent)}
-        algorithms[0].verify_signature(operator_key,body,signature).map_err(|_|CodecError::Inconsistent)?;
+        verify_operator_signature(provider,operator_key,trusted_operator_sha256,body,signature)?;
         Ok(Self{manifest,signer_sha256:trusted_operator_sha256,body_sha256:Sha256::digest(body).into()})
     }
+}
+
+/// Same original pinned operator signing primitive for bootstrap and explicit
+/// recovery. The trusted SHA always comes from the original configured or
+/// committed root authority, never a request-selected signer.
+#[cfg(feature="bootstrap-signature")]
+pub fn verify_operator_signature(provider:&rustls::crypto::CryptoProvider,operator_key:&[u8;32],trusted_operator_sha256:[u8;32],body:&[u8],signature:&[u8])->Result<(),CodecError>{
+ if trusted_operator_sha256==[0;32]||<[u8;32]>::from(Sha256::digest(operator_key))!=trusted_operator_sha256||signature.len()!=64{return Err(CodecError::Inconsistent)}
+ let mut matches=provider.signature_verification_algorithms.mapping.iter().filter(|(scheme,_)|*scheme==rustls::SignatureScheme::ED25519);
+ let(_,algorithms)=matches.next().ok_or(CodecError::Inconsistent)?;
+ if matches.next().is_some()||algorithms.len()!=1{return Err(CodecError::Inconsistent)}
+ algorithms[0].verify_signature(operator_key,body,signature).map_err(|_|CodecError::Inconsistent)
 }
 
 #[cfg(test)]

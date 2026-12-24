@@ -57,7 +57,7 @@ pub struct FreshGroup {
 }
 
 pub struct NativeSuiteBuilder<SM,F,Fut> {
-    root:SuiteDirectory, next:AtomicU64, codec:CanonicalLogCodec,limits:StoreLimits,
+    root:SuiteDirectory, next:AtomicU64, application_node:Option<u64>, codec:CanonicalLogCodec,limits:StoreLimits,
     cluster_incarnation:Vec<u8>,group_id:Vec<u8>,
     permits:Arc<Semaphore>,state_factory:F,_state:PhantomData<fn()->(SM,Fut)>,
 }
@@ -70,11 +70,15 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
     pub(super) fn with_transfer_voters(self)->Self{
         self.next.store(1,Ordering::Release);self
     }
+    /// ApplicationSuite repeats the exact same signed logical group sequentially
+    /// on three independent fresh directories, not concurrently running replicas.
+    #[cfg(test)]
+    fn with_application_node(mut self)->Self{self.application_node=Some(1);self}
     pub fn new(codec:CanonicalLogCodec,limits:StoreLimits,permits:Arc<Semaphore>,state_factory:F)->io::Result<Self>{
         let root=SuiteDirectory::fresh()?;
         let cluster_incarnation=root.0.file_name().ok_or_else(||io::Error::other("missing fixture root component"))?
             .to_str().ok_or_else(||io::Error::other("invalid fixture identity"))?.as_bytes().to_vec();
-        Ok(Self{root,next:AtomicU64::new(0),codec,limits,cluster_incarnation,
+        Ok(Self{root,next:AtomicU64::new(0),application_node:None,codec,limits,cluster_incarnation,
             group_id:b"official-suite-fixture-group".to_vec(),permits,state_factory,_state:PhantomData})
     }
     pub fn fixture_scope(&self)->(&[u8],&[u8]){(&self.cluster_incarnation,&self.group_id)}
@@ -90,7 +94,7 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
         let root=self.root.child(next)?;
         let directory=GroupDirectory::new(&root.0,OsStr::new("data")).map_err(ioerr)?;
         let placement=GroupPlacementIdentity{cluster_incarnation:self.cluster_incarnation.clone(),
-            group_id:self.group_id.clone(),node_id:next,storage_generation:1};
+            group_id:self.group_id.clone(),node_id:self.application_node.unwrap_or(next),storage_generation:1};
         // Real StateMachine::create_new is the ONLY provisioning path in
         // the factory. No independently created or raw-seeded group DB.
         let identity=crate::state_machine::physical_identity(&placement)?;
@@ -192,7 +196,7 @@ mod concrete {
         c
     }
     pub(super) async fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->io::Result<(GroupDb,StateMachine)>{
-        StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits).await
+        StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits,Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_unmodified_official_openraft_storage_suite() {
@@ -269,7 +273,7 @@ mod concrete {
         let(_guard,mut log,mut state)=builder.build().await.unwrap();
         struct HorizonFixtureClock;
         impl crate::state_machine::TrustedReadClock for HorizonFixtureClock{fn now(&self)->io::Result<meta_protocol::command_model::InstantValue>{Ok(meta_protocol::command_model::InstantValue{epoch_second:100,nano:0})}}
-        let recovery=crate::node::GroupRecoveryRuntime{placement:state.qualification_placement(),clock:Arc::new(HorizonFixtureClock),
+        let recovery=crate::node::GroupRecoveryRuntime{placement:state.qualification_placement(),clock:Arc::new(HorizonFixtureClock),crypto:state.qualification_crypto(),
             authority:Arc::new(crate::state_machine::snapshot_install_qualification::DenySnapshotAuthority),
             local:crate::state_machine::LocalRootRecoveryIdentity{process_incarnation:b"horizon-fixture".to_vec(),certificate_sha256:[1;32]},
             recovery_timeout:std::time::Duration::from_secs(30)};
@@ -322,10 +326,10 @@ mod concrete {
         c=root_fixture_caps(c);
         let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
         let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
-        let(cluster,group)=builder.fixture_scope();let case=RenewalCase::new(cluster,group);
+        let(cluster,group)=builder.fixture_scope();
         let(_leader_guard,_leader_log,mut leader)=builder.build().await.unwrap();
         let(_target_guard,_target_log,mut target)=builder.build().await.unwrap();
-        let records=case.seed_records().unwrap();
+        let records=super::super::renewal_case::unreleased_stream_fixture(cluster,group).unwrap();
         let (route,anchor)={let mut route=None;let mut anchor=None;for(f,k,v)in &records{let rec=state_model::validate_relative_record(*f==meta_protocol::snapshot_model::SnapshotFamily::Auxiliary,k,v,32768,16).unwrap();match rec.value{state_model::RelativeValue::Route{binding,..}=>route=Some(binding),state_model::RelativeValue::Anchor(a)=>anchor=Some(a),_=>()}}(route.unwrap(),anchor.unwrap())};
         let actor=ArchiveActor{execution_id:anchor.anchor.execution_id.clone(),owner_id:anchor.anchor.owner_id.clone(),owner_incarnation:anchor.anchor.owner_incarnation.clone(),fencing_token:anchor.anchor.fencing_token};
         let destination=target.qualification_placement();let source_place=leader.qualification_placement();
@@ -366,27 +370,79 @@ mod concrete {
         fn expected_state(&self)->Self::State{RenewalCase::expected_state(self).unwrap()}
         async fn read_state(&self,state:&mut StateMachine)->io::Result<Self::State>{state.qualification_records().await}
     }
-    #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn actual_official_openraft_application_suite() {
-        let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
-        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|{
-            let permits=factory_permits.clone();
-            async move {
-                // Seed only through actual original canonical SnapshotData
-                // and ordinary selected StateMachine snapshot installation.
-                let case=RenewalCase::new(&fresh.placement.cluster_incarnation,&fresh.placement.group_id);
-                let (db,mut state)=create(fresh,c,permits).await?;
-                let seed=state.fixture_snapshot(Some(LogId::new(LeaderId{term:0,node_id:0},0)),
-                    Default::default(),case.seed_records()?).await?;
-                state.install_snapshot(&seed.meta,seed.snapshot).await?;
-                Ok((db,state))
-            }
-        }).unwrap();
-        let (cluster,group)=builder.fixture_scope();
-        let case=RenewalCase::new(cluster,group);
-        NativeApplicationBuilder::new(builder,case).run_official().await.unwrap();
+    fn application_config()->Config{
+        let mut c=config();let features=1|4|8|32|64|128|256;
+        c.log=StoreLimits{batch:BatchLimits::new(4096,16384,5*1024*1024,128*1024*1024).unwrap(),max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
+        c.entry.max_entry_payload_bytes=4*1024*1024+256;c.entry.max_command_bytes=4*1024*1024;c.entry.supported_features=features;
+        c.apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
+        c.snapshot=SnapshotLimits{membership:c.entry.membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:64*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+        c.runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:64*1024*1024};
+        c
     }
+    async fn capture_setup_replay(state:&mut StateMachine,entries:&[EntryOf<MetaConfig>])->Vec<TypedResponse>{
+        // Actual application responder path (same pinned OpenRaft entries).
+        // This captures setup responses only; independent RenewalCase derives
+        // all five actual workload results and the final changed rows.
+        use openraft::entry::RaftEntry;
+        let mut replies=Vec::new();
+        for entry in entries{
+            let index=entry.log_id().index;
+            match &entry.payload{
+                openraft::entry::EntryPayload::Normal(command)=>replies.push(crate::state_machine::snapshot_admin_qualification::apply(state,index,command.clone()).await),
+                _=>{state.apply(futures_util::stream::iter([Ok((entry.clone(),None))])).await.unwrap();replies.push(TypedResponse::ControlApplied{applied_revision:index});}
+            }
+        }
+        replies
+    }
+    pub(crate) async fn actual_application_workload(run_official:bool){
+        use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::InstantValue,execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome}};
+        use crate::state_machine::{execution_domain_native as domain,root_native_fixture as qualified};
+        use sha2::{Digest,Sha256};
+        let c=application_config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+        let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let factory_crypto=crypto.clone();
+        let base=InstantValue{epoch_second:1000,nano:0};
+        let signed=Arc::new(std::sync::OnceLock::<Arc<VerifiedRootBootstrap>>::new());let factory_signed=signed.clone();
+        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|{
+            let permits=factory_permits.clone();let crypto=factory_crypto.clone();let signed=factory_signed.get().unwrap().clone();
+            async move{StateMachine::create_new_root(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits,&signed,[4;32],b"fixture-node-inc",base,crypto).await}
+        }).unwrap().with_application_node();
+        let(cluster,group)=builder.fixture_scope();
+        let place=GroupPlacementIdentity{cluster_incarnation:cluster.to_vec(),group_id:group.to_vec(),node_id:1,storage_generation:1};
+        // RFC8032 public test seed and exact actual configured AWS-LC signing.
+        let signer:[u8;32]=[0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a];
+        let pin:[u8;32]=Sha256::digest(signer).into();
+        let body=qualified::fixture_genesis_body(&place,c.entry.membership,c.apply,c.snapshot,base,pin);
+        let manifest=RootBootstrapManifest{descriptor:body.group.clone(),initializer_node_id:1,root_genesis_sha256:body.digest().unwrap(),unreleased_max_log_entries:body.unreleased_max_log_entries,unreleased_max_log_bytes:body.unreleased_max_log_bytes,not_before:base,expires_at:InstantValue{epoch_second:1200,nano:0}};
+        let mut bytes=manifest.canonical_bytes().unwrap();bytes.extend(domain::fixture_sign(&crypto,&bytes));
+        let verified=Arc::new(VerifiedRootBootstrap::verify(&bytes,&signer,pin,&crypto,base).unwrap());assert!(signed.set(verified.clone()).is_ok());
+        let(_guard,_logs,mut baseline)=builder.build().await.unwrap();
+        let db=baseline.snapshot_receiver(16).await.unwrap().db_for_startup();
+        let(initial,mut entries)=qualified::qualify_initial_root_with_manifest(&db,&mut baseline,&place,&mut [],c.entry.membership,c.apply,c.snapshot,base,pin,1,verified.body_sha256(),true).await;
+        let mut domain=domain::qualify_execution_domain_replicated_with_receipts(&db,&mut baseline,&place,&mut [],&mut entries,initial,c.entry.membership,c.snapshot,c.apply,&crypto,3).await;
+        assert!(matches!(domain.operation_replicated(&db,&baseline,&[],&mut entries,b"initial-acquire","execution-a",ExecutionAction::AcquireFresh{lease_millis:7000},4,50).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
+        let initial_records=baseline.qualification_records().await.unwrap();
+        let(_replay_guard,_replay_logs,mut replay)=builder.build().await.unwrap();
+        let responses=capture_setup_replay(&mut replay,&entries).await;
+        assert_eq!(replay.applied_state().await.unwrap(),baseline.applied_state().await.unwrap());
+        assert_eq!(replay.qualification_records().await.unwrap(),initial_records);
+        let case=RenewalCase::after_qualified(&db,&domain,initial_records,entries,responses).unwrap();
+        drop(db);drop(baseline);drop(replay);drop(_logs);drop(_replay_logs);
+        if run_official{
+            NativeApplicationBuilder::new(builder,case).run_official().await.unwrap();
+        }else{
+            // Independent full case response/row check on actual signed owner
+            // plus canonical selected state verification (no self-oracle).
+            let(_guard,_log,mut state)=builder.build().await.unwrap();
+            assert_eq!(capture_setup_replay(&mut state,&case.entries()).await,case.expected_responses());
+            assert_eq!(state.qualification_records().await.unwrap(),case.expected_state().unwrap());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_official_openraft_application_suite(){actual_application_workload(true).await}
+
 }
+
+pub(super) use concrete::actual_application_workload;
 
 #[path="official_fixture.rs"]
 mod official_fixture;

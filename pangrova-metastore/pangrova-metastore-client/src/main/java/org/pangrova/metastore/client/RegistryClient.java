@@ -37,10 +37,13 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 final class RegistryClient {
     private static final Duration CALL_CAP = Duration.ofSeconds(5);
     private static final Duration WATCH_CALL_CAP = Duration.ofSeconds(30);
-    private static final int MAX_MUTATION_REQUEST = 5 * 1024 * 1024;
+    private static final int MAX_REGISTRATION_REQUEST = 5 * 1024 * 1024;
     private static final int MAX_CONTROL_FRAME = 16_384;
     static final int MAX_CHANNEL_MESSAGE_BYTES = RegistryReplyCodec.MAX_PAGE_BYTES;
 
+    private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE_REGISTRATION =
+            MetaWireCodec.strict(WorkerRegistryServiceGrpc.getMutateWorkerRegistrationMethod(),
+                    WorkerMutationResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE = MetaWireCodec.strict(
             WorkerRegistryServiceGrpc.getMutateWorkerMethod(), WorkerMutationResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<ResolveWorkerOperationRequest, ResolveWorkerOperationResponse> RESOLVE =
@@ -60,16 +63,26 @@ final class RegistryClient {
 
     WorkerMutationRequest prepareMutation(MetaRoute route, WorkerMutationRequest request) {
         RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
-        requireWire(request, MAX_MUTATION_REQUEST);
+        requireWire(request, registrationMutation(request) ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
         return RegistryReplyCodec.prepare(request);
     }
 
     WorkerMutationResponse mutate(MetaRoute route, WorkerMutationRequest request) {
         var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
         var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
-        requireWire(request, MAX_MUTATION_REQUEST);
+        requireWire(request, registrationMutation(request) ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
         RegistryReplyCodec.mutationRequest(request);
-        return unary(MUTATE, request, deadline, response -> RegistryReplyCodec.mutation(request, response));
+        var method = registrationMutation(request) ? MUTATE_REGISTRATION : MUTATE;
+        return unary(method, request, deadline, response -> RegistryReplyCodec.mutation(request, response));
+    }
+
+    private static boolean registrationMutation(WorkerMutationRequest request) {
+        return switch (request.getActionCase()) {
+            case REGISTER, REFRESH, REPLACE -> true;
+            case RENEW, MARK_READY, BEGIN_DRAIN, UNREGISTER -> false;
+            default -> throw Status.INVALID_ARGUMENT.withDescription("Missing Worker mutation action")
+                    .asRuntimeException();
+        };
     }
 
     ResolveWorkerOperationResponse resolve(MetaRoute route, ResolveWorkerOperationRequest request) {

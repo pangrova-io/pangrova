@@ -14,8 +14,8 @@ pub fn max_encoded_bytes()->Result<usize,CodecError>{storage_model::max_encoded_
 /// use this single calculation; no local policy or another counter ledger.
 pub fn scope_recovery_capacity(scope:&[u8])->Result<(u64,u64),CodecError>{
  let slots=u64::try_from(MAX_SCOPE_GRANT_SLOTS).map_err(|_|CodecError::Bounds)?;
- let role=crate::snapshot_admin_role::role_key(1,scope)?.len().checked_add(crate::snapshot_admin_role::max_encoded_bytes()?).ok_or(CodecError::Bounds)?;
- let grant=grant_key(1,scope,0)?.len().checked_add(max_encoded_bytes()?).ok_or(CodecError::Bounds)?;
+ let role=crate::snapshot_admin_role::role_key(1,scope)?.len().checked_add(crate::scope_recovery_slots::RecoveryRoleSlots::max_encoded_bytes()?).ok_or(CodecError::Bounds)?;
+ let grant=grant_key(1,scope,0)?.len().checked_add(crate::scope_recovery_slots::RecoveryGrantSlots::max_encoded_bytes()?).ok_or(CodecError::Bounds)?;
  let bytes=u64::try_from(role).map_err(|_|CodecError::Bounds)?.checked_add(u64::try_from(grant).map_err(|_|CodecError::Bounds)?.checked_mul(slots).ok_or(CodecError::Bounds)?).ok_or(CodecError::Bounds)?;
  Ok((slots.checked_add(1).ok_or(CodecError::Bounds)?,bytes))
 }
@@ -63,11 +63,8 @@ pub fn grant_range(generation:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecEr
  opaque(scope)?;let mut start=generation_prefix(generation)?;start.extend([27,1]);framed(&mut start,scope)?;
  let mut end=start.clone();let i=end.iter().rposition(|v|*v!=u8::MAX).ok_or(CodecError::Bounds)?;end[i]+=1;end.truncate(i+1);Ok((start,end))
 }
-pub fn validate_relative(auxiliary:bool,key:&[u8],value:&[u8])->Result<SnapshotInstallGrant,CodecError>{
- if auxiliary{return Err(CodecError::Kind)}
- let mut r=Cursor::new(key);if r.u8()?!=27||r.u8()?!=1{return Err(CodecError::Kind)}
- let scope=read_frame(&mut r,128)?;let node=u64::from_be_bytes(read_frame(&mut r,8)?.try_into().map_err(|_|CodecError::NonCanonical)?);r.finish()?;
- let grant=SnapshotInstallGrant::decode(value)?;if grant.route.scope_id!=scope||grant.target.node_id!=node||grant_key(1,&scope,node)?.get(9..)!=Some(key){return Err(CodecError::Inconsistent)}Ok(grant)
+pub fn validate_relative(auxiliary:bool,key:&[u8],value:&[u8])->Result<crate::scope_recovery_slots::RecoveryGrantSlots,CodecError>{
+ if auxiliary{return Err(CodecError::Kind)}let mut r=Cursor::new(key);if r.u8()?!=27||r.u8()?!=1{return Err(CodecError::Kind)}let scope=read_frame(&mut r,128)?;let node=u64::from_be_bytes(read_frame(&mut r,8)?.try_into().map_err(|_|CodecError::NonCanonical)?);r.finish()?;let cell=crate::scope_recovery_slots::RecoveryGrantSlots::decode(value)?;let grant=&cell.current.as_ref().or(cell.pending.as_ref()).or(cell.ordinary.as_ref()).ok_or(CodecError::Inconsistent)?.record;if grant.route.scope_id!=scope||grant.target.node_id!=node||grant_key(1,&scope,node)?.get(9..)!=Some(key){return Err(CodecError::Inconsistent)}Ok(cell)
 }
 #[cfg(test)]
 mod tests{
@@ -83,7 +80,7 @@ mod tests{
  }
  #[test]fn exact_grant_binding_full_log_interval_actor_credential_and_expiry(){
   let(g,a)=fixture();let raw=g.encode().unwrap();assert_eq!(SnapshotInstallGrant::decode(&raw).unwrap(),g);
-  let key=grant_key(7,&g.route.scope_id,g.target.node_id).unwrap();assert_eq!(validate_relative(false,&key[9..],&raw).unwrap(),g);assert!(validate_relative(true,&key[9..],&raw).is_err());
+  let key=grant_key(7,&g.route.scope_id,g.target.node_id).unwrap();assert!(crate::scope_recovery_slots::RecoveryGrantSlots::new_current(g.clone(),log(2)).is_err());let mut scoped=g.clone();scoped.actor.execution_id=crate::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID.into();let cell=crate::scope_recovery_slots::RecoveryGrantSlots::new_scoped_grant(crate::scope_recovery_slots::ScopedArchiveAuthority{activated:log(1),qualification_sha256:[2;32],policy_config_sha256:[3;32]},scoped,log(2)).unwrap();let cell_raw=cell.encode().unwrap();assert_eq!(validate_relative(false,&key[9..],&cell_raw).unwrap(),cell);assert!(validate_relative(false,&key[9..],&raw).is_err());assert!(validate_relative(true,&key[9..],&cell_raw).is_err());
   let check=|prior,incoming,now|g.require_current(&g.route,&g.target,&g.actor,[7;32],&a,prior,incoming,t(2),now);
   assert!(check(log(2),log(3),t(3)).is_ok());assert!(check(log(1),log(3),t(3)).is_err());assert!(check(log(2),log(10),t(3)).is_err());assert!(check(log(2),log(3),t(80)).is_err());
   assert!(check(PersistedLogId{term:1,node_id:2,index:2},log(3),t(3)).is_err());
@@ -96,4 +93,4 @@ mod tests{
 }
 
 #[cfg(test)]
-mod capacity_tests{use super::*;#[test]fn full_permanent_recovery_slot_capacity_is_canonical(){let scope=b"scope";let(n,bytes)=scope_recovery_capacity(scope).unwrap();assert_eq!(n,33);let role=(crate::snapshot_admin_role::role_key(2,scope).unwrap().len()+crate::snapshot_admin_role::max_encoded_bytes().unwrap())as u64;let grant=(grant_key(2,scope,u64::MAX).unwrap().len()+max_encoded_bytes().unwrap())as u64;assert_eq!(bytes,role+32*grant);assert!(scope_recovery_capacity(b"").is_err());}}
+mod capacity_tests{use super::*;#[test]fn full_permanent_recovery_slot_capacity_is_canonical(){let scope=b"scope";let(n,bytes)=scope_recovery_capacity(scope).unwrap();assert_eq!(n,33);let role=(crate::snapshot_admin_role::role_key(2,scope).unwrap().len()+crate::scope_recovery_slots::RecoveryRoleSlots::max_encoded_bytes().unwrap())as u64;let grant=(grant_key(2,scope,u64::MAX).unwrap().len()+crate::scope_recovery_slots::RecoveryGrantSlots::max_encoded_bytes().unwrap())as u64;assert_eq!(bytes,role+32*grant);assert!(scope_recovery_capacity(b"").is_err());}}

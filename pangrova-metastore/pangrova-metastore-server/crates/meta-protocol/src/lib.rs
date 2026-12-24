@@ -33,3 +33,50 @@ pub mod root_scope_model;
 pub mod root_recovery_anchor;
 
 pub mod group_recovery_floor;
+
+pub mod execution_owner_model;
+
+pub mod source_acl_model;
+
+pub mod source_bootstrap_receipt;
+
+pub mod source_catalog_model;
+
+pub mod source_domain_budget;
+
+pub mod source_input_frame;
+
+pub mod source_prepare_model;
+
+pub mod source_publication_model;
+
+pub mod source_qualification_model;
+
+pub mod source_scope_policy;
+pub mod source_transport_model;
+
+pub mod source_sql_session_model;
+
+pub mod source_stage_model;
+
+pub mod source_stage_state;
+
+pub mod source_subject_model;
+
+pub mod source_task_model;
+
+pub mod coordinator_cache_baseline;
+
+pub mod scope_recovery_slots;
+
+pub mod scope_recovery_roster;
+
+pub mod scope_recovery_release;
+
+pub mod root_emergency;
+
+pub mod group_provision_model;
+
+pub mod source_bootstrap_import;
+
+pub mod source_bootstrap_command;

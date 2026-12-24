@@ -65,12 +65,13 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  let Some(receipt_raw)=view.read(Family::Auxiliary,&receipt_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(HotReceiptUnknown))};
  let actual=decode_operation_receipt(&receipt_raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
  prior(actual.applied_revision().map_err(ioerr)?,previous)?;
- if matches!(&actual,meta_protocol::state_model::OperationReceipt::RootActor(_)){return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
+ if !matches!(&actual,meta_protocol::state_model::OperationReceipt::Worker(_))&&!matches!(&actual,meta_protocol::state_model::OperationReceipt::ExecutionOwner(v) if v.is_terminal_bulk()){return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
  if actual.operation_id().map_err(ioerr)?!=command.leaf.operation_id||actual.encode(limits.max_receipt_payload).map_err(ioerr)?!=receipt_raw{return Err(err("hot receipt canonical key/body mismatch"))}
  let actual_bytes=operation_receipt_storage_bytes(scope,&actual,limits.max_receipt_payload).map_err(ioerr)?;
  if actual_bytes!=u64::try_from(receipt_key.len().checked_add(receipt_raw.len()).ok_or_else(||err("hot receipt byte overflow"))?).map_err(ioerr)?||budget.used_count==0||budget.used_bytes<actual_bytes{return Err(err("hot receipt committed occupancy mismatch"))}
  if actual.applied_revision().map_err(ioerr)?>policy.safe_through_revision||actual.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
- let anchor_key=state_model::anchor_key(generation,scope,&command.actor.actor.execution_id).map_err(ioerr)?;
+ if command.actor.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
+ let anchor_key=state_model::anchor_key(generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,&command.actor.actor.execution_id).map_err(ioerr)?;
  let Some(anchor_raw)=view.read(Family::State,&anchor_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  let (anchor_rev,anchor)=AnchorState::decode(&anchor_raw).map_err(ioerr)?;prior(anchor_rev,previous)?;
  if anchor.anchor.execution_id!=command.actor.actor.execution_id{return Err(err("archive actor anchor key mismatch"))}
@@ -79,7 +80,7 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("archive transfer current scope/cluster mismatch"))}
  if transfer.active.receipt().is_none_or(|a|a.sequence!=command.transfer_sequence){return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let mut admin_preimages=super::AdminPreimages::default();
- let Some((_,role_sha,_))=super::require_current_admin(view,generation,&route,&command.actor.actor,&anchor,command.actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,membership_limits,stored_clock,clock,&mut admin_preimages)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
+ let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&command.actor.actor,&anchor,command.actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,membership_limits,stored_clock,clock,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&command.actor.actor,&anchor,command.actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,membership_limits,stored_clock,clock,&mut admin_preimages,false)?};let Some((_,role_sha,_))=selected_admin else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  if role_sha!=command.actor.scoped_role_sha256{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let safety_key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;let safety_raw=need(view,Family::State,&safety_key)?;
  let (safety_rev,safety)=ArchiveSafetyBarrier::decode(&safety_raw,limits.max_object_bytes).map_err(ioerr)?;prior(safety_rev,previous)?;

@@ -37,7 +37,6 @@ impl<R:CurrentProviderResolver> RootArchiveAuthority<R>{
   let binding=self.binding.get().ok_or_else(||err("actual root provider owner not yet bound"))?.clone();
   if target!=binding.root.placement(){return Err(err("root provider recovery requires exact same local root owner"))}
   let original=self.runtime.block_on(binding.root.root_backup_session_facts(self.local.clone(),peer.clone(),manifest,released,deadline,self.clock.clone()))?;
-  if original.root.count!=0{return Err(err("initial root provider requires exact empty archive closure"))}
   let deadline=deadline.shorten_recovery_to(self.clock.now()?,original.expires_at).map_err(|_|err("root provider grant deadline"))?;
   Ok(Session{binding,local:self.local.clone(),peer,manifest,released,original,deadline,clock:self.clock.clone(),runtime:self.runtime.clone()})
  }
@@ -66,7 +65,7 @@ impl<R:CurrentProviderResolver> Session<R>{
  fn fresh(&self)->io::Result<RootBackupSessionFacts>{
   self.deadline.check(self.clock.now()?,None).map_err(|_|err("root provider operation expired"))?;
   let current=self.runtime.block_on(self.binding.root.root_backup_session_facts(self.local.clone(),self.peer.clone(),self.manifest,self.released,self.deadline,self.clock.clone()))?;
-  if current.route!=self.original.route||current.root!=self.original.root||current.grant!=self.original.grant||
+  if current.route!=self.original.route||current.captured_archive!=self.original.captured_archive||current.grants!=self.original.grants||
    current.proof!=self.original.proof||current.expires_at!=self.original.expires_at||current.max_archive_object!=self.original.max_archive_object{
    return Err(err("current original root provider role, grant or immutable backup changed"))
   }Ok(current)
@@ -99,11 +98,11 @@ impl<R:CurrentProviderResolver> OriginalIndexReader for Session<R>{
 }
 impl<R:CurrentProviderResolver> AuthorizedSnapshotArchiveReader for Session<R>{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{
-  let facts=self.fresh().map_err(codec)?;if &facts.route!=route||&facts.root!=root||manifest!=self.manifest||applied!=facts.proof.applied(){return Err(CodecError::Inconsistent)}Ok(())
+  let facts=self.fresh().map_err(codec)?;if !facts.captured_archive.scope(&route.scope_id).is_ok_and(|s|&s.route==route&&&s.root==root)||manifest!=self.manifest||applied!=facts.proof.applied(){return Err(CodecError::Inconsistent)}Ok(())
  }
 }
 impl<R:CurrentProviderResolver> SnapshotArchiveSession for Session<R>{
- fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>{Ok(vec![self.fresh()?.grant])}
+ fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>{Ok(self.fresh()?.grants)}
  fn current_clock(&mut self)->io::Result<InstantValue>{let now=self.clock.now()?;self.deadline.check(now,None).map_err(|_|err("root provider operation expired"))?;Ok(now)}
  fn local_clock(&self)->Arc<dyn TrustedReadClock>{self.clock.clone()}
 }

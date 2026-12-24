@@ -1,0 +1,365 @@
+//! Original execution anchor, global never-reused token, and durable read
+//! window ownership. One co-located scope and the same existing AnchorState /
+//! OwnerIndex and OperationReceipt. No caller-supplied absence or drain proof.
+use crate::{
+ command_model::{AnchorReceipt,InstantValue,MetaScopeRoute,FEATURE_RENEW_OWNED,framed,read_frame,opaque},
+ coordinator_model::{self,CoordinatorFence},
+ root_directory_model::{ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY,EXECUTION_OWNER_SCOPE},
+ root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,
+ receipt_archive_model::retention::{ArchiveAdmissionEvidence,FEATURE_ARCHIVE},
+ state_model::{self,AnchorState,OwnerIndex},
+ storage_model::{CodecError,Cursor,Kind,encode,decode},
+};
+use serde::{Serialize,Deserialize};
+use sha2::{Digest,Sha256};
+const MAX_WINDOW_PAYLOAD:usize=16+2+512+12;
+const MAX_PROTECTION_PAYLOAD:usize=2+512+8+8+1+12;
+pub const EXECUTION_OWNER_FEATURE:u64=FEATURE_RENEW_OWNED;
+/// One maximum original op id + exact Coordinator identity/fence + deadline/capacity discriminator.
+pub const MIN_EXECUTION_OWNER_RECEIPT_PAYLOAD:usize=2+128+32+12+2+512+2+256+16+1;
+
+pub const fn max_window_key_bytes()->usize{9+2+2+EXECUTION_OWNER_SCOPE.len()+2+512+2+16}
+pub fn max_window_value_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(MAX_WINDOW_PAYLOAD+32)}
+fn bad()->CodecError{CodecError::Inconsistent}
+fn micros(t:InstantValue)->Result<(),CodecError>{t.validate()?;if t.nano%1000!=0{return Err(CodecError::NonCanonical)}Ok(())}
+fn sha(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
+pub fn require_scope(scope:&[u8])->Result<(),CodecError>{if scope!=EXECUTION_OWNER_SCOPE{return Err(bad())}Ok(())}
+fn id(v:&str)->Result<(),CodecError>{state_model::authoritative_anchor_key(1,v)?;if v==ROOT_RECOVERY_EXECUTION_ID{return Err(bad())}Ok(())}
+fn read_id(c:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(c,512)?).map_err(|_|CodecError::Utf8)?;id(&s)?;Ok(s)}
+fn key(g:u64,tag:u8,scope:&[u8],fields:&[&[u8]])->Result<Vec<u8>,CodecError>{let mut out=state_model::generation_prefix(g)?;out.extend([tag,1]);framed(&mut out,scope)?;for field in fields{framed(&mut out,field)?;}Ok(out)}
+/// Original globally monotonic positive execution fencing token sequence.
+/// Root fixed recovery anchor and general execution acquisition share exactly
+/// this root-group record. No per-ID or per-scope independent sequence.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ExecutionTokenHighwater{pub last_issued:i64}
+impl ExecutionTokenHighwater{
+ pub const fn initial()->Self{Self{last_issued:0}}
+ pub fn issue(self)->Result<(Self,i64),CodecError>{if self.last_issued<0{return Err(bad())}let next=self.last_issued.checked_add(1).ok_or(CodecError::Bounds)?;Ok((Self{last_issued:next},next))}
+ pub fn require_issued(self,token:i64)->Result<(),CodecError>{if token<=0||token>self.last_issued{return Err(bad())}Ok(())}
+ /// The full selected generation owns one bounded exact current token set.
+ /// Caller charges the same scanner count/bytes before inserting; duplicate
+ /// current tokens are never accepted even if every reverse index agrees.
+ pub fn require_unique_current(self,token:i64,seen:&mut std::collections::BTreeSet<i64>)->Result<(),CodecError>{
+  self.require_issued(token)?;if !seen.insert(token){return Err(bad())}Ok(())
+ }
+
+ pub fn encode(self,revision:u64)->Result<Vec<u8>,CodecError>{if self.last_issued<0{return Err(bad())}encode(Kind::ExecutionTokenHighwater,revision,EXECUTION_OWNER_FEATURE,&self.last_issued.to_be_bytes(),8)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionTokenHighwater,raw,EXECUTION_OWNER_FEATURE,8)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{last_issued:c.u64()? as i64};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
+}
+pub fn token_key(g:u64)->Result<Vec<u8>,CodecError>{key(g,45,ROOT_DIRECTORY_SCOPE,&[])}
+/// Signed scope maxima include all original anchor/index/protection rows and
+/// both exact window records/indexes. Protection can outlive its anchor.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ExecutionOwnerBudget{
+ pub max_anchors:u64,pub max_protections:u64,pub max_windows:u64,pub max_windows_per_execution:u32,pub max_bytes:u64,pub max_lease_millis:i64,
+ pub anchors:u64,pub protections:u64,pub windows:u64,pub bytes:u64,
+}
+impl ExecutionOwnerBudget{
+ pub fn validate(self)->Result<(),CodecError>{if self.max_anchors==0||self.max_protections<self.max_anchors||self.max_windows==0||self.max_windows_per_execution==0||u64::from(self.max_windows_per_execution)>self.max_windows||self.max_bytes==0||self.max_lease_millis<=0||self.anchors>self.max_anchors||self.protections>self.max_protections||self.windows>self.max_windows||self.bytes>self.max_bytes||self.protections<self.anchors||(self.protections==0)!=(self.bytes==0)||self.windows>0&&self.protections==0{return Err(bad())}Ok(())}
+ pub fn future_records(self)->Result<u64,CodecError>{self.validate()?;self.max_anchors.checked_mul(3).and_then(|v|v.checked_add(self.max_protections)).and_then(|v|v.checked_add(self.max_windows.checked_mul(2)?)).ok_or(CodecError::Bounds)}
+ pub fn encode(self,revision:u64)->Result<Vec<u8>,CodecError>{self.validate()?;let mut p=Vec::new();for v in [self.max_anchors,self.max_protections,self.max_windows,u64::from(self.max_windows_per_execution),self.max_bytes,self.max_lease_millis as u64,self.anchors,self.protections,self.windows,self.bytes]{p.extend(v.to_be_bytes())}encode(Kind::ExecutionOwnerBudget,revision,EXECUTION_OWNER_FEATURE,&p,80)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionOwnerBudget,raw,EXECUTION_OWNER_FEATURE,80)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{max_anchors:c.u64()?,max_protections:c.u64()?,max_windows:c.u64()?,max_windows_per_execution:u32::try_from(c.u64()?).map_err(|_|CodecError::Bounds)?,max_bytes:c.u64()?,max_lease_millis:c.u64()? as i64,anchors:c.u64()?,protections:c.u64()?,windows:c.u64()?,bytes:c.u64()?};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
+ pub fn replace_occupancy(self,old_bytes:u64,new_bytes:u64,add_anchor:bool,add_protection:bool)->Result<Option<Self>,CodecError>{
+  self.validate()?;let next=Self{anchors:self.anchors.checked_add(u64::from(add_anchor)).ok_or(CodecError::Bounds)?,protections:self.protections.checked_add(u64::from(add_protection)).ok_or(CodecError::Bounds)?,bytes:self.bytes.checked_sub(old_bytes).ok_or_else(bad)?.checked_add(new_bytes).ok_or(CodecError::Bounds)?,..self};
+  if next.anchors>next.max_anchors||next.protections>next.max_protections||next.bytes>next.max_bytes{return Ok(None)}next.validate()?;Ok(Some(next))
+ }
+ pub fn replace_window_occupancy(self,old_bytes:u64,new_bytes:u64,old_present:bool,new_present:bool)->Result<Option<Self>,CodecError>{
+  self.validate()?;let windows=self.windows.checked_sub(u64::from(old_present)).ok_or_else(bad)?.checked_add(u64::from(new_present)).ok_or(CodecError::Bounds)?;
+  let bytes=self.bytes.checked_sub(old_bytes).ok_or_else(bad)?.checked_add(new_bytes).ok_or(CodecError::Bounds)?;
+  if windows>self.max_windows||bytes>self.max_bytes{return Ok(None)}let next=Self{windows,bytes,..self};next.validate()?;Ok(Some(next))
+ }
+
+}
+pub fn budget_key(g:u64)->Result<Vec<u8>,CodecError>{key(g,46,EXECUTION_OWNER_SCOPE,&[])}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionReadWindow{pub read_id:[u8;16],pub execution_id:String,pub protected_until:InstantValue}
+impl ExecutionReadWindow{
+ fn payload(&self)->Result<Vec<u8>,CodecError>{id(&self.execution_id)?;micros(self.protected_until)?;let mut p=self.read_id.to_vec();framed(&mut p,self.execution_id.as_bytes())?;self.protected_until.append(&mut p);Ok(p)}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{read_id:c.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,execution_id:read_id(c)?,protected_until:InstantValue::read(c)?};v.payload()?;Ok(v)}
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{if revision==0{return Err(bad())}encode(Kind::ExecutionReadWindow,revision,EXECUTION_OWNER_FEATURE,&self.payload()?,MAX_WINDOW_PAYLOAD)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionReadWindow,raw,EXECUTION_OWNER_FEATURE,MAX_WINDOW_PAYLOAD)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let w=Self::read(&mut c)?;c.finish()?;if w.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,w))}
+ /// Actual original V120/Shuffle SQL GREATEST, same UUID/same execution.
+ /// This only plans after the original pin/current owner admission.
+ pub fn extend(&self,replacement:&Self)->Result<Self,CodecError>{self.payload()?;replacement.payload()?;if self.read_id!=replacement.read_id||self.execution_id!=replacement.execution_id{return Err(bad())}let mut next=self.clone();next.protected_until=next.protected_until.max(replacement.protected_until);Ok(next)}
+}
+pub fn read_window_key(g:u64,read_id:[u8;16])->Result<Vec<u8>,CodecError>{key(g,48,EXECUTION_OWNER_SCOPE,&[&read_id])}
+pub fn window_index_key(g:u64,execution:&str,read_id:[u8;16])->Result<Vec<u8>,CodecError>{id(execution)?;key(g,49,EXECUTION_OWNER_SCOPE,&[execution.as_bytes(),&read_id])}
+pub fn window_index_range(g:u64,execution:&str)->Result<(Vec<u8>,Vec<u8>),CodecError>{id(execution)?;let lo=key(g,49,EXECUTION_OWNER_SCOPE,&[execution.as_bytes()])?;let mut hi=lo.clone();let i=hi.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;hi[i]+=1;hi.truncate(i+1);Ok((lo,hi))}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionReadWindowIndex{pub window:ExecutionReadWindow,pub primary_sha256:[u8;32]}
+impl ExecutionReadWindowIndex{
+ pub fn for_window(window:&ExecutionReadWindow,revision:u64)->Result<Self,CodecError>{Ok(Self{window:window.clone(),primary_sha256:sha(&window.encode(revision)?)})}
+ pub fn require(&self,window:&ExecutionReadWindow,revision:u64)->Result<(),CodecError>{if self!=&Self::for_window(window,revision)?{return Err(bad())}Ok(())}
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{self.require(&self.window,revision)?;let mut p=self.window.payload()?;p.extend(self.primary_sha256);encode(Kind::ExecutionReadWindowIndex,revision,EXECUTION_OWNER_FEATURE,&p,MAX_WINDOW_PAYLOAD+32)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionReadWindowIndex,raw,EXECUTION_OWNER_FEATURE,MAX_WINDOW_PAYLOAD+32)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{window:ExecutionReadWindow::read(&mut c)?,primary_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
+}
+pub fn window_storage_bytes(g:u64,window:&ExecutionReadWindow,revision:u64)->Result<u64,CodecError>{
+ let i=ExecutionReadWindowIndex::for_window(window,revision)?;let n=read_window_key(g,window.read_id)?.len().checked_add(window.encode(revision)?.len()).and_then(|v|v.checked_add(window_index_key(g,&window.execution_id,window.read_id).ok()?.len())).and_then(|v|v.checked_add(i.encode(revision).ok()?.len())).ok_or(CodecError::Bounds)?;u64::try_from(n).map_err(|_|CodecError::Bounds)
+}
+/// Exact bounded selected window roster summary. Not an externally provided
+/// boolean, and not deleted merely because the original anchor is absent.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionProtection{pub execution_id:String,pub windows:u64,pub bytes:u64,pub maximum:Option<InstantValue>}
+impl ExecutionProtection{
+ pub fn empty(execution_id:String)->Result<Self,CodecError>{id(&execution_id)?;Ok(Self{execution_id,windows:0,bytes:0,maximum:None})}
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{id(&self.execution_id)?;if (self.windows==0)!=(self.bytes==0)||(self.windows==0)!=self.maximum.is_none(){return Err(bad())}
+  let mut p=Vec::new();framed(&mut p,self.execution_id.as_bytes())?;p.extend(self.windows.to_be_bytes());p.extend(self.bytes.to_be_bytes());match self.maximum{None=>p.push(0),Some(t)=>{micros(t)?;p.push(1);t.append(&mut p)}}encode(Kind::ExecutionProtection,revision,EXECUTION_OWNER_FEATURE,&p,MAX_PROTECTION_PAYLOAD)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionProtection,raw,EXECUTION_OWNER_FEATURE,MAX_PROTECTION_PAYLOAD)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{execution_id:read_id(&mut c)?,windows:c.u64()?,bytes:c.u64()?,maximum:match c.u8()?{0=>None,1=>Some(InstantValue::read(&mut c)?),_=>return Err(CodecError::NonCanonical)}};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
+}
+pub fn protection_key(g:u64,execution:&str)->Result<Vec<u8>,CodecError>{id(execution)?;key(g,47,EXECUTION_OWNER_SCOPE,&[execution.as_bytes()])}
+pub struct WindowProof{execution_id:String,summary:ExecutionProtection}
+impl WindowProof{
+ /// The actual pinned storage owner supplies the complete ordered secondary
+ /// range and exact primary preimages. Missing/duplicate/out-of-scope rows
+ /// cannot masquerade as an empty or drained window roster.
+ pub fn verify(execution:&str,protection:Option<&ExecutionProtection>,rows:&[(u64,ExecutionReadWindow,ExecutionReadWindowIndex)],max:u32)->Result<Self,CodecError>{
+  id(execution)?;if max==0||rows.len()>max as usize{return Err(CodecError::Bounds)}
+  let mut summary=ExecutionProtection::empty(execution.into())?;let mut previous=None;
+  for(revision,w,index)in rows{if w.execution_id!=execution||previous.is_some_and(|id|id>=w.read_id){return Err(bad())}index.require(w,*revision)?;previous=Some(w.read_id);summary.windows=summary.windows.checked_add(1).ok_or(CodecError::Bounds)?;summary.bytes=summary.bytes.checked_add(window_storage_bytes(1,w,*revision)?).ok_or(CodecError::Bounds)?;summary.maximum=Some(summary.maximum.map_or(w.protected_until,|t|t.max(w.protected_until)));}
+  if protection.is_some_and(|v|v!=&summary)||protection.is_none()&&!rows.is_empty(){return Err(bad())}Ok(Self{execution_id:execution.into(),summary})
+ }
+ pub fn summary(&self)->&ExecutionProtection{&self.summary}
+ pub fn no_live(&self,now:InstantValue)->Result<bool,CodecError>{micros(now)?;Ok(self.summary.maximum.is_none_or(|t|t<=now))}
+ /// Window expiry fences use; it does not prove original physical drain.
+ pub fn positively_drained(&self)->bool{self.summary.windows==0}
+}
+/// Pure original row mutation after the selected Shuffle pin owner has
+/// independently proved exact grant/renew/positive close. No authorization,
+/// wall clock inference or provider callback here.
+#[derive(Clone,Debug)]
+pub enum WindowMutation{Grant(ExecutionReadWindow),Release([u8;16])}
+pub struct WindowMutationPlan{pub before:Option<(u64,ExecutionReadWindow,ExecutionReadWindowIndex)>,pub after:Option<(u64,ExecutionReadWindow,ExecutionReadWindowIndex)>,pub protection:ExecutionProtection}
+pub fn plan_window_mutation(execution:&str,protection:&ExecutionProtection,rows:&[(u64,ExecutionReadWindow,ExecutionReadWindowIndex)],mutation:&WindowMutation,revision:u64,max:u32)->Result<WindowMutationPlan,CodecError>{
+ let old=WindowProof::verify(execution,Some(protection),rows,max)?;if revision==0{return Err(bad())}
+ let read_id=match mutation{WindowMutation::Grant(w)=>{if w.execution_id!=execution{return Err(bad())}w.payload()?;w.read_id},WindowMutation::Release(id)=>*id};
+ let pos=rows.binary_search_by_key(&read_id,|(_,w,_)|w.read_id);let before=pos.ok().map(|i|rows[i].clone());
+ let after=match mutation{
+  WindowMutation::Grant(w)=>{let value=if let Some((old_rev,prior,_))=&before{if *old_rev>=revision{return Err(bad())}prior.extend(w)?}else{w.clone()};Some((revision,value.clone(),ExecutionReadWindowIndex::for_window(&value,revision)?))},
+  WindowMutation::Release(_)=>{let Some((old_rev,_,_))=&before else{return Err(bad())};if *old_rev>=revision{return Err(bad())}None}
+ };
+ let mut roster=rows.to_vec();match(pos,&after){(Ok(i),Some(v))=>roster[i]=v.clone(),(Ok(i),None)=>{roster.remove(i);},(Err(i),Some(v))=>roster.insert(i,v.clone()),(Err(_),None)=>return Err(bad())}
+ if roster.len()>max as usize{return Err(CodecError::Bounds)}
+ let mut next=ExecutionProtection::empty(execution.into())?;for(r,w,_)in &roster{next.windows=next.windows.checked_add(1).ok_or(CodecError::Bounds)?;next.bytes=next.bytes.checked_add(window_storage_bytes(1,w,*r)?).ok_or(CodecError::Bounds)?;next.maximum=Some(next.maximum.map_or(w.protected_until,|v|v.max(w.protected_until)));}
+ WindowProof::verify(execution,Some(&next),&roster,max)?;if old.summary()!=protection{return Err(bad())}Ok(WindowMutationPlan{before,after,protection:next})
+}
+/// Sole bounded ordered global eligibility index. Only positively closed
+/// original physical read-window ownership and absent/exited work qualify.
+const EXPIRY_TAG:u8=53;
+const MAX_EXPIRY_PAYLOAD:usize=2+512+12+16+16+64;
+fn ordered_time(t:InstantValue)->Result<[u8;12],CodecError>{micros(t)?;let mut b=[0;12];b[..8].copy_from_slice(&((t.epoch_second as u64)^(1u64<<63)).to_be_bytes());b[8..].copy_from_slice(&t.nano.to_be_bytes());Ok(b)}
+fn expiry_prefix(g:u64)->Result<Vec<u8>,CodecError>{key(g,EXPIRY_TAG,EXECUTION_OWNER_SCOPE,&[])}
+pub fn expiry_key(g:u64,expiry:InstantValue,execution:&str)->Result<Vec<u8>,CodecError>{id(execution)?;let mut out=expiry_prefix(g)?;out.extend(ordered_time(expiry)?);out.extend(execution.as_bytes());Ok(out)}
+pub fn expiry_range(g:u64,now:InstantValue)->Result<(Vec<u8>,Vec<u8>),CodecError>{let lo=expiry_prefix(g)?;let mut hi=lo.clone();hi.extend(ordered_time(now)?);for i in (0..hi.len()).rev(){if hi[i]!=255{hi[i]+=1;hi.truncate(i+1);return Ok((lo,hi))}}Err(CodecError::Bounds)}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionExpiryIndex{pub execution_id:String,pub eligible_after:InstantValue,pub anchor_revision:u64,pub protection_revision:u64,pub token:i64,pub version:i64,pub anchor_sha256:[u8;32],pub protection_sha256:[u8;32]}
+impl ExecutionExpiryIndex{
+ pub fn for_selected(a:&AnchorState,ar:u64,p:&ExecutionProtection,pr:u64)->Result<Option<Self>,CodecError>{
+  a.encode(ar)?;p.encode(pr)?;id(&a.anchor.execution_id)?;micros(a.anchor.expires_at)?;if ar==0||pr==0||p.execution_id!=a.anchor.execution_id{return Err(bad())}
+  if a.coordinator_work_token.is_some()&&!a.coordinator_work_exited||p.windows!=0{return Ok(None)}
+  Ok(Some(Self{execution_id:a.anchor.execution_id.clone(),eligible_after:a.anchor.expires_at,anchor_revision:ar,protection_revision:pr,token:a.anchor.fencing_token,version:a.version,anchor_sha256:sha(&a.encode(ar)?),protection_sha256:sha(&p.encode(pr)?)}))
+ }
+ pub fn revision(&self)->u64{self.anchor_revision.max(self.protection_revision)}
+ pub fn require(&self,a:&AnchorState,ar:u64,p:&ExecutionProtection,pr:u64)->Result<(),CodecError>{if Self::for_selected(a,ar,p,pr)?.as_ref()!=Some(self){return Err(bad())}Ok(())}
+ pub fn key(&self,g:u64)->Result<Vec<u8>,CodecError>{expiry_key(g,self.eligible_after,&self.execution_id)}
+ pub fn encode(&self)->Result<Vec<u8>,CodecError>{id(&self.execution_id)?;micros(self.eligible_after)?;if self.anchor_revision==0||self.protection_revision==0||self.token<=0||self.version<=0||self.anchor_sha256==[0;32]||self.protection_sha256==[0;32]{return Err(bad())}let mut p=Vec::new();framed(&mut p,self.execution_id.as_bytes())?;self.eligible_after.append(&mut p);p.extend(self.anchor_revision.to_be_bytes());p.extend(self.protection_revision.to_be_bytes());p.extend(self.token.to_be_bytes());p.extend(self.version.to_be_bytes());p.extend(self.anchor_sha256);p.extend(self.protection_sha256);encode(Kind::ExecutionExpiryIndex,self.revision(),EXECUTION_OWNER_FEATURE,&p,MAX_EXPIRY_PAYLOAD)}
+ pub fn decode(raw:&[u8])->Result<Self,CodecError>{let(r,f,p)=decode(Kind::ExecutionExpiryIndex,raw,EXECUTION_OWNER_FEATURE,MAX_EXPIRY_PAYLOAD)?;if f!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{execution_id:read_id(&mut c)?,eligible_after:InstantValue::read(&mut c)?,anchor_revision:c.u64()?,protection_revision:c.u64()?,token:c.u64()? as i64,version:c.u64()? as i64,anchor_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,protection_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?};c.finish()?;if r!=v.revision()||v.encode()?!=raw{return Err(bad())}Ok(v)}
+}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct ExpectedExecution{pub owner_id:String,pub owner_incarnation:String,pub token:i64,pub version:i64}
+impl ExpectedExecution{
+ fn append(&self,p:&mut Vec<u8>,execution:&str)->Result<(),CodecError>{state_model::authoritative_owner_index_key(1,&self.owner_id,&self.owner_incarnation,execution)?;if self.token<=0||self.version<=0{return Err(bad())}framed(p,self.owner_id.as_bytes())?;framed(p,self.owner_incarnation.as_bytes())?;p.extend(self.token.to_be_bytes());p.extend(self.version.to_be_bytes());Ok(())}
+ fn read(c:&mut Cursor<'_>,execution:&str)->Result<Self,CodecError>{let v=Self{owner_id:String::from_utf8(read_frame(c,512)?).map_err(|_|CodecError::Utf8)?,owner_incarnation:String::from_utf8(read_frame(c,256)?).map_err(|_|CodecError::Utf8)?,token:c.u64()? as i64,version:c.u64()? as i64};v.append(&mut Vec::new(),execution)?;Ok(v)}
+ pub fn require(&self,anchor:&AnchorState,index:OwnerIndex)->Result<(),CodecError>{if self.owner_id!=anchor.anchor.owner_id||self.owner_incarnation!=anchor.anchor.owner_incarnation||self.token!=anchor.anchor.fencing_token||self.version!=anchor.version||index.token!=self.token||index.version!=self.version{return Err(bad())}Ok(())}
+}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum ExecutionAction{AcquireFresh{lease_millis:i64},ReplaceExpired{old:ExpectedExecution,lease_millis:i64},Yield{old:ExpectedExecution},RenewOwned{lease_millis:i64},YieldOwned,ClaimExpired{lease_millis:i64,max_batch:u32}}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionOwnerIntent{pub operation_id:Vec<u8>,pub execution_id:String,pub owner:CoordinatorFence,pub absolute_deadline:InstantValue,pub action:ExecutionAction}
+impl ExecutionOwnerIntent{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{opaque(&self.operation_id)?;if matches!(self.action,ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned|ExecutionAction::ClaimExpired{..}){if !self.execution_id.is_empty(){return Err(bad())}}else{id(&self.execution_id)?;}micros(self.absolute_deadline)?;framed(p,&self.operation_id)?;framed(p,self.execution_id.as_bytes())?;coordinator_model::append_fence(&self.owner,p)?;self.absolute_deadline.append(p);match &self.action{ExecutionAction::AcquireFresh{lease_millis}=>{if *lease_millis<=0{return Err(bad())}p.push(1);p.extend(lease_millis.to_be_bytes())},ExecutionAction::ReplaceExpired{old,lease_millis}=>{if *lease_millis<=0{return Err(bad())}p.push(2);old.append(p,&self.execution_id)?;p.extend(lease_millis.to_be_bytes())},ExecutionAction::Yield{old}=>{p.push(3);old.append(p,&self.execution_id)?},ExecutionAction::RenewOwned{lease_millis}=>{if *lease_millis<=0{return Err(bad())}p.push(4);p.extend(lease_millis.to_be_bytes())},ExecutionAction::YieldOwned=>p.push(5),ExecutionAction::ClaimExpired{lease_millis,max_batch}=>{if *lease_millis<=0||*max_batch==0{return Err(bad())}p.push(6);p.extend(lease_millis.to_be_bytes());p.extend(max_batch.to_be_bytes());}}Ok(())}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let operation_id=read_frame(c,128)?;let execution_id=String::from_utf8(read_frame(c,512)?).map_err(|_|CodecError::Utf8)?;let owner=coordinator_model::read_fence(c)?;let absolute_deadline=InstantValue::read(c)?;let action=match c.u8()?{1=>ExecutionAction::AcquireFresh{lease_millis:c.u64()? as i64},2=>ExecutionAction::ReplaceExpired{old:ExpectedExecution::read(c,&execution_id)?,lease_millis:c.u64()? as i64},3=>ExecutionAction::Yield{old:ExpectedExecution::read(c,&execution_id)?},4=>ExecutionAction::RenewOwned{lease_millis:c.u64()? as i64},5=>ExecutionAction::YieldOwned,6=>ExecutionAction::ClaimExpired{lease_millis:c.u64()? as i64,max_batch:c.u32()?},_=>return Err(CodecError::Kind)};let v=Self{operation_id,execution_id,owner,absolute_deadline,action};v.append(&mut Vec::new())?;Ok(v)}
+ pub fn digest(&self)->Result<[u8;32],CodecError>{let mut p=b"PANGROVA-META-EXECUTION-OWNER-INTENT-V1\0".to_vec();self.append(&mut p)?;Ok(sha(&p))}
+}
+/// Authenticated server fact outside stable intent, bound by selected root and
+/// actual current Coordinator registry process before any receipt replay.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct ExecutionOwnerCommand{pub route:MetaScopeRoute,pub canonical_intent:Vec<u8>,pub intent_sha256:[u8;32],pub certificate_sha256:[u8;32],pub enrollment_revision:u64,pub observed_at:InstantValue,pub activation_version:u64,pub archive_evidence:Option<ArchiveAdmissionEvidence>}
+impl ExecutionOwnerCommand{
+ pub const REQUIRED_FEATURES:u64=FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|FEATURE_RENEW_OWNED|coordinator_model::FEATURE_COORDINATOR;
+ pub fn from_intent(intent:&ExecutionOwnerIntent,route:MetaScopeRoute,certificate_sha256:[u8;32],enrollment_revision:u64,observed_at:InstantValue,activation_version:u64,archive_evidence:Option<ArchiveAdmissionEvidence>)->Result<Self,CodecError>{let mut canonical_intent=Vec::new();intent.append(&mut canonical_intent)?;let v=Self{route,canonical_intent,intent_sha256:intent.digest()?,certificate_sha256,enrollment_revision,observed_at,activation_version,archive_evidence};v.intent()?;Ok(v)}
+ pub fn intent(&self)->Result<ExecutionOwnerIntent,CodecError>{let mut c=Cursor::new(&self.canonical_intent);let v=ExecutionOwnerIntent::read(&mut c)?;c.finish()?;let mut exact=Vec::new();v.append(&mut exact)?;self.route.validate()?;require_scope(&self.route.scope_id)?;micros(self.observed_at)?;if self.certificate_sha256==[0;32]||self.enrollment_revision==0||self.activation_version==0||self.observed_at>=v.absolute_deadline||v.digest()?!=self.intent_sha256||exact!=self.canonical_intent{return Err(bad())}Ok(v)}
+ pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{self.intent()?;let mut p=Vec::new();self.route.append(&mut p)?;framed(&mut p,&self.canonical_intent)?;p.extend(self.intent_sha256);p.extend(self.certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());self.observed_at.append(&mut p);ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
+ pub fn decode_payload(p:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut c=Cursor::new(p);let v=Self{route:MetaScopeRoute::read(&mut c)?,canonical_intent:read_frame(&mut c,4096)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,enrollment_revision:c.u64()?,observed_at:InstantValue::read(&mut c)?,activation_version,archive_evidence:ArchiveAdmissionEvidence::read_optional(&mut c,max)?};c.finish()?;v.intent()?;Ok(v)}
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum ExecutionOwnerRejection{PermissionDenied,StaleRoute,ClockRegression,Conflict,Protected,Capacity}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum ExecutionOwnerOutcome{Anchor{anchor:AnchorReceipt,anchor_version:i64,recovery_drain_state:u8},RenewedOwned{anchors:Vec<AnchorReceipt>},OwnedLeaseCapacity,YieldedOwned{count:u32},ClaimedExpired{anchors:Vec<AnchorReceipt>}}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct ExecutionOwnerReceipt{pub operation_id:Vec<u8>,pub intent_sha256:[u8;32],pub absolute_deadline:InstantValue,pub applied_revision:u64,pub owner:CoordinatorFence,pub outcome:ExecutionOwnerOutcome}
+impl ExecutionOwnerReceipt{
+ pub fn is_terminal_bulk(&self)->bool{matches!(&self.outcome,ExecutionOwnerOutcome::RenewedOwned{..}|ExecutionOwnerOutcome::OwnedLeaseCapacity|ExecutionOwnerOutcome::YieldedOwned{..})}
+ fn require_anchor_owner(&self,anchor:&AnchorReceipt)->Result<(),CodecError>{id(&anchor.execution_id)?;if anchor.owner_id!=self.owner.identity.coordinator_id||anchor.owner_incarnation!=self.owner.identity.incarnation{return Err(bad())}Ok(())}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;micros(self.absolute_deadline)?;if self.intent_sha256==[0;32]||self.applied_revision==0{return Err(bad())}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);coordinator_model::append_fence(&self.owner,&mut p)?;
+  match &self.outcome{ExecutionOwnerOutcome::Anchor{anchor,anchor_version,recovery_drain_state}=>{self.require_anchor_owner(anchor)?;if *anchor_version<=0||*recovery_drain_state>2{return Err(bad())}p.push(1);state_model::append_anchor(anchor,&mut p)?;p.extend(anchor_version.to_be_bytes());p.push(*recovery_drain_state)},ExecutionOwnerOutcome::RenewedOwned{anchors}|ExecutionOwnerOutcome::ClaimedExpired{anchors}=>{p.push(if matches!(&self.outcome,ExecutionOwnerOutcome::RenewedOwned{..}){2}else{5});p.extend(u32::try_from(anchors.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());let mut last=None;let mut expiry=None;let mut tokens=std::collections::BTreeSet::new();for a in anchors{self.require_anchor_owner(a)?;if !tokens.insert(a.fencing_token)||last.is_some_and(|l:&str|l>=a.execution_id.as_str())||expiry.is_some_and(|t|t!=a.expires_at){return Err(CodecError::NonCanonical)}last=Some(a.execution_id.as_str());expiry=Some(a.expires_at);state_model::append_anchor(a,&mut p)?;if p.len()>max{return Err(CodecError::Bounds)}}},ExecutionOwnerOutcome::OwnedLeaseCapacity=>p.push(3),ExecutionOwnerOutcome::YieldedOwned{count}=>{p.push(4);p.extend(count.to_be_bytes())}}
+  encode(Kind::ExecutionOwnerReceipt,self.applied_revision,EXECUTION_OWNER_FEATURE,&p,max)
+ }
+ pub fn decode(raw:&[u8],max:usize,max_anchors:usize)->Result<Self,CodecError>{let(rev,features,p)=decode(Kind::ExecutionOwnerReceipt,raw,EXECUTION_OWNER_FEATURE,max)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let operation_id=read_frame(&mut c,128)?;let intent_sha256=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;let absolute_deadline=InstantValue::read(&mut c)?;let owner=coordinator_model::read_fence(&mut c)?;let tag=c.u8()?;let outcome=match tag{1=>ExecutionOwnerOutcome::Anchor{anchor:state_model::read_anchor(&mut c)?,anchor_version:c.u64()? as i64,recovery_drain_state:c.u8()?},2|5=>{let count=usize::try_from(c.u32()?).map_err(|_|CodecError::Bounds)?;if count>max_anchors||count>c.rest.len()/40{return Err(CodecError::Bounds)}let mut anchors=Vec::with_capacity(count);for _ in 0..count{anchors.push(state_model::read_anchor(&mut c)?)}if tag==2{ExecutionOwnerOutcome::RenewedOwned{anchors}}else{ExecutionOwnerOutcome::ClaimedExpired{anchors}}},3=>ExecutionOwnerOutcome::OwnedLeaseCapacity,4=>{let count=c.u32()?;if count as usize>max_anchors{return Err(CodecError::Bounds)}ExecutionOwnerOutcome::YieldedOwned{count}},_=>return Err(CodecError::Kind)};c.finish()?;let v=Self{operation_id,intent_sha256,absolute_deadline,applied_revision:rev,owner,outcome};if v.encode(max)?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
+ pub fn require_replay(&self,intent:&ExecutionOwnerIntent)->Result<(),CodecError>{if self.operation_id!=intent.operation_id||self.intent_sha256!=intent.digest()?||self.absolute_deadline!=intent.absolute_deadline||self.owner!=intent.owner{return Err(bad())}match(&self.outcome,&intent.action){(ExecutionOwnerOutcome::Anchor{anchor,..},ExecutionAction::AcquireFresh{..}|ExecutionAction::ReplaceExpired{..}|ExecutionAction::Yield{..}) if anchor.execution_id==intent.execution_id=>Ok(()),(ExecutionOwnerOutcome::ClaimedExpired{anchors},ExecutionAction::ClaimExpired{max_batch,..}) if anchors.len()<=*max_batch as usize=>Ok(()),(ExecutionOwnerOutcome::RenewedOwned{..},ExecutionAction::RenewOwned{..})|(ExecutionOwnerOutcome::YieldedOwned{..},ExecutionAction::YieldOwned)|(ExecutionOwnerOutcome::OwnedLeaseCapacity,ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned)=>Ok(()),_=>Err(bad())}}
+ pub fn require_issued(&self,highwater:ExecutionTokenHighwater)->Result<(),CodecError>{match &self.outcome{ExecutionOwnerOutcome::Anchor{anchor,..}=>highwater.require_issued(anchor.fencing_token),ExecutionOwnerOutcome::RenewedOwned{anchors}|ExecutionOwnerOutcome::ClaimedExpired{anchors}=>{for a in anchors{highwater.require_issued(a.fencing_token)?}Ok(())},ExecutionOwnerOutcome::OwnedLeaseCapacity|ExecutionOwnerOutcome::YieldedOwned{..}=>Ok(())}}
+}
+/// Original process all-live renewal: one exact immutable receipt + all
+/// original anchor/index mutations or none. No caller list, no per-anchor loop
+/// over distinct committed transactions. Roster supplied by actual selected
+/// complete owner-index scan, sorted by stable execution ID.
+pub struct BulkRenewalPlan{pub receipt:ExecutionOwnerReceipt,pub changed:Vec<AnchorState>}
+pub fn plan_owned_leases(intent:&ExecutionOwnerIntent,now:InstantValue,revision:u64,roster:&[(AnchorState,OwnerIndex)],highwater:ExecutionTokenHighwater,policy:ExecutionOwnerBudget,receipt_budget:state_model::ReceiptBudget)->Result<BulkRenewalPlan,CodecError>{
+ intent.append(&mut Vec::new())?;micros(now)?;policy.validate()?;receipt_budget.validate()?;let lease=match intent.action{ExecutionAction::RenewOwned{lease_millis}=>Some(lease_millis),ExecutionAction::YieldOwned=>None,_=>return Err(CodecError::Kind)};if now>=intent.absolute_deadline||revision==0{return Err(bad())}let digest=intent.digest()?;let make=|outcome|ExecutionOwnerReceipt{operation_id:intent.operation_id.clone(),intent_sha256:digest,absolute_deadline:intent.absolute_deadline,applied_revision:revision,owner:intent.owner.clone(),outcome};
+ let reject=||BulkRenewalPlan{receipt:make(ExecutionOwnerOutcome::OwnedLeaseCapacity),changed:Vec::new()};if lease.is_some_and(|ms|ms>policy.max_lease_millis)||roster.len()>receipt_budget.max_roster_anchors as usize{return Ok(reject())}
+ if roster.len()>usize::try_from(policy.anchors).map_err(|_|CodecError::Bounds)?{return Err(bad())}let expiry=match lease{Some(ms)=>state_model::plus_millis(now,ms)?,None=>now};let mut changes=Vec::new();let mut last=None;
+ for(a,index) in roster{a.encode(revision)?;let v=&a.anchor;id(&v.execution_id)?;if v.owner_id!=intent.owner.identity.coordinator_id||v.owner_incarnation!=intent.owner.identity.incarnation||index.token!=v.fencing_token||index.version!=a.version||last.is_some_and(|l:&str|l>=v.execution_id.as_str()){return Err(bad())}last=Some(v.execution_id.as_str());highwater.require_issued(v.fencing_token)?;if v.acquired_at>now{return Err(bad())}if v.expires_at>now{let mut next=a.clone();next.anchor.expires_at=expiry;next.version=next.version.checked_add(1).ok_or(CodecError::Bounds)?;next.encode(revision)?;changes.push(next);}}
+ let result=if lease.is_some(){ExecutionOwnerOutcome::RenewedOwned{anchors:changes.iter().map(|a|a.anchor.clone()).collect()}}else{ExecutionOwnerOutcome::YieldedOwned{count:u32::try_from(changes.len()).map_err(|_|CodecError::Bounds)?}};let receipt=make(result);match receipt.encode(receipt_budget.max_receipt_payload as usize){Ok(_)=>Ok(BulkRenewalPlan{receipt,changed:changes}),Err(CodecError::Bounds)=>Ok(reject()),Err(e)=>Err(e)}
+}
+pub struct ExecutionPlan{pub anchor:AnchorState,pub token:ExecutionTokenHighwater,pub allocated:bool}
+/// Deterministic private planning after exact selected owning process and
+/// original physical window roster. No caller fence allocation or drain flag.
+pub fn plan(intent:&ExecutionOwnerIntent,now:InstantValue,current:Option<&AnchorState>,index:Option<OwnerIndex>,window_proof:&WindowProof,highwater:ExecutionTokenHighwater,policy:ExecutionOwnerBudget)->Result<Result<ExecutionPlan,ExecutionOwnerRejection>,CodecError>{
+ use ExecutionOwnerRejection::*;intent.append(&mut Vec::new())?;micros(now)?;policy.validate()?;if matches!(intent.action,ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned|ExecutionAction::ClaimExpired{..})||now>=intent.absolute_deadline||window_proof.execution_id!=intent.execution_id{return Ok(Err(Conflict))}
+ if let Some(old)=current{old.encode(1)?;if old.anchor.execution_id!=intent.execution_id||index.is_none_or(|i|i.token!=old.anchor.fencing_token||i.version!=old.version){return Err(bad())}highwater.require_issued(old.anchor.fencing_token)?;}else if index.is_some(){return Err(bad())}
+ let owner=&intent.owner.identity;
+ let (anchor,token,allocated)=match (&intent.action,current,index){
+  (ExecutionAction::AcquireFresh{lease_millis},None,None)=>{
+   if *lease_millis>policy.max_lease_millis{return Ok(Err(Capacity))}if !window_proof.positively_drained(){return Ok(Err(Protected))}
+   let(token,next)=highwater.issue()?;
+   (AnchorState{anchor:AnchorReceipt{execution_id:intent.execution_id.clone(),owner_id:owner.coordinator_id.clone(),owner_incarnation:owner.incarnation.clone(),fencing_token:next,acquired_at:now,expires_at:state_model::plus_millis(now,*lease_millis)?},version:1,recovery_drain_state:0,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None},token,true)
+  },
+  (ExecutionAction::ReplaceExpired{old,lease_millis},Some(current),Some(index))=>{
+   if old.require(current,index).is_err()||current.anchor.expires_at>now{return Ok(Err(Conflict))}
+   if *lease_millis>policy.max_lease_millis{return Ok(Err(Capacity))}
+   if current.coordinator_work_token.is_some()&&!current.coordinator_work_exited||!window_proof.positively_drained(){return Ok(Err(Protected))}
+   let(token,next)=highwater.issue()?;let mut out=current.clone();out.anchor.owner_id=owner.coordinator_id.clone();out.anchor.owner_incarnation=owner.incarnation.clone();out.anchor.fencing_token=next;out.anchor.acquired_at=now;out.anchor.expires_at=state_model::plus_millis(now,*lease_millis)?;out.version=out.version.checked_add(1).ok_or(CodecError::Bounds)?;out.recovery_drain_state=1;(out,token,true)
+  },
+  (ExecutionAction::Yield{old},Some(current),Some(index))=>{
+   if old.require(current,index).is_err()||old.owner_id!=owner.coordinator_id||old.owner_incarnation!=owner.incarnation||current.anchor.expires_at<=now||current.anchor.acquired_at>now{return Ok(Err(Conflict))}
+   let mut out=current.clone();out.anchor.expires_at=now;out.version=out.version.checked_add(1).ok_or(CodecError::Bounds)?;(out,highwater,false)
+  },_=>return Ok(Err(Conflict)),
+ };
+ anchor.encode(1)?;Ok(Ok(ExecutionPlan{anchor,token,allocated}))
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum ExecutionRelativeValue{Token(ExecutionTokenHighwater),Budget(ExecutionOwnerBudget),Protection(ExecutionProtection),Window(ExecutionReadWindow),WindowIndex(ExecutionReadWindowIndex),ExpiryIndex(ExecutionExpiryIndex)}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ExecutionRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub value:ExecutionRelativeValue}
+pub fn validate_relative_record(auxiliary:bool,relative:&[u8],value:&[u8])->Result<ExecutionRelativeRecord,CodecError>{
+ let mut c=Cursor::new(relative);let tag=c.u8()?;if c.u8()?!=1{return Err(CodecError::NonCanonical)}
+ let scope=read_frame(&mut c,128)?;if tag==45{if scope!=ROOT_DIRECTORY_SCOPE{return Err(bad())}}else{require_scope(&scope)?;}
+ let (canonical,revision,value)=match (tag,auxiliary){
+  (45,false)=>{let(r,v)=ExecutionTokenHighwater::decode(value)?;(token_key(1)?,r,ExecutionRelativeValue::Token(v))},
+  (46,false)=>{let(r,v)=ExecutionOwnerBudget::decode(value)?;(budget_key(1)?,r,ExecutionRelativeValue::Budget(v))},
+  (47,false)=>{let execution=read_id(&mut c)?;let(r,v)=ExecutionProtection::decode(value)?;if v.execution_id!=execution{return Err(bad())}(protection_key(1,&execution)?,r,ExecutionRelativeValue::Protection(v))},
+  (48,false)=>{let read_id:[u8;16]=read_frame(&mut c,16)?.as_slice().try_into().map_err(|_|CodecError::NonCanonical)?;let(r,v)=ExecutionReadWindow::decode(value)?;if v.read_id!=read_id{return Err(bad())}(read_window_key(1,read_id)?,r,ExecutionRelativeValue::Window(v))},
+  (49,true)=>{let execution=read_id(&mut c)?;let read_id:[u8;16]=read_frame(&mut c,16)?.as_slice().try_into().map_err(|_|CodecError::NonCanonical)?;let(r,v)=ExecutionReadWindowIndex::decode(value)?;if v.window.execution_id!=execution||v.window.read_id!=read_id{return Err(bad())}(window_index_key(1,&execution,read_id)?,r,ExecutionRelativeValue::WindowIndex(v))},
+  (EXPIRY_TAG,true)=>{let v=ExecutionExpiryIndex::decode(value)?;let rest=c.rest.len();c.take(rest)?;(v.key(1)?,v.revision(),ExecutionRelativeValue::ExpiryIndex(v))},
+  _=>return Err(CodecError::Kind)
+ };
+ c.finish()?;if canonical.get(9..)!=Some(relative){return Err(CodecError::NonCanonical)}Ok(ExecutionRelativeRecord{scope_id:scope,revision,value})
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn t(v:i64)->InstantValue{InstantValue{epoch_second:v,nano:0}}
+ fn budget()->ExecutionOwnerBudget{ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:32,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:10000,anchors:0,protections:0,windows:0,bytes:0}}
+ fn intent(owner:&str,action:ExecutionAction)->ExecutionOwnerIntent{ExecutionOwnerIntent{operation_id:b"op".to_vec(),execution_id:"execution".into(),owner:CoordinatorFence{identity:coordinator_model::CoordinatorIdentity{coordinator_id:owner.into(),incarnation:"inc".into()},generation:1,token:1},absolute_deadline:t(100),action}}
+ #[test]fn original_execution_intent_cross_language_goldens(){
+  let old=ExpectedExecution{owner_id:"previous".into(),owner_incarnation:"old".into(),token:7,version:3};let own=ExpectedExecution{owner_id:"coordinator".into(),owner_incarnation:"one".into(),token:7,version:3};
+  for (name,action) in [("acquire",ExecutionAction::AcquireFresh{lease_millis:5000}),("replace",ExecutionAction::ReplaceExpired{old,lease_millis:5000}),("yield",ExecutionAction::Yield{old:own}),("bulk",ExecutionAction::RenewOwned{lease_millis:5000})]{
+   let mut v=intent("coordinator",action);v.owner.identity.incarnation="one".into();v.absolute_deadline=t(30);if name=="bulk"{v.execution_id.clear()}let actual=v.digest().unwrap().iter().map(|b|format!("{b:02x}")).collect::<String>();let expected=match name{"acquire"=>"af93353ad1c61fa6262be82c50d3a264532ecfe49e7d22b76ff14d84937e85bf","replace"=>"43bae4939ca6ece15148c08ad7967f7e6b8f8ccdce094d32a52c98019c59b888","yield"=>"70b5be1f28a4376e9bc308cf42ff62bc849af5b3078fc0cc62dff98aed0f0a32","bulk"=>"c7fd051a951bca50c2cef547b312b907bc6a185cf2d93d01ea99b6342a9a5d1a",_=>unreachable!()};assert_eq!(actual,expected);
+  }
+ }
+ #[test]fn owned_yield_claim_cross_language_goldens(){
+  for(name,action)in [("yield-owned",ExecutionAction::YieldOwned),("claim-expired",ExecutionAction::ClaimExpired{lease_millis:5000,max_batch:3})]{
+    let mut v=intent("coordinator",action);v.owner.identity.incarnation="one".into();v.absolute_deadline=t(30);v.execution_id.clear();println!("{name} {}",v.digest().unwrap().iter().map(|b|format!("{b:02x}")).collect::<String>());
+  }
+ }
+ #[test]fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival(){
+  let mut cmd=intent("owner",ExecutionAction::RenewOwned{lease_millis:3000});cmd.execution_id.clear();let route=MetaScopeRoute{cluster_incarnation:b"c".to_vec(),group_id:b"g".to_vec(),scope_id:EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let wire=ExecutionOwnerCommand::from_intent(&cmd,route,[7;32],1,t(10),1,None).unwrap();let encoded=wire.encode_payload(65536).unwrap();assert_eq!(ExecutionOwnerCommand::decode_payload(&encoded,1,65536).unwrap(),wire);let mut wrong=cmd.clone();wrong.execution_id="foreign".into();assert!(wrong.digest().is_err());
+  let mut policy=budget();policy.anchors=3;policy.protections=3;policy.bytes=300;let rb=state_model::ReceiptBudget{max_roster_anchors:3,max_receipt_payload:32768,max_count:4,max_bytes:65536,used_count:0,used_bytes:0};
+  let anchor=|name:&str,token:i64,expiry:i64|AnchorState{anchor:AnchorReceipt{execution_id:name.into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:token,acquired_at:t(1),expires_at:t(expiry)},version:7,recovery_drain_state:1,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
+  let mut roster=vec![(anchor("a",1,11),OwnerIndex{token:1,version:7}),(anchor("b",2,10),OwnerIndex{token:2,version:7}),(anchor("c",3,20),OwnerIndex{token:3,version:7})];
+  let h=ExecutionTokenHighwater{last_issued:3};let planned=plan_owned_leases(&cmd,t(10),8,&roster,h,policy,rb).unwrap();assert_eq!(planned.changed.len(),2);assert_eq!(planned.changed[0].anchor.expires_at,t(13));assert_eq!(planned.changed[0].version,8);assert_eq!(planned.changed[0].recovery_drain_state,1);assert_eq!(planned.changed[1].anchor.execution_id,"c");assert!(matches!(&planned.receipt.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.len()==2&&anchors[0].execution_id=="a"));let raw=planned.receipt.encode(32768).unwrap();assert_eq!(ExecutionOwnerReceipt::decode(&raw,32768,3).unwrap(),planned.receipt);assert!(ExecutionOwnerReceipt::decode(&raw,32768,1).is_err());
+  let small=state_model::ReceiptBudget{max_roster_anchors:2,..rb};let capped=plan_owned_leases(&cmd,t(10),8,&roster,h,policy,small).unwrap();assert!(capped.changed.is_empty()&&capped.receipt.outcome==ExecutionOwnerOutcome::OwnedLeaseCapacity);
+  let empty=plan_owned_leases(&cmd,t(10),8,&[],h,policy,rb).unwrap();assert_eq!(empty.receipt.owner,cmd.owner);assert!(matches!(&empty.receipt.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.is_empty()));
+  let mut yielding=cmd.clone();yielding.action=ExecutionAction::YieldOwned;let yielded=plan_owned_leases(&yielding,t(10),8,&roster,h,policy,rb).unwrap();assert_eq!(yielded.receipt.outcome,ExecutionOwnerOutcome::YieldedOwned{count:2});assert!(yielded.changed.iter().all(|a|a.anchor.expires_at==t(10)&&a.version==8));assert_eq!(yielded.changed[0].anchor.fencing_token,1);assert!(yielded.receipt.require_replay(&yielding).is_ok());assert!(yielded.receipt.require_replay(&cmd).is_err());let raw=yielded.receipt.encode(32768).unwrap();assert_eq!(ExecutionOwnerReceipt::decode(&raw,32768,2).unwrap(),yielded.receipt);assert!(ExecutionOwnerReceipt::decode(&raw,32768,1).is_err());
+  roster[0].1.version=6;assert!(plan_owned_leases(&cmd,t(10),8,&roster,h,policy,rb).is_err());
+ }
+ #[test]fn global_token_never_reuses_and_exact_expired_recovery_keeps_custody(){
+  let empty=WindowProof::verify("execution",None,&[],4).unwrap();let (global,root)=ExecutionTokenHighwater::initial().issue().unwrap();assert_eq!(root,1);
+  let first=plan(&intent("a",ExecutionAction::AcquireFresh{lease_millis:2000}),t(10),None,None,&empty,global,budget()).unwrap().unwrap();assert_eq!(first.anchor.anchor.fencing_token,2);
+  let mut old=first.anchor.clone();old.coordinator_work_token=Some(2);old.coordinator_work_identity=Some(("old-domain".into(),"old-process".into()));
+  let expected=ExpectedExecution{owner_id:"a".into(),owner_incarnation:"inc".into(),token:2,version:1};let claim=intent("b",ExecutionAction::ReplaceExpired{old:expected.clone(),lease_millis:1000});
+  let index=OwnerIndex{token:2,version:1};assert!(matches!(plan(&claim,t(12),Some(&old),Some(index),&empty,first.token,budget()).unwrap(),Err(ExecutionOwnerRejection::Protected)));
+  old.coordinator_work_exited=true;
+  let live=ExecutionReadWindow{read_id:[1;16],execution_id:"execution".into(),protected_until:t(13)};let ix=ExecutionReadWindowIndex::for_window(&live,5).unwrap();
+  let mut protection=ExecutionProtection::empty("execution".into()).unwrap();protection.windows=1;protection.bytes=window_storage_bytes(1,&live,5).unwrap();protection.maximum=Some(t(13));
+  let proof=WindowProof::verify("execution",Some(&protection),&[(5,live.clone(),ix.clone())],4).unwrap();
+  assert!(matches!(plan(&claim,t(12),Some(&old),Some(index),&proof,first.token,budget()).unwrap(),Err(ExecutionOwnerRejection::Protected)));
+  assert!(matches!(plan(&claim,t(13),Some(&old),Some(index),&proof,first.token,budget()).unwrap(),Err(ExecutionOwnerRejection::Protected)));let replaced=plan(&claim,t(13),Some(&old),Some(index),&empty,first.token,budget()).unwrap().unwrap();
+  assert_eq!(replaced.anchor.anchor.fencing_token,3);assert_eq!(replaced.anchor.recovery_drain_state,1);assert_eq!(replaced.anchor.coordinator_work_token,Some(2));assert_eq!(replaced.anchor.coordinator_work_identity,old.coordinator_work_identity);assert!(replaced.anchor.coordinator_work_exited);
+  assert!(WindowProof::verify("execution",Some(&protection),&[],4).is_err());assert!(WindowProof::verify("execution",None,&[(5,live,ix)],4).is_err());
+  assert_eq!(ExecutionTokenHighwater::decode(&replaced.token.encode(6).unwrap()).unwrap(),(6,replaced.token));assert!(ExecutionTokenHighwater{last_issued:i64::MAX}.issue().is_err());
+ }
+ #[test]fn expiry_index_requires_positive_window_and_work_drain_and_exact_pair_revision(){
+  let proof=WindowProof::verify("execution",None,&[],4).unwrap();let first=plan(&intent("a",ExecutionAction::AcquireFresh{lease_millis:2000}),t(10),None,None,&proof,ExecutionTokenHighwater::initial(),budget()).unwrap().unwrap();let a=first.anchor;let p=proof.summary().clone();let idx=ExecutionExpiryIndex::for_selected(&a,2,&p,1).unwrap().unwrap();let raw=idx.encode().unwrap();assert_eq!(ExecutionExpiryIndex::decode(&raw).unwrap(),idx);let key=idx.key(7).unwrap();let(lo,hi)=expiry_range(7,t(12)).unwrap();assert!(key>=lo&&key<hi);assert!(key>=expiry_range(7,t(11)).unwrap().1);assert!(idx.require(&a,1,&p,1).is_err());
+  let mut blocked=a.clone();blocked.coordinator_work_token=Some(1);blocked.coordinator_work_identity=Some(("old-domain".into(),"old-process".into()));assert!(ExecutionExpiryIndex::for_selected(&blocked,3,&p,1).unwrap().is_none());blocked.coordinator_work_exited=true;assert!(ExecutionExpiryIndex::for_selected(&blocked,4,&p,1).unwrap().is_some());
+  let held=ExecutionProtection{windows:1,bytes:10,maximum:Some(t(1)),..p};assert!(ExecutionExpiryIndex::for_selected(&blocked,4,&held,5).unwrap().is_none());assert!(matches!(validate_relative_record(true,&key[9..],&raw).unwrap().value,ExecutionRelativeValue::ExpiryIndex(_)));assert!(validate_relative_record(false,&key[9..],&raw).is_err());
+ }
+ #[test]fn claim_receipt_is_exact_bounded_and_not_terminal_bulk(){
+  let mut c=intent("a",ExecutionAction::ClaimExpired{lease_millis:2000,max_batch:1});c.execution_id.clear();let route=MetaScopeRoute{cluster_incarnation:b"c".to_vec(),group_id:b"g".to_vec(),scope_id:EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let command=ExecutionOwnerCommand::from_intent(&c,route,[2;32],1,t(10),1,None).unwrap();let raw=command.encode_payload(32768).unwrap();assert_eq!(ExecutionOwnerCommand::decode_payload(&raw,1,32768).unwrap(),command);let receipt=ExecutionOwnerReceipt{operation_id:c.operation_id.clone(),intent_sha256:c.digest().unwrap(),absolute_deadline:c.absolute_deadline,applied_revision:8,owner:c.owner.clone(),outcome:ExecutionOwnerOutcome::ClaimedExpired{anchors:vec![]}};
+  assert!(!receipt.is_terminal_bulk());assert!(receipt.require_replay(&c).is_ok());assert_eq!(ExecutionOwnerReceipt::decode(&receipt.encode(32768).unwrap(),32768,1).unwrap(),receipt);
+  let mut bad=c.clone();bad.execution_id="execution".into();assert!(bad.digest().is_err());bad=c.clone();bad.action=ExecutionAction::ClaimExpired{lease_millis:2000,max_batch:0};assert!(bad.digest().is_err());
+ }
+ #[test]fn exact_original_window_mutation_greatest_and_positive_release(){
+  let empty=ExecutionProtection::empty("execution".into()).unwrap();let a=ExecutionReadWindow{read_id:[1;16],execution_id:"execution".into(),protected_until:t(10)};let b=ExecutionReadWindow{read_id:[2;16],execution_id:"execution".into(),protected_until:t(12)};
+  let p=plan_window_mutation("execution",&empty,&[],&WindowMutation::Grant(a.clone()),2,2).unwrap();assert_eq!(p.protection.maximum,Some(t(10)));let rows=vec![p.after.clone().unwrap()];
+  let mut older=a.clone();older.protected_until=t(9);let q=plan_window_mutation("execution",&p.protection,&rows,&WindowMutation::Grant(older),3,2).unwrap();assert_eq!(q.after.as_ref().unwrap().1,a);let rows=vec![q.after.clone().unwrap()];
+  let r=plan_window_mutation("execution",&q.protection,&rows,&WindowMutation::Grant(b.clone()),4,2).unwrap();assert_eq!(r.protection.maximum,Some(t(12)));let rows=vec![rows[0].clone(),r.after.clone().unwrap()];
+  let q=plan_window_mutation("execution",&r.protection,&rows,&WindowMutation::Release(b.read_id),5,2).unwrap();assert_eq!(q.protection.maximum,Some(t(10)));assert_eq!(q.protection.windows,1);let q=plan_window_mutation("execution",&q.protection,&rows[..1],&WindowMutation::Release(a.read_id),6,2).unwrap();assert_eq!(q.protection,empty);assert!(plan_window_mutation("execution",&empty,&[],&WindowMutation::Release(a.read_id),7,2).is_err());
+ }
+ #[test]fn original_windows_survive_missing_anchor_and_preserve_same_read_id(){
+  let w=ExecutionReadWindow{read_id:[2;16],execution_id:"execution".into(),protected_until:t(10)};
+  let mut changed=w.clone();changed.protected_until=t(9);assert_eq!(w.extend(&changed).unwrap(),w);changed.execution_id="other".into();assert!(w.extend(&changed).is_err());
+  let i=ExecutionReadWindowIndex::for_window(&w,2).unwrap();let mut s=ExecutionProtection::empty("execution".into()).unwrap();s.windows=1;s.bytes=window_storage_bytes(1,&w,2).unwrap();s.maximum=Some(t(10));
+  let proof=WindowProof::verify("execution",Some(&s),&[(2,w.clone(),i.clone())],4).unwrap();let c=intent("a",ExecutionAction::AcquireFresh{lease_millis:1000});
+  assert!(matches!(plan(&c,t(9),None,None,&proof,ExecutionTokenHighwater::initial(),budget()).unwrap(),Err(ExecutionOwnerRejection::Protected)));
+  assert!(matches!(plan(&c,t(10),None,None,&proof,ExecutionTokenHighwater::initial(),budget()).unwrap(),Err(ExecutionOwnerRejection::Protected)));let drained=WindowProof::verify("execution",None,&[],4).unwrap();assert!(plan(&c,t(10),None,None,&drained,ExecutionTokenHighwater::initial(),budget()).unwrap().is_ok());assert_eq!(ExecutionReadWindowIndex::decode(&i.encode(2).unwrap()).unwrap(),(2,i));
+  assert_eq!(ExecutionProtection::decode(&s.encode(3).unwrap()).unwrap(),(3,s));
+ }
+}
+
+/// Canonical directed fixture, never a current provider receipt issuer.
+#[cfg(test)]
+pub(crate) fn fixture_bulk_capacity(op:Vec<u8>,digest:[u8;32],revision:u64,deadline:InstantValue)->state_model::OperationReceipt{
+ state_model::OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:op,intent_sha256:digest,applied_revision:revision,absolute_deadline:deadline,owner:CoordinatorFence{identity:coordinator_model::CoordinatorIdentity{coordinator_id:"owner".into(),incarnation:"inc".into()},generation:1,token:1},outcome:ExecutionOwnerOutcome::OwnedLeaseCapacity})
+}
+
+
+#[cfg(test)]
+mod global_snapshot_tokens{
+ use super::*;
+ #[test]fn current_root_and_ordinary_tokens_share_one_exact_uniqueness_relation(){
+  let(initial,root)=ExecutionTokenHighwater::initial().issue().unwrap();
+  let(selected,ordinary)=initial.issue().unwrap();
+  let(mut set,mut wrong)=(std::collections::BTreeSet::new(),std::collections::BTreeSet::new());
+  selected.require_unique_current(root,&mut set).unwrap();
+  selected.require_unique_current(ordinary,&mut set).unwrap();
+  assert!(selected.require_unique_current(root,&mut set).is_err());
+  assert!(selected.require_unique_current(ordinary,&mut set).is_err());
+  assert!(selected.require_unique_current(0,&mut wrong).is_err());
+  assert!(selected.require_unique_current(ordinary+1,&mut wrong).is_err());
+  assert!(wrong.is_empty());assert_eq!(set.len(),2);
+ }
+}
+
+/// Maximum committed bulk receipt payload that is serviceable by the canonical direct 8MiB response.
+pub const MAX_EXECUTION_RECEIPT_PAYLOAD:usize=1024*1024;

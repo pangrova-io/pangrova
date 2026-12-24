@@ -136,6 +136,19 @@ message PeerRootRecoveryAck {
   AnchorInstant retained_through = 12;
 }
 
+// Same exact completed backup request; only actual pending scope roster
+// qualification can return this distinct all-scope voter evidence.
+message PeerScopeRecoveryAck {
+  PeerRoute reversed_route = 1;
+  bytes process_incarnation = 2;
+  bytes peer_certificate_sha256 = 3;
+  RaftLogId local_applied = 4;
+  bytes complete_grant_roster_sha256 = 5;
+  optional uint32 complete_grant_roster_count = 6;
+  bytes immutable_backup_sha256 = 7;
+  AnchorInstant retained_through = 8;
+}
+
 // Peer-only request for the current original provider role. A follower's
 // local enrollment is discovery only; actual root leader fresh ReadIndex
 // verifies the active provider before any original object request.
@@ -155,6 +168,77 @@ message PeerBackupProviderRoleResponse {
   bytes permanent_process_sha256 = 8;
 }
 
+// Authenticated remote-only nonroot host asks only for its OWN currently
+// committed placement group. Root seed certs are discovery pins, not grants.
+message PeerDirectoryPlacementRequest {
+  bytes cluster_incarnation = 1;
+  bytes root_group_id = 2;
+  optional uint64 root_node_id = 3;
+  optional uint64 root_storage_generation = 4;
+  bytes requester_group_id = 5;
+  optional uint64 requester_node_id = 6;
+  optional uint64 requester_storage_generation = 7;
+  bytes requester_process_incarnation = 8;
+  AnchorInstant absolute_deadline = 9;
+}
+message PeerDirectoryPlacementResponse {
+  PeerDirectoryPlacementRequest original = 1;
+  // The exact selected canonical persisted records, not synthetic metadata.
+  bytes canonical_root_descriptor = 2;
+  bytes canonical_requester_group_descriptor = 3;
+  RaftLogId root_applied = 4;
+  bytes responder_process_incarnation = 5;
+  bytes responder_certificate_sha256 = 6;
+  bytes canonical_qualified_group_witness = 7;
+}
+
+// Separate explicit initial target-group enrollment authority. Never a fallback
+// from an active placement denial, and never authorizes normal target scope use.
+message PeerPendingGroupPlacementRequest {
+  PeerDirectoryPlacementRequest placement = 1;
+  RaftLogId root_created = 2;
+  bytes original_manifest_sha256 = 3;
+}
+message PeerPendingGroupPlacementResponse {
+  PeerPendingGroupPlacementRequest original = 1;
+  bytes canonical_root_descriptor = 2;
+  bytes canonical_pending_group_witness = 3;
+  RaftLogId root_applied = 4;
+  bytes responder_process_incarnation = 5;
+  bytes responder_certificate_sha256 = 6;
+  bytes canonical_root_scope = 7;
+}
+
+// The root collector independently authenticates each currently enrolled target
+// voter, reads that voter's exact physical bootstrap marker and applied state,
+// and submits the complete roster proof through the one original root owner.
+message PeerGroupBootstrapAppliedRequest {
+  bytes cluster_incarnation = 1;
+  bytes root_group_id = 2;
+  optional uint64 root_node_id = 3;
+  optional uint64 root_storage_generation = 4;
+  bytes root_process_incarnation = 5;
+  bytes target_group_id = 6;
+  optional uint64 target_node_id = 7;
+  optional uint64 target_storage_generation = 8;
+  RaftLogId root_created = 9;
+  bytes original_manifest_sha256 = 10;
+  bytes bootstrap_body_sha256 = 11;
+  bytes initial_membership_sha256 = 12;
+  AnchorInstant absolute_deadline = 13;
+  bytes authorization_sha256 = 14;
+  RaftLogId root_membership = 15;
+}
+message PeerGroupBootstrapAppliedResponse {
+  PeerGroupBootstrapAppliedRequest original = 1;
+  bytes responder_process_incarnation = 2;
+  bytes responder_certificate_sha256 = 3;
+  RaftLogId initial_membership = 4;
+  RaftLogId bootstrap_committed = 5;
+  RaftLogId local_applied = 6;
+  bytes authorization_sha256 = 7;
+}
+
 service MetaPeerService {
   rpc Vote(PeerVoteRequest) returns (PeerVoteResponse);
   rpc PreVote(PeerVoteRequest) returns (PeerVoteResponse);
@@ -162,5 +246,9 @@ service MetaPeerService {
   rpc InstallSnapshot(stream PeerSnapshotFrame) returns (PeerSnapshotResponse);
   rpc ReadRootGenesisApplied(PeerRootGenesisAppliedRequest) returns (PeerRootGenesisAppliedAck);
   rpc ReadRootRecovery(PeerRootRecoveryRequest) returns (PeerRootRecoveryAck);
+  rpc ReadScopeRecovery(PeerRootRecoveryRequest) returns (PeerScopeRecoveryAck);
   rpc ReadBackupProviderRole(PeerBackupProviderRoleRequest) returns (PeerBackupProviderRoleResponse);
+  rpc ReadDirectoryPlacement(PeerDirectoryPlacementRequest) returns (PeerDirectoryPlacementResponse);
+  rpc ReadPendingGroupPlacement(PeerPendingGroupPlacementRequest) returns (PeerPendingGroupPlacementResponse);
+  rpc ReadGroupBootstrapApplied(PeerGroupBootstrapAppliedRequest) returns (PeerGroupBootstrapAppliedResponse);
 }

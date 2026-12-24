@@ -10,7 +10,7 @@ type ActualRaft=Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(super) struct DirectoryCut{pub(super) enrollment_revision:u64,pub(super) enrollment:RootActorEnrollment,pub(super) root:MetaScopeRoute,pub(super) target:MetaScopeRoute,pub(super) registry:MetaScopeRoute,pub(super) root_group:GroupDescriptor,pub(super) registry_group:GroupDescriptor,pub(super) target_group:GroupDescriptor}
+pub(super) struct DirectoryCut{pub(super) enrollment_revision:u64,pub(super) enrollment:RootActorEnrollment,pub(super) root:MetaScopeRoute,pub(super) target:MetaScopeRoute,pub(super) registry:MetaScopeRoute,pub(super) root_group:GroupDescriptor,pub(super) registry_group:GroupDescriptor,pub(super) target_group:GroupDescriptor,pub(super) ordinary_floor:Option<(PersistedLogId,InstantValue)>}
 /// Private and only constructed through actual root + registry ReadIndex.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(super) struct VerifiedActorContext{pub(super) certificate:[u8;32],pub(super) fence:CoordinatorFence,pub(super) member_revision:u64,pub(super) credential_revision:u64,pub(super) member_expires_at:InstantValue,pub(super) cut:DirectoryCut,pub(super) root_applied:PersistedLogId,pub(super) registry_applied:PersistedLogId,pub(super) observed:InstantValue}
@@ -43,7 +43,35 @@ pub(super) fn require_ready_root(inner:&Inner,view:&ReadView<'_>,selected:&Selec
  if history.marker!=marker||history.require_applied(applied).is_err(){return inner.corrupt("root current history and committed physical marker differ")}
  Ok(Ok(()))
 }
+/// Active directory scope must carry its exact original committed recovery
+/// qualification. Not used by explicitly pending recovery or root bootstrap.
+pub(super) fn require_qualified_scope(inner:&Inner,view:&ReadView<'_>,selected:&Selected,scope:&ScopeRoute,applied:PersistedLogId)->io::Result<Result<(),ReadFailure>>{
+ if scope.stable_scope_id==ROOT_DIRECTORY_SCOPE{return Ok(Ok(()))}
+ let key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(selected.generation,&scope.stable_scope_id).map_err(err)?;
+ let Some(raw)=view.read(Family::State,&key).map_err(err)? else{return inner.corrupt("active scope lacks exact original recovery qualification")};
+ let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&raw).map_err(err)?;
+ if q.require_route(scope,applied).is_err(){return inner.corrupt("active scope exact original recovery qualification differs")}
+ Ok(Ok(()))
+}
+/// Read-only status/maintenance can use Ready, but a new ordinary effect
+/// or transport grant requires the exact current all-voter proven floor and
+/// its qualified (not merely backup object) protection horizon.
+pub(super) fn require_live_ordinary_floor(inner:&Inner,view:&ReadView<'_>,observed:InstantValue)->io::Result<Result<(PersistedLogId,InstantValue),ReadFailure>>{
+ match crate::recovery_floor_guard::selected(view,Some(&inner.placement),inner.entry_limits.membership)?{
+  crate::recovery_floor_guard::Gate::Proven(cut) if cut.require_time(observed).is_ok()=>Ok(Ok((cut.floor.recorded_at,cut.floor.effective_deadline()))),
+  _=>Ok(Err(ReadFailure::Unavailable))
+ }
+}
+impl VerifiedActorContext{
+ pub(super) fn authority_expires_at(&self)->InstantValue{self.cut.ordinary_floor.map_or(self.member_expires_at,|(_,until)|until.min(self.member_expires_at))}
+}
 pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
+ authorize_with_floor(root,registry,target,certificate,deadline,clock,false).await
+}
+pub(super) async fn authorize_live(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
+ authorize_with_floor(root,registry,target,certificate,deadline,clock,true).await
+}
+async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,ordinary:bool)->Result<VerifiedActorContext,ReadFailure>{
  if certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
  let root_cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
@@ -68,7 +96,9 @@ pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaS
   let(pr,index)=RootActorProcess::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
   if pr>applied.index||index!=process{return inner.corrupt("root actor process index mismatch")}
   if !enrollment.permits_coordinator_read(&root_route,&registry,&target,certificate){return Ok(Err(ReadFailure::PermissionDenied))}
-  Ok(Ok(DirectoryCut{enrollment_revision,enrollment,root:root_route,target,registry,root_group,registry_group,target_group}))
+  for scope in [&target_scope,&registry_scope]{if let Err(e)=require_qualified_scope(inner,view,selected,scope,applied)?{return Ok(Err(e))}}
+  let ordinary_floor=if ordinary{require_live_ordinary_floor(inner,view,observed)?.ok()}else{None};
+  Ok(Ok(DirectoryCut{enrollment_revision,enrollment,root:root_route,target,registry,root_group,registry_group,target_group,ordinary_floor}))
  }).await?;
  let cut=root_cut.value;let lookup=cut.clone();
  let member=with_verified_view(registry,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
@@ -91,6 +121,7 @@ pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaS
   if coordinator_model::check_actor(&cell.member,&actor,&lookup.registry,&lookup.target,observed,CoordinatorPurpose::ExistingExecutionRead,None).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok((actor.fence,member_revision,credential_revision,cell.member.expires_at)))
  }).await?;
+ if ordinary&&cut.ordinary_floor.is_none_or(|(_,until)|member.observed>=until){return Err(ReadFailure::Unavailable)}
  Ok(VerifiedActorContext{certificate,fence:member.value.0,member_revision:member.value.1,credential_revision:member.value.2,member_expires_at:member.value.3,cut,root_applied:root_cut.applied,registry_applied:member.applied,observed:member.observed})
 }
 
@@ -101,18 +132,18 @@ pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaS
 pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:ReadRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->ReadOutcome{
  if deadline.absolute!=request.absolute_deadline{return ReadOutcome::Unavailable(ReadFailure::Unavailable)}
  if let Err(e)=deadline_check(deadline,clock.as_ref(),None){return ReadOutcome::Unavailable(e)}
- let before=match authorize(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
+ let before=match authorize_live(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
  let descriptor=before.cut.target_group.clone();let after_first=before.observed;
  let answer=read_current_anchor_checked(target,request.clone(),deadline,clock.clone(),move|selected,cluster,group,applied,observed|{
   if observed<after_first{return Err(ReadFailure::Unavailable)}exact_membership(selected,&descriptor,cluster,group,applied)
  }).await;
  let ReadOutcome::Observation{observed_at,live,..}=&answer else{return answer};
- let after=match authorize(root,registry,request.route,certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
+ let after=match authorize_live(root,registry,request.route,certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
  if before.cut!=after.cut||before.fence!=after.fence||before.member_revision!=after.member_revision||before.credential_revision!=after.credential_revision||before.member_expires_at!=after.member_expires_at||!before.root_applied.at_or_before(after.root_applied)||!before.registry_applied.at_or_before(after.registry_applied)||after.observed<*observed_at{return ReadOutcome::Unavailable(ReadFailure::Unavailable)}
  if let Err(e)=deadline_check(deadline,clock.as_ref(),Some(after.observed)){return ReadOutcome::Unavailable(e)}
  let final_wall=match clock.now(){Ok(v)=>v,Err(_)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
  match deadline.check(final_wall,Some(after.observed)){Ok(())=>(),Err(DeadlineFailure::Exceeded)=>return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- if let Err(e)=final_lease_check(final_wall,after.member_expires_at,live.as_ref().map(|a|a.expires_at)){return ReadOutcome::Unavailable(e)}
+ if let Err(e)=final_lease_check(final_wall,after.authority_expires_at(),live.as_ref().map(|a|a.expires_at)){return ReadOutcome::Unavailable(e)}
  answer
 }
 
@@ -217,4 +248,107 @@ pub(crate) async fn read_directory_scope(root:&ActualRaft,target_scope:Vec<u8>,d
   let Some(_descriptor)=decode_group(inner,view,selected,&scope.home_group_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
   Ok(Ok(scope))
  }).await?;Ok(cut.value)
+}
+
+/// One actual fresh root cut for a remote-only nonroot group's current
+/// placement. The service supplies the actual TLS leaf, never a user claim.
+#[derive(Clone,Debug)]
+pub struct DirectoryPlacementObservation{
+ pub root_descriptor:Vec<u8>,pub group_descriptor:Vec<u8>,pub root_scope:Vec<u8>,pub qualified_witness:Option<Vec<u8>>,pub applied:PersistedLogId,
+}
+#[derive(Clone,Copy)]
+pub(crate) enum DirectoryPlacementMode{
+ Current,
+ Pending{root_created:PersistedLogId,manifest_sha256:[u8;32]},
+}
+pub(crate) async fn read_authorized_directory_placement(root:&ActualRaft,requester:meta_protocol::state_model::GroupPlacementIdentity,
+ requester_process:Vec<u8>,requester_certificate:[u8;32],local:meta_protocol::state_model::GroupPlacementIdentity,
+ local_process:Vec<u8>,local_certificate:[u8;32],mode:DirectoryPlacementMode,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<DirectoryPlacementObservation,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  if requester.cluster_incarnation!=cluster||local.cluster_incarnation!=cluster||local.group_id!=group||requester.group_id==group||
+      requester_process.is_empty()||requester_certificate==[0;32]||local_process.is_empty()||local_certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
+  let Some(root_scope)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let root_route=root_scope.binding().map_err(err)?;
+  if root_scope.state!=root_directory_model::RouteState::Active||root_scope.transfer_id.is_some(){return Ok(Err(ReadFailure::Unavailable))}
+  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
+  let raw=|id:&[u8]|view.read(Family::State,&root_directory_model::group_key(selected.generation,id).map_err(err)?).map_err(err);
+  let Some(root_raw)=raw(group)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let (revision,root_descriptor)=GroupDescriptor::decode(&root_raw).map_err(err)?;
+  if revision>applied.index||root_descriptor.cluster_incarnation!=cluster||root_descriptor.group_id!=group{return inner.corrupt("actual root descriptor provenance differs")}
+  if let Err(e)=exact_membership(selected,&root_descriptor,cluster,group,applied){return Ok(Err(e))}
+  if !root_descriptor.replica_nodes.iter().any(|n|n.voter&&n.placement==local&&n.process_incarnation==local_process&&n.peer_certificate_sha256==local_certificate){return Ok(Err(ReadFailure::PermissionDenied))}
+  use meta_protocol::group_provision_model::{self,GroupProvisionWitness};
+  let Some(witness_raw)=view.read(Family::State,&group_provision_model::group_provision_key(selected.generation,&requester.group_id).map_err(err)?).map_err(err)?
+      else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let witness=GroupProvisionWitness::decode(&witness_raw).map_err(err)?;
+  if witness.group_id()!=requester.group_id||!witness.revision().at_or_before(applied){return inner.corrupt("actual group provision witness provenance differs")}
+  let (group_raw,qualified_witness)=match (mode,witness){
+   (DirectoryPlacementMode::Current,GroupProvisionWitness::Qualified(qualified))=>{
+    let Some(group_raw)=raw(&requester.group_id)?else{return inner.corrupt("qualified group descriptor absent")};
+    let(revision,descriptor)=GroupDescriptor::decode(&group_raw).map_err(err)?;
+    if revision>applied.index||descriptor.cluster_incarnation!=cluster||descriptor.group_id!=requester.group_id||
+       qualified.require_descriptor(&descriptor,applied).is_err(){return inner.corrupt("actual qualified remote group descriptor provenance differs")}
+    if !descriptor.replica_nodes.iter().any(|n|n.placement==requester&&n.process_incarnation==requester_process&&n.peer_certificate_sha256==requester_certificate){
+      return Ok(Err(ReadFailure::PermissionDenied))}
+    (group_raw,Some(witness_raw))
+   },
+   (DirectoryPlacementMode::Pending{root_created,manifest_sha256},GroupProvisionWitness::Pending(pending))=>{
+    // A prospective original target must never look active, and the exact
+    // signed current root cut/authorization must still be valid.
+    if raw(&requester.group_id)?.is_some(){return inner.corrupt("pending group already has active directory descriptor")}
+    let manifest=&pending.original.manifest;
+    if pending.created!=root_created||manifest.digest().map_err(err)?!=manifest_sha256||
+       pending.require_current_root(&root_route,root_descriptor.membership_log_id,&root_raw,observed).is_err()||
+       !manifest.descriptor.replica_nodes.iter().any(|n|n.voter&&n.placement==requester&&n.process_incarnation==requester_process&&n.peer_certificate_sha256==requester_certificate){
+       return Ok(Err(ReadFailure::PermissionDenied))}
+    (witness_raw,None)
+   },
+   _=>return Ok(Err(ReadFailure::PermissionDenied)), // exact explicit role, never fallback
+  };
+  Ok(Ok(DirectoryPlacementObservation{root_descriptor:root_raw,group_descriptor:group_raw,root_scope:root_scope.encode().map_err(err)?,qualified_witness,applied}))
+ }).await?;Ok(cut.value)
+}
+
+/// Exact actual *local* durable nonroot target witness. External current
+/// signed authority is resolved before this bounded state callback and
+/// again after it; no directory network IO inside the state owner.
+pub(crate) async fn local_group_bootstrap_ack(raft:&ActualRaft,placement:meta_protocol::state_model::GroupPlacementIdentity,
+ verified:meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,local:super::LocalRootRecoveryIdentity)
+ ->io::Result<meta_protocol::group_provision_model::GroupBootstrapAck>{
+ use meta_protocol::group_provision_model::{GroupBootstrapAck,GroupBootstrapMarker,GROUP_BOOTSTRAP_KEY};
+ raft.with_state_machine(move|sm|Box::pin(async move{
+  let core=sm.current_read_core();let(cluster,group)=sm.current_group_identity();
+  core.run(move|inner|{
+   if placement.cluster_incarnation!=cluster||placement.group_id!=group{return Err(err("exact local target group identity differs"))}
+   let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;
+   if view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?.is_some(){return Err(err("root group is not an explicit nonroot bootstrap target"))}
+   let raw=view.read(Family::HardState,GROUP_BOOTSTRAP_KEY).map_err(err)?.ok_or_else(||err("actual original target bootstrap marker absent"))?;
+   let marker=GroupBootstrapMarker::decode(&raw).map_err(err)?;let committed=marker.committed_at.ok_or_else(||err("actual target bootstrap not committed"))?;
+   let applied=selected.applied.0.as_ref().map(crate::codec::log_from_library).ok_or_else(||err("no local target applied state"))?;
+   let expected=verified.marker();let pending=verified.pending();
+   if (GroupBootstrapMarker{committed_at:None,..marker.clone()})!=*expected||!committed.at_or_before(applied){return Err(err("actual target marker differs from original signed bootstrap"))}
+   let actual=crate::codec::stored_from_library(&selected.applied.1);
+   marker.require_initial_membership(&actual,inner.entry_limits.membership).map_err(err)?;
+   let manifest=&pending.original.manifest;
+   let own=manifest.descriptor.require_peer(placement.node_id,placement.storage_generation,local.certificate_sha256).map_err(err)?;
+   if !own.voter||own.placement!=placement||own.process_incarnation!=local.process_incarnation{return Err(err("actual local target voter identity differs"))}
+   let key=meta_protocol::root_scope_model::group_capacity_key(selected.generation).map_err(err)?;
+   let capacity_raw=view.read(Family::State,&key).map_err(err)?.ok_or_else(||err("actual target bootstrap group capacity absent"))?;
+   let(revision,capacity)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(&capacity_raw).map_err(err)?;
+   let expected_bytes=u64::try_from(key.len().checked_add(capacity_raw.len()).ok_or_else(||err("target capacity byte bound"))?).map_err(err)?;
+   if revision!=committed.index||capacity.max_records!=manifest.body.max_group_records||capacity.max_bytes!=manifest.body.max_group_bytes||
+      capacity.reserved_records!=1||capacity.reserved_bytes!=expected_bytes||capacity.reserved_hot_receipts!=0{return Err(err("actual target bootstrap group policy differs"))}
+   let(lo,hi)=meta_protocol::state_model::generation_range(selected.generation).map_err(err)?;
+   for family in [meta_storage::StateFamily::State,meta_storage::StateFamily::Auxiliary]{
+    let mut cursor=view.state_cursor(family,meta_storage::ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+    let page=cursor.next_page(2,inner.apply_limits.scan_bytes).map_err(err)?;
+    let expected=if family==meta_storage::StateFamily::State{1}else{0};
+    if page.has_more||page.records.len()!=expected||expected==1&&page.records[0].key!=key{return Err(err("pending target has unexpected selected business state"))}
+   }
+   Ok(GroupBootstrapAck{placement,process_incarnation:local.process_incarnation,certificate_sha256:local.certificate_sha256,
+       root_created:marker.root_created,authorization_sha256:pending.authorization_sha256().map_err(err)?,manifest_sha256:marker.manifest_sha256,
+       body_sha256:marker.body_sha256,initial_membership:marker.initial_membership,initial_membership_sha256:marker.initial_membership_sha256,committed_at:committed,applied})
+  }).await
+ })).await.map_err(err)?
 }

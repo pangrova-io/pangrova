@@ -144,6 +144,8 @@ final class RegistryClientTlsTest {
     private static final class FixtureService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
         final Map<ByteString, WorkerMutationReceipt> receipts = new ConcurrentHashMap<>();
         final AtomicInteger mutations = new AtomicInteger();
+        final AtomicInteger registrationMutations = new AtomicInteger();
+        final AtomicInteger leaseMutations = new AtomicInteger();
         final AtomicInteger lists = new AtomicInteger();
         final AtomicInteger watches = new AtomicInteger();
         final CountDownLatch watchEntered = new CountDownLatch(1);
@@ -158,6 +160,7 @@ final class RegistryClientTlsTest {
         volatile WorkerLease memberLease;
         volatile boolean ephemeralResolve;
         volatile boolean wrongListCut;
+        volatile boolean missingFencePresence;
         volatile boolean gapWatch;
         volatile boolean blockWatch;
         volatile int cutMode;
@@ -166,7 +169,33 @@ final class RegistryClientTlsTest {
         final AtomicInteger points = new AtomicInteger();
 
         @Override
+        public void mutateWorkerRegistration(WorkerMutationRequest request,
+                StreamObserver<WorkerMutationResponse> out) {
+            if (!request.hasRegister() && !request.hasRefresh() && !request.hasReplace()) {
+                out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+                return;
+            }
+            registrationMutations.incrementAndGet();
+            if (request.hasRefresh() || request.hasReplace()) {
+                // Routing fixture only: a real durable replacement/refresh is qualified by the Meta state machine.
+                out.onError(Status.FAILED_PRECONDITION.withDescription("No durable transition in this fixture")
+                        .asRuntimeException());
+                return;
+            }
+            applyMutation(request, out);
+        }
+
+        @Override
         public void mutateWorker(WorkerMutationRequest request, StreamObserver<WorkerMutationResponse> out) {
+            if (!request.hasRenew() && !request.hasMarkReady() && !request.hasBeginDrain() && !request.hasUnregister()) {
+                out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+                return;
+            }
+            leaseMutations.incrementAndGet();
+            applyMutation(request, out);
+        }
+
+        private void applyMutation(WorkerMutationRequest request, StreamObserver<WorkerMutationResponse> out) {
             mutations.incrementAndGet();
             assertEquals(request.getIntentSha256(), WorkerRegistryIntentCodec.intentDigest(request));
             var reg = request.hasRegister() ? request.getRegister().getRegistration() : memberRegistration;
@@ -246,7 +275,7 @@ final class RegistryClientTlsTest {
                     .setWorkerId(request.getWorkerId());
             if (changedStatic && request.hasExpected()) {
                 var r = registration("a", 2).toBuilder().setHost(wrongStatic ? "wrong.example" : "next.example").build();
-                observation.setMember(WorkerMemberObservation.newBuilder().setRegistration(r)
+                observation.setMember(WorkerMemberObservation.newBuilder().setTransportFenced(false).setRegistration(r)
                         .setRegisteredAt(registered).setLease(lease(r, registered, 12, 11, WorkerLifecycle.WORKER_DRAINING)));
             } else if (request.hasExpected()) {
                 observation.setFenced(WorkerFenced.newBuilder().setExpected(request.getExpected()));
@@ -264,16 +293,21 @@ final class RegistryClientTlsTest {
             if (request.hasFresh()) {
                 listCut = observedCut(request.getAbsoluteDeadline(), 10);
                 var r = registration("a", 2);
-                page.setCut(listCut).addMembers(WorkerMemberObservation.newBuilder().setRegistration(r)
+                page.setCut(listCut).addMembers(WorkerMemberObservation.newBuilder().setTransportFenced(false).setRegistration(r)
                         .setRegisteredAt(registered).setLease(lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY)))
                         .setNextPageToken(ByteString.copyFromUtf8("fixture-page-2"));
             } else {
                 assertEquals(ByteString.copyFromUtf8("fixture-page-2"), request.getPageToken());
                 var r = registration("b", 3);
                 page.setCut(wrongListCut ? listCut.toBuilder().setApplied(log(11)).build() : listCut)
-                        .addMembers(WorkerMemberObservation.newBuilder().setRegistration(r).setRegisteredAt(registered)
+                        .addMembers(WorkerMemberObservation.newBuilder().setTransportFenced(false).setRegistration(r).setRegisteredAt(registered)
                                 .setLease(lease(r, registered, 9, 2, WorkerLifecycle.WORKER_READY)))
                         .setCompleteWatchCursor(cursor(wrongListCut ? 11 : 10, 2, 9));
+            }
+            if (missingFencePresence) {
+                for (int i = 0; i < page.getMembersCount(); i++) {
+                    page.getMembersBuilder(i).clearTransportFenced();
+                }
             }
             out.onNext(ListWorkersResponse.newBuilder().setPage(page).build());
             out.onCompleted();
@@ -290,14 +324,14 @@ final class RegistryClientTlsTest {
             var cut = observedCut(request.getAbsoluteDeadline(), 12);
             var r = registration("a", 2);
             if (changedStatic) r = r.toBuilder().setHost("next.example").build();
-            var first = WorkerWatchEvent.newBuilder().setPosition(position(gapWatch ? 4 : 3, 11))
+            var first = WorkerWatchEvent.newBuilder().setTransportFenced(false).setPosition(position(gapWatch ? 4 : 3, 11))
                     .setLease(lease(r, registered, 11, changedStatic ? 11 : 1,
                             changedStatic ? WorkerLifecycle.WORKER_REGISTERED : WorkerLifecycle.WORKER_READY))
                     .setRegistrationChanged(changedStatic);
             out.onNext(WatchWorkersResponse.newBuilder().setPage(WorkerWatchPage.newBuilder().setCut(cut)
                     .addEvents(first).setNext(cursor(11, gapWatch ? 4 : 3, 11)).setHasMore(true)).build());
             if (!gapWatch) {
-                var second = WorkerWatchEvent.newBuilder().setPosition(position(4, 12))
+                var second = WorkerWatchEvent.newBuilder().setTransportFenced(false).setPosition(position(4, 12))
                         .setLease(lease(r, registered, 12, changedStatic ? 11 : 1, WorkerLifecycle.WORKER_DRAINING))
                         .setRegistrationChanged(false);
                 out.onNext(WatchWorkersResponse.newBuilder().setPage(WorkerWatchPage.newBuilder().setCut(cut)
@@ -330,6 +364,59 @@ final class RegistryClientTlsTest {
             client.close();
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             authority.close();
+        }
+    }
+
+    @Test void missingTransportFencePresenceCannotPublishASelectedList() throws Exception {
+        try (var f = new Fixture()) {
+            f.service.missingFencePresence = true;
+            try (var list = f.client.listWorkers(ROUTE, listRequest(), 4)) {
+                assertEquals(Status.Code.DATA_LOSS,
+                        assertThrows(StatusRuntimeException.class, list::nextPage).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test void registrationAndHardLeaseUseSeparateBoundedMethodsOnSameAuthenticatedChannel() throws Exception {
+        try (var f = new Fixture()) {
+            var request = f.client.prepareWorkerMutation(ROUTE, draft(42));
+            var field = MetaClient.class.getDeclaredField("channel");
+            field.setAccessible(true);
+            var raw = WorkerRegistryServiceGrpc.newBlockingStub((io.grpc.Channel) field.get(f.client))
+                    .withDeadlineAfter(4, TimeUnit.SECONDS);
+            assertEquals(Status.Code.INVALID_ARGUMENT,
+                    assertThrows(StatusRuntimeException.class, () -> raw.mutateWorker(request)).getStatus().getCode());
+            assertEquals(0, f.service.mutations.get());
+            var original = f.client.mutateWorker(ROUTE, request).getReceipt().getMember().getLease();
+            assertEquals(1, f.service.registrationMutations.get());
+            var renew = f.client.prepareWorkerMutation(ROUTE, WorkerMutationRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setOperationId(ByteString.copyFromUtf8("split-renew")).setAbsoluteDeadline(expires())
+                    .setRenew(org.pangrova.protocol.meta.v1.RenewWorker.newBuilder()
+                            .setExpected(original.getFence()).setLeaseMillis(20_000)).build());
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class,
+                    () -> raw.mutateWorkerRegistration(renew)).getStatus().getCode());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(original.getFence(), f.client.mutateWorker(ROUTE, renew).getReceipt().getMember().getLease().getFence());
+            assertEquals(1, f.service.leaseMutations.get());
+            assertEquals(2, f.service.mutations.get());
+            var refresh = f.client.prepareWorkerMutation(ROUTE, WorkerMutationRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setOperationId(ByteString.copyFromUtf8("split-refresh"))
+                    .setAbsoluteDeadline(expires()).setRefresh(org.pangrova.protocol.meta.v1.RefreshWorker.newBuilder()
+                            .setExpected(original.getFence()).setRegistration(registration("a", 2)).setLeaseMillis(20_000))
+                    .build());
+            var replace = f.client.prepareWorkerMutation(ROUTE, WorkerMutationRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setOperationId(ByteString.copyFromUtf8("split-replace"))
+                    .setAbsoluteDeadline(expires()).setReplace(org.pangrova.protocol.meta.v1.ReplaceWorker.newBuilder()
+                            .setExpectedPredecessor(original.getFence()).setRegistration(registration("a", 3))
+                            .setLeaseMillis(20_000)).build());
+            for (var staticChange : java.util.List.of(refresh, replace)) {
+                assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class,
+                        () -> raw.mutateWorker(staticChange)).getStatus().getCode());
+                assertEquals(Status.Code.FAILED_PRECONDITION, assertThrows(StatusRuntimeException.class,
+                        () -> f.client.mutateWorker(ROUTE, staticChange)).getStatus().getCode());
+            }
+            assertEquals(3, f.service.registrationMutations.get());
+            assertEquals(2, f.service.mutations.get());
         }
     }
 

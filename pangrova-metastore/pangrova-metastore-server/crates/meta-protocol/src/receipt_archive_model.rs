@@ -21,7 +21,7 @@ fn sha(bytes:&[u8])->Hash{Sha256::digest(bytes).into()}
 #[cfg(test)]
 use crate::immutable_root_ref::ObjectProvider;
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ArchiveLimits {
     pub max_object_bytes:u64,
     pub max_receipt_payload:usize,
@@ -40,13 +40,21 @@ fn valid_limits(limits:ArchiveLimits)->Result<(),CodecError>{
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 #[repr(u8)]
-pub enum ReceiptKind{RenewOwned=1,Worker=2,RootActor=3,RootScope=6,CoordinatorMembership=7,RootRecoveryAnchor=8}
+pub enum ReceiptKind{SourceAuthority=4,RootEmergency=9,RootGroup=11,Worker=2,RootActor=3,RootScope=6,CoordinatorMembership=7,RootRecoveryAnchor=8,ExecutionOwner=10}
 impl ReceiptKind{
-    fn of(receipt:&OperationReceipt)->Self{
-        match receipt{OperationReceipt::Renewal(_)=>Self::RenewOwned,OperationReceipt::Worker(_)=>Self::Worker,OperationReceipt::RootActor(_)=>Self::RootActor,OperationReceipt::RootScope(_)=>Self::RootScope,OperationReceipt::CoordinatorMembership(_)=>Self::CoordinatorMembership,OperationReceipt::RootRecoveryAnchor(_)=>Self::RootRecoveryAnchor}
+    pub(crate) fn of(receipt:&OperationReceipt)->Self{
+        match receipt{OperationReceipt::SourceAuthority(_)=>Self::SourceAuthority,OperationReceipt::RootEmergency(_)=>Self::RootEmergency,OperationReceipt::RootGroup(_)=>Self::RootGroup,OperationReceipt::Worker(_)=>Self::Worker,OperationReceipt::RootActor(_)=>Self::RootActor,OperationReceipt::RootScope(_)=>Self::RootScope,OperationReceipt::CoordinatorMembership(_)=>Self::CoordinatorMembership,OperationReceipt::RootRecoveryAnchor(_)=>Self::RootRecoveryAnchor,OperationReceipt::ExecutionOwner(_)=>Self::ExecutionOwner}
+    }
+    pub(crate) fn require_scope(self,scope:&[u8])->Result<(),CodecError>{
+        match self{
+            Self::SourceAuthority=>if scope==crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::RootEmergency|Self::RootGroup=>if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::Worker=>crate::worker_model::require_worker_registry_scope(scope),Self::ExecutionOwner=>crate::execution_owner_model::require_scope(scope),
+            Self::CoordinatorMembership if scope==crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE=>Ok(()),
+            Self::RootActor|Self::RootScope|Self::RootRecoveryAnchor if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>Ok(()),
+            _=>Err(CodecError::Inconsistent),
+        }
     }
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        match r.u8()?{1=>Ok(Self::RenewOwned),2=>Ok(Self::Worker),3=>Ok(Self::RootActor),6=>Ok(Self::RootScope),7=>Ok(Self::CoordinatorMembership),8=>Ok(Self::RootRecoveryAnchor),_=>Err(CodecError::Kind)}
+        match r.u8()?{4=>Ok(Self::SourceAuthority),9=>Ok(Self::RootEmergency),11=>Ok(Self::RootGroup),2=>Ok(Self::Worker),3=>Ok(Self::RootActor),6=>Ok(Self::RootScope),7=>Ok(Self::CoordinatorMembership),8=>Ok(Self::RootRecoveryAnchor),10=>Ok(Self::ExecutionOwner),_=>Err(CodecError::Kind)}
     }
 }
 
@@ -69,8 +77,8 @@ pub struct ArchiveLeaf{
 impl ArchiveLeaf{
     pub fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
         valid_limits(limits)?;opaque(&self.scope_id)?;opaque(&self.operation_id)?;
-        if matches!(self.kind,ReceiptKind::RootActor|ReceiptKind::RootScope)&&self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
-        if self.kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(&self.scope_id)?;}
+        self.kind.require_scope(&self.scope_id)?;
+        if !matches!(self.kind,ReceiptKind::Worker|ReceiptKind::ExecutionOwner)||!safety::terminal_archive_scope(&self.scope_id){return Err(CodecError::Inconsistent)}
         self.absolute_deadline.validate()?;
         self.object.validate(limits.max_object_bytes)?;
         if self.applied_revision==0||self.length==0||self.length>u64::try_from(storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?).map_err(|_|CodecError::Bounds)?
@@ -102,6 +110,7 @@ impl ArchiveLeaf{
             return Err(CodecError::Checksum)
         }
         let actual=decode_operation_receipt(bytes,limits.max_receipt_payload,limits.max_roster_anchors)?;
+        if safety::classify_terminal_receipt(&self.scope_id,&actual)?!=safety::TerminalReceiptClass::EligibleTerminal{return Err(CodecError::Inconsistent)}
         if actual.operation_id()?!=self.operation_id||ReceiptKind::of(&actual)!=self.kind
             ||actual.intent_sha256()?!=self.intent_sha256||actual.absolute_deadline()?!=self.absolute_deadline
             ||actual.applied_revision()?!=self.applied_revision||actual.encode(limits.max_receipt_payload)?!=bytes{
@@ -184,8 +193,7 @@ pub enum LookupDecision{Unavailable,ProvenNonmembership,Historical(ArchiveLeaf),
 /// No proof means unavailable, not absent. Changed root never reuses evidence.
 pub fn lookup(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
     proof:Option<&ArchiveLookupProof>,limits:ArchiveLimits)->Result<LookupDecision,CodecError>{
-    if matches!(kind,ReceiptKind::RootActor|ReceiptKind::RootScope)&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
-    if kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(scope)?;}
+    kind.require_scope(scope)?;
     let expected=root.commitment(limits)?;
     if root.scope_id!=scope{return Err(CodecError::Inconsistent)}
     let key=operation_key(scope,operation)?;
@@ -256,18 +264,16 @@ pub(crate) fn fixture_coverage(chunk:&ImmutableObjectRef,index:&ImmutableObjectR
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::{authenticated_index::test_support::Tree,command_model::{TypedResponse,RenewalRejection},
-        state_model::PersistedRenewalReceipt};
+    use crate::{authenticated_index::test_support::Tree,
+        };
     fn limits()->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:32768,max_roster_anchors:16,max_leaf_bytes:8192}}
     fn object(key:&str,version:&str,size:i64)->ImmutableObjectRef{
         ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:version.into(),size_bytes:size,content_sha256:[2;32]}
     }
     fn original(op:&[u8],digest:Hash)->(ArchiveLeaf,Vec<u8>){
-        let receipt=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{
-            operation_id:op.to_vec(),intent_sha256:digest,applied_revision:8,reason:RenewalRejection::Capacity},
-            absolute_deadline:InstantValue{epoch_second:100,nano:5}});
+        let receipt=crate::execution_owner_model::fixture_bulk_capacity(op.to_vec(),digest,8,InstantValue{epoch_second:100,nano:0});
         let bytes=receipt.encode(limits().max_receipt_payload).unwrap();
-        let leaf=ArchiveLeaf{scope_id:b"scope-A".to_vec(),operation_id:op.to_vec(),kind:ReceiptKind::RenewOwned,
+        let leaf=ArchiveLeaf{scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),operation_id:op.to_vec(),kind:ReceiptKind::ExecutionOwner,
             intent_sha256:digest,absolute_deadline:receipt.absolute_deadline().unwrap(),applied_revision:8,
             object:object("archive/receipts","version-a",4096),offset:17,length:bytes.len() as u64,receipt_sha256:sha(&bytes)};
         (leaf,bytes)
@@ -279,7 +285,7 @@ mod tests{
         let (leaf,raw)=original(b"op", [3;32]);
         let known=leaf.encode(limits()).unwrap();assert_eq!(ArchiveLeaf::decode(&known,limits()).unwrap(),leaf);
         leaf.verify_receipt_bytes(&raw,limits()).unwrap();
-        let empty=ArchiveRoot::empty(b"scope-A".to_vec()).unwrap();
+        let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
         let p=ArchiveLookupProof{expected_root:empty.commitment(limits()).unwrap(),path:Proof::for_empty_tree(DOMAIN),leaf:None};
         let candidate=candidate_insert(&empty,&p,&leaf,&raw,object("archive/index","version-one",128),fixture_coverage(&leaf.object,&object("archive/index","version-one",128),limits()),limits()).unwrap();
         assert_eq!(candidate.next.version,1);assert_eq!(candidate.next.count,1);
@@ -288,28 +294,28 @@ mod tests{
         let mut bad=encoded;let n=bad.len();bad[n-1]^=1;
         assert!(ArchiveRoot::decode(&bad,limits()).is_err());
         let actual=decode_operation_receipt(&raw,32768,16).unwrap();
-        assert_eq!(candidate.exact_hot_bytes,operation_receipt_storage_bytes(b"scope-A",&actual,32768).unwrap());
+        assert_eq!(candidate.exact_hot_bytes,operation_receipt_storage_bytes(crate::root_directory_model::EXECUTION_OWNER_SCOPE,&actual,32768).unwrap());
     }
     #[test]fn explicit_nonmembership_then_historical_conflict_and_stale_proof(){
         let (mut leaf,raw)=original(b"op", [3;32]);
-        let scope=crate::worker_model::WORKER_REGISTRY_SCOPE;leaf.scope_id=scope.to_vec();
+        let scope=crate::root_directory_model::EXECUTION_OWNER_SCOPE;leaf.scope_id=scope.to_vec();
         let empty=ArchiveRoot::empty(scope.to_vec()).unwrap();
         let mut tree=Tree::new(DOMAIN);
         let p=proof(&empty,&tree,scope,b"op",None);
-        assert_eq!(lookup(&empty,scope,b"op",ReceiptKind::RenewOwned,[3;32],None,limits()).unwrap(),LookupDecision::Unavailable);
-        assert_eq!(lookup(&empty,scope,b"op",ReceiptKind::RenewOwned,[3;32],Some(&p),limits()).unwrap(),LookupDecision::ProvenNonmembership);
+        assert_eq!(lookup(&empty,scope,b"op",ReceiptKind::ExecutionOwner,[3;32],None,limits()).unwrap(),LookupDecision::Unavailable);
+        assert_eq!(lookup(&empty,scope,b"op",ReceiptKind::ExecutionOwner,[3;32],Some(&p),limits()).unwrap(),LookupDecision::ProvenNonmembership);
         let root=candidate_insert(&empty,&p,&leaf,&raw,object("archive/index","version-one",128),fixture_coverage(&leaf.object,&object("archive/index","version-one",128),limits()),limits()).unwrap().next;
         tree.set(operation_key(scope,b"op").unwrap(),Some(leaf.index_leaf(limits()).unwrap())).unwrap();
         assert_eq!(tree.root(),root.tree_sha256);
         let p_member=proof(&root,&tree,scope,b"op",Some(leaf.clone()));
-        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::RenewOwned,[3;32],Some(&p_member),limits()).unwrap(),LookupDecision::Historical(leaf.clone()));
-        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::Worker,[4;32],Some(&p_member),limits()).unwrap(),LookupDecision::Conflict);
+        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::ExecutionOwner,[3;32],Some(&p_member),limits()).unwrap(),LookupDecision::Historical(leaf.clone()));
+        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::ExecutionOwner,[4;32],Some(&p_member),limits()).unwrap(),LookupDecision::Conflict);assert!(lookup(&root,scope,b"op",ReceiptKind::Worker,[4;32],Some(&p_member),limits()).is_err());
         assert!(lookup(&root,scope,b"op",ReceiptKind::Worker,[3;32],Some(&p_member),limits()).is_err());
-        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::RenewOwned,[3;32],Some(&p),limits()).unwrap(),LookupDecision::Unavailable);
+        assert_eq!(lookup(&root,scope,b"op",ReceiptKind::ExecutionOwner,[3;32],Some(&p),limits()).unwrap(),LookupDecision::Unavailable);
         let mut replaced_pointer=root.clone();replaced_pointer.index.as_mut().unwrap().object.version_id="changed-version".into();
-        assert_eq!(lookup(&replaced_pointer,scope,b"op",ReceiptKind::RenewOwned,[3;32],Some(&p_member),limits()).unwrap(),LookupDecision::Unavailable);
+        assert_eq!(lookup(&replaced_pointer,scope,b"op",ReceiptKind::ExecutionOwner,[3;32],Some(&p_member),limits()).unwrap(),LookupDecision::Unavailable);
         let absent=proof(&root,&tree,scope,b"new-op",None);
-        assert_eq!(lookup(&root,scope,b"new-op",ReceiptKind::RenewOwned,[5;32],Some(&absent),limits()).unwrap(),LookupDecision::ProvenNonmembership);
+        assert_eq!(lookup(&root,scope,b"new-op",ReceiptKind::ExecutionOwner,[5;32],Some(&absent),limits()).unwrap(),LookupDecision::ProvenNonmembership);
         assert!(candidate_insert(&root,&p_member,&leaf,&raw,object("archive/index","version-two",128),fixture_coverage(&leaf.object,&object("archive/index","version-two",128),limits()),limits()).is_err());
         let (mut second,raw2)=original(b"new-op",[5;32]);second.scope_id=scope.to_vec();
         let next=candidate_insert(&root,&absent,&second,&raw2,object("archive/index","version-two",128),fixture_coverage(&second.object,&object("archive/index","version-two",128),limits()),limits()).unwrap().next;
@@ -318,7 +324,7 @@ mod tests{
     }
     #[test]fn correctly_checksummed_worker_receipt_cannot_cross_original_singleton_scope(){
         use crate::worker_model::{WorkerReceipt,WorkerOutcome,WorkerRejection,WORKER_REGISTRY_SCOPE};
-        let receipt=OperationReceipt::Worker(WorkerReceipt{operation_id:b"op".to_vec(),intent_sha256:[9;32],
+        let receipt=OperationReceipt::Worker(WorkerReceipt{identity:crate::worker_model::WorkerIdentity{worker_id:"worker".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()},operation_id:b"op".to_vec(),intent_sha256:[9;32],
             applied_revision:8,absolute_deadline:InstantValue{epoch_second:100,nano:0},outcome:WorkerOutcome::Rejected(WorkerRejection::Capacity)});
         let bytes=receipt.encode(limits().max_receipt_payload).unwrap();
         let mut leaf=ArchiveLeaf{scope_id:b"wrong-scope".to_vec(),operation_id:b"op".to_vec(),kind:ReceiptKind::Worker,
@@ -334,7 +340,7 @@ mod tests{
     }
     #[test]fn malformed_identity_version_range_receipt_and_proof_never_admit(){
         let (leaf,mut raw)=original(b"op",[7;32]);
-        let empty=ArchiveRoot::empty(b"scope-A".to_vec()).unwrap();
+        let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
         let p=ArchiveLookupProof{expected_root:empty.commitment(limits()).unwrap(),path:Proof::for_empty_tree(DOMAIN),leaf:None};
         let end=raw.len()-1;raw[end]^=1;
         assert!(candidate_insert(&empty,&p,&leaf,&raw,object("archive/index","v",128),fixture_coverage(&leaf.object,&object("archive/index","v",128),limits()),limits()).is_err());
@@ -342,11 +348,11 @@ mod tests{
         let mut bad=leaf.clone();bad.object.object_key="archive/../escape".into();assert!(bad.encode(limits()).is_err());
         let mut bad=leaf.clone();bad.offset=u64::MAX;assert!(bad.encode(limits()).is_err());
         let mut bad=p.clone();bad.expected_root[0]^=1;
-        assert_eq!(lookup(&empty,b"scope-A",b"op",ReceiptKind::RenewOwned,[7;32],Some(&bad),limits()).unwrap(),LookupDecision::Unavailable);
+        assert_eq!(lookup(&empty,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"op",ReceiptKind::ExecutionOwner,[7;32],Some(&bad),limits()).unwrap(),LookupDecision::Unavailable);
         let mut bytes=p.path.encode();bytes[0]^=1;
         bad=p.clone();bad.path=Proof::decode(&bytes).unwrap();
-        assert!(lookup(&empty,b"scope-A",b"op",ReceiptKind::RenewOwned,[7;32],Some(&bad),limits()).is_err());
-        assert!(lookup(&empty,b"scope-B",b"op",ReceiptKind::RenewOwned,[7;32],Some(&p),limits()).is_err());
+        assert!(lookup(&empty,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"op",ReceiptKind::ExecutionOwner,[7;32],Some(&bad),limits()).is_err());
+        assert!(lookup(&empty,b"scope-B",b"op",ReceiptKind::ExecutionOwner,[7;32],Some(&p),limits()).is_err());
     }
 }
 
@@ -373,3 +379,6 @@ pub mod snapshot_proof;
 
 #[path="archive_root_backup.rs"]
 pub mod root_backup;
+
+#[path="archive_captured_roster.rs"]
+pub mod captured_roster;

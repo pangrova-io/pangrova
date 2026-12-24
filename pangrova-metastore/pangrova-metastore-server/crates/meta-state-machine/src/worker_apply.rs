@@ -5,10 +5,14 @@ use std::io;
 use meta_storage::{AtomicBatch,BatchLimits,Family,ReadView};
 use meta_protocol::{
  state_model::{self,ReceiptBudget,OperationReceipt},
- storage_model::{max_encoded_envelope_bytes,PersistedLogId},
+ storage_model::{max_encoded_envelope_bytes,PersistedLogId,MembershipLimits,PersistedStoredMembership},
+ command_model::InstantValue,
+ root_directory_model::{self,RootActorEnrollment,RootActorProcess,ScopeRoute,RouteState,GroupDescriptor,ROOT_DIRECTORY_SCOPE},
+ root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},
+ capability_inventory::OriginalInventoryValidator,
  worker_model::{self,WorkerCommand,WorkerInput,WorkerLeaseRecord,WorkerMember,WorkerOutcome,
     WorkerReceipt,WorkerRegistrationRecord,WorkerRegistryBudget,WorkerRetiredIdentity,
-    MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD},
+    MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD,MIN_WORKER_RECEIPT_PAYLOAD,WorkerRejection,WorkerAction},
 };
 
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -33,32 +37,128 @@ fn required(view:&ReadView<'_>,batch:&mut AtomicBatch,family:Family,key:&[u8])->
 pub struct WorkerApplyLimits { pub max_receipt_payload:usize }
 impl WorkerApplyLimits{
  pub fn require_physical(self,limits:BatchLimits,membership_payload:usize)->io::Result<()>{
-  if self.max_receipt_payload<184{return Err(err("worker committed receipt capacity not serviceable"))}
+  if self.max_receipt_payload<MIN_WORKER_RECEIPT_PAYLOAD{return Err(err("worker committed receipt capacity not serviceable"))}
   let key=worker_model::max_worker_key_bytes().max(state_model::max_state_key_bytes());
   let static_size=max_encoded_envelope_bytes(MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?;
-  let small=max_encoded_envelope_bytes(MAX_WORKER_SMALL_PAYLOAD.max(self.max_receipt_payload).max(membership_payload)).map_err(ioerr)?;
+  let small=max_encoded_envelope_bytes(MAX_WORKER_SMALL_PAYLOAD.max(self.max_receipt_payload).max(membership_payload).max(16_384)).map_err(ioerr)?;
   let watch_slot=usize::try_from(meta_protocol::watch_model::max_slot_bytes().map_err(ioerr)?).map_err(ioerr)?;
-  let value=static_size.max(small).max(watch_slot);
+  let group=max_encoded_envelope_bytes(300_000).map_err(ioerr)?;
+  let value=static_size.max(small).max(watch_slot).max(group);
   // Two actual large registration records (old compare and new put);
   // all other exact compares/writes are small, including original outer
   // generation, progress, membership and activation checks.
-  let entries=40usize;
+  let entries=48usize;
   let bytes=entries.checked_mul(key).and_then(|n|n.checked_add(static_size.checked_mul(2)?))
-    .and_then(|n|n.checked_add(small.max(watch_slot).checked_mul(entries-2)?)).ok_or_else(||err("worker physical batch bound overflow"))?;
+    .and_then(|n|n.checked_add(group)).and_then(|n|n.checked_add(small.max(watch_slot).checked_mul(entries-3)?)).ok_or_else(||err("worker physical batch bound overflow"))?;
   if !limits.covers(entries,key,value,bytes){return Err(err("physical group batch cannot serve worker committed policy"))}Ok(())
  }
  fn require_budget(self,budget:&ReceiptBudget)->io::Result<()>{
-  if budget.max_receipt_payload<184||usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_payload {
+  if (budget.max_receipt_payload as usize)<MIN_WORKER_RECEIPT_PAYLOAD||usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_payload {
    return Err(err("local physical capacity cannot serve committed worker receipt policy"))
   }Ok(())
  }
+}
+
+/// Same sole pinned capability parser for deterministic apply and snapshot
+/// static-record validation. False is invalid input; local pin failure is I/O.
+pub fn verify_inventory(bytes:&[u8])->io::Result<bool>{
+ static VALIDATOR:std::sync::OnceLock<Result<OriginalInventoryValidator,&'static str>>=std::sync::OnceLock::new();
+ let validator=VALIDATOR.get_or_init(OriginalInventoryValidator::from_pinned_source).as_ref().map_err(ioerr)?;
+ Ok(validator.validate(bytes).is_ok())
+}
+
+fn denied(command:&WorkerCommand,revision:u64,reason:WorkerRejection)->WorkerReceipt{
+ WorkerReceipt{identity:command.intent.identity.clone(),operation_id:command.intent.operation_id.clone(),
+  intent_sha256:command.intent_sha256,applied_revision:revision,
+  absolute_deadline:command.intent.absolute_deadline,outcome:WorkerOutcome::Rejected(reason)}
+}
+
+/// Run before the *sole* shared hot/archive operation gate. This checks the
+/// same selected generation, original root role, permanent process, directory
+/// and membership; it neither grants a role nor writes Worker state. Returned
+/// root floor is used only for genuinely new effects after receipt resolution.
+pub(crate) fn authorize_worker(view:&ReadView<'_>,g:u64,command:&WorkerCommand,
+ applied:PersistedLogId,previous:Option<PersistedLogId>,batch:&mut AtomicBatch,
+ membership_limits:MembershipLimits)->io::Result<Result<InstantValue,WorkerReceipt>>{
+ command.validate().map_err(ioerr)?;
+ let deny=|reason|Ok(Err(denied(command,applied.index,reason)));
+ let Some(before)=previous else{return deny(WorkerRejection::StaleRoute)};
+ let prev=Some(before.index);
+ let registry=&command.route;
+ // No valid runtime registry before original signed root ready + recovery release.
+ let marker_raw=required(view,batch,Family::HardState,ROOT_GENESIS_KEY)?;
+ let marker=RootGenesisCommitment::decode(&marker_raw).map_err(ioerr)?;
+ if marker.committed_at.is_none_or(|v|!v.at_or_before(before))||
+    marker.ready.as_ref().is_none_or(|v|!v.ready_at.at_or_before(before))||
+    marker.retention_released.as_ref().is_none_or(|v|!v.released_at.at_or_before(before)){
+  return deny(WorkerRejection::StaleRoute)
+ }
+ let root_key=root_directory_model::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
+ let root_raw=required(view,batch,Family::State,&root_key)?;
+ let root=ScopeRoute::decode(&root_raw).map_err(ioerr)?;prior(root.directory_revision,prev)?;
+ let root_route=root.binding().map_err(ioerr)?;
+ if root.state!=RouteState::Active||root.transfer_id.is_some()||root_route.scope_id!=ROOT_DIRECTORY_SCOPE||
+    root_route.cluster_incarnation!=registry.cluster_incarnation||root_route.group_id!=registry.group_id{
+  return deny(WorkerRejection::StaleRoute)
+ }
+ let root_route_key=state_model::route_key(g,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
+ let root_route_raw=required(view,batch,Family::State,&root_route_key)?;
+ let(rr,selected_root,_)=state_model::decode_route(&root_route_raw).map_err(ioerr)?;prior(rr,prev)?;
+ if selected_root!=root_route{return deny(WorkerRejection::StaleRoute)}
+ let registry_key=root_directory_model::scope_key(g,&registry.scope_id).map_err(ioerr)?;
+ let Some(registry_raw)=compare(view,batch,Family::State,&registry_key)?else{return deny(WorkerRejection::StaleRoute)};
+ let directory=ScopeRoute::decode(&registry_raw).map_err(ioerr)?;prior(directory.directory_revision,prev)?;
+ if directory.state!=RouteState::Active||directory.transfer_id.is_some()||directory.binding().map_err(ioerr)?!=*registry{
+  return deny(WorkerRejection::StaleRoute)
+ }
+ if !super::root_admin_apply::scope_qualified(view,g,&directory,before,batch)?{return deny(WorkerRejection::StaleRoute)}
+ // Current route comparison is owned by the shared receipt gate (replay)
+ // or original Worker planner (new operation), never independently duplicated.
+ let key=state_model::route_key(g,&registry.scope_id).map_err(ioerr)?;
+ let Some(raw)=view.read(Family::State,&key).map_err(ioerr)?else{return deny(WorkerRejection::StaleRoute)};
+ let(rev,selected,activation)=state_model::decode_route(&raw).map_err(ioerr)?;prior(rev,prev)?;
+ if selected!=*registry||activation!=command.activation_version{return deny(WorkerRejection::StaleRoute)}
+ let group_key=root_directory_model::group_key(g,&root_route.group_id).map_err(ioerr)?;
+ let group_raw=required(view,batch,Family::State,&group_key)?;
+ let(gr,group)=GroupDescriptor::decode(&group_raw).map_err(ioerr)?;prior(gr,prev)?;
+ // Original ApplyCore already compares the physical applied membership.
+ let membership_raw=view.read(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY).map_err(ioerr)?
+  .ok_or_else(||err("worker authority missing actual applied membership"))?;
+ let membership=PersistedStoredMembership::decode(&membership_raw,membership_limits).map_err(ioerr)?;
+ let required_features=worker_model::FEATURE_WORKER_REGISTRY|root_directory_model::FEATURE_ROOT_DIRECTORY|
+  meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
+ if group.cluster_incarnation!=registry.cluster_incarnation||group.group_id!=registry.group_id||
+    group.capability_set&required_features!=required_features||group.require_current_membership(&membership,before).is_err(){
+  return deny(WorkerRejection::StaleRoute)
+ }
+ let actor_key=root_directory_model::actor_enrollment_key(g,command.authority.certificate_sha256).map_err(ioerr)?;
+ let Some(actor_raw)=compare(view,batch,Family::State,&actor_key)?else{return deny(WorkerRejection::Fenced)};
+ let(ar,actor)=RootActorEnrollment::decode(&actor_raw).map_err(ioerr)?;prior(ar,prev)?;
+ if actor.certificate_sha256!=command.authority.certificate_sha256{return Err(err("worker root enrollment key mismatch"))}
+ let expected_process=RootActorProcess::for_actor(&actor).map_err(ioerr)?;
+ let process_key=expected_process.key(g).map_err(ioerr)?;
+ let process_raw=required(view,batch,Family::State,&process_key)?;
+ let(pr,process)=RootActorProcess::decode(&process_raw).map_err(ioerr)?;prior(pr,prev)?;
+ if process!=expected_process{return Err(err("worker root permanent process index mismatch"))}
+ if !command.authority.matches_current(&command.intent.identity,&root_route,registry,ar,&actor,pr,&process).map_err(ioerr)?{
+  return deny(WorkerRejection::Fenced)
+ }
+ // Actual original generated capability contract, not a digest or Java relay.
+ // Invalid caller facts fail closed without creating a durable operation receipt.
+ if let WorkerAction::Register{registration,..}=&command.intent.action{
+  if !verify_inventory(&registration.capability_inventory)?{return deny(WorkerRejection::QualificationMismatch)}
+ }
+ let clock_key=state_model::clock_key(g,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
+ let clock_raw=required(view,batch,Family::State,&clock_key)?;
+ let(cr,root_floor)=state_model::decode_clock(&clock_raw).map_err(ioerr)?;prior(cr,prev)?;
+ Ok(Ok(root_floor))
 }
 
 /// No view read, state change or clock floor update is performed after stale
 /// route. An existing operation receipt is read by the same shared operation
 /// key and exact typed decoder; there is no second ledger or fallback.
 pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerCommand,
- applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:WorkerApplyLimits)->io::Result<WorkerReceipt>{
+ applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:WorkerApplyLimits,root_floor:InstantValue)->io::Result<WorkerReceipt>{
  let revision=applied.index;let previous=previous_id.map(|p|p.index);
  command.validate().map_err(ioerr)?;
  let scope=&command.intent.scope_id;
@@ -91,15 +191,9 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
      return Err(err("shared operation receipt key mismatch"))
     }
     prior(existing.applied_revision().map_err(ioerr)?,previous)?;
-    let digest=existing.intent_sha256().map_err(ioerr)?;
     match existing{
       OperationReceipt::Worker(receipt)=>Some(receipt),
-      OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)=>return Err(err("foreign singleton receipt in worker registry scope")),
-      OperationReceipt::Renewal(_)=>{
-       if digest==command.intent_sha256{return Err(err("shared receipt digest has incorrect command kind"))}
-       return Ok(WorkerReceipt{operation_id:command.intent.operation_id.clone(),intent_sha256:command.intent_sha256,
-        applied_revision:revision,absolute_deadline:command.intent.absolute_deadline,outcome:WorkerOutcome::Rejected(worker_model::WorkerRejection::Conflict)})
-      }
+      OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)|OperationReceipt::ExecutionOwner(_)|OperationReceipt::RootEmergency(_)|OperationReceipt::RootGroup(_)|OperationReceipt::SourceAuthority(_)=>return Err(err("foreign singleton receipt in worker registry scope")),
     }
  }else{None};
  let worker_budget_key=worker_model::worker_budget_key(generation,scope).map_err(ioerr)?;
@@ -116,6 +210,7 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
   return Ok(plan.receipt)
  }
 
+ if command.observed_at<clock_floor||command.observed_at<root_floor{return Ok(denied(command,revision,WorkerRejection::Fenced))}
  let identity=&command.intent.identity;
  let registration_key=worker_model::registration_key(generation,scope,identity).map_err(ioerr)?;
  let lease_key=worker_model::lease_key(generation,scope,identity).map_err(ioerr)?;

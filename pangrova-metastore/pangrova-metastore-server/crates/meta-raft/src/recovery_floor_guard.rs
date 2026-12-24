@@ -13,6 +13,7 @@ fn required(v:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{read(v
 pub struct GroupRecoveryRuntime{
  pub placement:GroupPlacementIdentity,
  pub clock:Arc<dyn crate::state_machine::TrustedReadClock>,
+ pub crypto:Arc<rustls::crypto::CryptoProvider>,
  pub authority:Arc<dyn crate::state_machine::SnapshotArchiveAuthority>,
  pub local:crate::state_machine::LocalRootRecoveryIdentity,
  pub recovery_timeout:std::time::Duration,
@@ -28,13 +29,13 @@ pub(crate) enum Gate{
 pub(crate) struct FloorCut{
     pub(crate) floor:GroupRecoveryFloor,
     pub(crate) pending:Option<ScopeRecoveryPending>,
-    selector:Vec<u8>,key:Vec<u8>,raw:Vec<u8>,membership_raw:Vec<u8>,
+    selector:Vec<u8>,key:Vec<u8>,raw:Vec<u8>,membership_raw:Vec<u8>,target_marker_raw:Option<Vec<u8>>,
 }
 impl FloorCut{
     pub(crate) fn require_time(&self,now:InstantValue)->io::Result<()>{
         now.validate().map_err(err)?;
         let(r1,r2)=self.floor.backup.original_retention();
-        if now.nano%1000!=0||now<r1.observed_at.max(r2.observed_at)||now>=self.floor.backup.minimum_retained_through(){
+        if now.nano%1000!=0||now<r1.observed_at.max(r2.observed_at)||now>=self.floor.effective_deadline()||self.floor.invalidated_at.is_some(){
             return Err(err("current immutable recovery floor retention expired or clock regressed"))
         }Ok(())
     }
@@ -47,7 +48,7 @@ impl FloorCut{
         self.floor.permits_purge(target).map_err(err)
     }
     pub(crate) fn permits_publish(&self,target:PersistedLogId)->bool{
-        self.pending.is_none()&&target==self.floor.floor()
+        self.pending.is_none()&&self.floor.invalidated_at.is_none()&&target==self.floor.floor()
     }
     // Exact selected generation and authoritative floor CAS. A newly
     // pending scope can safely coexist with a previously scheduled purge
@@ -57,22 +58,32 @@ impl FloorCut{
         batch.compare(Family::State,&self.key,Some(&self.raw)).map_err(err)?;
         // Membership is part of the Proven/Historical classification, and
         // must survive the same physical pre-WAL CAS as selector/floor.
-        batch.compare(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY,Some(&self.membership_raw)).map_err(err)?;Ok(())
+        batch.compare(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY,Some(&self.membership_raw)).map_err(err)?;
+        if let Some(raw)=&self.target_marker_raw{batch.compare(Family::HardState,meta_protocol::group_provision_model::GROUP_BOOTSTRAP_KEY,Some(raw)).map_err(err)?;}Ok(())
     }
 }
 pub(crate) fn selected(v:&ReadView<'_>,placement:Option<&GroupPlacementIdentity>,membership_limits:MembershipLimits)->io::Result<Gate>{
+    use meta_protocol::group_provision_model::{GROUP_BOOTSTRAP_KEY,GroupBootstrapMarker};
     let marker=read(v,Family::HardState,root_genesis::ROOT_GENESIS_KEY)?.map(|r|RootGenesisCommitment::decode(&r).map_err(err)).transpose()?;
+    let target_marker_raw=read(v,Family::HardState,GROUP_BOOTSTRAP_KEY)?;
+    let target=target_marker_raw.as_ref().map(|r|GroupBootstrapMarker::decode(r).map_err(err)).transpose()?;
+    if marker.is_some()&&target.is_some(){return Err(err("root and target recovery markers coexist"))}
+    if let (Some(target),Some(placement))=(&target,placement){
+        let body=target.body().map_err(err)?;
+        if body.root_route.cluster_incarnation!=placement.cluster_incarnation||body.target_group_id!=placement.group_id{return Err(err("target bootstrap marker differs from actual local placement"))}
+    }
     if marker.as_ref().is_some_and(|m|m.retention_released.is_none()){return Ok(Gate::Held)}
     let selector=read(v,Family::HardState,state_model::ACTIVE_GENERATION_KEY)?;
     let Some(selector)=selector else{
-        return if placement.is_some()||marker.is_some(){Err(err("live group lacks selected state generation"))}else{Ok(Gate::Diagnostic)}
+        return if placement.is_some()||marker.is_some()||target.is_some(){Err(err("live group lacks selected state generation"))}else{Ok(Gate::Diagnostic)}
     };
     let generation=state_model::decode_active_generation(&selector).map_err(err)?;
     let key=group_recovery_floor_key(generation).map_err(err)?;
     let Some(raw)=read(v,Family::State,&key)?else{
         return if marker.is_some(){Err(err("released root lacks same committed recovery floor"))}
-          else if placement.is_some(){Ok(Gate::Held)}else{Ok(Gate::Diagnostic)}
+          else if placement.is_some()||target.is_some(){Ok(Gate::Held)}else{Ok(Gate::Diagnostic)}
     };
+    if target.as_ref().is_some_and(|m|m.committed_at.is_none()){return Err(err("uncommitted target cannot have a selected recovery floor"))}
     let floor=GroupRecoveryFloor::decode(&raw).map_err(err)?;
     let applied=PersistedLogId::decode(&required(v,Family::HardState,state_model::LAST_APPLIED_KEY)?).map_err(err)?;
     floor.require_applied(applied).map_err(err)?;
@@ -98,6 +109,13 @@ pub(crate) fn selected(v:&ReadView<'_>,placement:Option<&GroupPlacementIdentity>
             return Err(err("root recovery floor does not descend from actual release proof"))
         }
     }
+    if let Some(target)=target{
+        let body=target.body().map_err(err)?;let committed=target.committed_at.ok_or_else(||err("target bootstrap is not committed"))?;
+        if body.root_route.cluster_incarnation!=floor.cluster_incarnation||body.target_group_id!=floor.group_id||
+           !committed.at_or_before(applied)||!committed.at_or_before(floor.recorded_at){
+            return Err(err("target recovery floor does not descend from exact original target bootstrap"))
+        }
+    }
     let pending=read(v,Family::State,&scope_recovery_pending_key(generation).map_err(err)?)?
         .map(|r|ScopeRecoveryPending::decode(&r).map_err(err)).transpose()?;
     if let Some(p)=&pending{
@@ -106,6 +124,6 @@ pub(crate) fn selected(v:&ReadView<'_>,placement:Option<&GroupPlacementIdentity>
             return Err(err("scope recovery pending and prior verified floor inconsistent"))
         }
     }
-    let cut=FloorCut{floor,pending,selector,key,raw,membership_raw};
+    let cut=FloorCut{floor,pending,selector,key,raw,membership_raw,target_marker_raw};
     Ok(if current_membership{Gate::Proven(cut)}else{Gate::Historical(cut)})
 }

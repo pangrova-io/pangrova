@@ -6,34 +6,34 @@ use serde::{Serialize,Deserialize};
 use sha2::{Sha256,Digest};
 pub const ROOT_GENESIS_KEY:&[u8]=b"\x01fsm-root-genesis";
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct RootGenesisCommitment{pub signed_manifest_sha256:[u8;32],pub root_genesis_sha256:[u8;32],pub initial_membership_sha256:[u8;32],pub unreleased_max_log_entries:u64,pub unreleased_max_log_bytes:u64,pub committed_at:Option<PersistedLogId>,pub ready:Option<RootGenesisReadyMark>,pub retention_released:Option<RootGenesisRetentionRelease>}
+pub struct RootGenesisCommitment{pub operator_signer_sha256:[u8;32],pub signed_manifest_sha256:[u8;32],pub root_genesis_sha256:[u8;32],pub initial_membership_sha256:[u8;32],pub unreleased_max_log_entries:u64,pub unreleased_max_log_bytes:u64,pub committed_at:Option<PersistedLogId>,pub ready:Option<RootGenesisReadyMark>,pub retention_released:Option<RootGenesisRetentionRelease>}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct RootGenesisRetentionRelease{pub proof_sha256:[u8;32],pub released_at:PersistedLogId}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct RootGenesisReadyMark{pub proof_sha256:[u8;32],pub ready_at:PersistedLogId}
 impl RootGenesisCommitment{
- pub fn max_encoded_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(251)}
+ pub fn max_encoded_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(283)}
  pub fn require_initial_membership(&self,membership:&crate::storage_model::PersistedStoredMembership,limits:crate::storage_model::MembershipLimits)->Result<(),CodecError>{
   if <[u8;32]>::from(Sha256::digest(membership.encode(limits)?))!=self.initial_membership_sha256{return Err(CodecError::Inconsistent)}Ok(())
  }
 
  pub fn encode(&self)->Result<Vec<u8>,CodecError>{
-  if self.signed_manifest_sha256==[0;32]||self.root_genesis_sha256==[0;32]||self.initial_membership_sha256==[0;32]||self.unreleased_max_log_entries==0||self.unreleased_max_log_bytes==0||self.committed_at.is_some_and(|v|v.index==0)||self.ready.as_ref().is_some_and(|r|r.proof_sha256==[0;32]||self.committed_at.is_none_or(|g|g.index>=r.ready_at.index||!g.at_or_before(r.ready_at)))||self.retention_released.as_ref().is_some_and(|r|r.proof_sha256==[0;32]||self.ready.as_ref().is_none_or(|g|g.ready_at.index>=r.released_at.index||!g.ready_at.at_or_before(r.released_at))){return Err(CodecError::Bounds)}
-  let mut p=self.signed_manifest_sha256.to_vec();p.extend(self.root_genesis_sha256);p.extend(self.initial_membership_sha256);p.extend(self.unreleased_max_log_entries.to_be_bytes());p.extend(self.unreleased_max_log_bytes.to_be_bytes());
+  if self.operator_signer_sha256==[0;32]||self.signed_manifest_sha256==[0;32]||self.root_genesis_sha256==[0;32]||self.initial_membership_sha256==[0;32]||self.unreleased_max_log_entries==0||self.unreleased_max_log_bytes==0||self.committed_at.is_some_and(|v|v.index==0)||self.ready.as_ref().is_some_and(|r|r.proof_sha256==[0;32]||self.committed_at.is_none_or(|g|g.index>=r.ready_at.index||!g.at_or_before(r.ready_at)))||self.retention_released.as_ref().is_some_and(|r|r.proof_sha256==[0;32]||self.ready.as_ref().is_none_or(|g|g.ready_at.index>=r.released_at.index||!g.ready_at.at_or_before(r.released_at))){return Err(CodecError::Bounds)}
+  let mut p=self.operator_signer_sha256.to_vec();p.extend(self.signed_manifest_sha256);p.extend(self.root_genesis_sha256);p.extend(self.initial_membership_sha256);p.extend(self.unreleased_max_log_entries.to_be_bytes());p.extend(self.unreleased_max_log_bytes.to_be_bytes());
   match self.committed_at{None=>p.push(0),Some(id)=>{p.push(1);id.append_payload(&mut p);}}
   match &self.ready{None=>p.push(0),Some(r)=>{p.push(1);p.extend(r.proof_sha256);r.ready_at.append_payload(&mut p)}}
   match &self.retention_released{None=>p.push(0),Some(r)=>{p.push(1);p.extend(r.proof_sha256);r.released_at.append_payload(&mut p)}}
-  encode(Kind::RootGenesisCommitment,self.retention_released.as_ref().map_or(self.ready.as_ref().map_or(self.committed_at.map_or(0,|v|v.index),|v|v.ready_at.index),|v|v.released_at.index),FEATURE_ROOT_DIRECTORY,&p,251)
+  encode(Kind::RootGenesisCommitment,self.retention_released.as_ref().map_or(self.ready.as_ref().map_or(self.committed_at.map_or(0,|v|v.index),|v|v.ready_at.index),|v|v.released_at.index),FEATURE_ROOT_DIRECTORY,&p,283)
  }
  pub fn decode(bytes:&[u8])->Result<Self,CodecError>{
-  let(rev,features,p)=decode(Kind::RootGenesisCommitment,bytes,FEATURE_ROOT_DIRECTORY,251)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
-  let mut c=Cursor::new(p);let v=Self{signed_manifest_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,root_genesis_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,initial_membership_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,unreleased_max_log_entries:c.u64()?,unreleased_max_log_bytes:c.u64()?,committed_at:match c.u8()?{0=>None,1=>Some(PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}),_=>return Err(CodecError::NonCanonical)},ready:match c.u8()?{0=>None,1=>Some(RootGenesisReadyMark{proof_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,ready_at:PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}}),_=>return Err(CodecError::NonCanonical)},retention_released:match c.u8()?{0=>None,1=>Some(RootGenesisRetentionRelease{proof_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,released_at:PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}}),_=>return Err(CodecError::NonCanonical)}};c.finish()?;
+  let(rev,features,p)=decode(Kind::RootGenesisCommitment,bytes,FEATURE_ROOT_DIRECTORY,283)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
+  let mut c=Cursor::new(p);let v=Self{operator_signer_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,signed_manifest_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,root_genesis_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,initial_membership_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,unreleased_max_log_entries:c.u64()?,unreleased_max_log_bytes:c.u64()?,committed_at:match c.u8()?{0=>None,1=>Some(PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}),_=>return Err(CodecError::NonCanonical)},ready:match c.u8()?{0=>None,1=>Some(RootGenesisReadyMark{proof_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,ready_at:PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}}),_=>return Err(CodecError::NonCanonical)},retention_released:match c.u8()?{0=>None,1=>Some(RootGenesisRetentionRelease{proof_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,released_at:PersistedLogId{term:c.u64()?,node_id:c.u64()?,index:c.u64()?}}),_=>return Err(CodecError::NonCanonical)}};c.finish()?;
   if v.retention_released.as_ref().map_or(v.ready.as_ref().map_or(v.committed_at.map_or(0,|x|x.index),|x|x.ready_at.index),|x|x.released_at.index)!=rev||v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
  }
 }
 #[derive(Clone,Debug)]
 pub struct RootGenesisBody{
- pub group:GroupDescriptor,pub admin:RootActorEnrollment,pub directory_budget:DirectoryBudget,pub receipt_budget:ReceiptBudget,
+ pub operator_signer_sha256:[u8;32],pub group:GroupDescriptor,pub admin:RootActorEnrollment,pub directory_budget:DirectoryBudget,pub receipt_budget:ReceiptBudget,
  pub max_group_records:u64,pub max_group_bytes:u64,pub unreleased_max_log_entries:u64,pub unreleased_max_log_bytes:u64,
  pub clock:InstantValue,pub archive_namespace:ArchiveNamespace,pub min_hot_replay_millis:u64,pub min_archive_protection_millis:u64,pub max_object_bytes:u64,pub max_leaf_bytes:u32,
 }
@@ -44,26 +44,26 @@ impl RootGenesisBody{
  pub fn route(&self,revision:u64)->Result<ScopeRoute,CodecError>{let r=ScopeRoute{cluster_incarnation:self.group.cluster_incarnation.clone(),stable_scope_id:ROOT_DIRECTORY_SCOPE.to_vec(),home_group_id:self.group.group_id.clone(),parent_id:None,coverage:CoverageRange::SingletonSystem,owner_epoch:1,directory_revision:revision,authority_epoch:1,state:RouteState::Active,transfer_id:None};r.validate()?;Ok(r)}
  pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{
   self.group.validate()?;self.clock.validate()?;self.directory_budget.validate()?;self.receipt_budget.validate()?;
-  if self.group.membership_log_id.term!=0||self.group.membership_log_id.index!=0||self.group.voter_configs.len()!=1||self.group.replica_nodes.iter().any(|n|!n.voter)||!self.group.voter_configs[0].contains(&self.group.membership_log_id.node_id)
+  if self.operator_signer_sha256==[0;32]||self.group.membership_log_id.term!=0||self.group.membership_log_id.index!=0||self.group.voter_configs.len()!=1||self.group.replica_nodes.iter().any(|n|!n.voter)||!self.group.voter_configs[0].contains(&self.group.membership_log_id.node_id)
    ||self.group.capability_set&(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED)!=(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED)
    ||self.admin.cluster_incarnation!=self.group.cluster_incarnation||self.admin.role!=RootActorRole::Administrator||!self.admin.active||self.admin.root_authority_epoch!=1||self.admin.registry_authority_epoch!=1
    ||self.admin.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]||self.clock.nano%1000!=0||self.max_group_records==0||self.max_group_bytes==0||self.unreleased_max_log_entries==0||self.unreleased_max_log_bytes==0
-   ||self.directory_budget.groups!=0||self.directory_budget.scopes!=0||self.directory_budget.transfers!=0||self.directory_budget.actors!=0||self.directory_budget.bytes!=0
-   ||self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<(crate::root_scope_model::RootScopeReceipt::MAX_PAYLOAD_BYTES.max(crate::root_recovery_anchor::RootRecoveryAnchorReceipt::MAX_PAYLOAD_BYTES) as u32)||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+   ||self.directory_budget.max_actors<3||self.directory_budget.max_bytes<crate::root_emergency::actor_reserve_bytes(&self.group.cluster_incarnation)?||self.receipt_budget.max_count<2||self.receipt_budget.max_bytes<crate::root_emergency::receipt_reserve_bytes()?||self.directory_budget.groups!=0||self.directory_budget.scopes!=0||self.directory_budget.transfers!=0||self.directory_budget.actors!=0||self.directory_budget.bytes!=0||self.directory_budget.reserved_group_bytes!=0
+   ||self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<(crate::root_scope_model::RootScopeReceipt::MAX_PAYLOAD_BYTES.max(crate::root_recovery_anchor::RootRecoveryAnchorReceipt::MAX_PAYLOAD_BYTES).max(crate::root_emergency::RootEmergencyReceipt::MAX_PAYLOAD_BYTES) as u32)||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
   self.archive()?.retention.limits(&self.receipt_budget)?;
   let mut p=b"PANGROVA-META-ROOT-GENESIS-V1\0".to_vec();
-  frame32(&mut p,&self.group.encode(1)?)?;frame32(&mut p,&self.admin.encode(1)?)?;
+  p.extend(self.operator_signer_sha256);frame32(&mut p,&self.group.encode(1)?)?;frame32(&mut p,&self.admin.encode(1)?)?;
   frame32(&mut p,&self.directory_budget.encode(0)?)?;frame32(&mut p,&self.receipt_budget.encode(0)?)?;for n in [self.max_group_records,self.max_group_bytes,self.unreleased_max_log_entries,self.unreleased_max_log_bytes]{p.extend(n.to_be_bytes())}self.clock.append(&mut p);
   p.push(self.archive_namespace.provider as u8);p.extend(self.archive_namespace.scope_sha256);framed(&mut p,self.archive_namespace.key_prefix.as_bytes())?;
   p.extend(self.min_hot_replay_millis.to_be_bytes());p.extend(self.min_archive_protection_millis.to_be_bytes());p.extend(self.max_object_bytes.to_be_bytes());p.extend(self.max_leaf_bytes.to_be_bytes());Ok(p)
  }
  pub fn decode(p:&[u8])->Result<Self,CodecError>{
   let mut c=Cursor::new(p);let domain=b"PANGROVA-META-ROOT-GENESIS-V1\0";if c.take(domain.len())?!=domain{return Err(CodecError::Schema)}
-  let(gr,group)=GroupDescriptor::decode(take32(&mut c,320*1024)?)?;let(ar,admin)=RootActorEnrollment::decode(take32(&mut c,20*1024)?)?;
+  let operator_signer_sha256=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;let(gr,group)=GroupDescriptor::decode(take32(&mut c,320*1024)?)?;let(ar,admin)=RootActorEnrollment::decode(take32(&mut c,20*1024)?)?;
   let(dr,directory_budget)=DirectoryBudget::decode(take32(&mut c,256)?)?;let(rr,receipt_budget)=ReceiptBudget::decode(take32(&mut c,256)?)?;
   if (gr,ar,dr,rr)!=(1,1,0,0){return Err(CodecError::NonCanonical)}
   let max_group_records=c.u64()?;let max_group_bytes=c.u64()?;let unreleased_max_log_entries=c.u64()?;let unreleased_max_log_bytes=c.u64()?;let clock=InstantValue::read(&mut c)?;let archive_namespace=ArchiveNamespace{provider:ObjectProvider::read(&mut c)?,scope_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,key_prefix:String::from_utf8(read_frame(&mut c,1024)?).map_err(|_|CodecError::Utf8)?};
-  let v=Self{group,admin,directory_budget,receipt_budget,max_group_records,max_group_bytes,unreleased_max_log_entries,unreleased_max_log_bytes,clock,archive_namespace,min_hot_replay_millis:c.u64()?,min_archive_protection_millis:c.u64()?,max_object_bytes:c.u64()?,max_leaf_bytes:c.u32()?};c.finish()?;
+  let v=Self{operator_signer_sha256,group,admin,directory_budget,receipt_budget,max_group_records,max_group_bytes,unreleased_max_log_entries,unreleased_max_log_bytes,clock,archive_namespace,min_hot_replay_millis:c.u64()?,min_archive_protection_millis:c.u64()?,max_object_bytes:c.u64()?,max_leaf_bytes:c.u32()?};c.finish()?;
   if v.canonical_bytes()?!=p{return Err(CodecError::NonCanonical)}Ok(v)
  }
  pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
@@ -202,7 +202,7 @@ pub fn root_genesis_history_key(generation:u64)->Result<Vec<u8>,CodecError>{
 impl RootGenesisHistory{
  pub fn validate(&self)->Result<(),CodecError>{
   let b=RootGenesisBody::decode(&self.canonical_genesis)?;self.marker.encode()?;
-  if self.marker.root_genesis_sha256!=b.digest()?||self.marker.unreleased_max_log_entries!=b.unreleased_max_log_entries||self.marker.unreleased_max_log_bytes!=b.unreleased_max_log_bytes||self.marker.committed_at.is_none(){return Err(CodecError::Inconsistent)}
+  if self.marker.operator_signer_sha256!=b.operator_signer_sha256||self.marker.root_genesis_sha256!=b.digest()?||self.marker.unreleased_max_log_entries!=b.unreleased_max_log_entries||self.marker.unreleased_max_log_bytes!=b.unreleased_max_log_bytes||self.marker.committed_at.is_none(){return Err(CodecError::Inconsistent)}
   let m=&self.marker;
   match (&m.ready,&self.canonical_ready){
    (None,None)=>(),
@@ -239,7 +239,7 @@ impl RootGenesisHistory{
  /// signed physical marker must already have committed the exact Genesis.
  pub fn recover_local_marker(&self,local:&RootGenesisCommitment,applied:PersistedLogId)->Result<RootGenesisCommitment,CodecError>{
   self.require_applied(applied)?;
-  if local.committed_at.is_none()||local.ready.is_none()||local.ready!=self.marker.ready||local.committed_at!=self.marker.committed_at||local.signed_manifest_sha256!=self.marker.signed_manifest_sha256||local.root_genesis_sha256!=self.marker.root_genesis_sha256||local.initial_membership_sha256!=self.marker.initial_membership_sha256||local.unreleased_max_log_entries!=self.marker.unreleased_max_log_entries||local.unreleased_max_log_bytes!=self.marker.unreleased_max_log_bytes
+  if local.operator_signer_sha256!=self.marker.operator_signer_sha256||local.committed_at.is_none()||local.ready.is_none()||local.ready!=self.marker.ready||local.committed_at!=self.marker.committed_at||local.signed_manifest_sha256!=self.marker.signed_manifest_sha256||local.root_genesis_sha256!=self.marker.root_genesis_sha256||local.initial_membership_sha256!=self.marker.initial_membership_sha256||local.unreleased_max_log_entries!=self.marker.unreleased_max_log_entries||local.unreleased_max_log_bytes!=self.marker.unreleased_max_log_bytes
    ||local.retention_released.as_ref().is_some_and(|r|Some(r)!=self.marker.retention_released.as_ref())||self.marker.retention_released.is_none(){return Err(CodecError::Inconsistent)}
   Ok(self.marker.clone())
  }
@@ -252,13 +252,13 @@ mod tests{
   let cluster=b"new-cluster".to_vec();let group=b"root".to_vec();
   let descriptor=GroupDescriptor{cluster_incarnation:cluster.clone(),group_id:group.clone(),replica_nodes:vec![ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:group,node_id:7,storage_generation:1},voter:true,failure_domain:"zone".into(),peer_endpoint:"localhost:7443".into(),peer_certificate_sha256:[2;32],process_incarnation:b"root-inc".to_vec()}],voter_configs:vec![vec![7]],membership_log_id:PersistedLogId{term:0,node_id:7,index:0},minimum_distinct_voter_domains:1,capability_set:FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED};
   let admin=RootActorEnrollment{cluster_incarnation:cluster,certificate_sha256:[3;32],role:RootActorRole::Administrator,logical_id:"administrator".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
-  RootGenesisBody{group:descriptor,admin,directory_budget:DirectoryBudget{max_groups:8,max_scopes:32,max_transfers:8,max_actors:32,max_bytes:1024*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:4096,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:1024,max_group_bytes:16*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:InstantValue{epoch_second:100,nano:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[4;32],key_prefix:"root/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}
+  RootGenesisBody{operator_signer_sha256:[37;32],group:descriptor,admin,directory_budget:DirectoryBudget{max_groups:8,max_scopes:32,max_transfers:8,max_actors:32,max_bytes:1024*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:4096,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:1024,max_group_bytes:16*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:InstantValue{epoch_second:100,nano:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[4;32],key_prefix:"root/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}
  }
  #[test]fn signed_root_body_and_pending_commitment_are_exact(){
   let b=body();let canonical=b.canonical_bytes().unwrap();assert_eq!(RootGenesisBody::decode(&canonical).unwrap().digest().unwrap(),b.digest().unwrap());
   let mut bad=b.clone();bad.admin.active=false;assert!(bad.canonical_bytes().is_err());bad=b.clone();bad.group.membership_log_id.node_id=0;assert!(bad.canonical_bytes().is_err());bad=b.clone();bad.directory_budget.groups=1;assert!(bad.canonical_bytes().is_err());
   let c=TypedCommand::RootGenesis(RootGenesisCommand::from_body(&b).unwrap());let p=c.encode_payload(512*1024).unwrap();assert_eq!(TypedCommand::decode_payload(&p,c.required_features(),1,512*1024).unwrap(),c);assert!(TypedCommand::decode_payload(&p,FEATURE_ROOT_DIRECTORY,1,512*1024).is_err());
-  let pending=RootGenesisCommitment{signed_manifest_sha256:[5;32],root_genesis_sha256:b.digest().unwrap(),initial_membership_sha256:[6;32],unreleased_max_log_entries:b.unreleased_max_log_entries,unreleased_max_log_bytes:b.unreleased_max_log_bytes,committed_at:None,ready:None,retention_released:None};
+  let pending=RootGenesisCommitment{operator_signer_sha256:[37;32],signed_manifest_sha256:[5;32],root_genesis_sha256:b.digest().unwrap(),initial_membership_sha256:[6;32],unreleased_max_log_entries:b.unreleased_max_log_entries,unreleased_max_log_bytes:b.unreleased_max_log_bytes,committed_at:None,ready:None,retention_released:None};
   assert_eq!(RootGenesisCommitment::decode(&pending.encode().unwrap()).unwrap(),pending);
   let limits=crate::storage_model::MembershipLimits{max_configs:2,max_voters_per_config:5,max_nodes:8,max_endpoint_bytes:256,max_payload_bytes:4096};
   let membership=crate::storage_model::PersistedStoredMembership{log_id:Some(b.group.membership_log_id),membership:crate::storage_model::PersistedMembership{configs:b.group.voter_configs.clone(),nodes:b.group.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};

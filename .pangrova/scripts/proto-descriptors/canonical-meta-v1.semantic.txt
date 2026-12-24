@@ -180,6 +180,18 @@ file {
     field { name: "retained_through" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "retainedThrough" }
   }
   message_type {
+    name: "PeerScopeRecoveryAck"
+    field { name: "reversed_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "reversedRoute" }
+    field { name: "process_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "processIncarnation" }
+    field { name: "peer_certificate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "peerCertificateSha256" }
+    field { name: "local_applied" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "localApplied" }
+    field { name: "complete_grant_roster_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "completeGrantRosterSha256" }
+    field { name: "complete_grant_roster_count" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "completeGrantRosterCount" proto3_optional: true }
+    field { name: "immutable_backup_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "immutableBackupSha256" }
+    field { name: "retained_through" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "retainedThrough" }
+    oneof_decl { name: "_complete_grant_roster_count" }
+  }
+  message_type {
     name: "PeerBackupProviderRoleRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "route" }
     field { name: "provider_certificate_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerCertificateSha256" }
@@ -197,6 +209,80 @@ file {
     field { name: "permanent_process_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "permanentProcessSha256" }
     oneof_decl { name: "_provider_enrollment_revision" }
   }
+  message_type {
+    name: "PeerDirectoryPlacementRequest"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "root_group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootGroupId" }
+    field { name: "root_node_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "rootNodeId" proto3_optional: true }
+    field { name: "root_storage_generation" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "rootStorageGeneration" proto3_optional: true }
+    field { name: "requester_group_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requesterGroupId" }
+    field { name: "requester_node_id" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "requesterNodeId" proto3_optional: true }
+    field { name: "requester_storage_generation" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "requesterStorageGeneration" proto3_optional: true }
+    field { name: "requester_process_incarnation" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requesterProcessIncarnation" }
+    field { name: "absolute_deadline" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    oneof_decl { name: "_root_node_id" }
+    oneof_decl { name: "_root_storage_generation" }
+    oneof_decl { name: "_requester_node_id" }
+    oneof_decl { name: "_requester_storage_generation" }
+  }
+  message_type {
+    name: "PeerDirectoryPlacementResponse"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementRequest" json_name: "original" }
+    field { name: "canonical_root_descriptor" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRootDescriptor" }
+    field { name: "canonical_requester_group_descriptor" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRequesterGroupDescriptor" }
+    field { name: "root_applied" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "responder_process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderProcessIncarnation" }
+    field { name: "responder_certificate_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderCertificateSha256" }
+    field { name: "canonical_qualified_group_witness" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalQualifiedGroupWitness" }
+  }
+  message_type {
+    name: "PeerPendingGroupPlacementRequest"
+    field { name: "placement" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementRequest" json_name: "placement" }
+    field { name: "root_created" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootCreated" }
+    field { name: "original_manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalManifestSha256" }
+  }
+  message_type {
+    name: "PeerPendingGroupPlacementResponse"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerPendingGroupPlacementRequest" json_name: "original" }
+    field { name: "canonical_root_descriptor" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRootDescriptor" }
+    field { name: "canonical_pending_group_witness" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalPendingGroupWitness" }
+    field { name: "root_applied" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "responder_process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderProcessIncarnation" }
+    field { name: "responder_certificate_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderCertificateSha256" }
+    field { name: "canonical_root_scope" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRootScope" }
+  }
+  message_type {
+    name: "PeerGroupBootstrapAppliedRequest"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "root_group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootGroupId" }
+    field { name: "root_node_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "rootNodeId" proto3_optional: true }
+    field { name: "root_storage_generation" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "rootStorageGeneration" proto3_optional: true }
+    field { name: "root_process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootProcessIncarnation" }
+    field { name: "target_group_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "targetGroupId" }
+    field { name: "target_node_id" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "targetNodeId" proto3_optional: true }
+    field { name: "target_storage_generation" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "targetStorageGeneration" proto3_optional: true }
+    field { name: "root_created" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootCreated" }
+    field { name: "original_manifest_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalManifestSha256" }
+    field { name: "bootstrap_body_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "bootstrapBodySha256" }
+    field { name: "initial_membership_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "initialMembershipSha256" }
+    field { name: "absolute_deadline" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "authorization_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationSha256" }
+    field { name: "root_membership" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootMembership" }
+    oneof_decl { name: "_root_node_id" }
+    oneof_decl { name: "_root_storage_generation" }
+    oneof_decl { name: "_target_node_id" }
+    oneof_decl { name: "_target_storage_generation" }
+  }
+  message_type {
+    name: "PeerGroupBootstrapAppliedResponse"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerGroupBootstrapAppliedRequest" json_name: "original" }
+    field { name: "responder_process_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderProcessIncarnation" }
+    field { name: "responder_certificate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderCertificateSha256" }
+    field { name: "initial_membership" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "initialMembership" }
+    field { name: "bootstrap_committed" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "bootstrapCommitted" }
+    field { name: "local_applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "localApplied" }
+    field { name: "authorization_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationSha256" }
+  }
   service {
     name: "MetaPeerService"
     method { name: "Vote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
@@ -205,7 +291,11 @@ file {
     method { name: "InstallSnapshot" input_type: ".pangrova.protocol.meta.v1.PeerSnapshotFrame" output_type: ".pangrova.protocol.meta.v1.PeerSnapshotResponse" client_streaming: true }
     method { name: "ReadRootGenesisApplied" input_type: ".pangrova.protocol.meta.v1.PeerRootGenesisAppliedRequest" output_type: ".pangrova.protocol.meta.v1.PeerRootGenesisAppliedAck" }
     method { name: "ReadRootRecovery" input_type: ".pangrova.protocol.meta.v1.PeerRootRecoveryRequest" output_type: ".pangrova.protocol.meta.v1.PeerRootRecoveryAck" }
+    method { name: "ReadScopeRecovery" input_type: ".pangrova.protocol.meta.v1.PeerRootRecoveryRequest" output_type: ".pangrova.protocol.meta.v1.PeerScopeRecoveryAck" }
     method { name: "ReadBackupProviderRole" input_type: ".pangrova.protocol.meta.v1.PeerBackupProviderRoleRequest" output_type: ".pangrova.protocol.meta.v1.PeerBackupProviderRoleResponse" }
+    method { name: "ReadDirectoryPlacement" input_type: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementRequest" output_type: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementResponse" }
+    method { name: "ReadPendingGroupPlacement" input_type: ".pangrova.protocol.meta.v1.PeerPendingGroupPlacementRequest" output_type: ".pangrova.protocol.meta.v1.PeerPendingGroupPlacementResponse" }
+    method { name: "ReadGroupBootstrapApplied" input_type: ".pangrova.protocol.meta.v1.PeerGroupBootstrapAppliedRequest" output_type: ".pangrova.protocol.meta.v1.PeerGroupBootstrapAppliedResponse" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"
@@ -484,6 +574,8 @@ file {
     field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
     field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
     field { name: "registered_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
+    field { name: "transport_fenced" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "transportFenced" proto3_optional: true }
+    oneof_decl { name: "_transport_fenced" }
   }
   message_type {
     name: "GetWorkerRequest"
@@ -575,7 +667,9 @@ file {
     field { name: "position" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "position" }
     field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
     field { name: "registration_changed" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "registrationChanged" proto3_optional: true }
+    field { name: "transport_fenced" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "transportFenced" proto3_optional: true }
     oneof_decl { name: "_registration_changed" }
+    oneof_decl { name: "_transport_fenced" }
   }
   message_type {
     name: "WorkerWatchPage"
@@ -667,6 +761,10 @@ file {
     field { name: "expected_role_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "expectedRoleSha256" proto3_optional: true }
     field { name: "issue" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleIssue" oneof_index: 0 json_name: "issue" }
     field { name: "revoke" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleRevoke" oneof_index: 0 json_name: "revoke" }
+    field { name: "issue_recovery" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRecoveryRoleIssue" oneof_index: 0 json_name: "issueRecovery" }
+    field { name: "issue_scoped_archive" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotScopedArchiveRoleIssue" oneof_index: 0 json_name: "issueScopedArchive" }
+    field { name: "revoke_scoped_archive" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotScopedArchiveRevoke" oneof_index: 0 json_name: "revokeScopedArchive" }
+    field { name: "target_route" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "targetRoute" }
     oneof_decl { name: "action" }
     oneof_decl { name: "_expected_role_sha256" }
   }
@@ -693,6 +791,10 @@ file {
     field { name: "expected_grant_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "expectedGrantSha256" proto3_optional: true }
     field { name: "issue" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotGrantIssue" oneof_index: 0 json_name: "issue" }
     field { name: "revoke" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotGrantRevoke" oneof_index: 0 json_name: "revoke" }
+    field { name: "issue_recovery" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRecoveryGrantIssue" oneof_index: 0 json_name: "issueRecovery" }
+    field { name: "issue_scoped_archive" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotScopedArchiveGrantIssue" oneof_index: 0 json_name: "issueScopedArchive" }
+    field { name: "revoke_scoped_archive" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotScopedArchiveRevoke" oneof_index: 0 json_name: "revokeScopedArchive" }
+    field { name: "target_route" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "targetRoute" }
     oneof_decl { name: "action" }
     oneof_decl { name: "_expected_grant_sha256" }
   }
@@ -707,6 +809,7 @@ file {
     field { name: "renew" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRenewRecoveryAnchor" oneof_index: 0 json_name: "renew" }
     field { name: "role" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleChange" oneof_index: 0 json_name: "role" }
     field { name: "grant" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotGrantChange" oneof_index: 0 json_name: "grant" }
+    field { name: "provision_scope" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ProvisionRootScope" oneof_index: 0 json_name: "provisionScope" }
     field { name: "original_admin_certificate_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "originalAdminCertificateSha256" proto3_optional: true }
     field { name: "original_admin_enrollment_revision" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "originalAdminEnrollmentRevision" proto3_optional: true }
     oneof_decl { name: "action" }
@@ -756,6 +859,7 @@ file {
     field { name: "anchor" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryAnchorMutationReceipt" oneof_index: 0 json_name: "anchor" }
     field { name: "snapshot" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotControlReceipt" oneof_index: 0 json_name: "snapshot" }
     field { name: "unavailable" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "scope" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeProvisionReceipt" oneof_index: 0 json_name: "scope" }
     oneof_decl { name: "result" }
   }
   message_type {
@@ -775,6 +879,7 @@ file {
     field { name: "anchor" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryAnchorMutationReceipt" oneof_index: 0 json_name: "anchor" }
     field { name: "missing" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryOperationMissing" oneof_index: 0 json_name: "missing" }
     field { name: "unavailable" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "scope" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeProvisionReceipt" oneof_index: 0 json_name: "scope" }
     oneof_decl { name: "result" }
   }
   message_type {
@@ -969,6 +1074,1194 @@ file {
     field { name: "provider_logical_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerLogicalId" }
     field { name: "provider_process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerProcessIncarnation" }
   }
+  message_type {
+    name: "CoordinatorProcessIdentity"
+    field { name: "coordinator_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "coordinatorId" }
+    field { name: "incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "incarnation" }
+  }
+  message_type {
+    name: "CoordinatorProcessFence"
+    field { name: "identity" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessIdentity" json_name: "identity" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "token" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "token" proto3_optional: true }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_token" }
+  }
+  message_type {
+    name: "CoordinatorRegistration"
+    field { name: "identity" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessIdentity" json_name: "identity" }
+    field { name: "host" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "host" }
+    field { name: "http_port" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "httpPort" proto3_optional: true }
+    field { name: "capabilities" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "capabilities" proto3_optional: true }
+    oneof_decl { name: "_http_port" }
+    oneof_decl { name: "_capabilities" }
+  }
+  message_type {
+    name: "CoordinatorRegister"
+    field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorRegistration" json_name: "registration" }
+    field { name: "expected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "lease_millis" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "CoordinatorRenew"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "CoordinatorBeginDrain"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+  }
+  message_type {
+    name: "CoordinatorRetire"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+  }
+  message_type {
+    name: "CoordinatorMembershipMutationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "original_certificate_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalCertificateSha256" }
+    field { name: "original_enrollment_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalEnrollmentRevision" proto3_optional: true }
+    field { name: "register" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorRegister" oneof_index: 0 json_name: "register" }
+    field { name: "renew" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorRenew" oneof_index: 0 json_name: "renew" }
+    field { name: "begin_drain" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorBeginDrain" oneof_index: 0 json_name: "beginDrain" }
+    field { name: "retire" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorRetire" oneof_index: 0 json_name: "retire" }
+    field { name: "mark_ready" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMarkReady" oneof_index: 0 json_name: "markReady" }
+    field { name: "commit_invalidation" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCommitInvalidation" oneof_index: 0 json_name: "commitInvalidation" }
+    oneof_decl { name: "action" }
+    oneof_decl { name: "_original_enrollment_revision" }
+  }
+  message_type {
+    name: "CoordinatorMembershipReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "fence" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "fence" }
+    field { name: "lifecycle" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.CoordinatorMemberLifecycle" json_name: "lifecycle" }
+    field { name: "registration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "registration_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "registrationRevision" proto3_optional: true }
+    field { name: "expires_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "member_version" number: 10 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "memberVersion" proto3_optional: true }
+    oneof_decl { name: "_applied_revision" }
+    oneof_decl { name: "_registration_revision" }
+    oneof_decl { name: "_member_version" }
+  }
+  message_type {
+    name: "CoordinatorMembershipOutcome"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipOutcome.Rejection" json_name: "reason" }
+    enum_type {
+      name: "Rejection"
+      value { name: "REJECTION_UNSPECIFIED" number: 0 }
+      value { name: "PERMISSION_DENIED" number: 1 }
+      value { name: "STALE_ROUTE" number: 2 }
+      value { name: "CLOCK_REGRESSION" number: 3 }
+      value { name: "CONFLICT" number: 4 }
+      value { name: "FENCED" number: 5 }
+      value { name: "INVALID_TRANSITION" number: 6 }
+      value { name: "CAPACITY" number: 7 }
+      value { name: "BASELINE_SUPERSEDED" number: 8 }
+    }
+  }
+  message_type {
+    name: "CoordinatorMembershipMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "rejected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipOutcome" oneof_index: 0 json_name: "rejected" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadCoordinatorEnrollmentRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "CurrentCoordinatorEnrollment"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "certificate_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "certificateSha256" }
+    field { name: "enrollment_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "enrollmentRevision" proto3_optional: true }
+    field { name: "identity" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessIdentity" json_name: "identity" }
+    field { name: "root_applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "observed_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    oneof_decl { name: "_enrollment_revision" }
+  }
+  message_type {
+    name: "ReadCoordinatorEnrollmentResponse"
+    field { name: "enrollment" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment" oneof_index: 0 json_name: "enrollment" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveCoordinatorMembershipRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "CoordinatorMembershipMissing"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
+  message_type {
+    name: "ResolveCoordinatorMembershipResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMembershipMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveScopeRouteRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "scope_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "ResolvedScopeRoute"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "root_applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "group_membership" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "groupMembership" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "expires_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+  }
+  message_type {
+    name: "ResolveScopeRouteResponse"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ResolvedScopeRoute" oneof_index: 0 json_name: "route" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "CoordinatorCatalogBaseline"
+    field { name: "catalog_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "catalogRoute" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "activation_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "activationVersion" proto3_optional: true }
+    field { name: "newest" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "newest" }
+    field { name: "registration_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "registrationRevision" proto3_optional: true }
+    field { name: "registration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "catalog_count" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "catalogCount" proto3_optional: true }
+    field { name: "catalog_roster_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "catalogRosterSha256" }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_activation_version" }
+    oneof_decl { name: "_registration_revision" }
+    oneof_decl { name: "_catalog_count" }
+  }
+  message_type {
+    name: "CoordinatorMarkReady"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "baseline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogBaseline" json_name: "baseline" }
+    field { name: "completed_seal" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "completedSeal" }
+  }
+  message_type {
+    name: "CoordinatorCatalogInvalidationProgress"
+    field { name: "catalog_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "catalogRoute" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "activation_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "activationVersion" proto3_optional: true }
+    field { name: "from" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "from" }
+    field { name: "to" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "to" }
+    field { name: "events_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "eventsSha256" }
+    field { name: "event_count" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "eventCount" proto3_optional: true }
+    field { name: "registration_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "registrationRevision" proto3_optional: true }
+    field { name: "registration_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_activation_version" }
+    oneof_decl { name: "_event_count" }
+    oneof_decl { name: "_registration_revision" }
+  }
+  message_type {
+    name: "CoordinatorCommitInvalidation"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "progress" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationProgress" json_name: "progress" }
+    field { name: "completed_seal" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "completedSeal" }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogBaselineRequest"
+    field { name: "registry_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "registryRoute" }
+    field { name: "expected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "max_page_records" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxPageRecords" proto3_optional: true }
+    field { name: "max_response_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "maxResponseBytes" proto3_optional: true }
+    field { name: "fresh" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StartWorkerList" oneof_index: 0 json_name: "fresh" }
+    field { name: "page_token" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "pageToken" }
+    oneof_decl { name: "start" }
+    oneof_decl { name: "_max_page_records" }
+    oneof_decl { name: "_max_response_bytes" }
+  }
+  message_type {
+    name: "CoordinatorCatalogRecord"
+    field { name: "catalog_name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogName" }
+    field { name: "catalog_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "descriptor_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "descriptorRevision" proto3_optional: true }
+    field { name: "descriptor_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "descriptorSha256" }
+    field { name: "canonical_catalog_cell" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalCatalogCell" }
+    oneof_decl { name: "_descriptor_revision" }
+  }
+  message_type {
+    name: "CoordinatorCatalogBaselineComplete"
+    field { name: "baseline" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogBaseline" json_name: "baseline" }
+    field { name: "completed_seal" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "completedSeal" }
+  }
+  message_type {
+    name: "CoordinatorCatalogBaselinePage"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "catalogs" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogRecord" json_name: "catalogs" }
+    field { name: "next_page_token" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nextPageToken" }
+    field { name: "complete" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete" oneof_index: 0 json_name: "complete" }
+    oneof_decl { name: "continuation" }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogBaselineResponse"
+    field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogBaselinePage" oneof_index: 0 json_name: "page" }
+    field { name: "resync_required" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerResyncRequired" oneof_index: 0 json_name: "resyncRequired" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogInvalidationRequest"
+    field { name: "registry_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "registryRoute" }
+    field { name: "expected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "max_response_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "maxResponseBytes" proto3_optional: true }
+    oneof_decl { name: "_max_response_bytes" }
+  }
+  message_type {
+    name: "CoordinatorCatalogInvalidationRecord"
+    field { name: "position" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "position" }
+    field { name: "catalog_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogName" }
+    field { name: "catalog_incarnation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "descriptor_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "descriptorRevision" proto3_optional: true }
+    field { name: "descriptor_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "descriptorSha256" }
+    field { name: "canonical_event" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalEvent" }
+    oneof_decl { name: "_descriptor_revision" }
+  }
+  message_type {
+    name: "CoordinatorCatalogInvalidationPage"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "events" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord" json_name: "events" }
+    field { name: "progress" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationProgress" json_name: "progress" }
+    field { name: "completed_seal" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "completedSeal" }
+    field { name: "affected_catalogs" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogRecord" json_name: "affectedCatalogs" }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogInvalidationResponse"
+    field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationPage" oneof_index: 0 json_name: "page" }
+    field { name: "resync_required" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerResyncRequired" oneof_index: 0 json_name: "resyncRequired" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "RootCoordinatorScopePolicy"
+    field { name: "max_lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "maxLeaseMillis" proto3_optional: true }
+    field { name: "max_members" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "maxMembers" proto3_optional: true }
+    field { name: "max_retired" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxRetired" proto3_optional: true }
+    field { name: "max_credentials" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "maxCredentials" proto3_optional: true }
+    field { name: "max_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "maxBytes" proto3_optional: true }
+    oneof_decl { name: "_max_lease_millis" }
+    oneof_decl { name: "_max_members" }
+    oneof_decl { name: "_max_retired" }
+    oneof_decl { name: "_max_credentials" }
+    oneof_decl { name: "_max_bytes" }
+  }
+  message_type {
+    name: "RootWorkerScopePolicy"
+    field { name: "max_lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "maxLeaseMillis" proto3_optional: true }
+    field { name: "max_members" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "maxMembers" proto3_optional: true }
+    field { name: "max_retired_identities" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxRetiredIdentities" proto3_optional: true }
+    field { name: "max_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "maxBytes" proto3_optional: true }
+    field { name: "max_watch_events" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "maxWatchEvents" proto3_optional: true }
+    oneof_decl { name: "_max_lease_millis" }
+    oneof_decl { name: "_max_members" }
+    oneof_decl { name: "_max_retired_identities" }
+    oneof_decl { name: "_max_bytes" }
+    oneof_decl { name: "_max_watch_events" }
+  }
+  message_type {
+    name: "RootExecutionOwnerScopePolicy"
+    field { name: "max_anchors" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "maxAnchors" proto3_optional: true }
+    field { name: "max_protections" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "maxProtections" proto3_optional: true }
+    field { name: "max_windows" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxWindows" proto3_optional: true }
+    field { name: "max_windows_per_execution" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 3 json_name: "maxWindowsPerExecution" proto3_optional: true }
+    field { name: "max_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "maxBytes" proto3_optional: true }
+    field { name: "max_lease_millis" number: 6 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 5 json_name: "maxLeaseMillis" proto3_optional: true }
+    oneof_decl { name: "_max_anchors" }
+    oneof_decl { name: "_max_protections" }
+    oneof_decl { name: "_max_windows" }
+    oneof_decl { name: "_max_windows_per_execution" }
+    oneof_decl { name: "_max_bytes" }
+    oneof_decl { name: "_max_lease_millis" }
+  }
+  message_type {
+    name: "RootSourceFramePolicy"
+    field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.RootScopeArchivePolicy.Provider" json_name: "provider" }
+    field { name: "provider_scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerScopeSha256" }
+    field { name: "exact_key_prefix" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exactKeyPrefix" }
+    field { name: "purpose_mask" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "purposeMask" proto3_optional: true }
+    oneof_decl { name: "_purpose_mask" }
+  }
+  message_type {
+    name: "RootCatalogConfigProviderPolicy"
+    field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.RootScopeArchivePolicy.Provider" json_name: "provider" }
+    field { name: "provider_scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerScopeSha256" }
+    field { name: "exact_key_prefix" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exactKeyPrefix" }
+  }
+  message_type {
+    name: "RootSourceAuthorityCheckpoint"
+    field { name: "exact_manifest" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupObjectRevision" json_name: "exactManifest" }
+    field { name: "semantic_roster_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticRosterSha256" }
+    field { name: "origin_authority_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originAuthoritySha256" }
+    field { name: "records" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "records" proto3_optional: true }
+    field { name: "bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "bytes" proto3_optional: true }
+    field { name: "authorization_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "max_key_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "maxKeyBytes" proto3_optional: true }
+    field { name: "max_value_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "maxValueBytes" proto3_optional: true }
+    field { name: "reference_records" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 5 json_name: "referenceRecords" proto3_optional: true }
+    field { name: "reference_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 6 json_name: "referenceBytes" proto3_optional: true }
+    field { name: "pages" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 7 json_name: "pages" proto3_optional: true }
+    oneof_decl { name: "_records" }
+    oneof_decl { name: "_bytes" }
+    oneof_decl { name: "_authorization_revision" }
+    oneof_decl { name: "_max_key_bytes" }
+    oneof_decl { name: "_max_value_bytes" }
+    oneof_decl { name: "_reference_records" }
+    oneof_decl { name: "_reference_bytes" }
+    oneof_decl { name: "_pages" }
+  }
+  message_type {
+    name: "RootSecuritySourceScopePolicy"
+    field { name: "max_records" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "maxRecords" proto3_optional: true }
+    field { name: "max_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "maxBytes" proto3_optional: true }
+    field { name: "max_watch_events" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxWatchEvents" proto3_optional: true }
+    field { name: "catalog_baseline_max_records" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "catalogBaselineMaxRecords" proto3_optional: true }
+    field { name: "catalog_baseline_max_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "catalogBaselineMaxBytes" proto3_optional: true }
+    field { name: "frame_provider" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSourceFramePolicy" json_name: "frameProvider" }
+    field { name: "native_release_signer_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeReleaseSignerSha256" }
+    field { name: "frame_provider_signer_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "frameProviderSignerSha256" }
+    field { name: "bootstrap_authority_signer_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "bootstrapAuthoritySignerSha256" }
+    field { name: "initial_authority" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSourceAuthorityCheckpoint" json_name: "initialAuthority" }
+    field { name: "catalog_config_provider" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootCatalogConfigProviderPolicy" json_name: "catalogConfigProvider" }
+    field { name: "catalog_config_signer_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "catalogConfigSignerSha256" }
+    oneof_decl { name: "_max_records" }
+    oneof_decl { name: "_max_bytes" }
+    oneof_decl { name: "_max_watch_events" }
+    oneof_decl { name: "_catalog_baseline_max_records" }
+    oneof_decl { name: "_catalog_baseline_max_bytes" }
+  }
+  message_type {
+    name: "RootScopeReceiptPolicy"
+    field { name: "max_roster_anchors" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "maxRosterAnchors" proto3_optional: true }
+    field { name: "max_receipt_payload" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxReceiptPayload" proto3_optional: true }
+    field { name: "max_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxCount" proto3_optional: true }
+    field { name: "max_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "maxBytes" proto3_optional: true }
+    oneof_decl { name: "_max_roster_anchors" }
+    oneof_decl { name: "_max_receipt_payload" }
+    oneof_decl { name: "_max_count" }
+    oneof_decl { name: "_max_bytes" }
+  }
+  message_type {
+    name: "RootScopeArchivePolicy"
+    field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.RootScopeArchivePolicy.Provider" json_name: "provider" }
+    field { name: "provider_scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerScopeSha256" }
+    field { name: "exact_key_prefix" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exactKeyPrefix" }
+    field { name: "min_hot_replay_millis" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "minHotReplayMillis" proto3_optional: true }
+    field { name: "min_archive_protection_millis" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "minArchiveProtectionMillis" proto3_optional: true }
+    field { name: "max_object_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "maxObjectBytes" proto3_optional: true }
+    field { name: "max_leaf_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 3 json_name: "maxLeafBytes" proto3_optional: true }
+    enum_type {
+      name: "Provider"
+      value { name: "PROVIDER_UNSPECIFIED" number: 0 }
+      value { name: "S3" number: 1 }
+      value { name: "OSS" number: 2 }
+    }
+    oneof_decl { name: "_min_hot_replay_millis" }
+    oneof_decl { name: "_min_archive_protection_millis" }
+    oneof_decl { name: "_max_object_bytes" }
+    oneof_decl { name: "_max_leaf_bytes" }
+  }
+  message_type {
+    name: "ProvisionRootScope"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeReceiptPolicy" json_name: "receipt" }
+    field { name: "archive" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeArchivePolicy" json_name: "archive" }
+    field { name: "coordinator" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootCoordinatorScopePolicy" oneof_index: 0 json_name: "coordinator" }
+    field { name: "worker" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootWorkerScopePolicy" oneof_index: 0 json_name: "worker" }
+    field { name: "execution_owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy" oneof_index: 0 json_name: "executionOwner" }
+    field { name: "security_source_publication" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSecuritySourceScopePolicy" oneof_index: 0 json_name: "securitySourcePublication" }
+    oneof_decl { name: "policy" }
+  }
+  message_type {
+    name: "RootScopeProvisionReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "original_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "provisioned_route" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "provisionedRoute" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "ReadRootScopeStatusRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "scope_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "RootScopePendingRecovery"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "created" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+    field { name: "membership" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "membership" }
+    field { name: "group_descriptor_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupDescriptorSha256" }
+  }
+  message_type {
+    name: "RootScopeActiveRecovery"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "created" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+    field { name: "activated" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "activated" }
+    field { name: "recoverable_floor" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "recoverableFloor" }
+    field { name: "proof_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "proofSha256" }
+    field { name: "retained_through" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "retainedThrough" }
+  }
+  message_type {
+    name: "RootScopeStatus"
+    field { name: "applied" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "pending" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopePendingRecovery" oneof_index: 0 json_name: "pending" }
+    field { name: "active" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeActiveRecovery" oneof_index: 0 json_name: "active" }
+    oneof_decl { name: "state" }
+  }
+  message_type {
+    name: "ReadRootScopeStatusResponse"
+    field { name: "status" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeStatus" oneof_index: 0 json_name: "status" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "RootScopeRecoveryAttempt"
+    field { name: "pending_scope_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "pendingScopeId" }
+    field { name: "created" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+  }
+  message_type {
+    name: "RootSnapshotRecoveryRoleIssue"
+    field { name: "attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" json_name: "attempt" }
+    field { name: "anchor" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryActorFence" json_name: "anchor" }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+  }
+  message_type {
+    name: "RootSnapshotRecoveryGrantIssue"
+    field { name: "attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" json_name: "attempt" }
+    field { name: "maximum_target" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "maximumTarget" }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+  }
+  message_type {
+    name: "ExecutionExpectedOwner"
+    field { name: "owner_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
+    field { name: "owner_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
+    field { name: "fencing_token" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "fencingToken" proto3_optional: true }
+    field { name: "version" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "version" proto3_optional: true }
+    oneof_decl { name: "_fencing_token" }
+    oneof_decl { name: "_version" }
+  }
+  message_type {
+    name: "ExecutionAcquireFresh"
+    field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ExecutionReplaceExpired"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionExpectedOwner" json_name: "expected" }
+    field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ExecutionYieldOwner"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionExpectedOwner" json_name: "expected" }
+  }
+  message_type {
+    name: "ExecutionRenewOwned"
+    field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type { name: "ExecutionYieldOwned" }
+  message_type {
+    name: "ExecutionClaimExpired"
+    field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    field { name: "max_batch" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxBatch" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+    oneof_decl { name: "_max_batch" }
+  }
+  message_type {
+    name: "ExecutionOwnerMutationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "owner" }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "acquire_fresh" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireFresh" oneof_index: 0 json_name: "acquireFresh" }
+    field { name: "replace_expired" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReplaceExpired" oneof_index: 0 json_name: "replaceExpired" }
+    field { name: "yield_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldOwner" oneof_index: 0 json_name: "yieldOwner" }
+    field { name: "renew_owned" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewOwned" oneof_index: 0 json_name: "renewOwned" }
+    field { name: "yield_owned" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldOwned" oneof_index: 0 json_name: "yieldOwned" }
+    field { name: "claim_expired" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimExpired" oneof_index: 0 json_name: "claimExpired" }
+    oneof_decl { name: "action" }
+  }
+  message_type {
+    name: "ExecutionOwnerMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "owner" }
+    field { name: "anchor" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PersistedExecutionOwnership" oneof_index: 0 json_name: "anchor" }
+    field { name: "renewed_owned" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewedOwned" oneof_index: 0 json_name: "renewedOwned" }
+    field { name: "owned_lease_capacity" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnedLeaseCapacity" oneof_index: 0 json_name: "ownedLeaseCapacity" }
+    field { name: "yielded_owned" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldedOwned" oneof_index: 0 json_name: "yieldedOwned" }
+    field { name: "claimed_expired" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimedExpired" oneof_index: 0 json_name: "claimedExpired" }
+    oneof_decl { name: "outcome" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "ExecutionRenewedOwned"
+    field { name: "anchors" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" json_name: "anchors" }
+  }
+  message_type { name: "ExecutionOwnedLeaseCapacity" }
+  message_type {
+    name: "ExecutionYieldedOwned"
+    field { name: "count" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "count" proto3_optional: true }
+    oneof_decl { name: "_count" }
+  }
+  message_type {
+    name: "ExecutionClaimedExpired"
+    field { name: "anchors" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" json_name: "anchors" }
+  }
+  message_type {
+    name: "ExecutionOwnerRejected"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerRejected.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "PERMISSION_DENIED" number: 1 }
+      value { name: "STALE_ROUTE" number: 2 }
+      value { name: "CLOCK_REGRESSION" number: 3 }
+      value { name: "CONFLICT" number: 4 }
+      value { name: "PROTECTED" number: 5 }
+      value { name: "CAPACITY" number: 6 }
+    }
+  }
+  message_type {
+    name: "ExecutionOwnerMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "rejected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerRejected" oneof_index: 0 json_name: "rejected" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveExecutionOwnerRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "ExecutionOwnerMissing"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
+  message_type {
+    name: "ResolveExecutionOwnerResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadExecutionOwnershipRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "PersistedExecutionOwnership"
+    field { name: "anchor" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" json_name: "anchor" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "version" proto3_optional: true }
+    field { name: "recovery_drain_state" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "recoveryDrainState" proto3_optional: true }
+    oneof_decl { name: "_version" }
+    oneof_decl { name: "_recovery_drain_state" }
+  }
+  message_type {
+    name: "ExecutionOwnershipObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PersistedExecutionOwnership" oneof_index: 0 json_name: "owner" }
+    field { name: "missing" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "missing" }
+    oneof_decl { name: "value" }
+  }
+  message_type {
+    name: "ReadExecutionOwnershipResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnershipObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type { name: "RootSnapshotRoleSlot" }
+  message_type {
+    name: "ReadRootSnapshotSlotRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "target_route" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "targetRoute" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "role" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleSlot" oneof_index: 0 json_name: "role" }
+    field { name: "grant" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotTarget" oneof_index: 0 json_name: "grant" }
+    field { name: "expected_attempt" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" json_name: "expectedAttempt" }
+    oneof_decl { name: "slot" }
+  }
+  message_type { name: "RootSnapshotOrdinaryVersion" }
+  message_type {
+    name: "RootSnapshotQualifiedVersion"
+    field { name: "attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" json_name: "attempt" }
+    field { name: "floor" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "floor" }
+    field { name: "activated" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "activated" }
+    field { name: "proof_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "proofSha256" }
+  }
+  message_type {
+    name: "RootSnapshotRoleVersion"
+    field { name: "capabilities" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "capabilities" proto3_optional: true }
+    oneof_decl { name: "_capabilities" }
+  }
+  message_type {
+    name: "RootSnapshotGrantVersion"
+    field { name: "target" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotTarget" json_name: "target" }
+    field { name: "maximum_target" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "maximumTarget" }
+    field { name: "role_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "roleSha256" }
+  }
+  message_type {
+    name: "RootSnapshotSlotVersion"
+    field { name: "record_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "recordSha256" }
+    field { name: "issued" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "issued" }
+    field { name: "changed" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "changed" }
+    field { name: "expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "active" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "active" proto3_optional: true }
+    field { name: "certificate_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "certificateSha256" }
+    field { name: "ordinary" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotOrdinaryVersion" oneof_index: 0 json_name: "ordinary" }
+    field { name: "pending" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" oneof_index: 0 json_name: "pending" }
+    field { name: "qualified" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotQualifiedVersion" oneof_index: 0 json_name: "qualified" }
+    field { name: "scoped_ordinary" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopedArchiveAuthority" oneof_index: 0 json_name: "scopedOrdinary" }
+    field { name: "role" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleVersion" oneof_index: 1 json_name: "role" }
+    field { name: "grant" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotGrantVersion" oneof_index: 1 json_name: "grant" }
+    oneof_decl { name: "usage" }
+    oneof_decl { name: "details" }
+    oneof_decl { name: "_active" }
+  }
+  message_type {
+    name: "RootSnapshotSlotObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "role" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotRoleSlot" oneof_index: 0 json_name: "role" }
+    field { name: "grant" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotTarget" oneof_index: 0 json_name: "grant" }
+    field { name: "current" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "current" }
+    field { name: "pending" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "pending" }
+    field { name: "ordinary_scoped" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "ordinaryScoped" }
+    oneof_decl { name: "slot" }
+  }
+  message_type {
+    name: "ReadRootSnapshotSlotResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogConfigPolicyRequest"
+    field { name: "registry_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "registryRoute" }
+    field { name: "expected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "expected" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "CoordinatorCatalogConfigPolicy"
+    field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy.Provider" json_name: "provider" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "key_prefix" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "keyPrefix" }
+    field { name: "provider_policy_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerPolicySha256" }
+    field { name: "source_scope_policy_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceScopePolicySha256" }
+    field { name: "qualification_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualificationSha256" }
+    field { name: "acceptance_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptanceSha256" }
+    field { name: "cut" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    enum_type {
+      name: "Provider"
+      value { name: "PROVIDER_UNSPECIFIED" number: 0 }
+      value { name: "S3" number: 1 }
+      value { name: "OSS" number: 2 }
+    }
+  }
+  message_type {
+    name: "ReadCoordinatorCatalogConfigPolicyResponse"
+    field { name: "policy" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy" oneof_index: 0 json_name: "policy" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "SourceBootstrapImport"
+    field { name: "signed_canonical_page" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedCanonicalPage" }
+  }
+  message_type {
+    name: "SourceBootstrapComplete"
+    field { name: "signed_canonical_evidence" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedCanonicalEvidence" }
+  }
+  message_type {
+    name: "SourceBootstrapMutationRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "target_route" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "targetRoute" }
+    field { name: "original_admin_certificate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAdminCertificateSha256" }
+    field { name: "original_admin_enrollment_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalAdminEnrollmentRevision" proto3_optional: true }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "import_page" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapImport" oneof_index: 0 json_name: "importPage" }
+    field { name: "verify_complete" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapComplete" oneof_index: 0 json_name: "verifyComplete" }
+    oneof_decl { name: "action" }
+    oneof_decl { name: "_original_admin_enrollment_revision" }
+  }
+  message_type {
+    name: "SourceBootstrapPageReceipt"
+    field { name: "progress_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "progressSha256" }
+  }
+  message_type {
+    name: "SourceBootstrapCompleteReceipt"
+    field { name: "receipt_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "receiptSha256" }
+  }
+  message_type {
+    name: "SourceBootstrapMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "page" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapPageReceipt" oneof_index: 0 json_name: "page" }
+    field { name: "complete" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapCompleteReceipt" oneof_index: 0 json_name: "complete" }
+    field { name: "catalog_qualification" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CatalogConfigQualificationReceipt" oneof_index: 0 json_name: "catalogQualification" }
+    oneof_decl { name: "outcome" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "SourceBootstrapMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveSourceBootstrapRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "ResolveSourceBootstrapResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceBootstrapMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryOperationMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "RootScopedArchiveAuthority"
+    field { name: "activated" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "activated" }
+    field { name: "qualification_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualificationSha256" }
+    field { name: "policy_config_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "policyConfigSha256" }
+  }
+  message_type {
+    name: "RootSnapshotScopedArchiveRoleIssue"
+    field { name: "anchor" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryActorFence" json_name: "anchor" }
+    field { name: "capabilities" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "capabilities" proto3_optional: true }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "witness" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopedArchiveAuthority" json_name: "witness" }
+    field { name: "expected_policy_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedPolicySha256" }
+    oneof_decl { name: "_capabilities" }
+  }
+  message_type {
+    name: "RootSnapshotScopedArchiveGrantIssue"
+    field { name: "maximum_target" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "maximumTarget" }
+    field { name: "expires_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "witness" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopedArchiveAuthority" json_name: "witness" }
+  }
+  message_type {
+    name: "RootSnapshotScopedArchiveRevoke"
+    field { name: "witness" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopedArchiveAuthority" json_name: "witness" }
+  }
+  message_type {
+    name: "VerifyWorkerPrivatePeerRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "original_leaf_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeafSha256" }
+    field { name: "expected" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessIdentity" json_name: "expected" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "purpose" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerPrivatePeerPurpose" json_name: "purpose" }
+  }
+  message_type {
+    name: "WorkerPrivatePeerObservation"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "original_leaf_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeafSha256" }
+    field { name: "root_authority_epoch" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "rootAuthorityEpoch" proto3_optional: true }
+    field { name: "root_applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "root_enrollment_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "rootEnrollmentRevision" proto3_optional: true }
+    field { name: "capability_inventory_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "capabilityInventorySha256" }
+    field { name: "coordinator" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "coordinator" }
+    field { name: "purpose" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerPrivatePeerPurpose" json_name: "purpose" }
+    oneof_decl { name: "_root_authority_epoch" }
+    oneof_decl { name: "_root_enrollment_revision" }
+  }
+  message_type {
+    name: "VerifyWorkerPrivatePeerResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerPrivatePeerObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "RootGroupProvision"
+    field { name: "signed_canonical_manifest" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedCanonicalManifest" }
+  }
+  message_type {
+    name: "RootGroupRefresh"
+    field { name: "group_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "signed_canonical_refresh" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedCanonicalRefresh" }
+  }
+  message_type {
+    name: "RootGroupMutationRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "original_admin_certificate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAdminCertificateSha256" }
+    field { name: "original_admin_enrollment_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalAdminEnrollmentRevision" proto3_optional: true }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "provision" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupProvision" oneof_index: 0 json_name: "provision" }
+    field { name: "refresh" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupRefresh" oneof_index: 0 json_name: "refresh" }
+    oneof_decl { name: "action" }
+    oneof_decl { name: "_original_admin_enrollment_revision" }
+  }
+  message_type {
+    name: "RootGroupMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "group_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "created" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+    field { name: "changed" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "changed" }
+    field { name: "commitment_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitmentSha256" }
+    field { name: "outcome" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.RootGroupMutationReceipt.Outcome" json_name: "outcome" }
+    enum_type {
+      name: "Outcome"
+      value { name: "OUTCOME_UNSPECIFIED" number: 0 }
+      value { name: "PROVISIONED" number: 1 }
+      value { name: "REFRESHED" number: 2 }
+      value { name: "ACTIVATED" number: 3 }
+    }
+  }
+  message_type {
+    name: "RootGroupMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveRootGroupRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "ResolveRootGroupResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryOperationMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadRootGroupStatusRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type { name: "RootGroupKnownAbsent" }
+  message_type {
+    name: "RootGroupPending"
+    field { name: "created" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+    field { name: "changed" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "changed" }
+    field { name: "manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    field { name: "authorization_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationSha256" }
+    field { name: "expires_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+  }
+  message_type {
+    name: "RootGroupQualified"
+    field { name: "created" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "created" }
+    field { name: "activated" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "activated" }
+    field { name: "initial_membership" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "initialMembership" }
+    field { name: "bootstrap_committed" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "bootstrapCommitted" }
+    field { name: "manifest_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    field { name: "body_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "bodySha256" }
+    field { name: "descriptor_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "descriptorSha256" }
+    field { name: "proof_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "proofSha256" }
+  }
+  message_type {
+    name: "RootGroupObservation"
+    field { name: "group_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "absent" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupKnownAbsent" oneof_index: 0 json_name: "absent" }
+    field { name: "pending" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupPending" oneof_index: 0 json_name: "pending" }
+    field { name: "qualified" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupQualified" oneof_index: 0 json_name: "qualified" }
+    oneof_decl { name: "state" }
+  }
+  message_type {
+    name: "ReadRootGroupStatusResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootGroupObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "InstallCatalogConfigQualificationRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "target_route" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "targetRoute" }
+    field { name: "operation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "original_admin_certificate_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAdminCertificateSha256" }
+    field { name: "original_admin_enrollment_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "originalAdminEnrollmentRevision" proto3_optional: true }
+    field { name: "absolute_deadline" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "scope_policy_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopePolicySha256" }
+    field { name: "signer_public_key" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signerPublicKey" }
+    field { name: "canonical_original_acceptance" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalAcceptance" }
+    field { name: "detached_signature" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "detachedSignature" }
+    oneof_decl { name: "_original_admin_enrollment_revision" }
+  }
+  message_type {
+    name: "ResolveCatalogConfigQualificationRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.InstallCatalogConfigQualificationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "CatalogConfigQualificationReceipt"
+    field { name: "policy_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "policySha256" }
+    field { name: "acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptanceSha256" }
+  }
+  message_type {
+    name: "SourceAcceptOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceRevokeOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceSubjectOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceSessionOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceQueryFreezeOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceCatalogOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourcePrepareOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceStageOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceTaskOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceQualificationOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
+    name: "SourceAuthorityMutationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "accept" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAcceptOperationIntent" oneof_index: 0 json_name: "accept" }
+    field { name: "revoke" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceRevokeOperationIntent" oneof_index: 0 json_name: "revoke" }
+    field { name: "subject" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSubjectOperationIntent" oneof_index: 0 json_name: "subject" }
+    field { name: "session" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSessionOperationIntent" oneof_index: 0 json_name: "session" }
+    field { name: "freeze_query" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQueryFreezeOperationIntent" oneof_index: 0 json_name: "freezeQuery" }
+    field { name: "catalog" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogOperationIntent" oneof_index: 0 json_name: "catalog" }
+    field { name: "prepare" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrepareOperationIntent" oneof_index: 0 json_name: "prepare" }
+    field { name: "stage" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStageOperationIntent" oneof_index: 0 json_name: "stage" }
+    field { name: "task" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTaskOperationIntent" oneof_index: 0 json_name: "task" }
+    field { name: "qualify" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualificationOperationIntent" oneof_index: 0 json_name: "qualify" }
+    oneof_decl { name: "action" }
+  }
+  message_type {
+    name: "SourceAcceptedOutcome"
+    field { name: "native_root_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeRootSha256" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "version" proto3_optional: true }
+    field { name: "head_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "headRevision" proto3_optional: true }
+    field { name: "manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    oneof_decl { name: "_version" }
+    oneof_decl { name: "_head_revision" }
+  }
+  message_type {
+    name: "SourceRevokedInsertOutcome"
+    field { name: "removed_count" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "removedCount" proto3_optional: true }
+    field { name: "authorization_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "recorded_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "recordedAt" }
+    oneof_decl { name: "_removed_count" }
+    oneof_decl { name: "_authorization_revision" }
+  }
+  message_type {
+    name: "SourceSubjectAttestedOutcome"
+    field { name: "attestation_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attestationSha256" }
+  }
+  message_type {
+    name: "SourceSqlProperty"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "catalog" }
+    field { name: "schema" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "schema" }
+    field { name: "timezone" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "timezone" }
+    field { name: "locale" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "locale" }
+    oneof_decl { name: "value" }
+  }
+  message_type {
+    name: "SourceSqlSessionOutcome"
+    field { name: "session_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sessionId" }
+    field { name: "revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "revision" proto3_optional: true }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "properties" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlProperty" json_name: "properties" }
+    field { name: "closed" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "closed" proto3_optional: true }
+    oneof_decl { name: "_revision" }
+    oneof_decl { name: "_closed" }
+  }
+  message_type {
+    name: "SourceQueryFrozenOutcome"
+    field { name: "admission_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSha256" }
+  }
+  message_type {
+    name: "SourceCatalogChangedOutcome"
+    field { name: "descriptor_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "descriptorSha256" proto3_optional: true }
+    field { name: "revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "revision" proto3_optional: true }
+    oneof_decl { name: "_descriptor_sha256" }
+    oneof_decl { name: "_revision" }
+  }
+  message_type {
+    name: "SourceAllocatedOutcome"
+    field { name: "allocation_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "allocationSha256" }
+  }
+  message_type {
+    name: "SourcePreparedOutcome"
+    field { name: "allocation_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "allocationSha256" }
+    field { name: "stage_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stageSha256" }
+    field { name: "candidate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "candidateSha256" }
+  }
+  message_type {
+    name: "SourceStageProgressOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "action" proto3_optional: true }
+    field { name: "phase" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "phase" proto3_optional: true }
+    field { name: "ordinal" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "ordinal" proto3_optional: true }
+    field { name: "state_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stateSha256" }
+    oneof_decl { name: "_action" }
+    oneof_decl { name: "_phase" }
+    oneof_decl { name: "_ordinal" }
+  }
+  message_type {
+    name: "SourceTaskProgressOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "action" proto3_optional: true }
+    field { name: "state_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stateSha256" }
+    oneof_decl { name: "_action" }
+  }
+  message_type {
+    name: "SourceQualifiedOutcome"
+    field { name: "stable_scope_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stableScopeSha256" }
+    field { name: "native_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeAcceptanceSha256" }
+    field { name: "frame_authority_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "frameAuthoritySha256" }
+  }
+  message_type {
+    name: "SourceCatalogConfigProgressOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "action" proto3_optional: true }
+    field { name: "phase" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "phase" proto3_optional: true }
+    field { name: "transfer_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transferSha256" }
+    oneof_decl { name: "_action" }
+    oneof_decl { name: "_phase" }
+  }
+  message_type {
+    name: "SourceAuthorityMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "accepted" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAcceptedOutcome" oneof_index: 0 json_name: "accepted" }
+    field { name: "revoked_insert" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceRevokedInsertOutcome" oneof_index: 0 json_name: "revokedInsert" }
+    field { name: "subject_attested" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSubjectAttestedOutcome" oneof_index: 0 json_name: "subjectAttested" }
+    field { name: "sql_session" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionOutcome" oneof_index: 0 json_name: "sqlSession" }
+    field { name: "query_frozen" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQueryFrozenOutcome" oneof_index: 0 json_name: "queryFrozen" }
+    field { name: "catalog_changed" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogChangedOutcome" oneof_index: 0 json_name: "catalogChanged" }
+    field { name: "allocated" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAllocatedOutcome" oneof_index: 0 json_name: "allocated" }
+    field { name: "prepared" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePreparedOutcome" oneof_index: 0 json_name: "prepared" }
+    field { name: "stage_progress" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStageProgressOutcome" oneof_index: 0 json_name: "stageProgress" }
+    field { name: "task_progress" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTaskProgressOutcome" oneof_index: 0 json_name: "taskProgress" }
+    field { name: "qualified" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualifiedOutcome" oneof_index: 0 json_name: "qualified" }
+    field { name: "catalog_config_progress" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogConfigProgressOutcome" oneof_index: 0 json_name: "catalogConfigProgress" }
+    oneof_decl { name: "outcome" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "SourceAuthorityEntered"
+    field { name: "kind" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceAuthorityEntered.Kind" json_name: "kind" }
+    field { name: "receipt" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt" json_name: "receipt" }
+    enum_type {
+      name: "Kind"
+      value { name: "KIND_UNSPECIFIED" number: 0 }
+      value { name: "STAGE" number: 1 }
+      value { name: "TASK" number: 2 }
+      value { name: "CATALOG_CONFIG" number: 3 }
+    }
+  }
+  message_type {
+    name: "SourceAuthorityUnavailable"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "STALE_ROUTE" number: 1 }
+      value { name: "PERMISSION_DENIED" number: 2 }
+      value { name: "CONFLICT" number: 3 }
+      value { name: "CAPACITY" number: 4 }
+      value { name: "UNSUPPORTED" number: 5 }
+      value { name: "CLOCK_REGRESSION" number: 6 }
+      value { name: "NO_QUORUM" number: 7 }
+      value { name: "DEADLINE" number: 8 }
+      value { name: "ARCHIVE_UNAVAILABLE" number: 9 }
+      value { name: "UNAVAILABLE" number: 10 }
+    }
+  }
+  message_type {
+    name: "SourceAuthorityMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "entered" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityEntered" oneof_index: 0 json_name: "entered" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveSourceAuthorityRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "SourceAuthorityMissing"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
+  message_type {
+    name: "ResolveSourceAuthorityResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
   enum_type {
     name: "WorkerLifecycle"
     value { name: "WORKER_LIFECYCLE_UNSPECIFIED" number: 0 }
@@ -985,6 +2278,8 @@ file {
     value { name: "ROOT_ENROLLMENT_ROLE_ADMINISTRATOR" number: 3 }
     value { name: "ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER" number: 4 }
     value { name: "ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER" number: 5 }
+    value { name: "ROOT_ENROLLMENT_ROLE_SHUFFLE" number: 6 }
+    value { name: "ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER" number: 7 }
   }
   enum_type {
     name: "RootRecoveryUnavailableReason"
@@ -1010,22 +2305,43 @@ file {
     value { name: "META_BACKUP_SLOT_MANIFEST" number: 1 }
     value { name: "META_BACKUP_SLOT_CONTENT" number: 2 }
   }
+  enum_type {
+    name: "CoordinatorMemberLifecycle"
+    value { name: "COORDINATOR_MEMBER_LIFECYCLE_UNSPECIFIED" number: 0 }
+    value { name: "COORDINATOR_MEMBER_REGISTERED" number: 1 }
+    value { name: "COORDINATOR_MEMBER_READY" number: 2 }
+    value { name: "COORDINATOR_MEMBER_DRAINING" number: 3 }
+    value { name: "COORDINATOR_MEMBER_RETIRED" number: 4 }
+  }
+  enum_type {
+    name: "WorkerPrivatePeerPurpose"
+    value { name: "WORKER_PRIVATE_PEER_PURPOSE_UNSPECIFIED" number: 0 }
+    value { name: "WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY" number: 1 }
+    value { name: "WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE" number: 2 }
+  }
   service {
-    name: "ExecutionAnchorReadService"
+    name: "ExecutionOwnerService"
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
+    method { name: "ReadExecutionOwnership" input_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest" output_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse" }
+    method { name: "MutateExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest" output_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse" }
+    method { name: "ResolveExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest" output_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse" }
   }
   service {
     name: "WorkerRegistryService"
     method { name: "MutateWorker" input_type: ".pangrova.protocol.meta.v1.WorkerMutationRequest" output_type: ".pangrova.protocol.meta.v1.WorkerMutationResponse" }
+    method { name: "MutateWorkerRegistration" input_type: ".pangrova.protocol.meta.v1.WorkerMutationRequest" output_type: ".pangrova.protocol.meta.v1.WorkerMutationResponse" }
     method { name: "ResolveWorkerOperation" input_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationResponse" }
     method { name: "GetWorker" input_type: ".pangrova.protocol.meta.v1.GetWorkerRequest" output_type: ".pangrova.protocol.meta.v1.GetWorkerResponse" }
     method { name: "VerifyWorkerTelemetryPeer" input_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest" output_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse" }
+    method { name: "VerifyWorkerPrivatePeer" input_type: ".pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest" output_type: ".pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse" }
     method { name: "ListWorkers" input_type: ".pangrova.protocol.meta.v1.ListWorkersRequest" output_type: ".pangrova.protocol.meta.v1.ListWorkersResponse" }
     method { name: "WatchWorkers" input_type: ".pangrova.protocol.meta.v1.WatchWorkersRequest" output_type: ".pangrova.protocol.meta.v1.WatchWorkersResponse" server_streaming: true }
   }
   service {
     name: "RootRecoveryControlService"
     method { name: "ReadRootRecoveryActor" input_type: ".pangrova.protocol.meta.v1.ReadRootRecoveryActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadRootRecoveryActorResponse" }
+    method { name: "ReadRootScopeStatus" input_type: ".pangrova.protocol.meta.v1.ReadRootScopeStatusRequest" output_type: ".pangrova.protocol.meta.v1.ReadRootScopeStatusResponse" }
+    method { name: "ReadRootSnapshotSlot" input_type: ".pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest" output_type: ".pangrova.protocol.meta.v1.ReadRootSnapshotSlotResponse" }
     method { name: "MutateRootRecovery" input_type: ".pangrova.protocol.meta.v1.RootRecoveryMutationRequest" output_type: ".pangrova.protocol.meta.v1.RootRecoveryMutationResponse" }
     method { name: "ResolveRootRecoveryOperation" input_type: ".pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse" }
   }
@@ -1040,6 +2356,37 @@ file {
     method { name: "PutReservedBackup" input_type: ".pangrova.protocol.meta.v1.MetaBackupPutFrame" output_type: ".pangrova.protocol.meta.v1.MetaBackupPutAck" client_streaming: true }
     method { name: "VerifyReservedBackup" input_type: ".pangrova.protocol.meta.v1.MetaBackupVerifyRequest" output_type: ".pangrova.protocol.meta.v1.MetaBackupVerifyResponse" }
     method { name: "ReadExactBackupRange" input_type: ".pangrova.protocol.meta.v1.MetaBackupReadClaim" output_type: ".pangrova.protocol.meta.v1.MetaBackupReadFrame" server_streaming: true }
+  }
+  service {
+    name: "CoordinatorMembershipService"
+    method { name: "ReadCoordinatorEnrollment" input_type: ".pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentRequest" output_type: ".pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentResponse" }
+    method { name: "MutateCoordinatorMembership" input_type: ".pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest" output_type: ".pangrova.protocol.meta.v1.CoordinatorMembershipMutationResponse" }
+    method { name: "ResolveCoordinatorMembership" input_type: ".pangrova.protocol.meta.v1.ResolveCoordinatorMembershipRequest" output_type: ".pangrova.protocol.meta.v1.ResolveCoordinatorMembershipResponse" }
+    method { name: "ReadCoordinatorCatalogBaseline" input_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineRequest" output_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineResponse" }
+    method { name: "ReadCoordinatorCatalogInvalidation" input_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationRequest" output_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationResponse" }
+    method { name: "ReadCoordinatorCatalogConfigPolicy" input_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyRequest" output_type: ".pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyResponse" }
+  }
+  service {
+    name: "RootDirectoryReadService"
+    method { name: "ResolveScopeRoute" input_type: ".pangrova.protocol.meta.v1.ResolveScopeRouteRequest" output_type: ".pangrova.protocol.meta.v1.ResolveScopeRouteResponse" }
+  }
+  service {
+    name: "SourceBootstrapService"
+    method { name: "InstallCatalogConfigQualification" input_type: ".pangrova.protocol.meta.v1.InstallCatalogConfigQualificationRequest" output_type: ".pangrova.protocol.meta.v1.SourceBootstrapMutationResponse" }
+    method { name: "ResolveCatalogConfigQualification" input_type: ".pangrova.protocol.meta.v1.ResolveCatalogConfigQualificationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveSourceBootstrapResponse" }
+    method { name: "MutateSourceBootstrap" input_type: ".pangrova.protocol.meta.v1.SourceBootstrapMutationRequest" output_type: ".pangrova.protocol.meta.v1.SourceBootstrapMutationResponse" }
+    method { name: "ResolveSourceBootstrap" input_type: ".pangrova.protocol.meta.v1.ResolveSourceBootstrapRequest" output_type: ".pangrova.protocol.meta.v1.ResolveSourceBootstrapResponse" }
+  }
+  service {
+    name: "RootGroupProvisionService"
+    method { name: "MutateRootGroup" input_type: ".pangrova.protocol.meta.v1.RootGroupMutationRequest" output_type: ".pangrova.protocol.meta.v1.RootGroupMutationResponse" }
+    method { name: "ResolveRootGroup" input_type: ".pangrova.protocol.meta.v1.ResolveRootGroupRequest" output_type: ".pangrova.protocol.meta.v1.ResolveRootGroupResponse" }
+    method { name: "ReadRootGroupStatus" input_type: ".pangrova.protocol.meta.v1.ReadRootGroupStatusRequest" output_type: ".pangrova.protocol.meta.v1.ReadRootGroupStatusResponse" }
+  }
+  service {
+    name: "SourceAuthorityService"
+    method { name: "MutateSourceAuthority" input_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
+    method { name: "ResolveSourceAuthority" input_type: ".pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"

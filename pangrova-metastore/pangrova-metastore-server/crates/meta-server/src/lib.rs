@@ -10,3 +10,9 @@ pub mod current_root_authority;
 
 pub mod system_clock;
 mod root_provider_assembly;
+
+pub mod remote_root_authority;
+
+mod user_admission;
+
+#[cfg(test)] mod signed_cluster_qualification;

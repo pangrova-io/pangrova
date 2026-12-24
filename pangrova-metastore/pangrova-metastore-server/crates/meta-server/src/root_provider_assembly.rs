@@ -23,7 +23,7 @@ impl RootProviderAssembly{
   Ok(Self{authority,admin,peer_identity:peer.identity.clone(),https:config.https,dns:config.dns,certificate:config.certificate,local,clock,crypto,limits,connect,recovery,ack})
  }
  pub fn context(&self,placement:meta_protocol::state_model::GroupPlacementIdentity)->GroupRecoveryRuntime{
-  GroupRecoveryRuntime{placement,clock:self.clock.clone(),authority:self.authority.clone(),local:self.local.clone(),recovery_timeout:self.recovery}
+  GroupRecoveryRuntime{placement,clock:self.clock.clone(),crypto:self.crypto.clone(),authority:self.authority.clone(),local:self.local.clone(),recovery_timeout:self.recovery}
  }
  pub fn authority(&self)->Arc<dyn SnapshotArchiveAuthority>{self.authority.clone()}
  pub fn local(&self)->LocalRootRecoveryIdentity{self.local.clone()}

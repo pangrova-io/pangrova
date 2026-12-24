@@ -31,6 +31,7 @@ fn bytes(p:&mut Vec<u8>,raw:&[u8])->Result<(),CodecError>{p.extend(u32::try_from
 fn read_bytes<'a>(r:&mut Cursor<'a>,max:usize)->Result<&'a[u8],CodecError>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>max{return Err(CodecError::Bounds)}r.take(n)}
 
 impl ArchiveAction{
+ pub fn requires_live_ordinary_floor(&self)->bool{!matches!(self,Self::RootBackup(_)|Self::Acknowledge{..}|Self::ClaimRecovery{..}|Self::RebindRecoveryBarrier{..})}
  fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
   let mut p=Vec::new();match self{
    Self::RootBackup(v)=>v.append(&mut p)?,
@@ -73,6 +74,7 @@ impl ArchiveControlCommand{
   self.route.validate()?;self.observed_at.validate()?;if self.observed_at.nano%1000!=0||self.activation_version==0{return Err(CodecError::Bounds)}let mut r=Cursor::new(&self.actor);let actor=ArchiveAuthority::read(&mut r)?;r.finish()?;let action=ArchiveAction::decode(&self.action,limits)?;
   match &action{ArchiveAction::RootBackup(_) if self.route.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>return Err(CodecError::Inconsistent),ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
  }
+ pub fn requires_live_ordinary_floor(&self,max_command_bytes:usize)->Result<bool,CodecError>{let(_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;Ok(action.requires_live_ordinary_floor())}
  pub fn is_root_backup_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
   let (_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;
   Ok(self.route.scope_id==crate::root_directory_model::ROOT_DIRECTORY_SCOPE&&matches!(action,ArchiveAction::RootBackup(_)))
@@ -94,10 +96,10 @@ pub enum ArchiveControlOutcome{Updated{state_sha256:Hash},Retired{root_commitmen
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::{TypedCommand,RenewOwnedCommand,RenewOwnedIntent,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt_archive_model::retention::{ArchiveGenesis,FEATURE_ARCHIVE},immutable_root_ref::ObjectProvider};
+ use crate::{command_model::{TypedCommand,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt_archive_model::retention::ArchiveGenesis,immutable_root_ref::ObjectProvider};
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  #[test]fn recovery_has_distinct_canonical_action_and_exact_prior_barrier(){
-  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:b"scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let limits=ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192};
   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:2},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
   let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",7,t(100),t(200));
@@ -108,16 +110,19 @@ mod tests{
   let malformed=ArchiveAction::RebindRecoveryBarrier{sequence:1,prior_barrier_sha256:[0;32],backup,receipt:None,index:None};assert!(ArchiveControlCommand::new(route,1,t(100),[1;32],[2;32],&actor,&malformed,limits).is_err());
  }
  #[test]fn one_canonical_control_and_normal_archive_sidecar_outside_stable_intent(){
-  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:b"scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let genesis=ArchiveGenesis::new(route.cluster_incarnation.clone(),route.scope_id.clone(),super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/original".into()},t(100),1000,60000,1024*1024,8192).unwrap();
   let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};let limits=genesis.retention.limits(&budget).unwrap();
   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
   let command=TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(101),genesis.root.commitment(limits).unwrap(),sha(&genesis.retention.encode(0).unwrap()),&actor,&ArchiveAction::AdvanceWatermark,limits).unwrap());
   let raw=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&raw,command.required_features(),1,32768).unwrap(),command);
   assert!(TypedCommand::decode_payload(&raw,0,1,32768).is_err());let mut malformed=raw.clone();malformed.push(0);assert!(TypedCommand::decode_payload(&malformed,command.required_features(),1,32768).is_err());
-  let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op".to_vec(),owner_id:"owner".into(),owner_incarnation:"inc".into(),lease_millis:1000,absolute_deadline:t(120)};
-  let digest=intent.digest().unwrap();let mut normal=RenewOwnedCommand{route,intent_sha256:digest,intent,observed_at:t(101),activation_version:1,archive_evidence:None};
-  let without=TypedCommand::RenewOwned(normal.clone()).encode_payload(32768).unwrap();normal.archive_evidence=Some(genesis.empty_evidence(&budget).unwrap());assert_eq!(normal.intent.digest().unwrap(),digest);
-  let typed=TypedCommand::RenewOwned(normal);let with=typed.encode_payload(32768).unwrap();assert_ne!(without,with);assert_eq!(TypedCommand::decode_payload(&with,FEATURE_RENEW_OWNED|FEATURE_ARCHIVE,1,32768).unwrap(),typed);assert!(TypedCommand::decode_payload(&with,FEATURE_RENEW_OWNED,1,32768).is_err());
+  use crate::execution_owner_model::{ExecutionOwnerCommand,ExecutionOwnerIntent,ExecutionAction};
+  use crate::coordinator_model::{CoordinatorFence,CoordinatorIdentity};
+
+  let intent=ExecutionOwnerIntent{operation_id:b"op".to_vec(),execution_id:String::new(),owner:CoordinatorFence{identity:CoordinatorIdentity{coordinator_id:"owner".into(),incarnation:"inc".into()},generation:1,token:1},action:ExecutionAction::RenewOwned{lease_millis:1000},absolute_deadline:t(120)};
+  let digest=intent.digest().unwrap();let mut normal=ExecutionOwnerCommand::from_intent(&intent,route,[7;32],1,t(101),1,None).unwrap();
+  let without=TypedCommand::ExecutionOwner(normal.clone()).encode_payload(32768).unwrap();normal.archive_evidence=Some(genesis.empty_evidence(&budget).unwrap());assert_eq!(normal.intent().unwrap().digest().unwrap(),digest);
+  let typed=TypedCommand::ExecutionOwner(normal);let with=typed.encode_payload(32768).unwrap();assert_ne!(without,with);assert_eq!(TypedCommand::decode_payload(&with,typed.required_features(),1,32768).unwrap(),typed);assert!(TypedCommand::decode_payload(&with,FEATURE_RENEW_OWNED,1,32768).is_err());
  }
 }

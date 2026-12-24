@@ -24,6 +24,12 @@ fn end_after(duration:Duration)->io::Result<Instant>{
 pub struct LocalPlacementGrant{
     pub placement:GroupPlacementIdentity,pub process_incarnation:Vec<u8>,
     pub membership:PersistedStoredMembership,pub peer_leaf_sha256:[u8;32],
+    pub descriptor:meta_protocol::root_directory_model::GroupDescriptor,
+    pub qualified:meta_protocol::group_provision_model::QualifiedGroupProvision,
+    pub root_applied:meta_protocol::storage_model::PersistedLogId,
+}
+impl LocalPlacementGrant{
+    fn same_enrollment(&self,newer:&Self)->bool{self.placement==newer.placement&&self.process_incarnation==newer.process_incarnation&&self.membership==newer.membership&&self.peer_leaf_sha256==newer.peer_leaf_sha256&&self.descriptor==newer.descriptor&&self.qualified==newer.qualified&&self.root_applied.at_or_before(newer.root_applied)}
 }
 pub trait HostAuthority:CommittedPeerResolver+PeerEndpointResolver{
     fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])
@@ -213,7 +219,7 @@ impl<R:meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHos
 /// peer listener. Only an independently verified signed enrollment and
 /// exact launcher process identity may enter this explicit root path.
 pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolver>(
-    validated:ValidatedHost,mode:RootStart,
+    mut validated:ValidatedHost,mode:RootStart,
     verified:Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,genesis_command:meta_protocol::root_genesis::RootGenesisCommand,actual_process_incarnation:&[u8],
     current:Arc<R>,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,
     provider:Arc<CryptoProvider>
@@ -222,9 +228,10 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     use meta_raft::node::{PreparedRootBootstrap,RunningRootBootstrap};
     let end=end_after(validated.startup)?;
     if validated.groups.len()!=1{return Err(fail("explicit initial root host requires exactly one local group"))}
+    let backup_provider=validated.take_root_provider()?;
     let spec=validated.groups.into_iter().next().ok_or_else(||fail("missing local root"))?;
     let tls=trust(validated.tls)?;
-    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(validated.backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
+    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
         clock.clone(),provider.clone(),validated.connect,validated.recovery_operation,validated.ack_persistence,validated.provider_io_workers)?;
     let recovery=assembly.context(spec.placement.clone());
     let now=clock.now()?;
@@ -260,7 +267,7 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
         running.recovery=Some((assembly.bind(group.clone(),Arc::new(collector.clone()))?,assembly.admin_certificate()));
         let (service,_registration)=PeerService::new(vec![group.clone()],resolver,assembly.authority(),validated.max_groups,validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
-            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)))?;
+            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)),Arc::new(Semaphore::new(validated.root_directory_requests)),None)?;
         let (stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
         let (ready_tx,ready_rx)=oneshot::channel();
         running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity,tls.ca,ready_tx,async move{let _=stop_rx.await;})));
@@ -298,9 +305,10 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
 )->io::Result<RunningHost>{
     let end=end_after(validated.startup)?;
     let root_index=validated.groups.iter().position(|v|v.placement.group_id==root_group_id).ok_or_else(||fail("explicit current local root placement absent"))?;
+    let backup_provider=validated.take_root_provider()?;
     let spec=validated.groups.remove(root_index);
     let tls=trust(validated.tls)?;
-    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(validated.backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
+    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
         clock.clone(),provider.clone(),validated.connect,validated.recovery_operation,validated.ack_persistence,validated.provider_io_workers)?;
     let recovery=assembly.context(spec.placement.clone());
     let permits=Arc::new(Semaphore::new(validated.blocking_workers));
@@ -327,7 +335,7 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
         running.recovery=Some((assembly.bind(group.clone(),Arc::new(factory))?,assembly.admin_certificate()));
         let (service,registration)=PeerService::new(vec![group.clone()],current.clone(),assembly.authority(),validated.max_groups,validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
-            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)))?;
+            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)),Arc::new(Semaphore::new(validated.root_directory_requests)),None)?;
         let (stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
         let (ready_tx,ready_rx)=oneshot::channel();
         running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity.clone(),tls.ca,ready_tx,async move{let _=stop_rx.await;})));
@@ -350,15 +358,16 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
             let crypto=provider.clone();let identity=tls.identity.clone();let io_permits=permits.clone();let connect=validated.connect;
             let prepared=PreparedGroup::open_existing(&spec.directory,&spec.placement,spec.storage,spec.raft,
                 move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits),permits.clone(),assembly.context(spec.placement.clone())).await?;
-            if current.authorize_local(&spec.placement,tls.leaf).await?!=grant{return Err(fail("colocated group enrollment changed during durable open"))}
-            let node=prepared.authorize_existing(&grant.membership)?.run();
+            let fresh=current.authorize_local(&spec.placement,tls.leaf).await?;
+            if !grant.same_enrollment(&fresh){return Err(fail("colocated group enrollment changed during durable open"))}
+            let node=prepared.authorize_existing_target(&fresh.descriptor,&fresh.qualified,fresh.root_applied,tls.leaf,actual_process_incarnation)?.run();
             // Put the running owner under host shutdown custody *before*
             // registering it, so registration/recovery error never leaks it.
             running.groups.insert(node.placement().group_id.clone(),node.clone());
             registration.register(node.clone())?;
             node.wait_for_recovery(remaining(end)?).await?;
             let now=current.authorize_local(node.placement(),tls.leaf).await?;
-            if now.placement!=*node.placement()||now.peer_leaf_sha256!=tls.leaf||now.process_incarnation!=actual_process_incarnation{
+            if !fresh.same_enrollment(&now)||now.placement!=*node.placement()||now.peer_leaf_sha256!=tls.leaf||now.process_incarnation!=actual_process_incarnation{
                 return Err(fail("colocated group enrollment changed during recovery"))
             }
             node.require_current_membership(&now.membership).await?;
@@ -408,34 +417,54 @@ pub struct UserListenerConfig{
     pub(crate) per_connection:usize,
     pub(crate) max_message_bytes_total:usize,
     pub(crate) startup:Duration,
+    pub(crate) admission:crate::user_admission::UserAdmissionLimits,
 }
 impl RunningHost{
     pub async fn start_user_listener(self,root_group_id:&[u8],cfg:UserListenerConfig,
-        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>)->io::Result<RunningUserHost>{
+        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,crypto:Arc<CryptoProvider>)->io::Result<RunningUserHost>{
         // Only the host's exact Arc roster, not a second independently
         // configured group map. Caller route still checked by each service.
         let run=async{
             if cfg.bind.port()==0||cfg.max_groups==0||self.groups.len()>cfg.max_groups||
                 cfg.requests==0||cfg.requests>Semaphore::MAX_PERMITS||cfg.admin_requests==0||cfg.provider_control_requests==0||cfg.per_connection==0||
-                cfg.per_connection>cfg.requests||cfg.requests.checked_add(cfg.admin_requests).and_then(|n|n.checked_add(cfg.provider_control_requests)).and_then(|n|n.checked_mul(16*1024)).is_none_or(|v|v>cfg.max_message_bytes_total){
+                cfg.per_connection>cfg.requests||cfg.admission.charged_bytes(cfg.requests,cfg.admin_requests,cfg.provider_control_requests,cfg.per_connection)?!=cfg.max_message_bytes_total{
                 return Err(fail("invalid finite user listener admission"));
             }
             let root=self.group(root_group_id).ok_or_else(||fail("exact local root owner missing"))?;
             let tls=trust(cfg.tls)?;
             let end=end_after(cfg.startup)?;
-            let service=meta_service::anchor_service::AnchorService::new(root.clone(),self.groups.values().cloned().collect(),
-                cfg.max_groups,clock.clone(),Arc::new(Semaphore::new(cfg.requests)))?;
+            let ordinary=Arc::new(Semaphore::new(cfg.requests));
+            let seal=Arc::new(meta_service::read_cursor_seal::ReadCursorSeal::new(crypto)?);
+            let service=meta_service::anchor_service::ExecutionOwnerService::new(root.clone(),self.groups.values().cloned().collect(),
+                cfg.max_groups,clock.clone(),ordinary.clone())?;
+            let directory=meta_service::directory_route_service::RootDirectoryReadService::new(root.clone(),clock.clone(),ordinary.clone());
+            let workers=meta_service::worker_registry_service::WorkerRegistryService::new(root.clone(),self.groups.values().cloned().collect(),
+                cfg.max_groups,clock.clone(),ordinary.clone(),cfg.admission.worker_list_sessions,cfg.admission.worker_scan_bytes,seal.clone())?;
+            let coordinators=meta_service::coordinator_membership_service::CoordinatorMembershipService::new(root.clone(),clock.clone(),ordinary,seal,
+                cfg.admission.catalog_sessions,cfg.admission.catalog_capture_records,cfg.admission.catalog_capture_bytes,cfg.admission.catalog_total_bytes,
+                cfg.admission.catalog_workflow_millis)?;
             let admin=meta_service::root_recovery_service::RootRecoveryService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.admin_requests)));
-            let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root,clock,Arc::new(Semaphore::new(cfg.provider_control_requests)));
+            let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.provider_control_requests)));
+            let source=meta_service::source_authority_service::SourceAuthorityService::new(root.clone(),clock.clone(),cfg.admission.source_requests)?;
+            let bootstrap=meta_service::source_bootstrap_service::SourceBootstrapService::new(root.clone(),clock.clone(),cfg.admission.source_bootstrap_requests)?;
+            let groups=meta_service::root_group_service::RootGroupProvisionService::new(root,clock,cfg.admission.group_provision_requests)?;
             let listener=timeout_at(end,TcpListener::bind(cfg.bind)).await.map_err(|_|fail("user listener bind deadline"))??;
             let (stop,recv)=oneshot::channel();let (ready,started)=oneshot::channel();
             let mut task=tokio::spawn(async move{
                 use tonic::transport::{Server,ServerTlsConfig};
                 let tls=ServerTlsConfig::new().identity(tls.identity).client_ca_root(tls.ca).client_auth_optional(false);
-                let router=Server::builder().concurrency_limit_per_connection(cfg.per_connection).tls_config(tls).map_err(|_|fail("user TLS config rejected"))?
-                    .add_service(service.into_server()).add_service(admin.into_server()).add_service(provider.into_server());
+                use crate::user_admission::{ORDINARY_WIRE_BYTES,LARGE_WIRE_BYTES};
+                use meta_service::bounded_transport::bounded_incoming;
+                use meta_protocol::rpc::coordinator_membership_service_server::CoordinatorMembershipServiceServer;
+                let incoming=bounded_incoming(listener,cfg.admission.max_connections)?;
+                let router=Server::builder().concurrency_limit_per_connection(cfg.per_connection).max_concurrent_streams(Some(cfg.per_connection as u32))
+                    .tls_config(tls).map_err(|_|fail("user TLS config rejected"))?
+                    .add_service(service.into_server()).add_service(meta_protocol::rpc::root_directory_read_service_server::RootDirectoryReadServiceServer::new(directory).max_decoding_message_size(ORDINARY_WIRE_BYTES).max_encoding_message_size(ORDINARY_WIRE_BYTES)).add_service(admin.into_server()).add_service(provider.into_server())
+                    .add_service(meta_service::worker_registry_transport::WorkerRegistryTransport::new(workers))
+                    .add_service(CoordinatorMembershipServiceServer::new(coordinators).max_decoding_message_size(ORDINARY_WIRE_BYTES).max_encoding_message_size(LARGE_WIRE_BYTES))
+                    .add_service(source.into_server()).add_service(bootstrap.into_server()).add_service(groups.into_server());
                 ready.send(()).map_err(|_|fail("user startup no longer waiting"))?;
-                router.serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener),async move{let _=recv.await;}).await
+                router.serve_with_incoming_shutdown(incoming,async move{let _=recv.await;}).await
                     .map_err(|_|fail("actual user/admin/provider TLS listener stopped"))
             });
             if !matches!(timeout_at(end,started).await,Ok(Ok(())))||task.is_finished(){

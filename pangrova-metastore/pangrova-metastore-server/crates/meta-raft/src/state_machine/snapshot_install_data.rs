@@ -79,11 +79,40 @@ pub(super) enum Provenance{
  #[cfg(test)]
  Fixture(GroupDb),
 }
-pub struct SnapshotData{physical:PhysicalSnapshot,provenance:Provenance}
+/// Exact current local role for ordinary peer advertisements. Historical
+/// local selected metadata is retained independently for Raft restart.
+#[derive(Clone)]
+struct SnapshotAdvertisement{owner:GroupDb,placement:GroupPlacementIdentity,limits:SnapshotLimits,clock:Arc<dyn super::TrustedReadClock>}
+impl SnapshotAdvertisement{
+ fn require_current(&self,manifest:&[u8])->io::Result<()>{
+  use meta_storage::Family;
+  use crate::recovery_floor_guard::{self,Gate};
+  let view=self.owner.read_view().map_err(err)?;
+  if view.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).map_err(err)?.as_deref()!=Some(manifest){return Err(err("only current exact locally selected snapshot may be replicated"))}
+  let Gate::Proven(cut)=recovery_floor_guard::selected(&view,Some(&self.placement),self.limits.membership)? else{return Err(err("current physical snapshot recovery floor unavailable"))};
+  cut.require_time(self.clock.now()?)?;
+  if !cut.permits_publish(cut.floor.floor()){return Err(err("current physical snapshot advertisement held"))}
+  cut.floor.backup.require_selected_manifest(manifest,self.limits).map_err(err)
+ }
+}
+/// Bounded original physical transfer with current authority checked before
+/// every header/chunk/EOF. No new file, storage owner or provider path.
+pub struct SnapshotAdvertisementSource{source:SnapshotTransferSource,authority:SnapshotAdvertisement}
+impl SnapshotAdvertisementSource{
+ pub fn manifest(&self)->&[u8]{self.source.manifest()}
+ pub fn artifact_bytes(&self)->u64{self.source.artifact_bytes()}
+ pub fn artifact_sha256(&self)->[u8;32]{self.source.artifact_sha256()}
+ pub fn require_current(&self)->io::Result<()>{self.authority.require_current(self.source.manifest())}
+ pub fn next_chunk(&mut self)->io::Result<Option<(u64,Vec<u8>)>>{self.require_current()?;let out=self.source.next_chunk()?;self.require_current()?;Ok(out)}
+}
+pub struct SnapshotData{physical:PhysicalSnapshot,provenance:Provenance,advertisement:Option<SnapshotAdvertisement>}
 impl SnapshotData{
- pub(super) fn local(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::LocalCaptured(owner)}}
+ pub(super) fn local(physical:PhysicalSnapshot,owner:GroupDb,context:Option<&crate::recovery_floor_guard::GroupRecoveryRuntime>,limits:SnapshotLimits)->Self{
+  let advertisement=context.map(|c|SnapshotAdvertisement{owner:owner.clone(),placement:c.placement.clone(),limits,clock:c.clock.clone()});
+  Self{physical,provenance:Provenance::LocalCaptured(owner),advertisement}
+ }
  #[cfg(test)]
- pub(super) fn fixture(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::Fixture(owner)}}
+ pub(super) fn fixture(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::Fixture(owner),advertisement:None}}
  pub(super) fn incoming(mut physical:PhysicalSnapshot,target:&GroupPlacementIdentity,peer:&VerifiedPeer,authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget,deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
   let raw=physical.manifest().to_vec();let manifest=SnapshotManifest::decode(&raw,limits).map_err(err)?;
   manifest.require_scope(&target.cluster_incarnation,&target.group_id).map_err(err)?;
@@ -92,11 +121,11 @@ impl SnapshotData{
   let grants=session.0.local_grants()?;
   if grants.iter().any(|g|g.revision==0)||grants.windows(2).any(|w|w[0].route.scope_id>=w[1].route.scope_id){return Err(err("invalid exact snapshot authorization grant roster"))}
   proof.require_route_roster(grants.iter().map(|g|&g.route)).map_err(err)?;
-  Ok(Self{physical,provenance:Provenance::IncomingPending(IncomingProof{proof,session,grants,last_observed:None,permits:authority.provider_io_permits(),deadline})})
+  Ok(Self{physical,provenance:Provenance::IncomingPending(IncomingProof{proof,session,grants,last_observed:None,permits:authority.provider_io_permits(),deadline}),advertisement:None})
  }
  pub(super) async fn qualify_for_install(self,limits:SnapshotLimits)->io::Result<Self>{
-  let Self{physical,provenance}=self;
-  let Provenance::IncomingPending(mut pending)=provenance else{return Ok(Self{physical,provenance})};
+  let Self{physical,provenance,advertisement}=self;
+  let Provenance::IncomingPending(mut pending)=provenance else{return Ok(Self{physical,provenance,advertisement})};
   let permit=pending.permits.clone().acquire_owned().await.map_err(err)?;
   tokio::task::spawn_blocking(move||{
    let _permit=permit;
@@ -104,28 +133,17 @@ impl SnapshotData{
    let final_check=pending.consume(physical.manifest(),limits)?;
    // Session is dropped here; final selected state gate has no provider
    // client, network/ReadIndex callback or remote mutable capability.
-   Ok(Self{physical,provenance:Provenance::Incoming(final_check)})
+   Ok(Self{physical,provenance:Provenance::Incoming(final_check),advertisement:None})
   }).await.map_err(err)?
  }
  pub(super) fn into_parts(self)->(PhysicalSnapshot,Provenance){(self.physical,self.provenance)}
- pub fn prepare_transfer(self,max_bytes:u64,chunk:usize)->io::Result<SnapshotTransferSource>{
-  match self.provenance{
-   Provenance::LocalCaptured(owner)=>{
-    // A previously captured but superseded artifact must not be advertised.
-    // Local exact current selected bytes only. Initial root's private
-    // recovery backup is not an ordinary Raft replication snapshot.
-    let view=owner.read_view().map_err(err)?;
-    if view.read(meta_storage::Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).map_err(err)?.as_deref()!=Some(self.physical.manifest()){
-      return Err(err("only current exact locally selected snapshot may be replicated"))
-    }
-    if let Some(raw)=view.read(meta_storage::Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?{
-      let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
-      if marker.retention_released.is_none(){return Err(err("initial root private backup cannot be advertised before retention release"))}
-    }
-    drop(view);SnapshotTransferSource::prepare(self.physical,max_bytes,chunk)
-   },
-   _=>Err(err("only original selected local snapshot may be replicated")),
-  }
+ pub fn prepare_transfer(self,max_bytes:u64,chunk:usize)->io::Result<SnapshotAdvertisementSource>{
+  let Provenance::LocalCaptured(_)=self.provenance else{return Err(err("only original selected local snapshot may be replicated"))};
+  let authority=self.advertisement.ok_or_else(||err("ordinary peer snapshot requires actual live recovery authority"))?;
+  authority.require_current(self.physical.manifest())?;
+  let source=SnapshotTransferSource::prepare(self.physical,max_bytes,chunk)?;
+  authority.require_current(source.manifest())?;
+  Ok(SnapshotAdvertisementSource{source,authority})
  }
  pub(crate) fn manifest(&self)->&[u8]{self.physical.manifest()}
  #[cfg(test)]

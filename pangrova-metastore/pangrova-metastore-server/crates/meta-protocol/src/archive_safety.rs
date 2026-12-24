@@ -44,7 +44,7 @@ impl ArchiveRecoveryBarrierIdentity{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct VerifiedRetentionBarrier{
- pub actor:ArchiveAuthority,pub issued_at:PersistedLogId,pub route_sha256:Hash,pub hot_roster_count:u64,pub hot_roster_bytes:u64,pub original_verified_root:Hash,pub current_covered_root:Hash,
+ pub actor:ArchiveAuthority,pub issued_at:PersistedLogId,pub route_sha256:Hash,pub hot_roster_count:u64,pub hot_roster_bytes:u64,pub terminal_roster_count:u64,pub terminal_roster_bytes:u64,pub original_verified_root:Hash,pub current_covered_root:Hash,
  pub safe_through_revision:u64,pub safe_before:InstantValue,pub required_archive_through:InstantValue,
  pub backup:super::backup_proof::VerifiedBackupCoverage,
  pub hold_epoch:u64,pub hold_root_sha256:Hash,pub drain_frontier_sha256:Hash,pub unknown_frontier_sha256:Hash,pub recovery:Option<ArchiveRecoveryBarrierIdentity>,
@@ -52,10 +52,10 @@ pub struct VerifiedRetentionBarrier{
 impl VerifiedRetentionBarrier{
  fn append(&self,p:&mut Vec<u8>,_max:u64)->Result<(),CodecError>{
   self.actor.append(p)?;self.safe_before.validate()?;self.required_archive_through.validate()?;
-  if self.safe_through_revision==0||!self.backup.applied().at_or_before(self.issued_at)||self.backup.applied().index<self.safe_through_revision||(self.hot_roster_count==0)!=(self.hot_roster_bytes==0)||self.hold_epoch==0||self.required_archive_through<=self.safe_before{return Err(CodecError::Inconsistent)}
-  self.issued_at.append_payload(p);p.extend(self.route_sha256);p.extend(self.hot_roster_count.to_be_bytes());p.extend(self.hot_roster_bytes.to_be_bytes());p.extend(self.original_verified_root);p.extend(self.current_covered_root);p.extend(self.safe_through_revision.to_be_bytes());self.safe_before.append(p);self.required_archive_through.append(p);self.backup.append(p)?;p.extend(self.hold_epoch.to_be_bytes());p.extend(self.hold_root_sha256);p.extend(self.drain_frontier_sha256);p.extend(self.unknown_frontier_sha256);match &self.recovery{None=>p.push(0),Some(v)=>{p.push(1);v.append(p,&self.actor,self.issued_at)?}}Ok(())
+  if self.terminal_roster_count==0||self.safe_through_revision==0||!self.backup.applied().at_or_before(self.issued_at)||self.backup.applied().index<self.safe_through_revision||(self.hot_roster_count==0)!=(self.hot_roster_bytes==0)||(self.terminal_roster_count==0)!=(self.terminal_roster_bytes==0)||self.terminal_roster_count>self.hot_roster_count||self.terminal_roster_bytes>self.hot_roster_bytes||(self.terminal_roster_count==self.hot_roster_count)!=(self.terminal_roster_bytes==self.hot_roster_bytes)||self.hold_epoch==0||self.required_archive_through<=self.safe_before{return Err(CodecError::Inconsistent)}
+  self.issued_at.append_payload(p);p.extend(self.route_sha256);p.extend(self.hot_roster_count.to_be_bytes());p.extend(self.hot_roster_bytes.to_be_bytes());p.extend(self.terminal_roster_count.to_be_bytes());p.extend(self.terminal_roster_bytes.to_be_bytes());p.extend(self.original_verified_root);p.extend(self.current_covered_root);p.extend(self.safe_through_revision.to_be_bytes());self.safe_before.append(p);self.required_archive_through.append(p);self.backup.append(p)?;p.extend(self.hold_epoch.to_be_bytes());p.extend(self.hold_root_sha256);p.extend(self.drain_frontier_sha256);p.extend(self.unknown_frontier_sha256);match &self.recovery{None=>p.push(0),Some(v)=>{p.push(1);v.append(p,&self.actor,self.issued_at)?}}Ok(())
  }
- fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let v=Self{actor:ArchiveAuthority::read(r)?,issued_at:PersistedLogId::read_payload(r)?,route_sha256:hash(r)?,hot_roster_count:r.u64()?,hot_roster_bytes:r.u64()?,original_verified_root:hash(r)?,current_covered_root:hash(r)?,safe_through_revision:r.u64()?,safe_before:InstantValue::read(r)?,required_archive_through:InstantValue::read(r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(r)?,hold_epoch:r.u64()?,hold_root_sha256:hash(r)?,drain_frontier_sha256:hash(r)?,unknown_frontier_sha256:hash(r)?,recovery:match r.u8()?{0=>None,1=>Some(ArchiveRecoveryBarrierIdentity::read(r)?),_=>return Err(CodecError::Kind)}};let mut p=Vec::new();v.append(&mut p,max)?;Ok(v)}
+ fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let v=Self{actor:ArchiveAuthority::read(r)?,issued_at:PersistedLogId::read_payload(r)?,route_sha256:hash(r)?,hot_roster_count:r.u64()?,hot_roster_bytes:r.u64()?,terminal_roster_count:r.u64()?,terminal_roster_bytes:r.u64()?,original_verified_root:hash(r)?,current_covered_root:hash(r)?,safe_through_revision:r.u64()?,safe_before:InstantValue::read(r)?,required_archive_through:InstantValue::read(r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(r)?,hold_epoch:r.u64()?,hold_root_sha256:hash(r)?,drain_frontier_sha256:hash(r)?,unknown_frontier_sha256:hash(r)?,recovery:match r.u8()?{0=>None,1=>Some(ArchiveRecoveryBarrierIdentity::read(r)?),_=>return Err(CodecError::Kind)}};let mut p=Vec::new();v.append(&mut p,max)?;Ok(v)}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ArchiveSafetyBarrier{pub scope_id:Vec<u8>,pub epoch:u64,pub verified:Option<VerifiedRetentionBarrier>}
@@ -103,7 +103,7 @@ mod tests{
   let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",7,clock,horizon);
   let issued_at=PersistedLogId{term:1,node_id:1,index:8};
   let commitment=root.commitment(limits).unwrap();
-  let barrier=ArchiveSafetyBarrier{scope_id:scope,epoch:1,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at,route_sha256:[6;32],hot_roster_count:0,hot_roster_bytes:0,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:7,safe_before:InstantValue{epoch_second:99,nano:0},required_archive_through:horizon,backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
+  let barrier=ArchiveSafetyBarrier{scope_id:scope,epoch:1,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at,route_sha256:[6;32],hot_roster_count:1,hot_roster_bytes:1,terminal_roster_count:1,terminal_roster_bytes:1,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:7,safe_before:InstantValue{epoch_second:99,nano:0},required_archive_through:horizon,backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
   let require=|id,route|barrier.require_current(&actor,&root,&policy,route,b"cluster",b"group",id,clock,limits);
   assert!(require(issued_at,[6;32]).is_ok());
   assert!(require(PersistedLogId{term:1,node_id:2,index:8},[6;32]).is_err());
@@ -112,4 +112,63 @@ mod tests{
   assert!(require(issued_at,[5;32]).is_err());
   assert!(require(PersistedLogId{term:2,node_id:1,index:9},[6;32]).is_ok());
  }
+}
+
+/// Original receipt disposition. A nonterminal operation stays in the hot
+/// ledger; its complete exact original bytes are still committed by the
+/// issuer's bounded roster. It never inherits another receipt's eligibility.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum TerminalReceiptClass{EligibleTerminal,HeldNonterminal}
+impl TerminalReceiptClass{fn tag(self)->u8{match self{Self::EligibleTerminal=>1,Self::HeldNonterminal=>2}}}
+pub fn classify_terminal_receipt(scope:&[u8],r:&crate::state_model::OperationReceipt)->Result<TerminalReceiptClass,CodecError>{
+ use crate::state_model::OperationReceipt;
+ super::ReceiptKind::of(r).require_scope(scope)?;
+ Ok(match r{OperationReceipt::Worker(_)=>TerminalReceiptClass::EligibleTerminal,OperationReceipt::ExecutionOwner(r) if r.is_terminal_bulk()=>TerminalReceiptClass::EligibleTerminal,_=>TerminalReceiptClass::HeldNonterminal})
+}
+pub fn terminal_archive_scope(scope:&[u8])->bool{scope==crate::worker_model::WORKER_REGISTRY_SCOPE||scope==crate::root_directory_model::EXECUTION_OWNER_SCOPE}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct TerminalRosterCommitment{pub count:u64,pub bytes:u64,pub terminal_count:u64,pub terminal_bytes:u64,pub digest:Hash}
+pub struct TerminalHotRoster{scope:Vec<u8>,prior:PersistedLogId,budget:crate::state_model::ReceiptBudget,last:Option<Vec<u8>>,count:u64,bytes:u64,terminal_count:u64,terminal_bytes:u64,digest:Sha256}
+impl TerminalHotRoster{
+ pub fn new(scope:&[u8],prior:PersistedLogId,budget:crate::state_model::ReceiptBudget)->Result<Self,CodecError>{
+  if !terminal_archive_scope(scope)||prior.index==0{return Err(CodecError::Inconsistent)}budget.validate()?;if budget.max_count>super::retention::MAX_TERMINAL_HOT_RECEIPTS||budget.max_bytes>super::retention::MAX_TERMINAL_HOT_BYTES{return Err(CodecError::Bounds)}
+  let mut digest=Sha256::new();digest.update(b"PANGROVA-MIXED-TERMINAL-RECEIPT-ROSTER-V1\0");digest.update((scope.len()as u64).to_be_bytes());digest.update(scope);digest.update(prior.term.to_be_bytes());digest.update(prior.node_id.to_be_bytes());digest.update(prior.index.to_be_bytes());
+  Ok(Self{scope:scope.to_vec(),prior,budget,last:None,count:0,bytes:0,terminal_count:0,terminal_bytes:0,digest})
+ }
+ pub fn observe(&mut self,relative:&[u8],raw:&[u8])->Result<(),CodecError>{
+  use crate::state_model::{self,decode_operation_receipt};
+  if self.last.as_ref().is_some_and(|p|p.as_slice()>=relative){return Err(CodecError::Inconsistent)}
+  let receipt=decode_operation_receipt(raw,self.budget.max_receipt_payload as usize,self.budget.max_roster_anchors as usize)?;
+  let operation=receipt.operation_id()?;
+  if state_model::receipt_key(1,&self.scope,operation)?.get(9..)!=Some(relative)||receipt.applied_revision()?>self.prior.index||receipt.encode(self.budget.max_receipt_payload as usize)?!=raw{return Err(CodecError::Inconsistent)}
+  let class=classify_terminal_receipt(&self.scope,&receipt)?;
+  let size=state_model::operation_receipt_storage_bytes(&self.scope,&receipt,self.budget.max_receipt_payload as usize)?;
+  self.count=self.count.checked_add(1).ok_or(CodecError::Bounds)?;self.bytes=self.bytes.checked_add(size).ok_or(CodecError::Bounds)?;
+  if self.count>self.budget.used_count||self.bytes>self.budget.used_bytes{return Err(CodecError::Inconsistent)}
+  if class==TerminalReceiptClass::EligibleTerminal{self.terminal_count=self.terminal_count.checked_add(1).ok_or(CodecError::Bounds)?;self.terminal_bytes=self.terminal_bytes.checked_add(size).ok_or(CodecError::Bounds)?;}
+  self.digest.update([class.tag()]);self.digest.update((relative.len()as u64).to_be_bytes());self.digest.update(relative);self.digest.update((raw.len()as u64).to_be_bytes());self.digest.update(raw);self.last=Some(relative.to_vec());Ok(())
+ }
+ pub fn finish(self)->Result<TerminalRosterCommitment,CodecError>{
+  if self.count!=self.budget.used_count||self.bytes!=self.budget.used_bytes{return Err(CodecError::Inconsistent)}
+  Ok(TerminalRosterCommitment{count:self.count,bytes:self.bytes,terminal_count:self.terminal_count,terminal_bytes:self.terminal_bytes,digest:self.digest.finalize().into()})
+ }
+}
+
+#[cfg(test)]
+#[test]
+fn original_mixed_roster_counts_exact_nonempty_anchor_and_holds_acquire(){
+ use crate::{command_model::AnchorReceipt,coordinator_model::{CoordinatorFence,CoordinatorIdentity},execution_owner_model::{ExecutionOwnerOutcome,ExecutionOwnerReceipt},root_directory_model::EXECUTION_OWNER_SCOPE,state_model::{self,OperationReceipt,ReceiptBudget}};
+ let t=|epoch_second|InstantValue{epoch_second,nano:0};let scope=EXECUTION_OWNER_SCOPE;let id=PersistedLogId{term:2,node_id:1,index:10};
+ let owner=CoordinatorFence{identity:CoordinatorIdentity{coordinator_id:"coordinator".into(),incarnation:"incarnation".into()},generation:1,token:1};
+ let anchor=AnchorReceipt{execution_id:"execution".into(),owner_id:owner.identity.coordinator_id.clone(),owner_incarnation:owner.identity.incarnation.clone(),fencing_token:7,acquired_at:t(1),expires_at:t(40)};
+ let acquired=OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:b"acquire".to_vec(),intent_sha256:[1;32],absolute_deadline:t(15),applied_revision:4,owner:owner.clone(),outcome:ExecutionOwnerOutcome::Anchor{anchor:anchor.clone(),anchor_version:1,recovery_drain_state:0}});
+ let renewed=OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:b"renewed".to_vec(),intent_sha256:[2;32],absolute_deadline:t(20),applied_revision:8,owner,outcome:ExecutionOwnerOutcome::RenewedOwned{anchors:vec![anchor]}});
+ let raw_a=acquired.encode(32768).unwrap();let raw_r=renewed.encode(32768).unwrap();let key_a=state_model::receipt_key(1,scope,b"acquire").unwrap();let key_r=state_model::receipt_key(1,scope,b"renewed").unwrap();
+ let bytes_a=state_model::operation_receipt_storage_bytes(scope,&acquired,32768).unwrap();let bytes_r=state_model::operation_receipt_storage_bytes(scope,&renewed,32768).unwrap();
+ let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:1024*1024,used_count:2,used_bytes:bytes_a+bytes_r};
+ assert_eq!(classify_terminal_receipt(scope,&acquired).unwrap(),TerminalReceiptClass::HeldNonterminal);let object=crate::immutable_root_ref::ImmutableObjectRef{provider:crate::immutable_root_ref::ObjectProvider::S3,scope_sha256:[9;32],object_key:"archive/acquired".into(),version_id:"original".into(),size_bytes:raw_a.len()as i64,content_sha256:crate::receipt_archive_model::sha(&raw_a)};let leaf=crate::receipt_archive_model::ArchiveLeaf{scope_id:scope.to_vec(),operation_id:b"acquire".to_vec(),kind:crate::receipt_archive_model::ReceiptKind::ExecutionOwner,intent_sha256:[1;32],absolute_deadline:t(15),applied_revision:4,object,offset:0,length:raw_a.len()as u64,receipt_sha256:crate::receipt_archive_model::sha(&raw_a)};assert!(leaf.verify_receipt_bytes(&raw_a,crate::receipt_archive_model::ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192}).is_err());assert_eq!(classify_terminal_receipt(scope,&renewed).unwrap(),TerminalReceiptClass::EligibleTerminal);assert!(classify_terminal_receipt(crate::worker_model::WORKER_REGISTRY_SCOPE,&acquired).is_err());
+ let mut complete=TerminalHotRoster::new(scope,id,budget).unwrap();complete.observe(&key_a[9..],&raw_a).unwrap();complete.observe(&key_r[9..],&raw_r).unwrap();let c=complete.finish().unwrap();assert_eq!((c.count,c.bytes,c.terminal_count,c.terminal_bytes),(2,bytes_a+bytes_r,1,bytes_r));
+ let mut omitted=TerminalHotRoster::new(scope,id,budget).unwrap();omitted.observe(&key_r[9..],&raw_r).unwrap();assert!(omitted.finish().is_err());
+ let mut bad=TerminalHotRoster::new(scope,id,budget).unwrap();assert!(bad.observe(&key_a[9..],&raw_r).is_err());let mut bad=TerminalHotRoster::new(scope,id,budget).unwrap();bad.observe(&key_r[9..],&raw_r).unwrap();assert!(bad.observe(&key_a[9..],&raw_a).is_err());
+ let mut held=TerminalHotRoster::new(scope,id,ReceiptBudget{used_count:1,used_bytes:bytes_a,..budget}).unwrap();held.observe(&key_a[9..],&raw_a).unwrap();assert_eq!(held.finish().unwrap().terminal_count,0);
 }

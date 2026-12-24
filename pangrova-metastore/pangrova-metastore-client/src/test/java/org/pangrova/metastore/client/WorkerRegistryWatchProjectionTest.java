@@ -65,14 +65,36 @@ final class WorkerRegistryWatchProjectionTest {
                 ByteString.copyFromUtf8("fixture-seal"));
     }
     private static Event event(long sequence, Lease lease, boolean staticChanged) {
-        return new Event(new Position(sequence, log(lease.revision())), lease, staticChanged);
+        return new Event(new Position(sequence, log(lease.revision())), lease, staticChanged, false);
     }
     private static WorkerRegistryWatchProjection one(StaticRecord record) {
         var projection = new WorkerRegistryWatchProjection(8, 16384, Duration.ofSeconds(30));
         projection.beginList(cut(2), NOW);
-        assertTrue(projection.listPage(cut(2), List.of(new Member(record, lease(record, 2, Lifecycle.READY))), false,
+        assertTrue(projection.listPage(cut(2), List.of(new Member(record, lease(record, 2, Lifecycle.READY), false)), false,
                 Optional.of(cursor(2, 1, 2)), NOW));
         return projection;
+    }
+
+    @Test
+    void exactTransportFenceEventDoesNotRetireOrRenewHistoricalLease() {
+        var projection = new WorkerRegistryWatchProjection(8, 4L * 1024 * 1024,
+                Duration.ofSeconds(30), () -> 0L);
+        var staticRecord = record(fence("worker", 1, 1, 1), 1, "inventory");
+        var originalLease = lease(staticRecord, 2, Lifecycle.READY);
+        var original = new Member(staticRecord, originalLease, false);
+        var initialCursor = cursor(2, 1, 2);
+        projection.beginList(cut(2), NOW);
+        assertTrue(projection.listPage(cut(2), List.of(original), false, Optional.of(initialCursor), NOW));
+        var event = new Event(new Position(2, log(3)), originalLease, false, true);
+        var fenced = cursor(3, 2, 3);
+        assertTrue(projection.watchPage(initialCursor, cut(3), List.of(event), fenced, false, Map.of(), NOW));
+        var selected = projection.selected(NOW).orElseThrow().members().get("worker");
+        assertTrue(selected.transportFenced());
+        assertEquals(originalLease, selected.lease());
+        assertEquals(Lifecycle.READY, selected.lease().lifecycle());
+        var renewed = lease(staticRecord, 4, Lifecycle.READY);
+        assertFalse(projection.watchPage(fenced, cut(4), List.of(event(3, renewed, false)),
+                cursor(4, 3, 4), false, Map.of(), NOW));
     }
 
     @Test void immutableWireValuesCannotExposeMutableStateAndMonotonicOverflowRejects() {
@@ -102,18 +124,18 @@ final class WorkerRegistryWatchProjectionTest {
         var a = record(fence("a", 1, 1, 1), 1, "a");
         var b = record(fence("b", 1, 1, 2), 2, "b");
         p.beginList(cut(3), NOW);
-        assertTrue(p.listPage(cut(3), List.of(new Member(a, lease(a, 1, Lifecycle.REGISTERED))), true, Optional.empty(), NOW));
+        assertTrue(p.listPage(cut(3), List.of(new Member(a, lease(a, 1, Lifecycle.REGISTERED), false)), true, Optional.empty(), NOW));
         assertTrue(p.selected(NOW).isEmpty());
-        assertFalse(p.listPage(cut(4), List.of(new Member(b, lease(b, 2, Lifecycle.REGISTERED))), false,
+        assertFalse(p.listPage(cut(4), List.of(new Member(b, lease(b, 2, Lifecycle.REGISTERED), false)), false,
                 Optional.of(cursor(4, 2, 2)), NOW));
         assertTrue(p.selected(NOW).isEmpty());
         p.beginList(cut(3), NOW);
-        var member = new Member(a, lease(a, 1, Lifecycle.REGISTERED));
+        var member = new Member(a, lease(a, 1, Lifecycle.REGISTERED), false);
         assertFalse(p.listPage(cut(3), List.of(member, member), false, Optional.of(cursor(3, 1, 1)), NOW));
         assertTrue(p.selected(NOW).isEmpty());
         p.beginList(cut(3), NOW);
         assertTrue(p.listPage(cut(3), List.of(member), true, Optional.empty(), NOW));
-        assertTrue(p.listPage(cut(3), List.of(new Member(b, lease(b, 2, Lifecycle.READY))), false,
+        assertTrue(p.listPage(cut(3), List.of(new Member(b, lease(b, 2, Lifecycle.READY), false)), false,
                 Optional.of(cursor(3, 2, 2)), NOW));
         assertEquals(2, p.selected(NOW).orElseThrow().members().size());
     }
@@ -173,12 +195,12 @@ final class WorkerRegistryWatchProjectionTest {
         var s = record(fence("a", 1, 1, 1), 1, "four");
         var p = new WorkerRegistryWatchProjection(1, s.canonicalSize() - 1, Duration.ofSeconds(30));
         p.beginList(cut(2), NOW);
-        assertFalse(p.listPage(cut(2), List.of(new Member(s, lease(s, 1, Lifecycle.READY))), false,
+        assertFalse(p.listPage(cut(2), List.of(new Member(s, lease(s, 1, Lifecycle.READY), false)), false,
                 Optional.of(cursor(2, 1, 1)), NOW));
         assertTrue(p.selected(NOW).isEmpty());
         var other = record(fence("b", 1, 1, 2), 1, "x");
         p.beginList(cut(2), NOW);
-        assertFalse(p.listPage(cut(2), List.of(new Member(other, lease(other, 3, Lifecycle.READY))), false,
+        assertFalse(p.listPage(cut(2), List.of(new Member(other, lease(other, 3, Lifecycle.READY), false)), false,
                 Optional.of(cursor(2, 1, 1)), NOW));
         p.beginList(cut(2), NOW);
         assertTrue(p.listPage(cut(2), List.of(), false, Optional.of(cursor(2, 0, 0)), NOW));
@@ -211,7 +233,7 @@ final class WorkerRegistryWatchProjectionTest {
         var p = new WorkerRegistryWatchProjection(8, 16384, Duration.ofSeconds(30), ticks::get);
         var s = record(fence("a", 1, 1, 1), 1, "static");
         p.beginList(cut(2), NOW);
-        assertTrue(p.listPage(cut(2), List.of(new Member(s, lease(s, 2, Lifecycle.READY))), false,
+        assertTrue(p.listPage(cut(2), List.of(new Member(s, lease(s, 2, Lifecycle.READY), false)), false,
                 Optional.of(cursor(2, 1, 2)), NOW));
         ticks.set(Duration.ofSeconds(19).toNanos());
         assertTrue(p.selected(NOW.plusSeconds(10)).isPresent());
@@ -221,7 +243,7 @@ final class WorkerRegistryWatchProjectionTest {
         ticks.set(Duration.ofSeconds(21).toNanos());
         var newer = new Cut(ROUTE, 1, 1, log(3), NOW.plusSeconds(10), NOW.plusSeconds(31));
         p.beginList(newer, NOW.plusSeconds(10));
-        assertTrue(p.listPage(newer, List.of(new Member(s, lease(s, 2, Lifecycle.READY))), false,
+        assertTrue(p.listPage(newer, List.of(new Member(s, lease(s, 2, Lifecycle.READY), false)), false,
                 Optional.of(cursor(3, 1, 2)), NOW.plusSeconds(10)));
         ticks.set(Duration.ofSeconds(22).toNanos());
         assertTrue(p.selected(NOW.plusSeconds(12)).isPresent());
@@ -234,7 +256,7 @@ final class WorkerRegistryWatchProjectionTest {
         var p = new WorkerRegistryWatchProjection(8, 16384, Duration.ofSeconds(5), ticks::get);
         var s = record(fence("a", 1, 1, 1), 1, "static");
         p.beginList(cut(2), NOW);
-        assertTrue(p.listPage(cut(2), List.of(new Member(s, lease(s, 2, Lifecycle.READY))), true,
+        assertTrue(p.listPage(cut(2), List.of(new Member(s, lease(s, 2, Lifecycle.READY), false)), true,
                 Optional.empty(), NOW));
         ticks.set(Duration.ofSeconds(5).toNanos());
         assertFalse(p.listPage(cut(2), List.of(), false, Optional.of(cursor(2, 1, 2)), NOW));
@@ -245,7 +267,7 @@ final class WorkerRegistryWatchProjectionTest {
         var fresh = new Cut(ROUTE, 1, 1, log(3), later, later.plusSeconds(20));
         var watchCut = new Cut(ROUTE, 1, 1, log(7), later, later.plusSeconds(20));
         p.beginList(fresh, later);
-        assertTrue(p.listPage(fresh, List.of(new Member(s, lease(s, 2, Lifecycle.READY))), false,
+        assertTrue(p.listPage(fresh, List.of(new Member(s, lease(s, 2, Lifecycle.READY), false)), false,
                 Optional.of(cursor(3, 1, 2)), later));
         assertTrue(p.watchPage(cursor(3, 1, 2), watchCut, List.of(event(2, lease(s, 4, Lifecycle.READY), false)),
                 cursor(4, 2, 4), true, Map.of(), later));

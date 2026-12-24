@@ -11,7 +11,7 @@ struct CoordinatorRegistryWrite {family:Family,key:Vec<u8>,old:Option<Vec<u8>>,n
 fn write(writes:&mut Vec<CoordinatorRegistryWrite>,family:Family,key:Vec<u8>,old:Option<Vec<u8>>,new:Vec<u8>)->io::Result<()> {if writes.iter().any(|w|w.family==family&&w.key==key){return Err(err("duplicate coordinator planned key"))}writes.push(CoordinatorRegistryWrite{family,key,old,new});Ok(())}
 fn credential(view:&ReadView<'_>,g:u64,cert:[u8;32],previous:u64)->io::Result<(Vec<u8>,Option<Vec<u8>>,Option<CoordinatorCredentialIndex>)>{let key=coordinator_model::credential_key(g,cert).map_err(err)?;let raw=view.read(Family::Auxiliary,&key).map_err(err)?;let cell=raw.as_ref().map(|bytes|{let(rev,v)=CoordinatorCredentialIndex::decode(bytes).map_err(err)?;prior(rev,previous)?;if v.certificate_sha256!=cert{return Err(err("coordinator credential key mismatch"))}Ok(v)}).transpose()?;Ok((key,raw,cell))}
 fn tombstone(view:&ReadView<'_>,g:u64,identity:&coordinator_model::CoordinatorIdentity,previous:u64)->io::Result<(Vec<u8>,Option<Vec<u8>>,Option<RetiredCoordinatorIdentity>)>{let key=coordinator_model::retired_key(g,identity).map_err(err)?;let raw=view.read(Family::Auxiliary,&key).map_err(err)?;let cell=raw.as_ref().map(|bytes|{let v=RetiredCoordinatorIdentity::decode(bytes).map_err(err)?;prior(v.retired_revision,previous)?;if v.fence.identity!=*identity{return Err(err("coordinator tombstone key mismatch"))}Ok(v)}).transpose()?;Ok((key,raw,cell))}
-pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,cmd:&CoordinatorMembershipCommand,batch:&mut AtomicBatch,membership_limits:meta_protocol::storage_model::MembershipLimits)->io::Result<TypedResponse>{
+pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,cmd:&CoordinatorMembershipCommand,batch:&mut AtomicBatch,membership_limits:meta_protocol::storage_model::MembershipLimits,scan_bytes:usize)->io::Result<TypedResponse>{
  let intent=cmd.intent().map_err(err)?;let revision=applied.index;let op=&intent.operation_id;let digest=cmd.intent_sha256;
  let reject=|reason|TypedResponse::CoordinatorMembershipRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
  let Some(before)=previous else{return Ok(reject(Reject::StaleRoute))};let prev=before.index;
@@ -27,6 +27,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  if group.cluster_incarnation!=root.cluster_incarnation||group.group_id!=root.home_group_id||group.require_current_membership(&membership,before).is_err(){return Ok(reject(Reject::StaleRoute))}batch.compare(Family::State,&group_key,Some(&group_raw)).map_err(err)?;
  let scope=COORDINATOR_REGISTRY_SCOPE;let directory_key=root_directory_model::scope_key(g,scope).map_err(err)?;let Some(directory_raw)=view.read(Family::State,&directory_key).map_err(err)?else{return Ok(reject(Reject::StaleRoute))};let directory=ScopeRoute::decode(&directory_raw).map_err(err)?;prior(directory.directory_revision,prev)?;
  if directory.state!=root_directory_model::RouteState::Active||directory.binding().map_err(err)?!=cmd.route{return Ok(reject(Reject::StaleRoute))}
+ if !super::root_admin_apply::scope_qualified(view,g,&directory,before,batch)?{return Ok(reject(Reject::StaleRoute))}
  batch.compare(Family::State,&directory_key,Some(&directory_raw)).map_err(err)?;
  let route_key=state_model::route_key(g,scope).map_err(err)?;let route_raw=need(view,Family::State,&route_key)?;let(rr,route,activation)=state_model::decode_route(&route_raw).map_err(err)?;prior(rr,prev)?;
  if route!=cmd.route||activation!=cmd.activation_version{return Ok(reject(Reject::StaleRoute))}batch.compare(Family::State,&route_key,Some(&route_raw)).map_err(err)?;
@@ -40,6 +41,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  if cmd.observed_at<floor||cmd.observed_at<root_floor{return Ok(reject(Reject::ClockRegression))}batch.compare(Family::State,&root_clock_key,Some(&root_clock_raw)).map_err(err)?;
  let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope,operation:op,kind:ReceiptKind::CoordinatorMembership,intent_sha256:digest},cmd.archive_evidence.as_ref(),Some(batch))?;
  match decision {AdmissionDecision::ExactReplay(OperationReceipt::CoordinatorMembership(r))=>{if r.absolute_deadline!=intent.absolute_deadline||r.fence.identity!=*identity{return Err(err("coordinator original receipt identity mismatch"))}return Ok(TypedResponse::CoordinatorMembership(r))},AdmissionDecision::ExactReplay(_)=>return Err(err("coordinator original receipt kind mismatch")),AdmissionDecision::Conflict=>return Ok(reject(Reject::Conflict)),AdmissionDecision::NotAdmittedUnavailable=>return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision}),AdmissionDecision::ProvenNewOperation=>()}
+ if !super::recovery_horizon::require_current(view,g,before,&cmd.route,cmd.observed_at,membership_limits,batch)?{return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})}
  batch.compare(Family::State,&clock_key,Some(&clock_raw)).map_err(err)?;
  let budget_key=coordinator_model::registry_budget_key(g).map_err(err)?;let budget_raw=need(view,Family::State,&budget_key)?;let(br,mut budget)=CoordinatorRegistryBudget::decode(&budget_raw).map_err(err)?;prior(br,prev)?;batch.compare(Family::State,&budget_key,Some(&budget_raw)).map_err(err)?;
  let member_key=coordinator_model::member_key(g,&identity.coordinator_id).map_err(err)?;let member_raw=view.read(Family::State,&member_key).map_err(err)?;let current=member_raw.as_ref().map(|raw|{let(mr,cell)=CoordinatorMembershipCell::decode(raw).map_err(err)?;prior(mr,prev)?;cell.require_clock_floor(floor).map_err(err)?;if cell.member.fence.identity.coordinator_id!=identity.coordinator_id{return Err(err("coordinator member key mismatch"))}Ok(cell)}).transpose()?;
@@ -53,7 +55,19 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  Action::Register{registration,expected,lease_millis}=>coordinator_model::register(&route,current.as_ref().map(|c|&c.member),expected.as_ref(),registration.clone(),actor_retired.is_some(),now,*lease_millis,policy,revision),
  Action::Renew{expected,lease_millis}=>{let Some(c)=current.as_ref().filter(|_|same_process)else{return Ok(reject(Reject::Fenced))};coordinator_model::renew(&c.member,expected,now,*lease_millis,policy).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})},
  Action::BeginDrain{expected}=>{let Some(c)=current.as_ref().filter(|_|same_process)else{return Ok(reject(Reject::Fenced))};coordinator_model::begin_drain(&c.member,expected,now).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})},
- Action::Retire{expected}=>{let Some(c)=current.as_ref().filter(|_|same_process)else{return Ok(reject(Reject::Fenced))};coordinator_model::unregister(&c.member,expected,now).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})},};
+ Action::Retire{expected}=>{let Some(c)=current.as_ref().filter(|_|same_process)else{return Ok(reject(Reject::Fenced))};coordinator_model::unregister(&c.member,expected,now).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})},
+ Action::MarkReady{expected,baseline}=>{let Some(c)=current.as_ref().filter(|c|same_process&&c.member.fence==*expected&&c.member.expires_at>now)else{return Ok(reject(Reject::Fenced))};let Some(selected)=selected_catalog(view,g,before,&route,now,batch)?else{return Ok(reject(Reject::StaleRoute))};
+  let verified=match baseline.require_current(&c.member,expected,&route,&selected.route,g,selected.activation,before,&selected.watermark){Ok(v)=>v,Err(_)=>return Ok(reject(Reject::BaselineSuperseded))};
+  let roster=super::catalog_baseline_scan::scan_current_catalogs(view,g,before,scan_bytes,|_,_|Ok(()))?;
+  if roster.count!=baseline.catalog_count||roster.digest!=baseline.catalog_roster_sha256{return Ok(reject(Reject::BaselineSuperseded))}
+  coordinator_model::mark_ready(&c.member,expected,now,&verified).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})
+ },
+ Action::CommitInvalidation{expected,progress}=>{let Some(c)=current.as_ref().filter(|c|same_process&&c.member.fence==*expected&&c.member.expires_at>now)else{return Ok(reject(Reject::Fenced))};let Some(selected)=selected_catalog(view,g,before,&route,now,batch)?else{return Ok(reject(Reject::StaleRoute))};
+  let mark=match progress.require_current(&c.member,expected,&route,&selected.route,g,selected.activation,before,&selected.watermark){Ok(v)=>v,Err(_)=>return Ok(reject(Reject::BaselineSuperseded))};
+  let events=super::catalog_invalidation_scan::scan_catalog_events(view,g,&selected.watermark,progress.from,progress.to,|_,_|Ok(()))?;
+  if events.count!=progress.event_count||events.digest!=progress.events_sha256{return Ok(reject(Reject::BaselineSuperseded))}
+  coordinator_model::update_invalidation(&c.member,expected,now,mark).map(|member|coordinator_model::RegistrationPlan{member,displaced:None})
+ },};
  let plan=match planned{Ok(p)=>p,Err(_)=>return Ok(reject(Reject::InvalidTransition))};let member=plan.member;
  let mut writes=Vec::with_capacity(4);let mut member_count=budget.members;let mut retired_count=budget.retired;let mut credentials_count=budget.credentials;
  if current.is_none(){member_count=member_count.checked_add(1).ok_or_else(||err("coordinator member count overflow"))?;}
@@ -73,4 +87,23 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  let rk=state_model::receipt_key(g,scope,op).map_err(err)?;batch.compare(Family::State,&rb_key,Some(&rb_raw)).map_err(err)?;batch.compare(Family::Auxiliary,&rk,None).map_err(err)?;
  for w in writes{batch.put(w.family,&w.key,&w.new).map_err(err)?;}batch.put(Family::State,&budget_key,&budget.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&rb_key,&rb.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::Auxiliary,&rk,&receipt_value.encode(rb.max_receipt_payload as usize).map_err(err)?).map_err(err)?;batch.put(Family::State,&clock_key,&state_model::encode_clock(now,revision).map_err(err)?).map_err(err)?;
  Ok(TypedResponse::CoordinatorMembership(receipt))
+}
+
+struct SelectedCatalog{route:meta_protocol::command_model::MetaScopeRoute,activation:u64,watermark:meta_protocol::watch_model::WatchWatermark}
+fn selected_catalog(view:&ReadView<'_>,g:u64,previous:PersistedLogId,registry:&meta_protocol::command_model::MetaScopeRoute,now:meta_protocol::command_model::InstantValue,batch:&mut AtomicBatch)->io::Result<Option<SelectedCatalog>>{
+ use meta_protocol::{root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,watch_model::{self,WatchWatermark},source_domain_budget::{self,SourceDomainBudget}};
+ let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;let directory_key=root_directory_model::scope_key(g,scope).map_err(err)?;let Some(directory_raw)=view.read(Family::State,&directory_key).map_err(err)?else{return Ok(None)};let directory=ScopeRoute::decode(&directory_raw).map_err(err)?;prior(directory.directory_revision,previous.index)?;let route=directory.binding().map_err(err)?;
+ if !directory.permits_ordinary(&route).map_err(err)?||route.group_id!=registry.group_id||route.cluster_incarnation!=registry.cluster_incarnation{return Ok(None)}
+ if !super::root_admin_apply::scope_qualified(view,g,&directory,previous,batch)?{return Ok(None)}
+ let route_key=state_model::route_key(g,scope).map_err(err)?;let route_raw=need(view,Family::State,&route_key)?;let(rr,physical,activation)=state_model::decode_route(&route_raw).map_err(err)?;prior(rr,previous.index)?;if physical!=route{return Err(err("selected catalog physical route mismatch"))}
+ let clock_key=state_model::clock_key(g,scope).map_err(err)?;let clock_raw=need(view,Family::State,&clock_key)?;let(cr,floor)=state_model::decode_clock(&clock_raw).map_err(err)?;prior(cr,previous.index)?;if now<floor{return Ok(None)}
+ let wm_key=watch_model::watermark_key(g,scope).map_err(err)?;let wm_raw=need(view,Family::State,&wm_key)?;let watermark=WatchWatermark::decode(&wm_raw).map_err(err)?;watermark.require_applied(previous).map_err(err)?;
+ let budget_key=source_domain_budget::source_domain_budget_key(g).map_err(err)?;let budget_raw=need(view,Family::State,&budget_key)?;let(br,_)=SourceDomainBudget::decode(&budget_raw).map_err(err)?;prior(br,previous.index)?;
+ use meta_protocol::{source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key}};
+ let policy_key=source_scope_policy_key(g).map_err(err)?;let policy_raw=need(view,Family::State,&policy_key)?;let(pr,policy)=SourceScopePolicy::decode(&policy_raw).map_err(err)?;prior(pr,previous.index)?;
+ let config_key=catalog_config_qualification_key(g).map_err(err)?;let config_raw=need(view,Family::State,&config_key)?;let(qr,config)=InstallCatalogConfigQualification::decode(&config_raw).map_err(err)?;prior(qr,previous.index)?;
+ if qr<pr||config.require_policy(&policy).is_err(){return Err(err("active catalog config qualification mismatch"))}
+ batch.compare(Family::State,&policy_key,Some(&policy_raw)).map_err(err)?;
+ batch.compare(Family::State,&config_key,Some(&config_raw)).map_err(err)?;
+ for(k,v)in [(directory_key.as_slice(),directory_raw.as_slice()),(route_key.as_slice(),route_raw.as_slice()),(clock_key.as_slice(),clock_raw.as_slice()),(wm_key.as_slice(),wm_raw.as_slice()),(budget_key.as_slice(),budget_raw.as_slice())]{batch.compare(Family::State,k,Some(v)).map_err(err)?}Ok(Some(SelectedCatalog{route,activation,watermark}))
 }

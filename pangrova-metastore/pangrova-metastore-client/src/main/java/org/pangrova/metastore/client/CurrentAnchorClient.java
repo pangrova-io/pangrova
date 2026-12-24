@@ -6,7 +6,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.ExecutionAnchorReadServiceGrpc;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse;
 
@@ -22,7 +22,7 @@ final class CurrentAnchorClient {
     private static final Duration CALL_CAP = Duration.ofSeconds(5);
     private static final MethodDescriptor<ReadCurrentExecutionAnchorRequest, ReadCurrentExecutionAnchorResponse>
             METHOD =
-            MetaWireCodec.strict(ExecutionAnchorReadServiceGrpc.getReadCurrentExecutionAnchorMethod(),
+            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getReadCurrentExecutionAnchorMethod(),
                     ReadCurrentExecutionAnchorResponse.parser(), CurrentAnchorReplyCodec.MAX_WIRE_BYTES);
     private final Channel channel;
 

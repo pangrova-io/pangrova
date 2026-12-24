@@ -30,7 +30,7 @@ pub(super) fn load_root_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected
  if !enrollment.active||enrollment.role!=role||enrollment.cluster_incarnation!=cluster||enrollment.root_authority_epoch!=route.authority_epoch||enrollment.registry_authority_epoch!=route.authority_epoch||enrollment.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
  Ok(Ok(CurrentRootActor{route:route.clone(),activation_version,enrollment,enrollment_revision:revision,enrollment_sha256:Sha256::digest(&raw).into(),permanent_process_sha256:Sha256::digest(&process_raw).into(),applied,observed}))
 }
-fn archive_cut(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(ArchiveRoot,meta_protocol::receipt_archive_model::ArchiveLimits)>{let g=selected.generation;let s=ROOT_DIRECTORY_SCOPE;
+pub(super) fn archive_cut(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(ArchiveRoot,meta_protocol::receipt_archive_model::ArchiveLimits)>{let g=selected.generation;let s=ROOT_DIRECTORY_SCOPE;
  let Some(raw)=view.read(Family::State,&state_model::receipt_budget_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root receipt budget missing")};let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;if rev>applied.index{return inner.corrupt("root receipt budget future revision")}
  let Some(raw)=view.read(Family::State,&state_model::archive_retention_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive policy missing")};let(rev,policy)=ArchiveRetentionPolicy::decode(&raw).map_err(err)?;if rev>applied.index||policy.scope_id!=s{return inner.corrupt("root archive policy scope/revision mismatch")};let limits=policy.limits(&budget).map_err(err)?;
  let Some(raw)=view.read(Family::State,&state_model::archive_root_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive root missing")};let(rev,root)=ArchiveRoot::decode(&raw,limits).map_err(err)?;if rev>applied.index||root.scope_id!=s{return inner.corrupt("root archive scope/revision mismatch")};Ok((root,limits))
@@ -48,5 +48,19 @@ pub(crate) async fn resolve_root_operation(root:&ActualRaft,route:MetaScopeRoute
  let _actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,RootActorRole::Administrator)?{Ok(a)=>a,Err(e)=>return Ok(Err(e))};let(root,limits)=archive_cut(inner,view,selected,applied)?;let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&operation).map_err(err)?;
  let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if root.count==0{RootControlOperationStatus::KnownMissing{applied}}else{RootControlOperationStatus::Unavailable}))};let receipt=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
  if receipt.operation_id().map_err(err)?!=operation||receipt.applied_revision().map_err(err)?>applied.index{return inner.corrupt("root current operation key/revision mismatch")}
- if receipt.intent_sha256().map_err(err)?!=intent_sha256||!matches!(&receipt,OperationReceipt::RootActor(_)|OperationReceipt::RootRecoveryAnchor(_)){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(RootControlOperationStatus::Receipt(receipt)))
+ if receipt.intent_sha256().map_err(err)?!=intent_sha256||!matches!(&receipt,OperationReceipt::RootActor(_)|OperationReceipt::RootRecoveryAnchor(_)|OperationReceipt::RootScope(_)){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(RootControlOperationStatus::Receipt(receipt)))
  }).await?;Ok(cut.value)}
+
+/// The actual root administrator and target physical activation are from one
+/// selected view. Provisioning targets are accepted only for the explicit
+/// recovery-only command; deterministic apply verifies the exact attempt.
+pub(crate) async fn prepare_root_snapshot_target(root:&ActualRaft,root_route:MetaScopeRoute,target:MetaScopeRoute,certificate:[u8;32],recovery:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CurrentRootActor,u64),ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  if target.cluster_incarnation!=root_route.cluster_incarnation||target.group_id!=root_route.group_id{return Ok(Err(ReadFailure::StaleRoute))}
+  let Some(directory)=decode_scope(inner,view,selected,&target.scope_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};if directory.binding().map_err(err)?!=target||directory.transfer_id.is_some()||!(directory.state==RouteState::Active||recovery&&directory.state==RouteState::Provisioning){return Ok(Err(ReadFailure::StaleRoute))}
+  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&target)?{return Ok(Err(e))}
+  let key=state_model::route_key(selected.generation,&target.scope_id).map_err(err)?;let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return inner.corrupt("snapshot target physical route absent")};let(rr,physical,activation)=state_model::decode_route(&raw).map_err(err)?;if rr>applied.index||physical!=target{return inner.corrupt("snapshot target route mismatch")}
+  Ok(Ok((actor,activation)))
+ }).await?;Ok(cut.value)
+}

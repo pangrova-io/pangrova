@@ -171,7 +171,7 @@ mod concrete {
     use super::*;
     use crate::store_adapter::CanonicalLogCodec;
     use meta_protocol::{
-        command_model::{InstantValue,RenewOwnedCommand,RenewOwnedIntent,MetaScopeRoute,TypedCommand,FEATURE_RENEW_OWNED},
+        command_model::TypedCommand,
         entry_model::EntryLimits,
         storage_model::MembershipLimits,
         state_model::GroupPlacementIdentity,
@@ -203,20 +203,14 @@ mod concrete {
     fn entry_limits()->EntryLimits {
         EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,
             membership:MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:256,max_payload_bytes:4096},
-            supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE}
+            supported_features:meta_protocol::execution_owner_model::ExecutionOwnerCommand::REQUIRED_FEATURES}
     }
     fn limits()->StoreLimits {
         StoreLimits {batch:BatchLimits::new(256,128,131072,2*1024*1024).unwrap(),
             max_entries:128,max_bytes:1024*1024,page_entries:2,page_bytes:131072,recovery_timeout:Duration::from_secs(30)}
     }
     fn id(term:u64,node_id:u64,index:u64)->LogIdOf<MetaConfig> {LogId::new(LeaderId{term,node_id},index)}
-    fn normal()->TypedCommand {
-        let route=MetaScopeRoute{cluster_incarnation:b"fixture-cluster".to_vec(),group_id:b"fixture-group".to_vec(),scope_id:b"fixture-owner-scope".to_vec(),owner_epoch:11,directory_revision:3,authority_epoch:4};
-        let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"fixture-op".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,
-            absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
-        TypedCommand::RenewOwned(RenewOwnedCommand{archive_evidence:None,intent_sha256:intent.digest().unwrap(),route,intent,
-            observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1})
-    }
+    fn normal()->TypedCommand {TypedCommand::ExecutionOwner(crate::codec::entry_command_fixture())}
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_concrete_native_log_durable_stream_and_max() {
         let fixture=Fixture::new();
@@ -337,7 +331,7 @@ mod concrete {
         for (name,max_count,max_bytes) in [("root-byte-cap",3,first_two),("root-count-cap",2,first_two+charge(2))]{
             let (directory,identity)=fixture.group(name);
             let db=GroupDb::create_new(&directory,&identity,bounds.batch).unwrap();
-            let marker=RootGenesisCommitment{signed_manifest_sha256:[1;32],root_genesis_sha256:[2;32],initial_membership_sha256:[3;32],
+            let marker=RootGenesisCommitment{operator_signer_sha256:[4;32],signed_manifest_sha256:[1;32],root_genesis_sha256:[2;32],initial_membership_sha256:[3;32],
                 unreleased_max_log_entries:max_count,unreleased_max_log_bytes:max_bytes,committed_at:None,ready:None,retention_released:None};
             let mut provision=AtomicBatch::new(bounds.batch);provision.compare(Family::HardState,ROOT_GENESIS_KEY,None).unwrap();
             provision.put(Family::HardState,ROOT_GENESIS_KEY,&marker.encode().unwrap()).unwrap();

@@ -203,7 +203,7 @@ impl ArchiveTransferState{
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::{AnchorReceipt,TypedResponse,RenewalRejection},state_model::PersistedRenewalReceipt};
+ use crate::{command_model::AnchorReceipt};
  use super::super::index_pages::{read_path,prepare_page};
  use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
  fn time(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
@@ -214,8 +214,8 @@ mod tests{
  fn ack(v:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256}}
  fn retained(object:&ImmutableObjectRef,observed:i64)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(object,time(observed),time(200),time(300),limits().max_object_bytes).unwrap()}
  fn initial()->(ArchiveTransferState,ArchiveRoot,Vec<u8>){
-  let scope=b"scope".to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:ArchiveActiveTransfer::Idle};
-  let root=ArchiveRoot::empty(scope).unwrap();let raw=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:b"op".to_vec(),intent_sha256:[3;32],applied_revision:8,reason:RenewalRejection::Capacity},absolute_deadline:time(100)}).encode(32768).unwrap();(state,root,raw)
+  let scope=crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:ArchiveActiveTransfer::Idle};
+  let root=ArchiveRoot::empty(scope).unwrap();let raw=crate::execution_owner_model::fixture_bulk_capacity(b"op".to_vec(),[3;32],8,time(100)).encode(32768).unwrap();(state,root,raw)
  }
  struct Empty;impl OriginalIndexReader for Empty{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive")}}
  #[test]fn exact_original_start_late_ack_recovery_and_index_finish(){
@@ -227,8 +227,8 @@ mod tests{
   let mut transplant=a.clone();transplant.credential_sha256=[9;32];assert!(state.acknowledge(&transplant,SlotKind::Receipt,chunk.clone(),limits().max_object_bytes).is_err());let state=state.acknowledge(&a,SlotKind::Receipt,chunk.clone(),limits().max_object_bytes).unwrap();assert!(state.acknowledge(&a,SlotKind::Receipt,ack(&chunk_target,"v2"),limits().max_object_bytes).is_err());
   assert!(state.confirm(&a,&aa,time(12),SlotKind::Receipt,&chunk,sha(&raw),retained(&chunk,12),time(200),limits().max_object_bytes).is_err());
   let state=state.confirm(&b,&bb,time(12),SlotKind::Receipt,&chunk,sha(&raw),retained(&chunk,12),time(200),limits().max_object_bytes).unwrap();
-  let leaf=ArchiveLeaf{scope_id:b"scope".to_vec(),operation_id:b"op".to_vec(),kind:ReceiptKind::RenewOwned,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
-  let path=read_path(&root,&state,b"scope",b"op",&mut Empty,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,limits()).unwrap();let page_target=target(&state,SlotKind::Index,&page);let page_object=ack(&page_target,"index-v1");
+  let leaf=ArchiveLeaf{scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),operation_id:b"op".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
+  let path=read_path(&root,&state,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"op",&mut Empty,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,limits()).unwrap();let page_target=target(&state,SlotKind::Index,&page);let page_object=ack(&page_target,"index-v1");
   assert!(state.finish_verified(&b,&bb,time(12),&root,&leaf,&page_object,limits()).is_err());
   let state=state.reserve_index(&b,&bb,time(12),&root,&path,&leaf,page_target,limits()).unwrap();let state=state.start(&b,&bb,time(13),SlotKind::Index,limits().max_object_bytes).unwrap();let state=state.acknowledge(&b,SlotKind::Index,page_object.clone(),limits().max_object_bytes).unwrap();
   let state=state.confirm(&b,&bb,time(14),SlotKind::Index,&page_object,sha(&page),retained(&page_object,14),time(200),limits().max_object_bytes).unwrap();let encoded=state.encode(14,limits().max_object_bytes).unwrap();assert_eq!(ArchiveTransferState::decode(&encoded,limits().max_object_bytes).unwrap(),(14,state.clone()));

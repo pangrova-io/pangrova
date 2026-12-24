@@ -3,10 +3,11 @@
 //! this is not deployed peer transport or production actor authorization.
 use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{ReadRequest,ReadFailure,ReadOutcome,read_current_anchor,TrustedReadClock}};
 use crate::{codec::{MetaConfig},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue,AnchorReceipt,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},entry_model::EntryLimits,snapshot_model::{SnapshotFamily,SnapshotLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,GroupPlacementIdentity},storage_model::{MembershipLimits}};
-use meta_storage::{BatchLimits,GroupDirectory};
-use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,LogId,StoredMembership,impls::{BasicNode,Membership,leader_id_adv::LeaderId},storage::{RaftStateMachine,RaftLogStorage,IOFlushed},entry::RaftEntry,type_config::TypeConfigExt,network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},type_config::alias::{VoteOf,SnapshotOf,EntryOf}};
-use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},future::Future,io,path::PathBuf,time::{Duration,SystemTime,UNIX_EPOCH}};
+use meta_protocol::{command_model::{InstantValue,TypedCommand,TypedResponse},entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity,storage_model::{MembershipLimits}};
+use meta_storage::{BatchLimits,GroupDirectory,GroupDb};
+use meta_protocol::{execution_owner_model::{ExecutionAction,ExecutionOwnerIntent,ExecutionOwnerCommand,ExecutionOwnerOutcome},root_directory_model::{self,EXECUTION_OWNER_SCOPE,RootActorEnrollment,RootActorRole},root_actor_command::{RootActorIntent,RootActorChange,RootActorCommand},coordinator_model::{self,CoordinatorIdentity,CoordinatorRegistration,CoordinatorMembershipAction,CoordinatorMembershipIntent,CoordinatorMembershipCommand,CoordinatorLifecycle}};
+use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,impls::BasicNode,storage::{RaftLogStorage,IOFlushed},type_config::TypeConfigExt,network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},type_config::alias::{VoteOf,SnapshotOf,EntryOf}};
+use std::{collections::{BTreeMap},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},future::Future,io,path::PathBuf,time::{Duration,SystemTime,UNIX_EPOCH}};
 use tokio::sync::Semaphore;
 type Node=Raft<MetaConfig,StateMachine>;
 fn error(v:impl std::fmt::Display)->io::Error{io::Error::other(v.to_string())}
@@ -81,190 +82,136 @@ impl RaftNetworkV2<MetaConfig> for Peer{
 struct Root(PathBuf);
 impl Drop for Root{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
 fn private(path:&PathBuf){let mut b=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
-fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
- let scope=&route.scope_id;let g=1;
- let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
- let mut r=vec![
-  (SnapshotFamily::State,state_model::route_key(g,scope).unwrap(),state_model::encode_route(route,1,0).unwrap()),
-  (SnapshotFamily::State,state_model::clock_key(g,scope).unwrap(),state_model::encode_clock(shift(t,-5),0).unwrap()),
-  (SnapshotFamily::State,state_model::receipt_budget_key(g,scope).unwrap(),budget.encode(0).unwrap())];
- r.extend(super::archive_fixture::records(route,shift(t,-5),&budget,0));
- for(id,expires)in [("live",shift(t,60)),("expired",shift(t,-1))]{
-  let a=AnchorState{anchor:AnchorReceipt{execution_id:id.into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:7,acquired_at:shift(t,-10),expires_at:expires},version:1,recovery_drain_state:0,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
-  r.push((SnapshotFamily::State,state_model::anchor_key(g,scope,id).unwrap(),a.encode(0).unwrap()));
-  r.push((SnapshotFamily::Auxiliary,state_model::owner_index_key(g,scope,"owner","inc",id).unwrap(),OwnerIndex{token:7,version:1}.encode(0).unwrap()));
- }
- r.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
- for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
+use super::{root_recovery_local::tests as root_fixture,execution_domain_native as domain};
+fn fixture_limits()->(BatchLimits,EntryLimits,ApplyLimits,SnapshotLimits,SnapshotRuntimeLimits){
+ let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+ // Actual source, Coordinator, execution, Watch and full group/scope recovery
+ // capacities; not the former undersized three-scope synthetic snapshot.
+ let features=1|4|8|32|64|128|256;
+ let batch=BatchLimits::new(4096,16384,5*1024*1024,128*1024*1024).unwrap();
+ let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
+ let apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
+ let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:64*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:64*1024*1024};
+ (batch,entry,apply,snapshot,runtime)
 }
-
-// This controlled group hosts THREE committed scope budgets, each with
-// 32 stable-node grants + scoped admin role, plus root/registry authority
-// rosters. The old 128-record/2MiB one-scope fixture quota was insufficient.
-// Original production complete-capacity admission remains unchanged.
-const FIXTURE_GROUP_RECORDS:u64=256;
-const FIXTURE_GROUP_BYTES:u64=4*1024*1024;
-fn authority_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
- use meta_protocol::{coordinator_model as cm,root_directory_model as rd,storage_model::PersistedLogId};
- let g=1;let mut r=Vec::new();
- let mut local_routes=Vec::new();
- for scope in [rd::ROOT_DIRECTORY_SCOPE,cm::COORDINATOR_REGISTRY_SCOPE]{
-  let mut b=route.clone();b.scope_id=scope.to_vec();
-  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
-  r.extend([(SnapshotFamily::State,state_model::route_key(g,scope).unwrap(),state_model::encode_route(&b,1,1).unwrap()),(SnapshotFamily::State,state_model::clock_key(g,scope).unwrap(),state_model::encode_clock(shift(t,-5),1).unwrap()),(SnapshotFamily::State,state_model::receipt_budget_key(g,scope).unwrap(),budget.encode(1).unwrap())]);
-  r.extend(super::archive_fixture::records(&b,shift(t,-5),&budget,1));local_routes.push(b);
- }
- let start=r.len();
- let desc=rd::GroupDescriptor{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),replica_nodes:(0..3u64).map(|n|rd::ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:n,storage_generation:1},voter:true,failure_domain:format!("zone-{n}"),peer_endpoint:format!("local-fixture-{n}"),peer_certificate_sha256:[(n+1) as u8;32],process_incarnation:format!("fixture-process-{n}").into_bytes()}).collect(),voter_configs:vec![vec![0,1,2]],membership_log_id:PersistedLogId{term:0,node_id:0,index:0},minimum_distinct_voter_domains:3,capability_set:FEATURE_RENEW_OWNED|cm::FEATURE_COORDINATOR|rd::FEATURE_ROOT_DIRECTORY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|128};
- r.push((SnapshotFamily::State,rd::group_key(g,&route.group_id).unwrap(),desc.encode(1).unwrap()));
- for b in local_routes.iter().chain(std::iter::once(route)){
-  let covering=if b.scope_id==rd::ROOT_DIRECTORY_SCOPE||b.scope_id==cm::COORDINATOR_REGISTRY_SCOPE{rd::CoverageRange::SingletonSystem}else{rd::CoverageRange::Bounded{lower:b"a".to_vec(),upper:b"z".to_vec()}};
-  let row=rd::ScopeRoute{cluster_incarnation:b.cluster_incarnation.clone(),stable_scope_id:b.scope_id.clone(),parent_id:None,coverage:covering,home_group_id:b.group_id.clone(),owner_epoch:b.owner_epoch,directory_revision:b.directory_revision,authority_epoch:b.authority_epoch,state:rd::RouteState::Active,transfer_id:None};
-  r.push((SnapshotFamily::State,rd::scope_key(g,&b.scope_id).unwrap(),row.encode().unwrap()));
- }
- for (cert,id,active) in [([11;32],"current-coordinator",true),([12;32],"terminal-coordinator",true),([13;32],"revoked-coordinator",false)]{
-  let actor=rd::RootActorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),certificate_sha256:cert,role:rd::RootActorRole::Coordinator,logical_id:id.into(),process_incarnation:"instance".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active,allowed_scopes:vec![route.scope_id.clone()]};
-  r.push((SnapshotFamily::State,rd::actor_enrollment_key(g,cert).unwrap(),actor.encode(1).unwrap()));
-  let index=rd::RootActorProcess::for_actor(&actor).unwrap();r.push((SnapshotFamily::State,index.key(g).unwrap(),index.encode(1).unwrap()));
- }
- let admin=rd::RootActorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),certificate_sha256:[15;32],role:rd::RootActorRole::Administrator,logical_id:"fixture-admin".into(),process_incarnation:"fixture-admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![rd::ROOT_DIRECTORY_SCOPE.to_vec()]};
- r.push((SnapshotFamily::State,rd::actor_enrollment_key(g,admin.certificate_sha256).unwrap(),admin.encode(1).unwrap()));let index=rd::RootActorProcess::for_actor(&admin).unwrap();r.push((SnapshotFamily::State,index.key(g).unwrap(),index.encode(1).unwrap()));
- let bytes=r[start..].iter().map(|x|(x.1.len()+x.2.len()) as u64).sum();
- let db=rd::DirectoryBudget{max_groups:3,max_scopes:8,max_transfers:8,max_actors:8,max_bytes:128*1024,groups:1,scopes:3,transfers:0,actors:4,bytes};
- r.push((SnapshotFamily::State,rd::directory_budget_key(g).unwrap(),db.encode(1).unwrap()));
- // Explicit fixture history seeds the canonical snapshot only. It does not
- // qualify the independent signed fresh-node Genesis/Ready transport.
- let initial=meta_protocol::root_genesis::RootGenesisBody{group:desc.clone(),admin,directory_budget:rd::DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..db.clone()},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:FIXTURE_GROUP_RECORDS,max_group_bytes:FIXTURE_GROUP_BYTES,unreleased_max_log_entries:128,unreleased_max_log_bytes:8*1024*1024,clock:shift(t,-5),archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
- let genesis=PersistedLogId{term:0,node_id:0,index:1};let release=PersistedLogId{term:0,node_id:0,index:2};
- let membership=meta_protocol::storage_model::PersistedStoredMembership{log_id:Some(desc.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:desc.voter_configs.clone(),nodes:desc.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
- let limits=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
- let marker=meta_protocol::root_genesis::RootGenesisCommitment{signed_manifest_sha256:[23;32],root_genesis_sha256:initial.digest().unwrap(),initial_membership_sha256:<[u8;32]>::from(<sha2::Sha256 as sha2::Digest>::digest(membership.encode(limits).unwrap())),unreleased_max_log_entries:initial.unreleased_max_log_entries,unreleased_max_log_bytes:initial.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
- let proof=meta_protocol::root_genesis::RootGenesisReadyProof{acks:desc.replica_nodes.iter().map(|n|meta_protocol::root_genesis::RootGenesisAppliedAck{node_id:n.placement.node_id,storage_generation:n.placement.storage_generation,process_incarnation:n.process_incarnation.clone(),peer_certificate_sha256:n.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}).collect()};
- let history=meta_protocol::root_genesis::RootGenesisHistory{marker:meta_protocol::root_genesis::RootGenesisCommitment{ready:Some(meta_protocol::root_genesis::RootGenesisReadyMark{proof_sha256:proof.digest().unwrap(),ready_at:release}),..marker},canonical_genesis:initial.canonical_bytes().unwrap(),canonical_ready:Some(proof.canonical_bytes().unwrap()),canonical_release:None};
- r.push((SnapshotFamily::State,meta_protocol::root_genesis::root_genesis_history_key(g).unwrap(),history.encode().unwrap()));
- r.push((SnapshotFamily::State,meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap(),meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::empty().encode(1).unwrap()));
- let start=r.len();
- let millis=|time:InstantValue|time.epoch_second*1000+i64::from(time.nano/1_000_000);
- for (cert,id,terminal) in [([11;32],"current-coordinator",false),([12;32],"terminal-coordinator",true)]{
-  let identity=cm::CoordinatorIdentity{coordinator_id:id.into(),incarnation:"instance".into()};let fence=cm::CoordinatorFence{identity:identity.clone(),generation:1,token:1};
-  let cell=cm::CoordinatorMembershipCell{member:cm::CoordinatorMember{registration:cm::CoordinatorRegistration{identity:identity.clone(),host:"localhost".into(),http_port:8080,capabilities:None},fence:fence.clone(),lifecycle:if terminal{cm::CoordinatorLifecycle::Retired}else{cm::CoordinatorLifecycle::Ready},registered_at_ms:millis(shift(t,-10)),last_heartbeat_ms:millis(shift(t,-6)),expires_at:shift(t,60),version:1,registration_revision:1,invalidation_watermark:Some(1),invalidation_qualified:true},enrollment:cm::CoordinatorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),authority_epoch:1,enrollment_revision:1,certificate_sha256:cert}};
-  r.push((SnapshotFamily::State,cm::member_key(g,id).unwrap(),cell.encode(1).unwrap()));
-  let c=cm::CoordinatorCredentialIndex{certificate_sha256:cert,fence:fence.clone(),retired:terminal};
-  r.push((SnapshotFamily::Auxiliary,cm::credential_key(g,cert).unwrap(),c.encode(1).unwrap()));
-  if terminal{let tomb=cm::RetiredCoordinatorIdentity{fence,certificate_sha256:cert,retired_revision:1};r.push((SnapshotFamily::Auxiliary,cm::retired_key(g,&identity).unwrap(),tomb.encode().unwrap()));}
- }
- let bytes=r[start..].iter().map(|x|(x.1.len()+x.2.len()) as u64).sum();
- let cb=cm::CoordinatorRegistryBudget{max_lease_ms:120000,max_members:4,max_retired:4,max_credentials:8,max_bytes:65536,members:2,retired:1,credentials:2,bytes};
- r.push((SnapshotFamily::State,cm::registry_budget_key(g).unwrap(),cb.encode(1).unwrap()));
- for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
+async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,crypto:Arc<rustls::crypto::CryptoProvider>)->(GroupDb,StateMachine,Arc<Semaphore>){
+ let dir=root.0.join(format!("node-{}",placement.node_id));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
+ let(batch,entry,apply,snapshot,runtime)=fixture_limits();
+ let permits=Arc::new(Semaphore::new(4));let(db,state)=StateMachine::create_new(&directory,placement,batch,entry,apply,snapshot,runtime,permits.clone(),crypto).await.unwrap();
+ (db,state,permits)
 }
-async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,route:&MetaScopeRoute,t:InstantValue,members:&Membership<u64,BasicNode>)->Arc<FixtureIngress>{
- let dir=root.0.join(format!("node-{node}"));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
- let placement=GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:node,storage_generation:1};
- let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
- let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
- let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT};
- let apply=ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024};
- let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:FIXTURE_GROUP_RECORDS,max_stream_bytes:FIXTURE_GROUP_BYTES,max_key_bytes:2048,max_value_bytes:512*1024};
- let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:FIXTURE_GROUP_RECORDS as usize,uniqueness_bytes:FIXTURE_GROUP_BYTES as usize};
- // Reuse actual canonical maximum grant/role calculation, not a guessed
- // per-row count. Include all three committed receipt quotas and the
- // original bounded root/registry authority rosters. The complete actual
- // selected snapshot install below independently verifies all remaining
- // state/archive/history bytes and exact counters.
- let scope_reserve=[route.scope_id.as_slice(),meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,
-    meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE].into_iter()
-    .map(|s|meta_protocol::snapshot_install_grant::scope_recovery_capacity(s).unwrap())
-    .fold((0u64,0u64),|(count,bytes),(n,b)|(count+n,bytes+b));
- // Exact scope recovery reserve itself is 99 rows. Receipt budgets add
- // 24 rows; root+registry authority budgets add 51 rows (root permanent
- // process index consumes its own original actor slot).
- let mandatory_records=scope_reserve.0+3*8+35+16;
- let mandatory_bytes=scope_reserve.1+3*65536+128*1024+65536;
- assert_eq!(scope_reserve.0,99);assert!(mandatory_records>128);
- assert!(mandatory_records<snapshot.max_records&&mandatory_bytes<snapshot.max_stream_bytes);
- let permits=Arc::new(Semaphore::new(4));let(db,mut state)=StateMachine::create_new(&directory,&placement,batch,entry,apply,snapshot,runtime,permits.clone()).await.unwrap();
- // Exact verified recovery checkpoint common to these actual replicas. No raw state writes.
- let id=LogId::new(LeaderId{term:0,node_id:0},0);let m=StoredMembership::new(Some(id),members.clone());
- let id=LogId::new(LeaderId{term:0,node_id:0},2);let mut records=initial_records(route,t);records.extend(authority_records(route,t));records.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));let history_key=meta_protocol::root_genesis::root_genesis_history_key(1).unwrap();
- let history=records.iter().find(|(family,key,_)|*family==SnapshotFamily::State&&key.as_slice()==&history_key[9..])
-    .map(|(_,_,bytes)|meta_protocol::root_genesis::RootGenesisHistory::decode(bytes).unwrap()).expect("same exact controlled root history");
- let seed=state.fixture_snapshot(Some(id),m.clone(),records).await.unwrap();state.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
- let log_limits=StoreLimits{batch,max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)};
- let codec=CanonicalLogCodec::new(entry);let mut logs=StoreAdapter::<MetaConfig,_>::open(db,codec,log_limits,permits).await.unwrap();
- // Controlled root history is Ready but not retention-released. Preserve
- // exact physical entries 0..2 from that same canonical fixture. Purging
- // here would violate the actual root recovery retention barrier.
- let initial=history.marker.committed_at.expect("controlled genesis log id");
- let ready=history.marker.ready.as_ref().expect("controlled Ready log id").ready_at;
- let genesis=meta_protocol::root_genesis::RootGenesisCommand{canonical_body:history.canonical_genesis};
- let readiness=meta_protocol::root_genesis::RootGenesisReadyCommand{canonical_proof:history.canonical_ready.expect("controlled Ready proof")};
- let entries=[EntryOf::<MetaConfig>::new_membership(m.log_id().clone().unwrap(),members.clone()),
-    EntryOf::<MetaConfig>::new_normal(crate::codec::log_to_library(initial),TypedCommand::RootGenesis(genesis)),
-    EntryOf::<MetaConfig>::new_normal(crate::codec::log_to_library(ready),TypedCommand::RootGenesisReady(readiness))];
- let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
- logs.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
- logs.save_committed(Some(id)).await.unwrap();
- assert!(logs.purge(id).await.is_err());
- let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),max_payload_entries:2,max_append_entries:Some(2),snapshot_max_chunk_size:65536,heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
- let horizon=crate::live_horizon::LiveHorizon::new(1024,1024).unwrap();
- let local=authority.voters.get(&node).unwrap().clone();
- let expected=crate::codec::stored_from_library(&m);
+async fn make_node(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&[EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>)->Arc<FixtureIngress>{
+ let(batch,entry,_,_,_)=fixture_limits();
+ let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
+ let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();
+ let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();logs.append(entries.to_vec(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
+ logs.save_committed(Some(entries.last().unwrap().log_id)).await.unwrap();
+ assert!(logs.verify_startup_state(&state).await.is_ok());
+ let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),max_payload_entries:1,max_append_entries:Some(1),snapshot_max_chunk_size:65536,snapshot_policy:openraft::SnapshotPolicy::Never,heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
+ let horizon=crate::live_horizon::LiveHorizon::new(4096,4096).unwrap();
+ let local=authority.voters.get(&placement.node_id).unwrap().clone();
+ let leaf=if placement.node_id==1{[4;32]}else{[19+placement.node_id as u8;32]};
+ let process=local.process_incarnation.clone();
  let archive=Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority);
- let recovery=crate::node::GroupRecoveryRuntime{placement:placement.clone(),clock:Arc::new(FixtureClock),authority:archive.clone(),
-   local:super::LocalRootRecoveryIdentity{process_incarnation:local.process_incarnation.clone(),certificate_sha256:[(node+1) as u8;32]},recovery_timeout:Duration::from_secs(30)};
+ let recovery=crate::node::GroupRecoveryRuntime{placement:placement.clone(),clock:Arc::new(FixtureClock),crypto,authority:archive.clone(),
+   local:super::LocalRootRecoveryIdentity{process_incarnation:process.clone(),certificate_sha256:leaf},recovery_timeout:Duration::from_secs(30)};
  Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon,recovery).await.unwrap()
-    .authorize_existing(&expected).unwrap().run().bind_peer_authority(authority,archive))
+    .authorize_existing_root(leaf,&process).await.unwrap().run().bind_peer_authority(authority,archive))
+}
+async fn apply_fixture(sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<EntryOf<MetaConfig>>,f:&mut domain::QualifiedExecutionFixture,command:TypedCommand)->TypedResponse{
+ let next=f.root.next_index;let mut states=vec![sm];states.extend(copies.iter().map(|(_,s)|&**s));
+ let r=root_fixture::apply_replicated(&states,entries,next,command).await;f.root.next_index=next+1;r
+}
+async fn terminal_and_revoked(db:&GroupDb,sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<EntryOf<MetaConfig>>,f:&mut domain::QualifiedExecutionFixture){
+ let registry=f.root.active_scopes.iter().find(|r|r.scope_id==coordinator_model::COORDINATOR_REGISTRY_SCOPE).unwrap().clone();
+ let source=f.root.active_scopes.iter().find(|r|r.scope_id==root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap().clone();
+ let mut allowed=vec![registry.scope_id.clone(),source.scope_id.clone(),f.route.scope_id.clone()];allowed.sort();
+ let observed=shift(f.root.base,4);let absolute_deadline=shift(f.root.base,200);
+ for(cert,name,terminal)in [([11;32],"terminal-coordinator",true),([12;32],"revoked-coordinator",false)]{
+  let identity=CoordinatorIdentity{coordinator_id:name.into(),incarnation:"instance".into()};
+  let enrollment=RootActorEnrollment{cluster_incarnation:f.route.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Coordinator,logical_id:identity.coordinator_id.clone(),process_incarnation:identity.incarnation.clone(),worker_admission_domain_id:None,root_authority_epoch:f.root.route.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:allowed.clone()};
+  let intent=RootActorIntent{operation_id:format!("enroll-{name}").into_bytes(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline,change:RootActorChange::Enroll(enrollment)};
+  let cmd=RootActorCommand{route:f.root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:observed,activation_version:1,archive_evidence:Some(f.root.evidence.clone())};
+  let enroll=match apply_fixture(sm,copies,entries,f,TypedCommand::RootActor(cmd)).await{TypedResponse::RootActor(r)=>r,v=>panic!("original actor enroll: {v:?}")};
+  if terminal{
+   let mut intent=CoordinatorMembershipIntent{operation_id:b"terminal-register".to_vec(),certificate_sha256:cert,enrollment_revision:enroll.applied_revision,absolute_deadline,action:CoordinatorMembershipAction::Register{registration:CoordinatorRegistration{identity,host:"terminal".into(),http_port:9000,capabilities:None},expected:None,lease_millis:60_000}};
+   let evidence=domain::empty_evidence(db,coordinator_model::COORDINATOR_REGISTRY_SCOPE);
+   let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry.clone(),observed,1,Some(evidence.clone())).unwrap();
+   let reg=match apply_fixture(sm,copies,entries,f,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,v=>panic!("terminal register: {v:?}")};
+   intent.operation_id=b"terminal-drain".to_vec();intent.action=CoordinatorMembershipAction::BeginDrain{expected:reg.fence};
+   let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry.clone(),observed,1,Some(evidence.clone())).unwrap();
+   let drain=match apply_fixture(sm,copies,entries,f,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,v=>panic!("terminal drain: {v:?}")};
+   intent.operation_id=b"terminal-retire".to_vec();intent.action=CoordinatorMembershipAction::Retire{expected:drain.fence};
+   let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry.clone(),observed,1,Some(evidence)).unwrap();
+   assert!(matches!(apply_fixture(sm,copies,entries,f,TypedCommand::CoordinatorMembership(cmd)).await,TypedResponse::CoordinatorMembership(r) if r.lifecycle==CoordinatorLifecycle::Retired));
+  }else{
+   let intent=RootActorIntent{operation_id:b"revoke-coordinator".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline,change:RootActorChange::Revoke{certificate:cert,expected_revision:enroll.applied_revision}};
+   let cmd=RootActorCommand{route:f.root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:observed,activation_version:1,archive_evidence:Some(f.root.evidence.clone())};
+   assert!(matches!(apply_fixture(sm,copies,entries,f,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));
+  }
+ }
 }
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
  let t=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-readindex-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
- let route=MetaScopeRoute{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
- let nodes: BTreeMap<_,_>=(0..3u64).map(|id|(id,BasicNode{addr:format!("local-fixture-{id}")})).collect();
- let members=Membership::new(vec![BTreeSet::from([0,1,2])],nodes).unwrap();
- let authority=FixturePeerAuthority{voters:Arc::new((0..3u64).map(|id|(id,crate::peer::VerifiedPeer{
-  placement:GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:id,storage_generation:1},
-  process_incarnation:format!("fixture-process-{id}").into_bytes(),role:crate::peer::PeerRole::Voter,membership_log_id:meta_protocol::storage_model::PersistedLogId{term:0,node_id:0,index:0}})).collect())};
- let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));
- let mut running=Vec::new();for id in 0..3u64{let node=make_node(&root,id,nodes.clone(),blocked.clone(),authority.clone(),&route,t,&members).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);}
+ let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
+ let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+ let(db1,mut sm1,p1)=make_physical(&root,&places[0],provider.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],provider.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],provider.clone()).await;
+ let (_,entry,apply,snapshot,_)=fixture_limits();
+ let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
+ let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db1,&mut sm1,&places[0],&mut replicas,entry.membership,apply,snapshot,shift(t,-8)).await;
+ let mut f=domain::qualify_execution_domain_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,initial,entry.membership,snapshot,apply,&provider).await;
+ terminal_and_revoked(&db1,&sm1,&replicas,&mut entries,&mut f).await;
+ let live=match f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-live","live",ExecutionAction::AcquireFresh{lease_millis:60_000},4,200).await{TypedResponse::ExecutionOwner(r)=>match r.outcome{ExecutionOwnerOutcome::Anchor{anchor,..}=>anchor,v=>panic!("live anchor: {v:?}")},v=>panic!("actual acquire live: {v:?}")};
+ assert!(matches!(f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-expired","expired",ExecutionAction::AcquireFresh{lease_millis:1000},4,200).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
+ let live_token=live.fencing_token;assert!(live_token>0);
+ let route=f.route.clone();let owner=f.coordinator.clone();let current_cert=f.certificate;let enrollment_revision=f.enrollment_revision;
+ let renewal_evidence=domain::empty_evidence(&db1,EXECUTION_OWNER_SCOPE);
+ drop(replicas);
+ let authority=FixturePeerAuthority{voters:Arc::new(places.iter().map(|p|(p.node_id,crate::peer::VerifiedPeer{placement:p.clone(),process_incarnation:if p.node_id==1{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},role:crate::peer::PeerRole::Voter,membership_log_id:meta_protocol::storage_model::PersistedLogId{term:0,node_id:1,index:0}})).collect())};
+ let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let mut running=Vec::new();
+ for (placement,db,state,permits) in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{
+  let id=placement.node_id;let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,provider.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);
+ }
  for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
  let copies:Vec<_>=running.iter().map(|node|node.qualification_raft()).collect();
  // Actual peer guard receives transport-authorized fixture identities; a
  // different group and a high vote are denied before either can reach Raft.
- let wrong={let mut p=authority.voters.get(&0).unwrap().clone();p.placement.group_id.push(1);p};
- let bad=VoteRequest::new(openraft::impls::Vote::new(2,0),None);
+ let wrong={let mut p=authority.voters.get(&1).unwrap().clone();p.placement.group_id.push(1);p};
+ let bad=VoteRequest::new(openraft::impls::Vote::new(2,1),None);
  assert!(running[1].vote(&wrong,bad).await.is_err());
- let extreme=VoteRequest::new(openraft::impls::Vote::new(u64::MAX,0),None);
- assert!(running[1].vote(authority.voters.get(&0).unwrap(),extreme).await.unwrap_err().to_string().contains("horizon exhausted"));
+ let extreme=VoteRequest::new(openraft::impls::Vote::new(u64::MAX,1),None);
+ assert!(running[1].vote(authority.voters.get(&1).unwrap(),extreme).await.unwrap_err().to_string().contains("horizon exhausted"));
  let forged=VoteRequest::new(openraft::impls::Vote::new(2,2),None);
- assert!(running[1].vote(authority.voters.get(&0).unwrap(),forged).await.is_err());
+ assert!(running[1].vote(authority.voters.get(&1).unwrap(),forged).await.is_err());
  let leader=tokio::time::timeout(Duration::from_secs(15),async{loop{for node in &copies{if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),node.ensure_linearizable(ReadPolicy::ReadIndex)).await{return node.clone()}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.expect("actual elected leader and fresh quorum");
  let grant=FixtureGrant{scope_id:route.scope_id.clone()};let calls=AtomicUsize::new(0);
  let req=|id:&str|ReadRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
  // Actual same-co-located root, registry and target apply state. The same
  // read path performs each fresh quorum barrier, not the test-only grant.
  let auth=|id:&str,cert:[u8;32]|{let request=req(id);let deadline=super::read_deadline::ReadDeadline::start(now().unwrap(),request.absolute_deadline).unwrap();super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,request,cert,deadline,Arc::new(FixtureClock))};
- assert!(matches!(auth("live",[11;32]).await,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==7));
- assert!(matches!(auth("absent",[11;32]).await,ReadOutcome::Observation{live:None,..}));
- for cert in [[12;32],[13;32],[14;32]]{assert_eq!(auth("live",cert).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));}
+ assert!(matches!(auth("live",current_cert).await,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token));
+ assert!(matches!(auth("absent",current_cert).await,ReadOutcome::Observation{live:None,..}));
+ for cert in [[11;32],[12;32],[14;32]]{assert_eq!(auth("live",cert).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));}
 
  assert_eq!(read_current(&leader,req("live"),None,&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));
  let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
- let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==7&&a.execution_id=="live"));
+ let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token&&a.execution_id=="live"));
  for id in ["expired","absent"]{let result=read_current(&leader,req(id),Some(&grant),&calls).await;assert!(matches!(result,ReadOutcome::Observation{live:None,ref execution_id,..} if execution_id==id));}
  // Actual consensus client_write changes the same original live anchor;
  // subsequent fresh ReadIndex must observe the exact durable receipt.
- let accepted=now().unwrap();let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"actual-readindex-renew".to_vec(),owner_id:"owner".into(),owner_incarnation:"inc".into(),lease_millis:120_000,absolute_deadline:shift(accepted,5)};
- let command=TypedCommand::RenewOwned(RenewOwnedCommand{archive_evidence:Some(super::archive_fixture::evidence(&route,shift(t,-5),&ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0})),route:route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:accepted,activation_version:1});
+ let accepted=now().unwrap();let intent=ExecutionOwnerIntent{operation_id:b"actual-readindex-renew".to_vec(),execution_id:String::new(),owner,action:ExecutionAction::RenewOwned{lease_millis:60_000},absolute_deadline:shift(accepted,5)};
+ let command=TypedCommand::ExecutionOwner(ExecutionOwnerCommand::from_intent(&intent,route.clone(),current_cert,enrollment_revision,accepted,1,Some(renewal_evidence)).unwrap());
  let written=tokio::time::timeout(Duration::from_secs(5),leader.client_write(command)).await.unwrap().unwrap();
- let renewed=match written.response(){TypedResponse::RenewOwned{anchors,..}=>{assert_eq!(anchors.len(),1);anchors[0].clone()},v=>panic!("actual renewal did not commit: {v:?}")};
- assert_eq!(renewed.expires_at,shift(accepted,120));
+ let renewed=match written.response(){TypedResponse::ExecutionOwner(r)=>match &r.outcome{ExecutionOwnerOutcome::RenewedOwned{anchors}=>{assert_eq!(anchors.len(),1);anchors[0].clone()},v=>panic!("actual renewal outcome: {v:?}")},v=>panic!("actual renewal did not commit: {v:?}")};
+ assert_eq!(renewed.expires_at,shift(accepted,60));
  let mut after=req("live");after.minimum_applied_revision=Some(written.log_id().index);
  assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,ReadOutcome::Observation{live:Some(ref a),applied_revision,..} if a==&renewed&&applied_revision>=written.log_id().index));
  let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::StaleRoute));
  let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::Unavailable));
  let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded));
- blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",[11;32]).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
+ blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
  assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
  for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
 }

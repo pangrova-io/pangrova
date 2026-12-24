@@ -42,16 +42,16 @@ async fn main()->io::Result<()>{
    clock.now()?,meta_protocol::bootstrap_model::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)?;
   if input.verified.manifest().descriptor.group_id!=root_id{return Err(invalid())}
   let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
-   input.verified,input.command,&process,current,clock.clone(),provider).await?;
+   input.verified,input.command,&process,current,clock.clone(),provider.clone()).await?;
   tokio::select!{
    result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;return Err(e)}},
    signal=signals.wait()=>{signal?;return signals.drain(boot.shutdown(),end(shutdown)?).await}
   }
   boot.into_committed().await?
  }else{
-  runtime::start_existing_root(config,&root_id,&process,current,provider,clock.clone()).await?
+  runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?
  };
- let host=host.start_user_listener(&root_id,user,clock.clone()).await?;
+ let host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
  if mode=="root-recover"{
   let result=tokio::select!{
    result=host.run_root_recovery(deadline(clock.as_ref(),recovery)?)=>Some(result),

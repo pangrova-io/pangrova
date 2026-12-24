@@ -47,10 +47,17 @@ impl PeerEndpointResolver for CurrentRootAuthority{
 impl HostAuthority for CurrentRootAuthority{
  fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a{
   async move{
-   let d=self.descriptor(&placement.group_id,&placement.cluster_incarnation).await?;
-   let n=Self::exact_node(&d,placement)?;if n.peer_certificate_sha256!=actual_peer_leaf_sha256{return Err(denied())}
+   let root=self.root()?;
+   let local=root.local_root_peer_descriptor().await?;
+   let own=Self::exact_node(&local,root.placement())?;
+   if own.peer_certificate_sha256!=actual_peer_leaf_sha256{return Err(denied())}
+   let cut=root.current_colocated_placement(placement.clone(),own.process_incarnation.clone(),actual_peer_leaf_sha256,self.deadline()?,self.clock.clone()).await.map_err(|_|unavailable())?;
+   let (_,d)=GroupDescriptor::decode(&cut.group_descriptor).map_err(|_|denied())?;
+   let meta_protocol::group_provision_model::GroupProvisionWitness::Qualified(qualified)=meta_protocol::group_provision_model::GroupProvisionWitness::decode(cut.qualified_witness.as_deref().ok_or_else(denied)?).map_err(|_|denied())? else{return Err(denied())};
+   qualified.require_descriptor(&d,cut.applied).map_err(|_|denied())?;
+   let n=Self::exact_node(&d,placement)?;if n.peer_certificate_sha256!=actual_peer_leaf_sha256||n.process_incarnation!=own.process_incarnation{return Err(denied())}
    let membership=PersistedStoredMembership{log_id:Some(d.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:d.voter_configs.clone(),nodes:d.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
-   Ok(LocalPlacementGrant{placement:placement.clone(),process_incarnation:n.process_incarnation.clone(),membership,peer_leaf_sha256:actual_peer_leaf_sha256})
+   Ok(LocalPlacementGrant{placement:placement.clone(),process_incarnation:n.process_incarnation.clone(),membership,peer_leaf_sha256:actual_peer_leaf_sha256,descriptor:d,qualified,root_applied:cut.applied})
   }
  }
 }

@@ -274,11 +274,18 @@ final class RegistryReplyCodec {
                 require(sequence != -1L && position.getSequence() == sequence + 1
                         && later(processed, position.getProducingLog())
                         && covers(position.getProducingLog(), cut.getApplied())
-                        && event.hasRegistrationChanged(), "Watch event gap or invalid producing log");
+                        && event.hasRegistrationChanged() && event.hasTransportFenced(),
+                        "Watch event gap or invalid producing log");
                 requireLease(event.getLease());
-                require(event.getLease().getRevision() == position.getProducingLog().getIndex()
-                        && event.getRegistrationChanged() == (event.getLease().getRegistrationRevision()
-                        == event.getLease().getRevision()), "Watch exact lease revision differs");
+                if (event.getTransportFenced()) {
+                    require(!event.getRegistrationChanged()
+                            && Long.compareUnsigned(event.getLease().getRevision(),
+                            position.getProducingLog().getIndex()) < 0, "invalid exact transport fence position");
+                } else {
+                    require(event.getLease().getRevision() == position.getProducingLog().getIndex()
+                            && event.getRegistrationChanged() == (event.getLease().getRegistrationRevision()
+                            == event.getLease().getRevision()), "Watch exact lease revision differs");
+                }
                 after = position;
                 processed = position.getProducingLog();
             }
@@ -303,7 +310,8 @@ final class RegistryReplyCodec {
     }
 
     static ByteString requireMember(WorkerMemberObservation m, WorkerReadCut cut) {
-        require(m.hasLease() && m.hasRegistration() && m.hasRegisteredAt(), "incomplete Worker member pair");
+        require(m.hasLease() && m.hasRegistration() && m.hasRegisteredAt() && m.hasTransportFenced(),
+                "incomplete Worker member pair");
         WorkerLease l = m.getLease();
         requireLease(l);
         require(Long.compareUnsigned(l.getRevision(), cut.getApplied().getIndex()) <= 0

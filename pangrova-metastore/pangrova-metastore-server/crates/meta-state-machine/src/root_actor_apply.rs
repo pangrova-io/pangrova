@@ -6,12 +6,12 @@ use std::io;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("root actor authority missing required state"))}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev>previous{return Err(err("root actor record exceeds selected applied boundary"))}Ok(())}
-pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::storage_model::PersistedLogId>,revision:u64,cmd:&RootActorCommand,batch:&mut AtomicBatch)->io::Result<TypedResponse>{
- cmd.validate().map_err(err)?;
+pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::storage_model::PersistedLogId>,applied:meta_protocol::storage_model::PersistedLogId,cmd:&RootActorCommand,batch:&mut AtomicBatch,membership_limits:meta_protocol::storage_model::MembershipLimits)->io::Result<TypedResponse>{
+ let revision=applied.index;cmd.validate().map_err(err)?;
  let op=&cmd.intent.operation_id;let digest=cmd.intent_sha256;let deadline=cmd.intent.absolute_deadline;
  let reject=|reason|TypedResponse::RootActorRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
 
- let current=match super::root_admin_apply::authorize(view,g,previous,&cmd.route,cmd.activation_version,cmd.intent.administrator_certificate,cmd.intent.administrator_revision,cmd.observed_at,batch)?{Ok(v)=>v,Err(reason)=>return Ok(reject(reason))};
+ let current=match super::root_admin_apply::authorize(view,g,previous,&cmd.route,cmd.activation_version,cmd.intent.administrator_certificate,cmd.intent.administrator_revision,cmd.observed_at,batch,membership_limits)?{Ok(v)=>v,Err(reason)=>return Ok(reject(reason))};
  let super::root_admin_apply::CurrentRootAdmin{previous:prev,route,clock_key,clock_raw,..}=current;
  let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope:ROOT_DIRECTORY_SCOPE,operation:op,kind:ReceiptKind::RootActor,intent_sha256:digest},cmd.archive_evidence.as_ref(),Some(batch))?;
  match decision{
@@ -38,22 +38,24 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::
   let backup=match &cmd.intent.change{RootActorChange::Enroll(a)=>a.role==RootActorRole::BackupProvider,RootActorChange::Revoke{..}=>match target_raw.as_ref(){Some(raw)=>RootActorEnrollment::decode(raw).map_err(err)?.1.role==RootActorRole::BackupProvider,None=>false}};
   if !backup{return Ok(reject(RootActorRejection::PermissionDenied))}
  }
+ if marker.retention_released.is_some()&&matches!(&cmd.intent.change,RootActorChange::Enroll(a) if a.role!=RootActorRole::BackupProvider)&&!super::recovery_horizon::require_current(view,g,previous.ok_or_else(||err("root enroll before applied baseline"))?,&route,cmd.observed_at,membership_limits,batch)?{return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})}
  let next=match &cmd.intent.change{
   RootActorChange::Enroll(actor)=>{
    if target_raw.is_some()||actor.cluster_incarnation!=route.cluster_incarnation||actor.root_authority_epoch!=route.authority_epoch{return Ok(reject(RootActorRejection::Conflict))}
-   let scope=match actor.role{RootActorRole::Coordinator=>meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE,RootActorRole::Worker=>meta_protocol::worker_model::WORKER_REGISTRY_SCOPE,RootActorRole::Administrator|RootActorRole::BackupProvider=>ROOT_DIRECTORY_SCOPE,RootActorRole::AuthenticationIssuer=>root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE};
+   let scope=match actor.role{RootActorRole::Coordinator=>meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE,RootActorRole::Worker=>meta_protocol::worker_model::WORKER_REGISTRY_SCOPE,RootActorRole::Administrator|RootActorRole::BackupProvider=>ROOT_DIRECTORY_SCOPE,RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider=>root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,RootActorRole::Shuffle=>root_directory_model::SHUFFLE_CUSTODY_SCOPE};
    let registry_key=root_directory_model::scope_key(g,scope).map_err(err)?;
    let Some(registry_raw)=view.read(Family::State,&registry_key).map_err(err)?else{return Ok(reject(RootActorRejection::StaleRoute))};
    let registry=ScopeRoute::decode(&registry_raw).map_err(err)?;prior(registry.directory_revision,prev)?;
    if registry.cluster_incarnation!=route.cluster_incarnation||registry.stable_scope_id!=scope||registry.authority_epoch!=actor.registry_authority_epoch||!registry.permits_ordinary(&registry.binding().map_err(err)?).map_err(err)?{return Ok(reject(RootActorRejection::StaleRoute))}
-   if scope!=ROOT_DIRECTORY_SCOPE{batch.compare(Family::State,&registry_key,Some(&registry_raw)).map_err(err)?;}
-   if matches!(actor.role,RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::BackupProvider)&&actor.allowed_scopes.as_slice()!=[scope.to_vec()]||actor.role==RootActorRole::Administrator&&actor.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
+   if scope!=ROOT_DIRECTORY_SCOPE{if !super::root_admin_apply::scope_qualified(view,g,&registry,previous.ok_or_else(||err("missing root applied"))?,batch)?{return Ok(reject(RootActorRejection::StaleRoute))}batch.compare(Family::State,&registry_key,Some(&registry_raw)).map_err(err)?;}
+   if matches!(actor.role,RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::BackupProvider|RootActorRole::CatalogConfigProvider|RootActorRole::Shuffle|RootActorRole::Administrator)&&actor.allowed_scopes.as_slice()!=[scope.to_vec()]||actor.role==RootActorRole::Coordinator&&actor.allowed_scopes.binary_search(&scope.to_vec()).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
    for scope_id in &actor.allowed_scopes{
     if scope_id==ROOT_DIRECTORY_SCOPE||scope_id.as_slice()==scope{continue}
     let key=root_directory_model::scope_key(g,scope_id).map_err(err)?;
     let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return Ok(reject(RootActorRejection::StaleRoute))};
     let row=ScopeRoute::decode(&raw).map_err(err)?;prior(row.directory_revision,prev)?;
     if row.stable_scope_id!=*scope_id||row.cluster_incarnation!=route.cluster_incarnation||!row.permits_ordinary(&row.binding().map_err(err)?).map_err(err)?{return Ok(reject(RootActorRejection::StaleRoute))}
+    if !super::root_admin_apply::scope_qualified(view,g,&row,previous.ok_or_else(||err("missing root applied"))?,batch)?{return Ok(reject(RootActorRejection::StaleRoute))}
     batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;
    }
    let process=RootActorProcess::for_actor(actor).map_err(err)?;let key=process.key(g).map_err(err)?;
@@ -81,7 +83,7 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::
  else{budget.bytes=budget.bytes.checked_sub(u64::try_from(target_raw.as_ref().unwrap().len()).map_err(err)?).ok_or_else(||err("root actor old occupancy underflow"))?;}
  budget.bytes=budget.bytes.checked_add(u64::try_from(bytes.len()).map_err(err)?).ok_or_else(||err("root actor value occupancy overflow"))?;
  if let Some((key,value))=&new_process{budget.bytes=budget.bytes.checked_add(u64::try_from(key.len().checked_add(value.len()).ok_or_else(||err("root actor process occupancy overflow"))?).map_err(err)?).ok_or_else(||err("root actor process occupancy overflow"))?;}
- if budget.actors>budget.max_actors||budget.bytes>budget.max_bytes{batch.put(Family::State,&clock_key,&state_model::encode_clock(cmd.observed_at,revision).map_err(err)?).map_err(err)?;return Ok(reject(RootActorRejection::Capacity))}
+ if budget.actors>budget.max_actors||budget.bytes.checked_add(budget.reserved_group_bytes).is_none_or(|n|n>budget.max_bytes)||marker.retention_released.is_none()&&!meta_protocol::root_emergency::preserves_emergency_directory(&budget,&route.cluster_incarnation).map_err(err)?{batch.put(Family::State,&clock_key,&state_model::encode_clock(cmd.observed_at,revision).map_err(err)?).map_err(err)?;return Ok(reject(RootActorRejection::Capacity))}
  let receipt_key=state_model::receipt_key(g,ROOT_DIRECTORY_SCOPE,op).map_err(err)?;
  let receipt_budget_key=state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
  let receipt_budget_raw=need(view,Family::State,&receipt_budget_key)?;let(rr,rb)=ReceiptBudget::decode(&receipt_budget_raw).map_err(err)?;prior(rr,prev)?;
@@ -94,6 +96,13 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::
   batch.put(Family::State,&clock_key,&state_model::encode_clock(cmd.observed_at,revision).map_err(err)?).map_err(err)?;
   return Ok(TypedResponse::NotAdmitted{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})
  };
+ if marker.retention_released.is_none()&&!meta_protocol::root_emergency::preserves_emergency_receipt(&new_rb).map_err(err)?{return Ok(reject(RootActorRejection::Capacity))}
+ if matches!(&cmd.intent.change,RootActorChange::Revoke{..})&&next.role==RootActorRole::Administrator{
+  super::recovery_horizon::invalidate_root_actor(view,g,previous.ok_or_else(||err("root actor revoke lacks full applied baseline"))?,applied,next.certificate_sha256,batch)?;
+ }
+ if matches!(&cmd.intent.change,RootActorChange::Revoke{..})&&next.role==RootActorRole::Worker{
+  stage_matching_worker_fence(view,g,previous.ok_or_else(||err("worker fence missing prior apply"))?,applied,&route,&next,&bytes,batch)?;
+ }
  batch.put(Family::State,&target_key,&bytes).map_err(err)?;
  if let Some((key,value))=new_process{batch.put(Family::State,&key,&value).map_err(err)?;}
  batch.put(Family::State,&directory_budget_key,&budget.encode(revision).map_err(err)?).map_err(err)?;
@@ -101,4 +110,29 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::
  batch.put(Family::Auxiliary,&receipt_key,&value.encode(rb.max_receipt_payload as usize).map_err(err)?).map_err(err)?;
  batch.put(Family::State,&clock_key,&state_model::encode_clock(cmd.observed_at,revision).map_err(err)?).map_err(err)?;
  Ok(TypedResponse::RootActor(receipt))
+}
+
+/// Emit only for the exact currently stored membership of the newly revoked
+/// permanent root Worker process. No lease/registration rewrite, retirement,
+/// inferred absence or second Worker receipt. Current different generations
+/// do not inherit the old process transport fence.
+fn stage_matching_worker_fence(view:&ReadView<'_>,g:u64,previous:meta_protocol::storage_model::PersistedLogId,applied:meta_protocol::storage_model::PersistedLogId,root_route:&meta_protocol::command_model::MetaScopeRoute,actor:&RootActorEnrollment,revoked_raw:&[u8],batch:&mut AtomicBatch)->io::Result<()>{
+ use meta_protocol::worker_model::{self,WorkerIdentity,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerMember,WORKER_REGISTRY_SCOPE};
+ use sha2::{Digest,Sha256};
+ let identity=WorkerIdentity{worker_id:actor.logical_id.clone(),incarnation_id:actor.process_incarnation.clone(),admission_domain_id:actor.worker_admission_domain_id.clone().ok_or_else(||err("worker root process lacks admission domain"))?};
+ let rk=worker_model::registration_key_by_id(g,WORKER_REGISTRY_SCOPE,&identity.worker_id).map_err(err)?;let lk=worker_model::lease_key_by_id(g,WORKER_REGISTRY_SCOPE,&identity.worker_id).map_err(err)?;
+ let rr=view.read(Family::State,&rk).map_err(err)?;let lr=view.read(Family::State,&lk).map_err(err)?;
+ let (rr,lr)=match (rr,lr){(None,None)=>{batch.compare(Family::State,&rk,None).map_err(err)?;batch.compare(Family::State,&lk,None).map_err(err)?;return Ok(())},(Some(r),Some(l))=>(r,l),_=>return Err(err("worker transport fence selected registration/lease mismatch"))};
+ let registration=WorkerRegistrationRecord::decode(&rr).map_err(err)?;let lease=WorkerLeaseRecord::decode(&lr).map_err(err)?;
+ prior(registration.revision,previous.index)?;prior(lease.revision,previous.index)?;
+ let member=WorkerMember::join_records(registration,lease.clone()).map_err(err)?;
+ if member.fence.identity.worker_id!=identity.worker_id{return Err(err("worker transport fence selected key identity mismatch"))}
+ batch.compare(Family::State,&rk,Some(&rr)).map_err(err)?;batch.compare(Family::State,&lk,Some(&lr)).map_err(err)?;
+ if member.fence.identity!=identity{return Ok(())}
+ let dk=root_directory_model::scope_key(g,WORKER_REGISTRY_SCOPE).map_err(err)?;let raw=need(view,Family::State,&dk)?;let directory=ScopeRoute::decode(&raw).map_err(err)?;let route=directory.binding().map_err(err)?;
+ if !directory.permits_ordinary(&route).map_err(err)?||route.group_id!=root_route.group_id||route.cluster_incarnation!=root_route.cluster_incarnation{return Err(err("current matching worker transport fence lacks exact co-located registry"))}
+ prior(directory.directory_revision,previous.index)?;batch.compare(Family::State,&dk,Some(&raw)).map_err(err)?;
+ if !super::root_admin_apply::scope_qualified(view,g,&directory,previous,batch)?{return Err(err("worker transport fence registry recovery qualification missing"))}
+ let pk=state_model::route_key(g,WORKER_REGISTRY_SCOPE).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(rev,physical,activation)=state_model::decode_route(&pr).map_err(err)?;prior(rev,previous.index)?;if physical!=route||activation!=1{return Err(err("worker transport fence route authority changed"))}batch.compare(Family::State,&pk,Some(&pr)).map_err(err)?;
+ super::watch_stage::stage_worker_transport_fenced(view,g,applied,previous,lease,actor.certificate_sha256,Sha256::digest(revoked_raw).into(),batch)
 }

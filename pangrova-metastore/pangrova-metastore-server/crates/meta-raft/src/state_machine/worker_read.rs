@@ -7,6 +7,7 @@ use meta_protocol::{
  command_model::{InstantValue,MetaScopeRoute},
  state_model::{self,ACTIVE_GENERATION_KEY,LAST_APPLIED_KEY},
  storage_model::PersistedLogId,
+ root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ScopeRoute,ROOT_DIRECTORY_SCOPE},
  worker_model::{self,WorkerFence,WorkerLeaseRecord,WorkerLifecycle,WorkerMember,WorkerRegistrationRecord,WorkerRetiredIdentity,WorkerRegistryBudget},
 };
 use std::io;
@@ -59,6 +60,7 @@ pub struct WorkerObservation{
  /// Candidate scheduling observation at the pinned read's trusted time only.
  /// Does not authorize dispatch or future reads.
  pub ready_at_revision:bool,
+ pub transport_fenced:bool,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum WorkerPoint{
@@ -118,6 +120,25 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
  fn part_revision(&self,revision:u64)->Result<()>{
   if revision>self.revision.applied.index{return Err(WorkerReadError::Corrupt("worker record beyond selected applied revision"))}Ok(())
  }
+ fn transport_fenced(&self,member:&WorkerMember)->Result<bool>{
+  let g=self.revision.generation;
+  let root_raw=self.view.read(Family::State,&root_directory_model::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(corrupt)?).map_err(storage)?.ok_or(WorkerReadError::StaleRoute)?;
+  let root=ScopeRoute::decode(&root_raw).map_err(corrupt)?;self.part_revision(root.directory_revision)?;
+  let root_route=root.binding().map_err(corrupt)?;
+  if root.stable_scope_id!=ROOT_DIRECTORY_SCOPE||root.state!=root_directory_model::RouteState::Active||root.transfer_id.is_some()||root_route.group_id!=self.revision.route.group_id||root_route.cluster_incarnation!=self.revision.route.cluster_incarnation{return Err(WorkerReadError::StaleRoute)}
+  let registry_raw=self.view.read(Family::State,&root_directory_model::scope_key(g,&self.revision.route.scope_id).map_err(corrupt)?).map_err(storage)?.ok_or(WorkerReadError::StaleRoute)?;
+  let registry=ScopeRoute::decode(&registry_raw).map_err(corrupt)?;self.part_revision(registry.directory_revision)?;
+  if !registry.permits_ordinary(&self.revision.route).map_err(corrupt)?{return Err(WorkerReadError::StaleRoute)}
+  let key=RootActorProcess::worker_identity_key(g,&member.fence.identity).map_err(corrupt)?;
+  let raw=self.view.read(Family::State,&key).map_err(storage)?.ok_or(WorkerReadError::Corrupt("worker member lacks permanent root process identity"))?;
+  let(index_rev,index)=RootActorProcess::decode(&raw).map_err(corrupt)?;self.part_revision(index_rev)?;
+  if index.key(g).map_err(corrupt)?!=key{return Err(WorkerReadError::Corrupt("worker process index key mismatch"))}
+  let key=root_directory_model::actor_enrollment_key(g,index.certificate_sha256).map_err(corrupt)?;
+  let raw=self.view.read(Family::State,&key).map_err(storage)?.ok_or(WorkerReadError::Corrupt("worker process lacks root enrollment"))?;
+  let(actor_rev,actor)=RootActorEnrollment::decode(&raw).map_err(corrupt)?;self.part_revision(actor_rev)?;
+  if actor_rev<index_rev||RootActorProcess::for_actor(&actor).map_err(corrupt)?!=index||actor.role!=RootActorRole::Worker{return Err(WorkerReadError::Corrupt("worker enrollment/process identity mismatch"))}
+  Ok(!actor.active||actor.cluster_incarnation!=root_route.cluster_incarnation||actor.root_authority_epoch!=root_route.authority_epoch||actor.registry_authority_epoch!=registry.authority_epoch||actor.allowed_scopes.as_slice()!=[self.revision.route.scope_id.clone()])
+ }
  fn complete_member(&self,registration:WorkerRegistrationRecord,lease_raw:&[u8])->Result<WorkerObservation>{
   self.part_revision(registration.revision)?;
   let lease=WorkerLeaseRecord::decode(lease_raw).map_err(corrupt)?;self.part_revision(lease.revision)?;
@@ -135,8 +156,9 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
    (WorkerLifecycle::Retired,None)|(_,Some(_))=>return Err(WorkerReadError::Corrupt("worker lifecycle and terminal tombstone differ")),
    (_,None)=>()
   }
-  let ready_at_revision=member.lifecycle==WorkerLifecycle::Ready&&member.expires_at>self.revision.observed_at;
-  Ok(WorkerObservation{member,ready_at_revision})
+  let transport_fenced=self.transport_fenced(&member)?;
+  let ready_at_revision=!transport_fenced&&member.lifecycle==WorkerLifecycle::Ready&&member.expires_at>self.revision.observed_at;
+  Ok(WorkerObservation{member,ready_at_revision,transport_fenced})
  }
  /// Exact current logical ID point observation at the pinned read revision.
  /// Known absence is returned only after both canonical primary keys are

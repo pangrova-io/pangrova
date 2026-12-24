@@ -1,16 +1,111 @@
 //! Actual co-located registry provisioning. One current root authority,
 //! bounded original root directory + group capacity + shared archive receipt.
-use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection,root_scope_model::{self,RootScopeCommand,RegistryProvisionPolicy,RootScopeReceipt,GroupScopeCapacity,ScopeRecoveryPending},root_directory_model::{self,DirectoryBudget,ScopeRoute,GroupDescriptor,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},watch_model::WatchWatermark};
+use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection,root_scope_model::{self,RootScopeCommand,RegistryProvisionPolicy,RootScopeReceipt,GroupScopeCapacity,ScopeRecoveryPending},root_directory_model::{self,DirectoryBudget,ScopeRoute,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},watch_model::WatchWatermark};
 use meta_storage::{ReadView,AtomicBatch,Family};
 use std::io;
 use sha2::{Digest,Sha256};
 use super::root_admin_apply::{err,need,prior};
-pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_model::PersistedLogId>,applied:meta_protocol::storage_model::PersistedLogId,command:&RootScopeCommand,batch:&mut AtomicBatch,apply:super::ApplyLimits,snapshot:meta_protocol::snapshot_model::SnapshotLimits)->io::Result<TypedResponse>{
+
+/// Source frame/config providers and all actual co-located archive namespace
+/// prefixes must be disjoint even if configured provider scope digests differ
+/// (aliases do not prove physically independent storage).
+fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_protocol::command_model::MetaScopeRoute,spec:&meta_protocol::root_scope_model::RootScopeSpec,batch:&mut AtomicBatch)->io::Result<bool>{
+ use meta_protocol::{source_scope_policy::{SourceScopePolicy,source_scope_policy_key,private_prefixes_disjoint},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,receipt_archive_model::{transfer::{ArchiveNamespace,ArchiveTransferState},retention::ArchiveRetentionPolicy}};
+ use meta_storage::{StateFamily,ScanStart};
+ let stored_key=source_scope_policy_key(g).map_err(err)?;
+ let existing=view.read(Family::State,&stored_key).map_err(err)?;
+ let policy=match &spec.policy{
+  RegistryProvisionPolicy::SecuritySourcePublication(p)=>{if existing.is_some(){return Ok(false)}p.clone()},
+  _=>{let Some(raw)=existing else{if view.read(Family::State,&root_directory_model::scope_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?).map_err(err)?.is_some(){return Err(err("source route lacks exact private namespace policy"))}return Ok(true)};let(rev,p)=SourceScopePolicy::decode(&raw).map_err(err)?;prior(rev,previous)?;batch.compare(Family::State,&stored_key,Some(&raw)).map_err(err)?;p}
+ };
+ let disjoint=|namespace:&ArchiveNamespace|->bool{
+  let frame=&policy.frame_provider;let config=&policy.catalog_config_provider;
+  (namespace.provider!=frame.provider||private_prefixes_disjoint(&namespace.key_prefix,&frame.key_prefix))&&(namespace.provider!=config.provider||private_prefixes_disjoint(&namespace.key_prefix,&config.key_prefix))
+ };
+ if !disjoint(&spec.archive_namespace){return Ok(false)}
+ let(lo,hi)=root_directory_model::scope_range(g).map_err(err)?;
+ let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ let mut count=0usize;let mut source_seen=false;
+ loop{
+  let page=cursor.next_page(1,64*1024).map_err(err)?;
+  if page.records.is_empty()&&page.has_more{return Err(err("root namespace roster scan no progress"))}
+  for row in page.records{
+   count=count.checked_add(1).ok_or_else(||err("root namespace roster count overflow"))?;
+   if count>meta_protocol::scope_recovery_roster::MAX_RECOVERY_SCOPES{return Ok(false)}
+   let directory=ScopeRoute::decode(&row.value).map_err(err)?;let route=directory.binding().map_err(err)?;
+   if root_directory_model::scope_key(g,&route.scope_id).map_err(err)?!=row.key||directory.directory_revision>previous{return Err(err("root namespace selected route mismatch"))}
+   if route.group_id!=root.group_id||route.cluster_incarnation!=root.cluster_incarnation||directory.state!=RouteState::Active||directory.transfer_id.is_some(){return Ok(false)}
+   if route.scope_id==SECURITY_SOURCE_PUBLICATION_SCOPE{source_seen=true}
+   if route.scope_id!=ROOT_DIRECTORY_SCOPE{batch.compare(Family::State,&row.key,Some(&row.value)).map_err(err)?;}
+   let policy_key=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let policy_raw=need(view,Family::State,&policy_key)?;
+   let(pr,archive_policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;prior(pr,previous)?;
+   let transfer_key=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let transfer_raw=need(view,Family::State,&transfer_key)?;
+   let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,archive_policy.max_object_bytes).map_err(err)?;prior(tr,previous)?;
+   if archive_policy.scope_id!=route.scope_id||transfer.scope_id!=route.scope_id||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("actual archive namespace selected scope mismatch"))}
+   if !disjoint(&transfer.namespace){return Ok(false)}
+   // Root archive policy is already compared by the original root receipt
+   // gate, so do not insert a duplicate batch preimage.
+   if route.scope_id!=ROOT_DIRECTORY_SCOPE{batch.compare(Family::State,&policy_key,Some(&policy_raw)).map_err(err)?;}
+   batch.compare(Family::State,&transfer_key,Some(&transfer_raw)).map_err(err)?;
+  }
+  if !page.has_more{break}
+ }
+ let(dr,directory_budget)=DirectoryBudget::decode(&need(view,Family::State,&root_directory_model::directory_budget_key(g).map_err(err)?)?).map_err(err)?;prior(dr,previous)?;
+ if count==0||u64::try_from(count).map_err(err)?!=directory_budget.scopes{return Err(err("root namespace roster cardinality differs from exact committed directory count"))}
+ if !matches!(&spec.policy,RegistryProvisionPolicy::SecuritySourcePublication(_))&&!source_seen{return Err(err("source policy without selected directory route"))}
+ Ok(true)
+}
+
+fn require_source_policy(policy:&meta_protocol::source_scope_policy::SourceScopePolicy,apply:super::ApplyLimits,snapshot:meta_protocol::snapshot_model::SnapshotLimits,physical:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,root_receipt:ReceiptBudget,root_max_leaf_bytes:usize)->io::Result<()>{
+ use meta_protocol::source_scope_policy::{MAX_SOURCE_SELECTED_BYTES,MAX_SOURCE_SELECTED_RECORDS,max_source_key_bytes,max_source_value_bytes};
+ let bounds=policy.activation_bounds().map_err(err)?;let key=max_source_key_bytes().max(state_model::max_state_key_bytes());let value=max_source_value_bytes().map_err(err)?;
+ let fixed=meta_protocol::root_directory_model::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes)
+  .max(state_model::max_state_value_bytes().map_err(err)?).max(meta_protocol::storage_model::max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(err)?).max(meta_protocol::storage_model::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?);
+ let fixed_count=48usize;let fixed_bytes=fixed_count.checked_mul(key.checked_add(fixed).ok_or_else(||err("source fixed bytes overflow"))?).ok_or_else(||err("source fixed bytes overflow"))?;
+ let required_records=MAX_SOURCE_SELECTED_RECORDS.checked_mul(2).and_then(|v|v.checked_add(fixed_count)).ok_or_else(||err("source mutation count overflow"))?;
+ let required_bytes=MAX_SOURCE_SELECTED_BYTES.checked_mul(2).and_then(|v|v.checked_add(fixed_bytes)).ok_or_else(||err("source mutation bytes overflow"))?;
+ if policy.maximum_records>snapshot.max_records||policy.maximum_bytes>snapshot.max_stream_bytes||snapshot.max_value_bytes<value||snapshot.max_key_bytes.saturating_add(9)<key||!physical.covers(required_records,key,value.max(fixed),required_bytes){return Err(err("actual physical capacity cannot cover configured source mutation policy"))}
+ use meta_protocol::source_bootstrap_import::{MAX_SOURCE_BOOTSTRAP_PAGE_BYTES,MAX_SOURCE_BOOTSTRAP_PAGE_ROWS,source_bootstrap_command_required_bytes};
+ // Pending imports cannot rely on unavailable ordinary receipt retirement.
+ // The exact independently signed page count plus one qualifier and one
+ // complete receipt. Reserve the complete hot budget at provisioning.
+ let count=u64::from(policy.initial_authority.pages).checked_add(2).ok_or_else(||err("source bootstrap receipt count overflow"))?;
+ // Exact maximum valid original bootstrap receipt shape (128-byte
+ // operation ID, two 32-byte qualification digests; all other fields fixed).
+ // The record is sizing-only and is never stored or returned.
+ let largest=OperationReceipt::SourceAuthority(meta_protocol::source_publication_model::SourceAuthorityReceipt{operation_id:vec![1;128],intent_sha256:[1;32],applied_revision:1,absolute_deadline:meta_protocol::command_model::InstantValue{epoch_second:1,nano:0},outcome:meta_protocol::source_publication_model::SourceOutcome::CatalogConfigQualified{policy_sha256:[1;32],acceptance_sha256:[1;32]}});
+ let hot_bytes=state_model::operation_receipt_storage_bytes(meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,&largest,root_receipt.max_receipt_payload as usize).map_err(err)?.checked_mul(count).ok_or_else(||err("source bootstrap total receipt byte overflow"))?;
+ if root_receipt.max_count<count||root_receipt.max_bytes<hot_bytes{return Err(err("source bootstrap hot receipt budget cannot cover complete signed inactive import"))}
+ let command=source_bootstrap_command_required_bytes(root_receipt.max_receipt_payload as usize,root_max_leaf_bytes).map_err(err)?;
+ // Original PersistedEntry normal header is exactly 24-byte full LogId,
+ // kind byte, activation u64 and encoded-command length u32 = 37 bytes.
+ let entry_payload=command.checked_add(37).ok_or_else(||err("source bootstrap entry bound overflow"))?;
+ if command>entry.max_command_bytes||entry_payload>entry.max_entry_payload_bytes{return Err(err("actual entry limits cannot cover signed source bootstrap page and exact archive proof"))}
+ let import_records=MAX_SOURCE_BOOTSTRAP_PAGE_ROWS.checked_mul(3).and_then(|n|n.checked_add(fixed_count)).ok_or_else(||err("source import count overflow"))?;
+ let import_bytes=MAX_SOURCE_BOOTSTRAP_PAGE_BYTES.checked_mul(3).and_then(|n|n.checked_add(fixed_bytes)).ok_or_else(||err("source import bytes overflow"))?;
+ if !physical.covers(import_records,key,value.max(fixed),import_bytes){return Err(err("actual batch cannot cover complete original source bootstrap page"))}
+ let activation_records=bounds.primary_records.checked_add(fixed_count).ok_or_else(||err("source activation count overflow"))?;
+ let activation_bytes=bounds.primary_bytes.checked_add(fixed_bytes).ok_or_else(||err("source activation bytes overflow"))?;
+ if !physical.covers(activation_records,bounds.max_key_bytes.max(key),bounds.max_value_bytes.max(fixed),activation_bytes){return Err(err("actual physical capacity cannot cover signed source authority compare roster"))}
+ Ok(())
+}
+pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_model::PersistedLogId>,applied:meta_protocol::storage_model::PersistedLogId,command:&RootScopeCommand,batch:&mut AtomicBatch,apply:super::ApplyLimits,snapshot:meta_protocol::snapshot_model::SnapshotLimits,entry_limits:meta_protocol::entry_model::EntryLimits)->io::Result<TypedResponse>{
  let revision=applied.index;
  let intent=command.intent().map_err(err)?;let op=&intent.operation_id;let digest=command.intent_sha256;
  let reject=|reason|TypedResponse::RootActorRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
- let current=match super::root_admin_apply::authorize(view,g,previous_id,&command.route,command.activation_version,intent.administrator_certificate,intent.administrator_revision,command.observed_at,batch)?{Ok(v)=>v,Err(e)=>return Ok(reject(e))};
- let super::root_admin_apply::CurrentRootAdmin{previous:prev,route,clock_key,clock_raw,..}=current;
+ let current=match super::root_admin_apply::authorize(view,g,previous_id,&command.route,command.activation_version,intent.administrator_certificate,intent.administrator_revision,command.observed_at,batch,snapshot.membership)?{Ok(v)=>v,Err(e)=>return Ok(reject(e))};
+ let super::root_admin_apply::CurrentRootAdmin{previous:prev,route,clock_key,clock_raw,group,group_raw,..}=current;
+ // The pending root bootstrap must retain every original voter recovery log.
+ // Adding a scope would expand the snapshot grant roster beyond the single
+ // signed initial recovery proof. Only a genuinely released root may create
+ // new scopes; exact already-committed replay above remains safe.
+ let marker_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;
+ let marker_raw=need(view,Family::HardState,marker_key)?;
+ let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
+ // Current RootAdmin authorization already compares this marker in the same batch.
+ if marker.retention_released.as_ref().is_none_or(|release|previous_id.is_none_or(|previous|!release.released_at.at_or_before(previous))){return Ok(reject(RootActorRejection::PermissionDenied))}
+ let scope=intent.spec.policy.scope_id();
+ if group.capability_set&intent.spec.policy.feature_set()!=intent.spec.policy.feature_set()||group.voter_configs.len()!=1||group.replica_nodes.iter().any(|n|!n.voter){return Ok(reject(RootActorRejection::StaleRoute))}
  let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope:ROOT_DIRECTORY_SCOPE,operation:op,kind:ReceiptKind::RootScope,intent_sha256:digest},command.archive_evidence.as_ref(),Some(batch))?;
  match decision{
   AdmissionDecision::ExactReplay(OperationReceipt::RootScope(r))=>{if r.absolute_deadline!=intent.absolute_deadline||r.created_route.scope_id!=intent.spec.policy.scope_id(){return Err(err("root registry provision exact replay mismatch"))}return Ok(TypedResponse::RootScope(r))},
@@ -19,25 +114,8 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
   AdmissionDecision::NotAdmittedUnavailable=>return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision}),
   AdmissionDecision::ProvenNewOperation=>(),
  }
- // The pending root bootstrap must retain every original voter recovery log.
- // Adding a scope would expand the snapshot grant roster beyond the single
- // signed initial recovery proof. Only a genuinely released root may create
- // new scopes; exact already-committed replay above remains safe.
- let marker_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;
- let marker_raw=need(view,Family::HardState,marker_key)?;
- let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
- if marker.retention_released.as_ref().is_none_or(|release|previous_id.is_none_or(|previous|!release.released_at.at_or_before(previous))){return Ok(reject(RootActorRejection::PermissionDenied))}
+ if !super::recovery_horizon::require_current(view,g,previous_id.ok_or_else(||err("scope recovery before applied baseline"))?,&route,command.observed_at,snapshot.membership,batch)?{return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})}
  batch.compare(Family::State,&clock_key,Some(&clock_raw)).map_err(err)?;
- let scope=intent.spec.policy.scope_id();
- let group_key=root_directory_model::group_key(g,&route.group_id).map_err(err)?;
- let group_raw=need(view,Family::State,&group_key)?;let(gr,group)=GroupDescriptor::decode(&group_raw).map_err(err)?;prior(gr,prev)?;
- if group.cluster_incarnation!=route.cluster_incarnation||group.group_id!=route.group_id||group.capability_set&intent.spec.policy.feature_set()!=intent.spec.policy.feature_set(){return Ok(reject(RootActorRejection::StaleRoute))}
- let previous_id=previous_id.ok_or_else(||err("missing scope provision applied baseline"))?;
- let membership_raw=need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?;
- let actual_membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&membership_raw,snapshot.membership).map_err(err)?;
- if group.require_current_membership(&actual_membership,previous_id).is_err()||group.voter_configs.len()!=1||group.replica_nodes.iter().any(|n|!n.voter){return Ok(reject(RootActorRejection::StaleRoute))}
- // ApplyCore owns the exact HardState membership comparison.
- batch.compare(Family::State,&group_key,Some(&group_raw)).map_err(err)?;
  // A single physical group recovery transition may be in flight. Its
  // durable marker also bars ordinary new scope use and protects the original
  // necessary recovery log until actual full grant coverage is verified.
@@ -57,10 +135,14 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
  let scope_value=new.encode().map_err(err)?;
  // Explicit original typed scope values: no generic user-provided bytes.
  let archive=intent.spec.archive(&route.cluster_incarnation,command.observed_at).map_err(err)?;
+ if !require_private_namespaces(view,g,prev,&route,&intent.spec,batch)?{return Ok(reject(RootActorRejection::Conflict))}
+
  let budget=&intent.spec.receipt_budget;apply.require_committed_budget(budget)?;
  let receipt_bound=meta_protocol::storage_model::max_encoded_envelope_bytes(budget.max_receipt_payload as usize).map_err(err)?;
  if (receipt_bound as u64).min(budget.max_bytes)>snapshot.max_value_bytes as u64{return Err(err("physical snapshot value cannot cover committed receipt occupancy"))}
- let domain_value_bound=match &intent.spec.policy{RegistryProvisionPolicy::Coordinator(b)=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::coordinator_model::MAX_COORDINATOR_RECORD_PAYLOAD).map_err(err)? as u64).min(b.max_bytes),RegistryProvisionPolicy::Worker{budget,..}=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(err)? as u64).min(budget.max_bytes)};
+ let domain_value_bound=match &intent.spec.policy{RegistryProvisionPolicy::Coordinator(b)=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::coordinator_model::MAX_COORDINATOR_RECORD_PAYLOAD).map_err(err)? as u64).min(b.max_bytes),RegistryProvisionPolicy::Worker{budget,..}=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(err)? as u64).min(budget.max_bytes),RegistryProvisionPolicy::ExecutionOwner(b)=>{super::require_execution_policy(*b,apply,snapshot,batch.limits())?;super::require_bulk_renewal_policy(*budget,apply,snapshot,batch.limits())?;(state_model::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)},RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
+  require_source_policy(p,apply,snapshot,batch.limits(),entry_limits,*budget,intent.spec.max_leaf_bytes as usize)?;(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(err)? as u64).min(p.maximum_bytes)
+ }};
  // Canonical owner/member and retired identity keys contain bounded UTF-8
  // identifiers; 1 KiB covers the maximum original coordinator pair, worker
  // original UUID identity, scope and framing. Physical keys/wire never infer
@@ -78,6 +160,14 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
   (state_model::archive_safety_key(g,scope).map_err(err)?,archive.barrier.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(32*1024).map_err(err)?)),
  ];
  let(recovery_count,recovery_bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(scope).map_err(err)?;
+ let qualification_key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,scope).map_err(err)?;
+ let qualification_max=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::max_encoded_bytes().map_err(err)?;
+ if qualification_key.len().saturating_sub(9)>snapshot.max_key_bytes||qualification_max>snapshot.max_value_bytes{return Err(err("local physical snapshot cannot cover exact scope qualification"))}
+ if view.read(Family::State,&qualification_key).map_err(err)?.is_some(){return Err(err("unowned pre-existing scope qualification"))}
+ batch.compare(Family::State,&qualification_key,None).map_err(err)?;
+ let recovery_count=recovery_count.checked_add(1).ok_or_else(||err("scope qualification count overflow"))?;
+ let recovery_bytes=recovery_bytes.checked_add(u64::try_from(qualification_key.len().checked_add(qualification_max).ok_or_else(||err("scope qualification byte overflow"))?).map_err(err)?).ok_or_else(||err("scope recovery byte overflow"))?;
+
  let(mut count,mut bytes)=(budget.max_count.checked_add(recovery_count).ok_or_else(||err("scope capacity count overflow"))?,budget.max_bytes.checked_add(recovery_bytes).ok_or_else(||err("scope capacity bytes overflow"))?);
  match &intent.spec.policy{
   RegistryProvisionPolicy::Coordinator(b)=>{rows.push((meta_protocol::coordinator_model::registry_budget_key(g).map_err(err)?,b.encode(revision).map_err(err)?,None));count=count.checked_add(b.max_members).and_then(|v|v.checked_add(b.max_retired)).and_then(|v|v.checked_add(b.max_credentials)).ok_or_else(||err("coordinator scope records overflow"))?;bytes=bytes.checked_add(b.max_bytes).ok_or_else(||err("coordinator scope bytes overflow"))?;}
@@ -86,6 +176,29 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
    rows.push((meta_protocol::worker_model::worker_budget_key(g,scope).map_err(err)?,budget.encode(revision).map_err(err)?,None));rows.push((meta_protocol::watch_model::watermark_key(g,scope).map_err(err)?,wm.encode().map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(128).map_err(err)?)));
    count=count.checked_add(budget.max_members.checked_mul(2).ok_or_else(||err("worker scope count overflow"))?).and_then(|v|v.checked_add(budget.max_retired_identities)).and_then(|v|v.checked_add(wm.max_events)).ok_or_else(||err("worker scope count overflow"))?;
    bytes=bytes.checked_add(budget.max_bytes).and_then(|v|v.checked_add(wm.max_bytes)).ok_or_else(||err("worker scope bytes overflow"))?;
+  }
+  RegistryProvisionPolicy::ExecutionOwner(b)=>{rows.push((meta_protocol::execution_owner_model::budget_key(g).map_err(err)?,b.encode(revision).map_err(err)?,None));count=count.checked_add(b.future_records().map_err(err)?).ok_or_else(||err("execution owner scope record capacity overflow"))?;bytes=bytes.checked_add(b.max_bytes).ok_or_else(||err("execution owner scope byte capacity overflow"))?;}
+  RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
+   let domain=p.domain_budget().map_err(err)?;let wm=p.initial_watch().map_err(err)?;
+   let policy_key=meta_protocol::source_scope_policy::source_scope_policy_key(g).map_err(err)?;
+   rows.push((policy_key,p.encode(revision).map_err(err)?,None));
+   rows.push((meta_protocol::source_domain_budget::source_domain_budget_key(g).map_err(err)?,domain.encode(revision).map_err(err)?,None));
+   rows.push((meta_protocol::watch_model::watermark_key(g,scope).map_err(err)?,wm.encode().map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(128).map_err(err)?)));
+   // One immutable original bootstrap provenance receipt is reserved, but
+   // its absence remains real until the explicit authenticated producer.
+   let bk=meta_protocol::source_bootstrap_receipt::source_bootstrap_receipt_key(g).map_err(err)?;
+   let bv=meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::source_bootstrap_receipt::MAX_RECEIPT_BYTES).map_err(err)?;
+   if bk.len().saturating_sub(9)>snapshot.max_key_bytes||bv>snapshot.max_value_bytes||view.read(Family::State,&bk).map_err(err)?.is_some(){return Err(err("source bootstrap receipt physical bound or unexpected preimage"))}batch.compare(Family::State,&bk,None).map_err(err)?;
+   let proof_bytes=u64::try_from(bk.len().checked_add(bv).ok_or_else(||err("source bootstrap proof bytes overflow"))?).map_err(err)?;
+   let progress_key=meta_protocol::source_bootstrap_import::source_bootstrap_import_progress_key(g).map_err(err)?;let progress_value=meta_protocol::source_bootstrap_import::max_encoded_progress_bytes().map_err(err)?;
+   if progress_key.len().saturating_sub(9)>snapshot.max_key_bytes||progress_value>snapshot.max_value_bytes||view.read(Family::State,&progress_key).map_err(err)?.is_some(){return Err(err("source import progress physical bound or unexpected preimage"))}batch.compare(Family::State,&progress_key,None).map_err(err)?;let progress_bytes=u64::try_from(progress_key.len().checked_add(progress_value).ok_or_else(||err("source import progress bytes overflow"))?).map_err(err)?;
+   let config_key=meta_protocol::source_qualification_model::catalog_config_qualification_key(g).map_err(err)?;
+   let config_value=meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::source_qualification_model::MAX_CATALOG_CONFIG_QUALIFICATION_BYTES).map_err(err)?;
+   if config_key.len().saturating_sub(9)>snapshot.max_key_bytes||config_value>snapshot.max_value_bytes||view.read(Family::State,&config_key).map_err(err)?.is_some(){return Err(err("catalog config qualification physical bound or unexpected preimage"))}
+   batch.compare(Family::State,&config_key,None).map_err(err)?;
+   let config_bytes=u64::try_from(config_key.len().checked_add(config_value).ok_or_else(||err("catalog config qualification bytes overflow"))?).map_err(err)?;
+   count=count.checked_add(domain.max_records).and_then(|n|n.checked_add(wm.max_events)).and_then(|n|n.checked_add(3)).ok_or_else(||err("source scope count overflow"))?;
+   bytes=bytes.checked_add(domain.max_bytes).and_then(|n|n.checked_add(wm.max_bytes)).and_then(|n|n.checked_add(proof_bytes)).and_then(|n|n.checked_add(progress_bytes)).and_then(|n|n.checked_add(config_bytes)).ok_or_else(||err("source scope bytes overflow"))?;
   }
  }
  for(k,v,bound)in &rows{
@@ -102,8 +215,16 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
  let db_raw=need(view,Family::State,&db_key)?;let(dr,mut db)=DirectoryBudget::decode(&db_raw).map_err(err)?;prior(dr,prev)?;
  batch.compare(Family::State,&db_key,Some(&db_raw)).map_err(err)?;
  db.scopes=db.scopes.checked_add(1).ok_or_else(||err("root scope count overflow"))?;
+ // Prospective group recovery must fit the actual local physical batch,
+ // including the source bootstrap roster in the SAME selector commit.
+ let group_recovery=meta_protocol::scope_recovery_roster::activation_batch_bounds(usize::try_from(db.scopes).map_err(err)?,group.replica_nodes.len(),snapshot.membership.max_payload_bytes).map_err(err)?;
+ let (source_count,source_bytes,source_key,source_value)=if let RegistryProvisionPolicy::SecuritySourcePublication(p)=&intent.spec.policy{let b=p.activation_bounds().map_err(err)?;(b.primary_records,b.primary_bytes,b.max_key_bytes,b.max_value_bytes)}else{(0,0,0,0)};
+ let entries=group_recovery.entries.checked_add(source_count).ok_or_else(||err("combined scope activation count overflow"))?;
+ let bytes=group_recovery.total_bytes.checked_add(source_bytes).ok_or_else(||err("combined scope activation bytes overflow"))?;
+ if !batch.limits().covers(entries,group_recovery.key_bytes.max(source_key),group_recovery.value_bytes.max(source_value),bytes){return Err(err("actual physical batch cannot cover complete future scope recovery and source bootstrap roster"))}
+
  db.bytes=db.bytes.checked_add(u64::try_from(scope_key.len().checked_add(scope_value.len()).ok_or_else(||err("root directory scope bytes overflow"))?).map_err(err)?).ok_or_else(||err("root directory scope bytes overflow"))?;
- if db.scopes>db.max_scopes||db.bytes>db.max_bytes{batch.put(Family::State,&clock_key,&state_model::encode_clock(command.observed_at,revision).map_err(err)?).map_err(err)?;return Ok(reject(RootActorRejection::Capacity))}
+ if db.scopes>db.max_scopes||db.bytes.checked_add(db.reserved_group_bytes).is_none_or(|n|n>db.max_bytes){batch.put(Family::State,&clock_key,&state_model::encode_clock(command.observed_at,revision).map_err(err)?).map_err(err)?;return Ok(reject(RootActorRejection::Capacity))}
  let receipt_key=state_model::receipt_key(g,ROOT_DIRECTORY_SCOPE,op).map_err(err)?;
  let rb_key=state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
  let rb_raw=need(view,Family::State,&rb_key)?;let(rr,rb)=ReceiptBudget::decode(&rb_raw).map_err(err)?;prior(rr,prev)?;batch.compare(Family::State,&rb_key,Some(&rb_raw)).map_err(err)?;batch.compare(Family::Auxiliary,&receipt_key,None).map_err(err)?;

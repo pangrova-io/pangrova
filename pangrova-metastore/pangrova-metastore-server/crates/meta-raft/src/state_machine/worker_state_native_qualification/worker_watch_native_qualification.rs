@@ -3,34 +3,20 @@
 //! the existing real ReadIndex suite separately qualifies that barrier.
 use super::*;
 use super::super::{worker_read::{WorkerReadSession,WorkerReadError,WorkerListLimits},read_deadline::ReadDeadline};
-use meta_protocol::watch_model::{self,WatchWatermark,WatchEvent,FEATURE_WATCH_JOURNAL};
+use meta_protocol::watch_model::{self,WatchWatermark,WatchEvent};
 use crate::codec::log_from_library;
 
-async fn watch_fixture(f:&mut Fixture,capacity:u64)->(GroupDb,StateMachine){
- f.entry.supported_features|=FEATURE_WATCH_JOURNAL;f.snapshot.supported_features|=FEATURE_WATCH_JOURNAL;
- let(db,mut sm)=StateMachine::create_new(&f.dir,&f.placement,f.batch,f.entry,f.apply,f.snapshot,f.runtime,Arc::new(Semaphore::new(2))).await.unwrap();
- let scope=&f.route.scope_id;
- let mut rows=vec![(SnapshotFamily::State,state_model::route_key(1,scope).unwrap(),state_model::encode_route(&f.route,1,0).unwrap()),
- (SnapshotFamily::State,state_model::clock_key(1,scope).unwrap(),state_model::encode_clock(t(1),0).unwrap()),
- (SnapshotFamily::State,state_model::receipt_budget_key(1,scope).unwrap(),ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:f.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0}.encode(0).unwrap()),
- (SnapshotFamily::State,worker_model::worker_budget_key(1,scope).unwrap(),WorkerRegistryBudget{max_lease_millis:60000,max_members:4,max_retired_identities:4,max_bytes:8*1024*1024,used_members:0,used_retired_identities:0,used_bytes:0}.encode(0).unwrap()),
- (SnapshotFamily::State,watch_model::watermark_key(1,scope).unwrap(),WatchWatermark::initial(capacity).unwrap().encode().unwrap())];
- let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:f.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0};
- rows.extend(super::super::archive_fixture::records(&f.route,t(1),&budget,0));
- rows.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));for(_,key,_)in &mut rows{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}
- let snap=sm.fixture_snapshot(Some(Fixture::log_id(0)),StoredMembershipOf::<MetaConfig>::default(),rows).await.unwrap();sm.install_snapshot(&snap.meta,snap.snapshot).await.unwrap();(db,sm)
-}
 fn watermark(f:&Fixture,db:&GroupDb)->WatchWatermark{WatchWatermark::decode(&db.read(Family::State,&watch_model::watermark_key(Fixture::generation(db),&f.route.scope_id).unwrap()).unwrap().unwrap()).unwrap()}
 fn actual_read<'a,'db>(f:&Fixture,view:&'a meta_storage::ReadView<'db>,index:u64,now:InstantValue)->WorkerReadSession<'a,'db>{
- let mut clock=||Ok(now);WorkerReadSession::open_after_shared_read_index(view,&f.route,1,log_from_library(&Fixture::log_id(index)),now,ReadDeadline::start(now,t(1000)).unwrap(),&mut clock).unwrap()
+ let mut clock=||Ok(now);WorkerReadSession::open_after_shared_read_index(view,&f.route,f.activation,log_from_library(&f.log_id(index)),now,ReadDeadline::start(now,t(1000)).unwrap(),&mut clock).unwrap()
 }
 #[tokio::test]
 async fn actual_watch_complete_list_dense_pages_and_compaction_resync(){
- let mut f=Fixture::new(16);let(db,mut sm)=watch_fixture(&mut f,3).await;
- let a=worker("watch-a",1);let b=worker("watch-b",2);let original=f.initial(a.clone(),1,10);
+ let mut f=Fixture::new(16);let a=worker("watch-a",1);let b=worker("watch-b",2);let c=worker("watch-c",3);
+ let(db,mut sm)=f.create(&[a.clone(),b.clone(),c],3).await;let original=f.initial(a.clone(),1,10);
  f.apply(&mut sm,1,TypedCommand::Worker(original.clone())).await;f.apply(&mut sm,2,TypedCommand::Worker(original)).await;
  f.apply(&mut sm,3,TypedCommand::Worker(f.initial(b.clone(),2,11))).await;
- let old=watermark(&f,&db);assert_eq!(old.count().unwrap(),2);assert_eq!(old.newest.unwrap().log.index,3);
+ let old=watermark(&f,&db);assert_eq!(old.count().unwrap(),2);assert_eq!(old.newest.unwrap().log.index,f.offset+3);
  let now=t(15);let mut clock=||Ok(now);let view=db.read_view().unwrap();let read=actual_read(&f,&view,3,now);
  let mut list=read.list(WorkerListLimits{max_members:1,max_response_bytes:1<<20,scan_bytes:8<<20},&mut clock).unwrap();
  assert!(matches!(list.completed_watch_cursor(&mut clock),Err(WorkerReadError::ResyncRequired)));
@@ -42,26 +28,99 @@ async fn actual_watch_complete_list_dense_pages_and_compaction_resync(){
  f.apply(&mut sm,6,TypedCommand::Worker(f.command(a.clone(),5,14,WorkerAction::Unregister{expected:af}))).await;
  let w=watermark(&f,&db);assert_eq!(w.count().unwrap(),3);assert_eq!(w.compacted.unwrap().sequence,2);
  let view=db.read_view().unwrap();let read=actual_read(&f,&view,6,now);
- let first=read.watch_page(&cursor,1,1<<20,&mut clock).unwrap();assert!(first.has_more);assert_eq!(first.events[0].position.sequence,3);assert_eq!(first.next.applied.index,4);
- let second=read.watch_page(&first.next,1,1<<20,&mut clock).unwrap();assert!(second.has_more);assert_eq!(second.next.applied.index,5);
- let last=read.watch_page(&second.next,1,1<<20,&mut clock).unwrap();assert!(!last.has_more);assert_eq!(last.next.after,w.newest);assert_eq!(last.next.applied.index,6);
+ let first=read.watch_page(&cursor,1,1<<20,&mut clock).unwrap();assert!(first.has_more);assert_eq!(first.events[0].position.sequence,3);assert_eq!(first.next.applied.index,f.offset+4);
+ let second=read.watch_page(&first.next,1,1<<20,&mut clock).unwrap();assert!(second.has_more);assert_eq!(second.next.applied.index,f.offset+5);
+ let last=read.watch_page(&second.next,1,1<<20,&mut clock).unwrap();assert!(!last.has_more);assert_eq!(last.next.after,w.newest);assert_eq!(last.next.applied.index,f.offset+6);
  let idle=read.watch_page(&last.next,1,1<<20,&mut clock).unwrap();assert!(idle.events.is_empty()&&!idle.has_more);drop(read);drop(view);
  f.apply(&mut sm,7,TypedCommand::Worker(f.initial(worker("watch-c",3),6,15))).await;
  let view=db.read_view().unwrap();let read=actual_read(&f,&view,7,t(16));let mut later=||Ok(t(16));assert!(matches!(read.watch_page(&cursor,1,1<<20,&mut later),Err(WorkerReadError::ResyncRequired)));
- let resumed=read.watch_page(&last.next,1,1<<20,&mut later).unwrap();assert_eq!(resumed.next.applied.index,7);assert!(!resumed.has_more);drop(read);drop(view);
+ let resumed=read.watch_page(&last.next,1,1<<20,&mut later).unwrap();assert_eq!(resumed.next.applied.index,f.offset+7);assert!(!resumed.has_more);drop(read);drop(view);
  let records=sm.qualification_records().await.unwrap();let mut builder=sm.get_snapshot_builder().await;let snapshot=builder.build_snapshot().await.unwrap();drop(builder);sm.install_snapshot(&snapshot.meta,snapshot.snapshot).await.unwrap();assert_eq!(sm.qualification_records().await.unwrap(),records);
- drop(sm);drop(db);let(db,mut sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(watermark(&f,&db).newest.unwrap().log.index,7);
+ drop(sm);drop(db);let(db,mut sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(watermark(&f,&db).newest.unwrap().log.index,f.offset+7);
  let selector=db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap();let oldest=watch_model::event_key(1,&f.route.scope_id,4).unwrap();let mut missing=records.clone();missing.retain(|(family,key,_)|*family!=SnapshotFamily::Auxiliary||key.as_slice()!=&oldest[9..]);assert_eq!(missing.len()+1,records.len());
- match sm.fixture_snapshot(Some(Fixture::log_id(8)),StoredMembershipOf::<MetaConfig>::default(),missing).await{Err(_)=>(),Ok(bad)=>assert!(sm.install_snapshot(&bad.meta,bad.snapshot).await.is_err())}
- assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);assert_eq!(sm.applied_state().await.unwrap().0,Some(Fixture::log_id(7)));drop(sm);drop(db);
+ let membership=sm.applied_state().await.unwrap().1;
+ match sm.fixture_snapshot(Some(f.log_id(8)),membership,missing).await{Err(_)=>(),Ok(bad)=>assert!(sm.install_snapshot(&bad.meta,bad.snapshot).await.is_err())}
+ assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(7)));drop(sm);drop(db);
 }
 #[tokio::test]
 async fn actual_watch_replay_and_receipt_full_only_advance_applied_progress(){
- let mut f=Fixture::new(1);let(db,mut sm)=watch_fixture(&mut f,2).await;let id=worker("watch-full",1);let original=f.initial(id.clone(),1,10);
+ let mut f=Fixture::new(1);let id=worker("watch-full",1);let(db,mut sm)=f.create(&[id.clone()],2).await;let original=f.initial(id.clone(),1,10);
  f.apply(&mut sm,1,TypedCommand::Worker(original.clone())).await;let selected=watermark(&f,&db);let member=f.member(&db,&id);
  let view=db.read_view().unwrap();let now=t(15);let mut clock=||Ok(now);let read=actual_read(&f,&view,1,now);let mut list=read.list(WorkerListLimits{max_members:2,max_response_bytes:1<<20,scan_bytes:8<<20},&mut clock).unwrap();assert!(!list.next_page(&mut clock).unwrap().has_more);let cursor=list.completed_watch_cursor(&mut clock).unwrap();drop(list);drop(read);drop(view);
  let renew=f.renew(id.clone(),2,11,member.fence.clone());assert!(matches!(f.apply_and_response(&mut sm,2,TypedCommand::Worker(renew)).await,TypedResponse::Worker(WorkerReceipt{outcome:WorkerOutcome::NotAdmitted,..})));
  f.apply(&mut sm,3,TypedCommand::Worker(original)).await;assert_eq!(watermark(&f,&db),selected);assert_eq!(f.member(&db,&id),member);
- let view=db.read_view().unwrap();let read=actual_read(&f,&view,3,now);let page=read.watch_page(&cursor,2,1<<20,&mut clock).unwrap();assert!(page.events.is_empty()&&!page.has_more);assert_eq!(page.next.after,cursor.after);assert_eq!(page.next.applied.index,3);drop(read);drop(view);
+ let view=db.read_view().unwrap();let read=actual_read(&f,&view,3,now);let page=read.watch_page(&cursor,2,1<<20,&mut clock).unwrap();assert!(page.events.is_empty()&&!page.has_more);assert_eq!(page.next.after,cursor.after);assert_eq!(page.next.applied.index,f.offset+3);drop(read);drop(view);
  let value=WatchEvent::decode(&db.read(Family::Auxiliary,&watch_model::event_key(Fixture::generation(&db),&f.route.scope_id,1).unwrap()).unwrap().unwrap()).unwrap();assert_eq!(Some(value.position),selected.newest);drop(sm);drop(db);
+}
+
+#[tokio::test]
+async fn actual_root_revocation_fences_worker_transport_without_retiring_lease(){
+ use meta_protocol::{root_actor_command::{RootActorCommand,RootActorIntent,RootActorChange},
+  root_directory_model::{self,RootActorEnrollment,ROOT_DIRECTORY_SCOPE},watch_model::WatchChange};
+ use super::super::worker_read::WorkerPoint;
+ use sha2::{Digest,Sha256};
+ let mut f=Fixture::new(16);let id=worker("revoked-worker",1);let next=worker("revoked-worker",2);
+ let(db,mut sm)=f.create(&[id.clone(),next.clone()],8).await;
+ f.apply(&mut sm,1,TypedCommand::Worker(f.initial(id.clone(),1,10))).await;
+ let m=f.member(&db,&id);let first=f.worker_receipt(&db,1);
+ let WorkerOutcome::Member{registration_revision,registration_record_sha256,..}=first.outcome.clone() else{panic!("missing original membership receipt")};
+ let ready=f.command(id.clone(),2,11,WorkerAction::MarkReady{expected:m.fence,registration_revision,registration_record_sha256});
+ f.apply(&mut sm,2,TypedCommand::Worker(ready)).await;
+ let original=f.member(&db,&id);assert_eq!(original.lifecycle,WorkerLifecycle::Ready);
+ let raw=f.raw_member(&db,&id);let ready_receipt=f.worker_receipt(&db,2);let before=watermark(&f,&db);
+ let g=Fixture::generation(&db);let proof=&f.authorities[&id.incarnation_id];
+ let actor_key=root_directory_model::actor_enrollment_key(g,proof.certificate_sha256).unwrap();
+ let old_actor=db.read(Family::State,&actor_key).unwrap().unwrap();assert!(RootActorEnrollment::decode(&old_actor).unwrap().1.active);
+ let (_,root_route,activation)=state_model::decode_route(&db.read(Family::State,&state_model::route_key(g,ROOT_DIRECTORY_SCOPE).unwrap()).unwrap().unwrap()).unwrap();
+ let intent=RootActorIntent{operation_id:b"revoke-worker-original".to_vec(),administrator_certificate:[7;32],administrator_revision:1,
+  absolute_deadline:t(1000),change:RootActorChange::Revoke{certificate:proof.certificate_sha256,expected_revision:proof.enrollment_revision}};
+ let revoke=RootActorCommand{route:root_route,activation_version:activation,observed_at:t(12),intent_sha256:intent.digest().unwrap(),
+  intent,archive_evidence:Some(selected_archive(&db,ROOT_DIRECTORY_SCOPE))};
+ let response=f.apply_and_response(&mut sm,3,TypedCommand::RootActor(revoke.clone())).await;
+ assert!(matches!(response,TypedResponse::RootActor(_)));
+ let actor_raw=db.read(Family::State,&actor_key).unwrap().unwrap();assert_ne!(actor_raw,old_actor);
+ assert!(!RootActorEnrollment::decode(&actor_raw).unwrap().1.active);
+ let after=watermark(&f,&db);assert_eq!(after.count().unwrap(),before.count().unwrap()+1);
+ let pos=after.newest.unwrap();assert_eq!(pos.log,log_from_library(&f.log_id(3)));
+ let event_key=watch_model::event_key(g,&f.route.scope_id,pos.sequence).unwrap();
+ let event=WatchEvent::decode(&db.read(Family::Auxiliary,&event_key).unwrap().unwrap()).unwrap();
+ assert_eq!(event.position,pos);
+ assert_eq!(event.change,WatchChange::WorkerTransportFenced{lease:WorkerLeaseRecord::decode(&raw.1).unwrap(),
+  certificate_sha256:proof.certificate_sha256,revoked_actor_sha256:Sha256::digest(&actor_raw).into()});
+ assert_eq!(f.raw_member(&db,&id),raw);assert_eq!(f.member(&db,&id),original);
+ assert_eq!(f.worker_receipt(&db,1),first);assert_eq!(f.worker_receipt(&db,2),ready_receipt);
+ let tombstone=worker_model::retired_identity_key(g,&f.route.scope_id,&id).unwrap();
+ assert!(db.read(Family::Auxiliary,&tombstone).unwrap().is_none());
+ let view=db.read_view().unwrap();let read=actual_read(&f,&view,3,t(13));let mut clock=||Ok(t(13));
+ let WorkerPoint::Member(observed)=read.point(&id.worker_id,Some(&original.fence),&mut clock).unwrap() else{panic!("revoked member must remain known")};
+ assert_eq!(observed.member,original);assert!(observed.transport_fenced);assert!(!observed.ready_at_revision);drop(read);drop(view);
+ assert_eq!(f.apply_and_response(&mut sm,4,TypedCommand::RootActor(revoke)).await,response);
+ assert_eq!(watermark(&f,&db),after);assert_eq!(f.raw_member(&db,&id),raw);
+ let records=sm.qualification_records().await.unwrap();let selector=db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap();
+ let mut omitted=records.clone();
+ omitted.retain(|(family,key,_)|*family!=SnapshotFamily::Auxiliary||key.as_slice()!=&event_key[9..]);
+ assert_eq!(omitted.len()+1,records.len());
+ let watermark_key=watch_model::watermark_key(g,&f.route.scope_id).unwrap();
+ let mut replaced=0;for (family,key,value) in &mut omitted{
+  if *family==SnapshotFamily::State&&key.as_slice()==&watermark_key[9..]{*value=before.encode().unwrap();replaced+=1;}
+ }
+ assert_eq!(replaced,1);
+ let membership=sm.applied_state().await.unwrap().1;
+ let valid=sm.fixture_snapshot(Some(f.log_id(5)),membership.clone(),records).await.expect("exact unmodified selected rows seal at same candidate cut");drop(valid);
+ let bad=sm.fixture_snapshot(Some(f.log_id(5)),membership,omitted).await.expect("individual canonical records and recomputed watermark must seal");
+ let failure=sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("snapshot cannot omit a retained current transport fence");
+ assert!(failure.to_string().contains("worker transport fence/current lease watch closure invalid"),"unexpected transport-fence omission failure: {failure}");
+ assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(4)));
+ let old=f.renew(id.clone(),3,13,original.fence.clone());
+ assert!(matches!(f.apply_and_response(&mut sm,5,TypedCommand::Worker(old)).await,
+  TypedResponse::Worker(WorkerReceipt{outcome:WorkerOutcome::Rejected(worker_model::WorkerRejection::Fenced),..})));
+ assert_eq!(watermark(&f,&db),after);assert_eq!(f.raw_member(&db,&id),raw);
+ let replace=f.command(next.clone(),4,14,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(original.fence.clone()),registration:registration(next.clone()),lease_millis:20000});
+ f.apply(&mut sm,6,TypedCommand::Worker(replace)).await;
+ let current=f.member(&db,&next);assert_eq!(current.fence.identity,next);assert_eq!(current.lifecycle,WorkerLifecycle::Registered);
+ let view=db.read_view().unwrap();let read=actual_read(&f,&view,6,t(15));let mut clock=||Ok(t(15));
+ let WorkerPoint::Member(observed)=read.point(&next.worker_id,Some(&current.fence),&mut clock).unwrap() else{panic!("replacement must be known")};
+ assert_eq!(observed.member,current);assert!(!observed.transport_fenced);assert!(!observed.ready_at_revision);
+ assert!(matches!(read.point(&id.worker_id,Some(&original.fence),&mut clock).unwrap(),WorkerPoint::Fenced{..}));
+ drop(read);drop(view);drop(sm);drop(db);
 }

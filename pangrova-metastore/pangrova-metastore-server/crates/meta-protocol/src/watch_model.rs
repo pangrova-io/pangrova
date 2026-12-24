@@ -1,16 +1,18 @@
 //! One bounded committed watch journal for a selected Meta scope. Event order
 //! is dense per scope, independent from Raft index gaps due to other commands.
 //! This is state/cursor arithmetic only; no auth, clock, storage or transport.
-use crate::command_model::{MetaScopeRoute,framed,read_frame};
+use crate::command_model::{MetaScopeRoute,framed,read_frame,text};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
 use crate::state_model::generation_prefix;
 use crate::storage_model::{CodecError,Cursor,Kind,PersistedLogId,decode,encode,max_encoded_envelope_bytes};
 use crate::worker_model::{self,WorkerLeaseRecord,FEATURE_WORKER_REGISTRY,MAX_WORKER_SMALL_PAYLOAD};
 
+use crate::{root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,source_acl_model::FEATURE_SOURCE_PUBLICATION};
 pub const FEATURE_WATCH_JOURNAL:u64=32;
+fn require_watch_scope(scope:&[u8])->Result<(),CodecError>{if scope==SECURITY_SOURCE_PUBLICATION_SCOPE{Ok(())}else{worker_model::require_worker_registry_scope(scope)}}
 pub const MAX_WATCH_EVENTS:u64=4096;
-pub const MAX_WATCH_EVENT_PAYLOAD:usize=8+24+1+1+4+MAX_WORKER_SMALL_PAYLOAD;
+pub const MAX_WATCH_EVENT_PAYLOAD:usize=8+24+1+64+4+MAX_WORKER_SMALL_PAYLOAD;
 const MAX_WATERMARK_PAYLOAD:usize=8*4+2*(1+8+24);
 const MAX_SCOPE_KEY_BYTES:usize=9+2+2+128+2+8;
 fn bad()->CodecError{CodecError::Inconsistent}
@@ -19,7 +21,7 @@ fn later(old:PersistedLogId,new:PersistedLogId)->bool{new.index>old.index&&(new.
 fn covers(old:PersistedLogId,new:PersistedLogId)->bool{old==new||later(old,new)}
 fn follows(old:Option<WatchPosition>,new:WatchPosition)->bool{old.is_none_or(|p|later(p.log,new.log))}
 
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
 pub struct WatchPosition{pub sequence:u64,pub log:PersistedLogId}
 impl WatchPosition{
  fn append(self,out:&mut Vec<u8>)->Result<(),CodecError>{if self.sequence==0{return Err(bad())}event_log(self.log)?;out.extend(self.sequence.to_be_bytes());self.log.append_payload(out);Ok(())}
@@ -31,35 +33,57 @@ fn seq(v:Option<WatchPosition>)->u64{v.map_or(0,|x|x.sequence)}
 fn rev(v:Option<WatchPosition>)->u64{v.map_or(0,|x|x.log.index)}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum WatchChange{Worker{lease:WorkerLeaseRecord,static_changed:bool}}
+pub enum WatchChange{Worker{lease:WorkerLeaseRecord,static_changed:bool},WorkerTransportFenced{lease:WorkerLeaseRecord,certificate_sha256:[u8;32],revoked_actor_sha256:[u8;32]},Catalog{catalog_name:String,incarnation:String,descriptor_revision:u64,descriptor_sha256:[u8;32]}}
+fn catalog_identity(out:&mut Vec<u8>,name:&str,incarnation:&str,revision:u64,sha:[u8;32])->Result<(),CodecError>{
+ for v in [name,incarnation]{text(v)?;if v.len()>2048||v.contains('\0'){return Err(CodecError::Bounds)}framed(out,v.as_bytes())?;}
+ if revision==0||revision>i64::MAX as u64||sha==[0;32]{return Err(bad())}out.extend(revision.to_be_bytes());out.extend(sha);Ok(())
+}
+fn catalog_digest(name:&str,incarnation:&str,revision:u64,sha:[u8;32])->Result<[u8;32],CodecError>{
+ let mut p=b"pangrova.meta.watch.catalog.v1\0".to_vec();catalog_identity(&mut p,name,incarnation,revision,sha)?;Ok(Sha256::digest(p).into())
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct WatchEvent{pub position:WatchPosition,pub change:WatchChange}
 impl WatchEvent{
  pub fn worker(position:WatchPosition,lease:WorkerLeaseRecord,static_changed:bool)->Result<Self,CodecError>{let v=Self{position,change:WatchChange::Worker{lease,static_changed}};v.encode()?;Ok(v)}
- fn feature(&self)->u64{match &self.change{WatchChange::Worker{..}=>FEATURE_WATCH_JOURNAL|FEATURE_WORKER_REGISTRY}}
- pub fn require_scope(&self,scope:&[u8])->Result<(),CodecError>{match &self.change{WatchChange::Worker{..}=>worker_model::require_worker_registry_scope(scope)}}
+ pub fn catalog(position:WatchPosition,catalog_name:String,incarnation:String,descriptor_revision:u64,descriptor_sha256:[u8;32])->Result<Self,CodecError>{let v=Self{position,change:WatchChange::Catalog{catalog_name,incarnation,descriptor_revision,descriptor_sha256}};v.encode()?;Ok(v)}
+ fn feature(&self)->u64{match &self.change{WatchChange::Worker{..}=>FEATURE_WATCH_JOURNAL|FEATURE_WORKER_REGISTRY,WatchChange::WorkerTransportFenced{..}=>FEATURE_WATCH_JOURNAL|FEATURE_WORKER_REGISTRY|crate::root_directory_model::FEATURE_ROOT_DIRECTORY,WatchChange::Catalog{..}=>FEATURE_WATCH_JOURNAL|FEATURE_SOURCE_PUBLICATION}}
+ pub fn require_scope(&self,scope:&[u8])->Result<(),CodecError>{match &self.change{WatchChange::Worker{..}|WatchChange::WorkerTransportFenced{..}=>worker_model::require_worker_registry_scope(scope),WatchChange::Catalog{..} if scope==SECURITY_SOURCE_PUBLICATION_SCOPE=>Ok(()),_=>Err(bad())}}
  pub fn encode(&self)->Result<Vec<u8>,CodecError>{
   let mut p=Vec::new();self.position.append(&mut p)?;
   match &self.change{WatchChange::Worker{lease,static_changed}=>{
    if lease.revision!=self.position.log.index||*static_changed!=(lease.registration_revision==lease.revision){return Err(bad())}
    let raw=lease.canonical_bytes()?;if raw.len()>MAX_WORKER_SMALL_PAYLOAD{return Err(CodecError::Bounds)}
    p.push(1);p.push(u8::from(*static_changed));p.extend(u32::try_from(raw.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(raw);
-  }}
+  },WatchChange::WorkerTransportFenced{lease,certificate_sha256,revoked_actor_sha256}=>{
+   if lease.revision>=self.position.log.index||[*certificate_sha256,*revoked_actor_sha256].contains(&[0;32]){return Err(bad())}
+   let raw=lease.canonical_bytes()?;if raw.len()>MAX_WORKER_SMALL_PAYLOAD{return Err(CodecError::Bounds)}
+   p.push(3);p.extend(certificate_sha256);p.extend(revoked_actor_sha256);p.extend(u32::try_from(raw.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(raw);
+  },WatchChange::Catalog{catalog_name,incarnation,descriptor_revision,descriptor_sha256}=>{p.push(2);catalog_identity(&mut p,catalog_name,incarnation,*descriptor_revision,*descriptor_sha256)?;}}
   encode(Kind::WatchEvent,self.position.log.index,self.feature(),&p,MAX_WATCH_EVENT_PAYLOAD)
  }
  pub fn decode(bytes:&[u8])->Result<Self,CodecError>{
-  let (revision,features,p)=decode(Kind::WatchEvent,bytes,FEATURE_WATCH_JOURNAL|FEATURE_WORKER_REGISTRY,MAX_WATCH_EVENT_PAYLOAD)?;
+  let (revision,features,p)=decode(Kind::WatchEvent,bytes,FEATURE_WATCH_JOURNAL|FEATURE_WORKER_REGISTRY|FEATURE_SOURCE_PUBLICATION|crate::root_directory_model::FEATURE_ROOT_DIRECTORY,MAX_WATCH_EVENT_PAYLOAD)?;
   let mut r=Cursor::new(p);let position=WatchPosition::read(&mut r)?;
   let change=match r.u8()?{1=>{let static_changed=match r.u8()?{0=>false,1=>true,_=>return Err(CodecError::NonCanonical)};let len=r.u32()? as usize;
-   if len>MAX_WORKER_SMALL_PAYLOAD{return Err(CodecError::Bounds)} let lease=WorkerLeaseRecord::decode_canonical(r.take(len)?)?;WatchChange::Worker{lease,static_changed}},_=>return Err(CodecError::Kind)};
+   if len>MAX_WORKER_SMALL_PAYLOAD{return Err(CodecError::Bounds)} let lease=WorkerLeaseRecord::decode_canonical(r.take(len)?)?;WatchChange::Worker{lease,static_changed}},
+  3=>{let certificate_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;let revoked_actor_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;let len=r.u32()? as usize;if len>MAX_WORKER_SMALL_PAYLOAD{return Err(CodecError::Bounds)}let lease=WorkerLeaseRecord::decode_canonical(r.take(len)?)?;WatchChange::WorkerTransportFenced{lease,certificate_sha256,revoked_actor_sha256}},
+  2=>WatchChange::Catalog{catalog_name:String::from_utf8(read_frame(&mut r,2048)?).map_err(|_|CodecError::Utf8)?,incarnation:String::from_utf8(read_frame(&mut r,2048)?).map_err(|_|CodecError::Utf8)?,descriptor_revision:r.u64()?,descriptor_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?},_=>return Err(CodecError::Kind)};
   r.finish()?;let v=Self{position,change};if revision!=position.log.index||features!=v.feature()||v.encode()?.as_slice()!=bytes{return Err(bad())}Ok(v)
+ }
+ /// Validate a retained transport-fence event against the exact durable
+ /// revoked enrollment and its permanent Worker process identity.
+ pub fn require_worker_transport_revocation(&self,actor_raw:&[u8],process_raw:&[u8])->Result<(),CodecError>{
+  use crate::root_directory_model::{RootActorEnrollment,RootActorRole,RootActorProcess};
+  let WatchChange::WorkerTransportFenced{lease,certificate_sha256,revoked_actor_sha256}=&self.change else{return Err(bad())};
+  let(rev,actor)=RootActorEnrollment::decode(actor_raw)?;let(pr,index)=RootActorProcess::decode(process_raw)?;let i=&lease.fence.identity;
+  if actor.active||actor.role!=RootActorRole::Worker||actor.certificate_sha256!=*certificate_sha256||rev!=self.position.log.index||pr>rev||actor.logical_id!=i.worker_id||actor.process_incarnation!=i.incarnation_id||actor.worker_admission_domain_id.as_deref()!=Some(i.admission_domain_id.as_str())||<[u8;32]>::from(Sha256::digest(actor_raw))!=*revoked_actor_sha256||index!=RootActorProcess::for_actor(&actor)?{return Err(bad())}Ok(())
  }
  pub fn storage_bytes(&self,scope:&[u8])->Result<u64,CodecError>{self.require_scope(scope)?;worker_model::actual_record_bytes(&event_key(1,scope,self.position.sequence)?,&self.encode()?)}
 }
 fn key(generation:u64,tag:u8,scope:&[u8],sequence:Option<u64>)->Result<Vec<u8>,CodecError>{
  // This initial typed domain is the sole Worker scope; future typed families
  // extend the same journal after their own scope/placement qualification.
- worker_model::require_worker_registry_scope(scope)?;let mut k=generation_prefix(generation)?;k.extend([tag,1]);framed(&mut k,scope)?;
+ require_watch_scope(scope)?;let mut k=generation_prefix(generation)?;k.extend([tag,1]);framed(&mut k,scope)?;
  if let Some(seq)=sequence{if seq==0{return Err(bad())}framed(&mut k,&seq.to_be_bytes())?;}Ok(k)
 }
 pub fn event_key(generation:u64,scope:&[u8],sequence:u64)->Result<Vec<u8>,CodecError>{key(generation,21,scope,Some(sequence))}
@@ -70,7 +94,7 @@ pub enum WatchRelativeValue{Event(WatchEvent),Watermark(WatchWatermark)}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct WatchRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub required_features:u64,pub value:WatchRelativeValue}
 pub fn validate_watch_relative_record(auxiliary:bool,relative:&[u8],value:&[u8])->Result<WatchRelativeRecord,CodecError>{
- let mut r=Cursor::new(relative);let tag=r.u8()?;if r.u8()?!=1{return Err(CodecError::NonCanonical)}let scope=read_frame(&mut r,128)?;worker_model::require_worker_registry_scope(&scope)?;
+ let mut r=Cursor::new(relative);let tag=r.u8()?;if r.u8()?!=1{return Err(CodecError::NonCanonical)}let scope=read_frame(&mut r,128)?;require_watch_scope(&scope)?;
  let (canonical,revision,features,value)=match(tag,auxiliary){
   (21,true)=>{let raw=read_frame(&mut r,8)?;let seq=u64::from_be_bytes(raw.as_slice().try_into().map_err(|_|CodecError::NonCanonical)?);let event=WatchEvent::decode(value)?;event.require_scope(&scope)?;if event.position.sequence!=seq{return Err(bad())}(event_key(1,&scope,seq)?,event.position.log.index,event.feature(),WatchRelativeValue::Event(event))},
   (22,false)=>{let watermark=WatchWatermark::decode(value)?;(watermark_key(1,&scope)?,watermark.revision(),FEATURE_WATCH_JOURNAL,WatchRelativeValue::Watermark(watermark))},_=>return Err(CodecError::Kind)};
@@ -97,8 +121,14 @@ impl WatchWatermark{
  pub fn decode(bytes:&[u8])->Result<Self,CodecError>{let(revision,features,p)=decode(Kind::WatchWatermark,bytes,FEATURE_WATCH_JOURNAL,MAX_WATERMARK_PAYLOAD)?;let mut r=Cursor::new(p);let v=Self{max_events:r.u64()?,max_bytes:r.u64()?,used_bytes:r.u64()?,compacted:read_position(&mut r)?,newest:read_position(&mut r)?};r.finish()?;v.validate()?;if revision!=v.revision()||features!=FEATURE_WATCH_JOURNAL||v.encode()?.as_slice()!=bytes{return Err(bad())}Ok(v)}
  pub fn oldest_required_for_append(&self)->Result<Option<u64>,CodecError>{self.validate()?;Ok((self.count()?==self.max_events).then_some(seq(self.compacted).checked_add(1).ok_or(CodecError::Bounds)?))}
  pub fn append_worker(&self,scope:&[u8],log:PersistedLogId,lease:WorkerLeaseRecord,static_changed:bool,oldest:Option<&WatchEvent>)->Result<WatchAppend,CodecError>{
-  self.validate()?;worker_model::require_worker_registry_scope(scope)?;event_log(log)?;if self.newest.is_some_and(|p|!later(p.log,log)){return Err(bad())}
-  let event=WatchEvent::worker(WatchPosition{sequence:seq(self.newest).checked_add(1).ok_or(CodecError::Bounds)?,log},lease,static_changed)?;
+  self.append_change(scope,log,WatchChange::Worker{lease,static_changed},oldest)
+ }
+ pub fn append_catalog(&self,scope:&[u8],log:PersistedLogId,catalog_name:String,incarnation:String,descriptor_revision:u64,descriptor_sha256:[u8;32],oldest:Option<&WatchEvent>)->Result<WatchAppend,CodecError>{
+  self.append_change(scope,log,WatchChange::Catalog{catalog_name,incarnation,descriptor_revision,descriptor_sha256},oldest)
+ }
+ pub fn append_change(&self,scope:&[u8],log:PersistedLogId,change:WatchChange,oldest:Option<&WatchEvent>)->Result<WatchAppend,CodecError>{
+  self.validate()?;require_watch_scope(scope)?;event_log(log)?;if self.newest.is_some_and(|p|!later(p.log,log)){return Err(bad())}
+  let event=WatchEvent{position:WatchPosition{sequence:seq(self.newest).checked_add(1).ok_or(CodecError::Bounds)?,log},change};event.require_scope(scope)?;event.encode()?;
   let mut next=*self;let evict=match(self.oldest_required_for_append()?,oldest){(None,None)=>None,(Some(expected),Some(old))=>{
    if old.position.sequence!=expected||!follows(self.compacted,old.position)||old.position.log.index>self.revision()||self.newest.is_some_and(|p|old.position.log.index<p.log.index&&!later(old.position.log,p.log))||self.count()?==1&&Some(old.position)!=self.newest{return Err(bad())}
    next.used_bytes=next.used_bytes.checked_sub(old.storage_bytes(scope)?).ok_or_else(bad)?;next.compacted=Some(old.position);Some(old.position)
@@ -106,7 +136,7 @@ impl WatchWatermark{
  }
  /// Strict closure over the retained exact small history in canonical order.
  pub fn verify_retained<'a>(&self,scope:&[u8],events:impl IntoIterator<Item=&'a WatchEvent>)->Result<(),CodecError>{
-  self.validate()?;worker_model::require_worker_registry_scope(scope)?;let mut position=self.compacted;let mut bytes=0u64;let mut count=0u64;
+  self.validate()?;require_watch_scope(scope)?;let mut position=self.compacted;let mut bytes=0u64;let mut count=0u64;
   for e in events{count=count.checked_add(1).ok_or(CodecError::Bounds)?;if count>self.max_events||e.position.sequence!=seq(position).checked_add(1).ok_or(CodecError::Bounds)?||!follows(position,e.position){return Err(bad())}bytes=bytes.checked_add(e.storage_bytes(scope)?).ok_or(CodecError::Bounds)?;position=Some(e.position);}
   if position!=self.newest||count!=self.count()?||bytes!=self.used_bytes{return Err(bad())}Ok(())
  }
@@ -116,22 +146,48 @@ pub struct WatchAppend{pub next:WatchWatermark,pub event:WatchEvent,pub evict:Op
 /// One incremental bounded snapshot proof for a watch-qualified scope. The
 /// sole generation scan feeds ordered event records, then the same selected
 /// current lease rows. No separate history copy or state authority.
-pub struct WatchClosure{scope:Vec<u8>,watermark:WatchWatermark,position:Option<WatchPosition>,bytes:u64,count:u64,latest:BTreeMap<String,(u64,[u8;32])>,events_finished:bool}
+pub struct WatchClosure{scope:Vec<u8>,watermark:WatchWatermark,position:Option<WatchPosition>,bytes:u64,count:u64,latest:BTreeMap<String,(u64,[u8;32],Option<(u64,[u8;32],[u8;32])>)>,events_finished:bool}
 fn lease_digest(lease:&WorkerLeaseRecord)->Result<[u8;32],CodecError>{let mut digest=Sha256::new();digest.update(b"pangrova.meta.watch.lease.v1\0");digest.update(lease.canonical_bytes()?);Ok(digest.finalize().into())}
 impl WatchClosure{
- pub fn new(scope:&[u8],watermark:WatchWatermark)->Result<Self,CodecError>{worker_model::require_worker_registry_scope(scope)?;watermark.validate()?;Ok(Self{scope:scope.to_vec(),watermark,position:watermark.compacted,bytes:0,count:0,latest:BTreeMap::new(),events_finished:false})}
+ pub fn new(scope:&[u8],watermark:WatchWatermark)->Result<Self,CodecError>{require_watch_scope(scope)?;watermark.validate()?;Ok(Self{scope:scope.to_vec(),watermark,position:watermark.compacted,bytes:0,count:0,latest:BTreeMap::new(),events_finished:false})}
  pub fn event(&mut self,event:&WatchEvent)->Result<(),CodecError>{
   if self.events_finished{return Err(bad())}event.require_scope(&self.scope)?;let count=self.count.checked_add(1).ok_or(CodecError::Bounds)?;
   if count>self.watermark.max_events||event.position.sequence!=seq(self.position).checked_add(1).ok_or(CodecError::Bounds)?||!follows(self.position,event.position){return Err(bad())}
   let bytes=self.bytes.checked_add(event.storage_bytes(&self.scope)?).ok_or(CodecError::Bounds)?;if bytes>self.watermark.max_bytes{return Err(bad())}
-  match &event.change{WatchChange::Worker{lease,..}=>{self.latest.insert(lease.fence.identity.worker_id.clone(),(lease.revision,lease_digest(lease)?));}}
+  match &event.change{WatchChange::Worker{lease,..}=>{self.latest.insert(lease.fence.identity.worker_id.clone(),(lease.revision,lease_digest(lease)?,None));},WatchChange::WorkerTransportFenced{lease,certificate_sha256,revoked_actor_sha256}=>{self.latest.insert(lease.fence.identity.worker_id.clone(),(lease.revision,lease_digest(lease)?,Some((event.position.log.index,*certificate_sha256,*revoked_actor_sha256))));},WatchChange::Catalog{catalog_name,incarnation,descriptor_revision,descriptor_sha256}=>{self.latest.insert(catalog_name.clone(),(event.position.log.index,catalog_digest(catalog_name,incarnation,*descriptor_revision,*descriptor_sha256)?,None));}}
   self.count=count;self.bytes=bytes;self.position=Some(event.position);Ok(())
  }
  pub fn finish_events(&mut self)->Result<(),CodecError>{if self.position!=self.watermark.newest||self.count!=self.watermark.count()?||self.bytes!=self.watermark.used_bytes{return Err(bad())}self.events_finished=true;Ok(())}
- pub fn current_lease(&mut self,lease:&WorkerLeaseRecord)->Result<(),CodecError>{
-  if !self.events_finished{return Err(bad())}let id=&lease.fence.identity.worker_id;
-  match self.latest.remove(id){Some((revision,sha))=>if revision!=lease.revision||sha!=lease_digest(lease)?{return Err(bad())},None=>if lease.revision>rev(self.watermark.compacted){return Err(bad())}}
+ #[cfg(test)]
+ fn current_lease(&mut self,lease:&WorkerLeaseRecord)->Result<(),CodecError>{
+  if !self.events_finished||self.scope!=worker_model::WORKER_REGISTRY_SCOPE{return Err(bad())}let id=&lease.fence.identity.worker_id;
+  match self.latest.remove(id){Some((revision,sha,fence))=>if revision!=lease.revision||sha!=lease_digest(lease)?||fence.is_some(){return Err(bad())},None=>if lease.revision>rev(self.watermark.compacted){return Err(bad())}}
   Ok(())
+ }
+ /// Join current physical Worker membership to its exact permanent root
+ /// actor. A valid image cannot omit the latest still-retained revocation
+ /// even with a rechecksummed dense watermark and unchanged lease.
+ pub fn current_worker_lease(&mut self,lease:&WorkerLeaseRecord,actor_raw:&[u8],process_raw:&[u8])->Result<(),CodecError>{
+  use crate::root_directory_model::{RootActorEnrollment,RootActorProcess,RootActorRole};
+  if !self.events_finished||self.scope!=worker_model::WORKER_REGISTRY_SCOPE{return Err(bad())}
+  let(rev,actor)=RootActorEnrollment::decode(actor_raw)?;let(pr,index)=RootActorProcess::decode(process_raw)?;let id=&lease.fence.identity;
+  if actor.role!=RootActorRole::Worker||actor.logical_id!=id.worker_id||actor.process_incarnation!=id.incarnation_id||actor.worker_admission_domain_id.as_deref()!=Some(id.admission_domain_id.as_str())||pr>rev||index!=RootActorProcess::for_actor(&actor)?||actor.active&&rev>lease.revision||!actor.active&&rev<=lease.revision{return Err(bad())}
+  let expected=if actor.active{None}else{Some((rev,actor.certificate_sha256,<[u8;32]>::from(Sha256::digest(actor_raw))))};
+  match self.latest.remove(&id.worker_id){
+   Some((revision,sha,fence))=>if revision!=lease.revision||sha!=lease_digest(lease)?||fence!=expected{return Err(bad())},
+   None=>if lease.revision.max(if actor.active{0}else{rev})>crate::watch_model::rev(self.watermark.compacted){return Err(bad())}
+  }Ok(())
+ }
+ pub fn current_catalog(&mut self,name:&str,incarnation:&str,descriptor_revision:u64,descriptor_sha256:[u8;32],current_record_revision:u64)->Result<(),CodecError>{
+  self.current_catalog_with_initial(name,incarnation,descriptor_revision,descriptor_sha256,current_record_revision,0)
+ }
+ /// Initial imported catalog revision is authorized only by the independently
+ /// verified immutable bootstrap roster cutoff. Any retained event must still
+ /// match the exact current row, including a later conflicting event.
+ pub fn current_catalog_with_initial(&mut self,name:&str,incarnation:&str,descriptor_revision:u64,descriptor_sha256:[u8;32],current_record_revision:u64,verified_initial_through:u64)->Result<(),CodecError>{
+  if !self.events_finished||self.scope!=SECURITY_SOURCE_PUBLICATION_SCOPE||current_record_revision==0{return Err(bad())}
+  let digest=catalog_digest(name,incarnation,descriptor_revision,descriptor_sha256)?;
+  match self.latest.remove(name){Some((revision,sha,fence))=>if revision!=current_record_revision||sha!=digest||fence.is_some(){return Err(bad())},None=>if current_record_revision>rev(self.watermark.compacted).max(verified_initial_through){return Err(bad())}}Ok(())
  }
  pub fn finish(self)->Result<(),CodecError>{if !self.events_finished||!self.latest.is_empty(){return Err(bad())}Ok(())}
 }
@@ -143,10 +199,10 @@ pub struct WatchCursor{pub route:MetaScopeRoute,pub generation:u64,pub applied:P
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum WatchResume{Continue,ResyncRequired}
 impl WatchCursor{
- pub fn from_snapshot(route:MetaScopeRoute,generation:u64,applied:PersistedLogId,watermark:&WatchWatermark)->Result<Self,CodecError>{route.validate()?;worker_model::require_worker_registry_scope(&route.scope_id)?;watermark.require_applied(applied)?;if generation==0{return Err(bad())}Ok(Self{route,generation,applied,after:watermark.newest})}
+ pub fn from_snapshot(route:MetaScopeRoute,generation:u64,applied:PersistedLogId,watermark:&WatchWatermark)->Result<Self,CodecError>{route.validate()?;require_watch_scope(&route.scope_id)?;watermark.require_applied(applied)?;if generation==0{return Err(bad())}Ok(Self{route,generation,applied,after:watermark.newest})}
  pub fn required_anchor(&self,watermark:&WatchWatermark)->Option<u64>{let after=seq(self.after);(after>seq(watermark.compacted)&&after<=seq(watermark.newest)).then_some(after)}
  pub fn preflight_resume(&self,route:&MetaScopeRoute,generation:u64,applied:PersistedLogId,watermark:&WatchWatermark)->Result<WatchResume,CodecError>{
-  watermark.validate()?;route.validate()?;worker_model::require_worker_registry_scope(&route.scope_id)?;
+  watermark.validate()?;route.validate()?;require_watch_scope(&route.scope_id)?;
   watermark.require_applied(applied)?;if generation==0{return Err(bad())}
   if self.route!=*route||self.generation!=generation||self.applied!=applied&&!later(self.applied,applied)||self.after.is_some_and(|p|!covers(p.log,self.applied))||seq(self.after)<seq(watermark.compacted)||seq(self.after)>seq(watermark.newest){return Ok(WatchResume::ResyncRequired)}
   Ok(WatchResume::Continue)
@@ -167,6 +223,18 @@ impl WatchCursor{
  fn log(index:u64,term:u64,node_id:u64)->PersistedLogId{PersistedLogId{term,node_id,index}}
  fn lease(revision:u64,registration_revision:u64)->WorkerLeaseRecord{WorkerLeaseRecord{fence:WorkerFence{identity:WorkerIdentity{worker_id:"ordinary-worker".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()},generation:1,token:1},revision,registration_revision,registration_record_sha256:[3;32],lifecycle:WorkerLifecycle::Ready,expires_at:InstantValue{epoch_second:100,nano:0}}}
  fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"system".to_vec(),scope_id:WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1}}
+ #[test]fn transport_fence_requires_positive_current_root_revocation_and_cannot_be_omitted(){
+  use crate::root_directory_model::{RootActorEnrollment,RootActorRole,RootActorProcess};
+  let scope=WORKER_REGISTRY_SCOPE;let l=lease(2,2);let i=&l.fence.identity;
+  let mut actor=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[7;32],role:RootActorRole::Worker,logical_id:i.worker_id.clone(),process_incarnation:i.incarnation_id.clone(),worker_admission_domain_id:Some(i.admission_domain_id.clone()),root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![scope.to_vec()]};
+  let process=RootActorProcess::for_actor(&actor).unwrap().encode(1).unwrap();let active=actor.encode(1).unwrap();actor.active=false;let revoked=actor.encode(4).unwrap();let digest=Sha256::digest(&revoked).into();
+  let initial=WatchWatermark::initial(2).unwrap();let a=initial.append_worker(scope,log(2,1,1),l.clone(),true,None).unwrap();let b=a.next.append_change(scope,log(4,1,1),WatchChange::WorkerTransportFenced{lease:l.clone(),certificate_sha256:[7;32],revoked_actor_sha256:digest},None).unwrap();
+  assert_eq!(WatchEvent::decode(&b.event.encode().unwrap()).unwrap(),b.event);b.event.require_worker_transport_revocation(&revoked,&process).unwrap();assert!(b.event.require_worker_transport_revocation(&active,&process).is_err());assert!(b.event.require_scope(SECURITY_SOURCE_PUBLICATION_SCOPE).is_err());
+  let mut c=WatchClosure::new(scope,b.next).unwrap();c.event(&a.event).unwrap();c.event(&b.event).unwrap();c.finish_events().unwrap();c.current_worker_lease(&l,&revoked,&process).unwrap();c.finish().unwrap();
+  let mut omitted=WatchClosure::new(scope,a.next).unwrap();omitted.event(&a.event).unwrap();omitted.finish_events().unwrap();assert!(omitted.current_worker_lease(&l,&revoked,&process).is_err());
+  let mut active_closure=WatchClosure::new(scope,b.next).unwrap();active_closure.event(&a.event).unwrap();active_closure.event(&b.event).unwrap();active_closure.finish_events().unwrap();assert!(active_closure.current_worker_lease(&l,&active,&process).is_err());
+  let mut bad_event=b.event.clone();if let WatchChange::WorkerTransportFenced{lease,..}=&mut bad_event.change{lease.revision=4}assert!(bad_event.encode().is_err());
+ }
  #[test]fn ring_retains_dense_events_despite_unrelated_raft_revisions(){let scope=WORKER_REGISTRY_SCOPE;let m=WatchWatermark::initial(2).unwrap();let a=m.append_worker(scope,log(2,1,1),lease(2,2),true,None).unwrap();let b=a.next.append_worker(scope,log(9,1,1),lease(9,2),false,None).unwrap();assert_eq!(b.next.count().unwrap(),2);assert_eq!(b.next.oldest_required_for_append().unwrap(),Some(1));assert!(b.next.append_worker(scope,log(12,2,2),lease(12,2),false,None).is_err());let c=b.next.append_worker(scope,log(12,2,2),lease(12,2),false,Some(&a.event)).unwrap();assert_eq!(c.evict,Some(a.event.position));assert_eq!(c.event.position.sequence,3);c.next.verify_retained(scope,[&b.event,&c.event]).unwrap();assert!(c.next.verify_retained(scope,[&c.event]).is_err());assert!(c.next.verify_retained(scope,[&c.event,&b.event]).is_err());assert_eq!(WatchWatermark::decode(&c.next.encode().unwrap()).unwrap(),c.next);assert_eq!(WatchEvent::decode(&c.event.encode().unwrap()).unwrap(),c.event);}
  #[test]fn expired_history_or_changed_route_resync_but_new_leader_continues(){let scope=WORKER_REGISTRY_SCOPE;let m=WatchWatermark::initial(1).unwrap();let zero=WatchCursor::from_snapshot(route(),1,log(1,1,1),&m).unwrap();let a=m.append_worker(scope,log(2,1,1),lease(2,2),true,None).unwrap();let after=zero.advance(&a.event).unwrap();let b=a.next.append_worker(scope,log(6,2,2),lease(6,2),false,Some(&a.event)).unwrap();assert_eq!(zero.check_resume(&route(),1,log(7,2,2),&b.next,None).unwrap(),WatchResume::ResyncRequired);assert_eq!(after.check_resume(&route(),1,log(7,2,2),&b.next,None).unwrap(),WatchResume::Continue);let finished=after.advance(&b.event).unwrap().complete(log(7,2,2),&b.next).unwrap();assert_eq!(finished.after,Some(b.event.position));assert_eq!(finished.check_resume(&route(),2,log(8,2,2),&b.next,Some(&b.event)).unwrap(),WatchResume::ResyncRequired);let mut moved=route();moved.owner_epoch+=1;assert_eq!(finished.check_resume(&moved,1,log(8,2,2),&b.next,Some(&b.event)).unwrap(),WatchResume::ResyncRequired);assert_eq!(finished.check_resume(&route(),1,log(7,3,3),&b.next,Some(&b.event)).unwrap(),WatchResume::ResyncRequired);}
  #[test]fn malformed_and_gap_are_not_empty_success(){let scope=WORKER_REGISTRY_SCOPE;let m=WatchWatermark::initial(2).unwrap();let a=m.append_worker(scope,log(2,1,1),lease(2,2),true,None).unwrap();let b=a.next.append_worker(scope,log(7,1,1),lease(7,2),false,None).unwrap();let cursor=WatchCursor::from_snapshot(route(),1,log(1,1,1),&m).unwrap();assert!(cursor.advance(&b.event).is_err());assert!(cursor.complete(log(8,1,1),&b.next).is_err());assert!(b.next.append_worker(scope,log(8,1,1),lease(8,8),false,Some(&a.event)).is_err());assert!(WatchWatermark::initial(0).is_err());let mut raw=b.event.encode().unwrap();raw[28]^=1;assert!(WatchEvent::decode(&raw).is_err());let mut cursor=cursor.advance(&a.event).unwrap();assert!(cursor.check_resume(&route(),1,log(8,1,1),&b.next,None).is_err());cursor.after.as_mut().unwrap().log.node_id=99;assert_eq!(cursor.check_resume(&route(),1,log(8,1,1),&b.next,Some(&a.event)).unwrap(),WatchResume::ResyncRequired);}
@@ -174,4 +242,32 @@ impl WatchCursor{
 
  #[test]fn exact_selected_full_log_identity_and_same_term_advanced_node(){let s=WORKER_REGISTRY_SCOPE;let a=WatchWatermark::initial(2).unwrap().append_worker(s,log(2,1,1),lease(2,2),true,None).unwrap();assert!(a.next.require_applied(log(2,1,2)).is_err());assert!(a.next.require_applied(log(3,0,99)).is_err());assert!(a.next.require_applied(log(3,1,2)).is_ok());let b=a.next.append_worker(s,log(3,1,2),lease(3,2),false,None).unwrap();assert!(b.next.require_applied(log(3,1,1)).is_err());assert!(b.next.append_worker(s,log(4,1,1),lease(4,2),false,Some(&a.event)).is_err());}
 
+ #[test]fn catalog_events_share_same_ring_but_exact_scope_and_current_descriptor(){
+  let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;let m=WatchWatermark::initial(2).unwrap();
+  let a=m.append_catalog(scope,log(2,1,1),"catalog".into(),"incarnation".into(),1,[1;32],None).unwrap();
+  let b=a.next.append_catalog(scope,log(4,1,1),"catalog".into(),"incarnation".into(),2,[2;32],None).unwrap();
+  assert_eq!(WatchEvent::decode(&b.event.encode().unwrap()).unwrap(),b.event);
+  assert!(b.event.require_scope(WORKER_REGISTRY_SCOPE).is_err());assert!(m.append_worker(scope,log(2,1,1),lease(2,2),true,None).is_err());
+  let c=b.next.append_catalog(scope,log(9,1,1),"other".into(),"other-inc".into(),1,[3;32],Some(&a.event)).unwrap();
+  assert_eq!(c.evict,Some(a.event.position));let mut closure=WatchClosure::new(scope,c.next).unwrap();closure.event(&b.event).unwrap();closure.event(&c.event).unwrap();closure.finish_events().unwrap();
+  assert!(closure.current_lease(&lease(9,9)).is_err());
+  closure.current_catalog("catalog","incarnation",2,[2;32],4).unwrap();closure.current_catalog("other","other-inc",1,[3;32],9).unwrap();closure.finish().unwrap();
+  let mut bad=WatchClosure::new(scope,c.next).unwrap();bad.event(&b.event).unwrap();bad.event(&c.event).unwrap();bad.finish_events().unwrap();
+  assert!(bad.current_catalog("catalog","incarnation",2,[9;32],4).is_err());
+  assert!(validate_watch_relative_record(true,&event_key(1,WORKER_REGISTRY_SCOPE,2).unwrap()[9..],&b.event.encode().unwrap()).is_err());
+  assert!(validate_watch_relative_record(true,&event_key(1,scope,2).unwrap()[9..],&b.event.encode().unwrap()).is_ok());
+ }
+
+}
+#[cfg(test)]
+mod catalog_java_fixture_golden{
+ use super::*;
+ #[test]fn exact_catalog_event_golden(){
+  let hash=[0x44;32];
+  let event=WatchEvent::catalog(WatchPosition{sequence:5,log:PersistedLogId{term:2,node_id:3,index:19}},
+   "lake-地".into(),"catalog-inc".into(),7,hash).unwrap();
+  let raw=event.encode().unwrap();
+  println!("EVENT={}",raw.iter().map(|b|format!("{b:02x}")).collect::<String>());
+  assert_eq!(WatchEvent::decode(&raw).unwrap(),event);
+ }
 }

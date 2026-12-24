@@ -88,17 +88,17 @@ impl CoverageCursor{
   if cursor.transfer_commitment!=coverage_transfer(current,transfer,limits)?||cursor.root_commitment!=current.commitment(limits)?||cursor.scope!=current.scope_id||cursor.expected_count!=current.count||cursor.checkpoint_bytes(transfer,limits)?!=bytes{return Err(CodecError::Inconsistent)}Ok(cursor)
  }
  fn charge(bytes:u64,max:u64,used:&mut u64)->Result<(),CodecError>{*used=used.checked_add(bytes).ok_or(CodecError::Bounds)?;if *used>max{return Err(CodecError::Bounds)}Ok(())}
- fn observe(&mut self,object:&ImmutableObjectRef,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits)->Result<(),CodecError>{
-  let evidence=reader.fixed_retention(object,self.required)?;evidence.require(object,self.required,clock,limits.max_object_bytes)?;
+ fn observe(&mut self,object:&ImmutableObjectRef,reader:&mut impl OriginalCoverageReader,clock:&mut InstantValue,initial:InstantValue,limits:ArchiveLimits,sample:&mut impl FnMut()->Result<InstantValue,CodecError>)->Result<(),CodecError>{
+  let evidence=reader.fixed_retention(object,self.required)?;let now=sample()?;now.validate()?;if now.nano%1000!=0||now<*clock||now>=self.required||evidence.observed_at<initial{return Err(CodecError::Inconsistent)}evidence.require(object,self.required,now,limits.max_object_bytes)?;*clock=now;
   self.minimum=Some(self.minimum.map_or(evidence.retained_through,|m|m.min(evidence.retained_through)));Ok(())
  }
  /// Every continuation binds the same current committed root/horizon. The
  /// original actor must retain the exact previous checkpoint; arbitrary
  /// client material cannot construct or skip cursor work. Returns complete
  /// only after all binary subtrees are exhausted and exact leaf count matches.
- pub fn step(&self,current:&ArchiveRoot,transfer:&ArchiveTransferState,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits,budget:CoverageBudget)->Result<CoverageStep,CodecError>{
+ pub fn step(&self,current:&ArchiveRoot,transfer:&ArchiveTransferState,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits,budget:CoverageBudget,sample:&mut impl FnMut()->Result<InstantValue,CodecError>)->Result<CoverageStep,CodecError>{
   if self.transfer_commitment!=coverage_transfer(current,transfer,limits)?||self.root_commitment!=current.commitment(limits)?||self.scope!=current.scope_id||self.expected_count!=current.count||self.required<=clock||budget.max_pages==0||budget.max_page_bytes==0||budget.max_retention_calls<2||budget.max_logical_receipt_bytes==0{return Err(CodecError::Inconsistent)}
-  let mut work=self.clone();let mut usage=CoverageUsage::default();
+  let mut work=self.clone();let mut usage=CoverageUsage::default();let mut latest=clock;
   while usage.pages_read<budget.max_pages&&usage.retention_calls.checked_add(2).is_some_and(|n|n<=budget.max_retention_calls){
    let Some(pending)=work.pending.last().cloned() else{break};let h=usize::from(pending.node.height);
    if h>DEPTH||pending.node.object.size_bytes<=0||pending.node.object.size_bytes>MAX_PAGE_BYTES as i64{return Err(CodecError::Bounds)}
@@ -116,7 +116,7 @@ impl CoverageCursor{
    let receipt_size=u64::try_from(leaf.object.size_bytes).map_err(|_|CodecError::Bounds)?;
    if usage.logical_receipt_bytes.checked_add(receipt_size).is_none_or(|n|n>budget.max_logical_receipt_bytes){if usage.retention_calls==0{return Err(CodecError::Bounds)}break;}
    Self::charge(receipt_size,budget.max_logical_receipt_bytes,&mut usage.logical_receipt_bytes)?;
-   work.observe(&pending.node.object,reader,clock,limits)?;usage.retention_calls+=1;work.observe(&leaf.object,reader,clock,limits)?;usage.retention_calls+=1;
+   work.observe(&pending.node.object,reader,&mut latest,clock,limits,sample)?;usage.retention_calls+=1;work.observe(&leaf.object,reader,&mut latest,clock,limits,sample)?;usage.retention_calls+=1;
    work.pending.pop();work.seen=work.seen.checked_add(1).ok_or(CodecError::Bounds)?;if work.seen>work.expected_count{return Err(CodecError::Inconsistent)}
    // Largest first, smallest processed first. Binary pending frontier is
    // bounded by DEPTH+1; disjoint sibling prefixes exclude duplicate paths.

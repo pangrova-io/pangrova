@@ -11,7 +11,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
-import org.pangrova.protocol.meta.v1.ExecutionAnchorReadServiceGrpc;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -42,7 +42,7 @@ final class MetaClientTlsTest {
             var pin = fingerprint(serverIdentity.certificateChain());
             var otherPin = fingerprint(otherIdentity.certificateChain());
             AtomicInteger calls = new AtomicInteger();
-            var service = new ExecutionAnchorReadServiceGrpc.ExecutionAnchorReadServiceImplBase() {
+            var service = new ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase() {
                 @Override
                 public void readCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest request,
                         StreamObserver<ReadCurrentExecutionAnchorResponse> observer) {

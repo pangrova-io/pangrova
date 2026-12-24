@@ -1,0 +1,15 @@
+use std::sync::Arc;
+use meta_protocol::command_model::{TypedCommand,TypedResponse};
+use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,source_authority_read::{self,SourceAuthorityOriginal,SourceAuthorityPrepared,SourceAuthorityStatus}};
+use super::RunningGroup;
+impl RunningGroup{
+ pub async fn mutate_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
+  match source_authority_read::prepare(&self.raft,original,certificate,deadline,clock.clone()).await?{
+   SourceAuthorityPrepared::Known(r)=>Ok(TypedResponse::SourceAuthority(r)),
+   SourceAuthorityPrepared::New(c)=>self.submit_root_control_command(TypedCommand::SourceAuthority(c),deadline,clock).await
+  }
+ }
+ pub async fn resolve_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityStatus,ReadFailure>{
+  source_authority_read::resolve(&self.raft,original,certificate,deadline,clock).await
+ }
+}

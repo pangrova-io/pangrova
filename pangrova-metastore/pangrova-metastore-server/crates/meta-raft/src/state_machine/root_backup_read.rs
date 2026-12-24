@@ -82,20 +82,28 @@ pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPl
   let provider=provider(&provider_actor);
   let(backup_revision,backup)=load_backup(view,selected,applied)?;
   if let Some(attempt)=&backup.attempt{attempt.capture.require_manifest(&attempt.canonical_manifest,snapshot,&cluster,&group).map_err(err)?;}
-  let released=if matches!(&claim,BackupAuthorityClaim::Read(_)){
+  // Explicit manifest selection, not historical root release status. The
+  // previous proven floor remains readable while a new scope backup proceeds.
+  let released=if let BackupAuthorityClaim::Read(read)=&claim{
    let raw=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?.ok_or_else(||err("original root marker absent"))?;
-   meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?.retention_released.is_some()
+   let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
+   if marker.retention_released.is_some(){
+    let key=meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?;
+    let raw=view.read(Family::State,&key).map_err(err)?.ok_or_else(||err("original proven floor absent"))?;
+    let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&raw).map_err(err)?;floor.require_applied(applied).map_err(err)?;
+    floor.backup.original_refs().0.content_sha256==read.manifest_sha256
+   }else{false}
   }else{false};
 
   let(target,seq,credential)=match &claim{
     BackupAuthorityClaim::Preflight{expected_applied,..}=>(*expected_applied,None,original_peer_certificate),
     BackupAuthorityClaim::Preview(v)=>{let Some(a)=backup.attempt.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};(a.capture.applied,Some(v.slot.sequence),original_peer_certificate)},
     BackupAuthorityClaim::Verify(v)=>{let Some(a)=backup.attempt.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};(a.capture.applied,Some(v.started.slot.sequence),original_peer_certificate)},
-    BackupAuthorityClaim::Read(_)=>{
+    BackupAuthorityClaim::Read(read)=>{
       let(target,sequence)=if released{(applied,None)}else if let Some(a)=backup.attempt.as_ref(){
-        if !matches!(a.manifest.slot.phase,SlotPhase::Verified(..))||!matches!(a.content.slot.phase,SlotPhase::Verified(..)){return Ok(Err(ReadFailure::PermissionDenied))}
+        if read.manifest_sha256!=a.capture.manifest_sha256||!matches!(a.manifest.slot.phase,SlotPhase::Verified(..))||!matches!(a.content.slot.phase,SlotPhase::Verified(..)){return Ok(Err(ReadFailure::PermissionDenied))}
         (a.capture.applied,Some(a.sequence))
-      }else{let Some(b)=backup.completed.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};(b.proof.applied(),None)};
+      }else{let Some(b)=backup.completed.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};if b.proof.original_refs().0.content_sha256!=read.manifest_sha256{return Ok(Err(ReadFailure::PermissionDenied))}(b.proof.applied(),None)};
       (target,sequence,role_credential(view,selected)?)
     },
   };

@@ -12,6 +12,8 @@ const INTENT_DOMAIN: &[u8] = b"PANGROVA-META-INTENT-V1\0WORKER_MEMBERSHIP\0";
 const MAX_METADATA: usize = 1_048_576;
 const MAX_INVENTORY: usize = 3_145_728;
 pub const FEATURE_WORKER_REGISTRY:u64=2;
+/// Legal maximum encoded rejection, including all 128 Unicode worker-id characters.
+pub const MIN_WORKER_RECEIPT_PAYLOAD:usize=774;
 /// One initial system registry owner per cluster. The trusted directory
 /// must bind this scope to exactly one actual group; no arbitrary sharding.
 pub const WORKER_REGISTRY_SCOPE:&[u8]=b"system/worker-registry/v1";
@@ -238,8 +240,62 @@ impl WorkerIntent {
     }
     pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
 }
+/// Server-accepted current root credential proof. This is not supplied by
+/// the Registry RPC caller and is deliberately outside the stable intent
+/// digest. The sole Apply path reopens the actual durable root records.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct WorkerAdmissionAuthority {
+    pub certificate_sha256:[u8;32],
+    pub enrollment_revision:u64,
+    pub enrollment_sha256:[u8;32],
+    pub root_authority_epoch:u64,
+    pub registry_authority_epoch:u64,
+    pub permanent_process_sha256:[u8;32],
+}
+impl WorkerAdmissionAuthority {
+    pub fn validate(&self)->Result<(),CodecError>{
+        if self.certificate_sha256==[0;32]||self.enrollment_sha256==[0;32]||
+            self.permanent_process_sha256==[0;32]||self.enrollment_revision==0||
+            self.root_authority_epoch==0||self.registry_authority_epoch==0{return Err(CodecError::Bounds)}
+        Ok(())
+    }
+    /// Exact current role and original permanent process, not a certificate
+    /// claim from the command caller. Input records derive from one selected view.
+    pub fn matches_current(&self,identity:&WorkerIdentity,root:&MetaScopeRoute,registry:&MetaScopeRoute,
+        enrollment_revision:u64,actor:&crate::root_directory_model::RootActorEnrollment,
+        process_revision:u64,process:&crate::root_directory_model::RootActorProcess)->Result<bool,CodecError>{
+        use crate::root_directory_model::{RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE};
+        self.validate()?;identity.validate()?;root.validate()?;registry.validate()?;
+        require_worker_registry_scope(&registry.scope_id)?;
+        let actor_hash:[u8;32]=Sha256::digest(actor.encode(enrollment_revision)?).into();
+        let process_hash:[u8;32]=Sha256::digest(process.encode(process_revision)?).into();
+        Ok(root.scope_id==ROOT_DIRECTORY_SCOPE&&root.cluster_incarnation==registry.cluster_incarnation&&
+            root.group_id==registry.group_id&&self.root_authority_epoch==root.authority_epoch&&
+            self.registry_authority_epoch==registry.authority_epoch&&self.enrollment_revision==enrollment_revision&&
+            self.enrollment_sha256==actor_hash&&self.permanent_process_sha256==process_hash&&
+            actor.active&&actor.role==RootActorRole::Worker&&actor.certificate_sha256==self.certificate_sha256&&
+            actor.cluster_incarnation==root.cluster_incarnation&&actor.root_authority_epoch==root.authority_epoch&&
+            actor.registry_authority_epoch==registry.authority_epoch&&actor.logical_id==identity.worker_id&&
+            actor.worker_admission_domain_id.as_deref()==Some(identity.admission_domain_id.as_str())&&
+            actor.process_incarnation==identity.incarnation_id&&actor.allowed_scopes.binary_search(&registry.scope_id).is_ok()&&
+            *process==RootActorProcess::for_actor(actor)?)
+    }
+    fn append(&self,out:&mut Vec<u8>)->Result<(),CodecError>{
+        self.validate()?;out.extend(self.certificate_sha256);out.extend(self.enrollment_revision.to_be_bytes());
+        out.extend(self.enrollment_sha256);out.extend(self.root_authority_epoch.to_be_bytes());
+        out.extend(self.registry_authority_epoch.to_be_bytes());out.extend(self.permanent_process_sha256);Ok(())
+    }
+    fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,
+            enrollment_revision:c.u64()?,enrollment_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,
+            root_authority_epoch:c.u64()?,registry_authority_epoch:c.u64()?,
+            permanent_process_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?};
+        v.validate()?;Ok(v)
+    }
+}
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerCommand {
+    pub authority: WorkerAdmissionAuthority,
     pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
     pub route: MetaScopeRoute,
     pub intent: WorkerIntent,
@@ -249,9 +305,10 @@ pub struct WorkerCommand {
 }
 impl WorkerCommand {
     pub fn validate(&self)->Result<(),CodecError>{
-        self.route.validate()?; self.observed_at.validate()?;
+        self.route.validate()?; self.observed_at.validate()?; self.authority.validate()?;
         if self.observed_at.nano%1000!=0 {return Err(CodecError::Bounds)}
         if self.route.scope_id!=self.intent.scope_id || self.intent.digest()?!=self.intent_sha256
+            || self.authority.registry_authority_epoch!=self.route.authority_epoch
             || self.activation_version==0 || self.observed_at>=self.intent.absolute_deadline {
             return Err(CodecError::Inconsistent);
         }
@@ -280,6 +337,7 @@ pub enum WorkerOutcome {
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerReceipt {
+    pub identity:WorkerIdentity,
     pub operation_id:Vec<u8>,
     pub intent_sha256:[u8;32],
     pub applied_revision:u64,
@@ -339,10 +397,10 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
     if input.clock_floor.nano%1000!=0{return Err(CodecError::Bounds)}
     input.worker_budget.validate()?;input.receipt_budget.validate()?;
     let max_receipt_bytes=input.receipt_budget.max_receipt_payload as usize;
-    if revision==0||max_receipt_bytes<184 {return Err(CodecError::Bounds)}
+    if revision==0||max_receipt_bytes<MIN_WORKER_RECEIPT_PAYLOAD {return Err(CodecError::Bounds)}
     let reject=|reason,persist| WorkerPlan{changed:None,retired:None,registration_changed:false,persist_receipt:persist,
       new_clock_floor:persist.then_some(cmd.observed_at),new_receipt_budget:None,new_worker_budget:None,
-      receipt:WorkerReceipt{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,
+      receipt:WorkerReceipt{identity:cmd.intent.identity.clone(),operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,
        applied_revision:revision,absolute_deadline:cmd.intent.absolute_deadline,outcome:WorkerOutcome::Rejected(reason)}};
     if *input.route!=cmd.route || input.activation_version!=cmd.activation_version {
         return Ok(reject(WorkerRejection::StaleRoute,false));
@@ -351,7 +409,7 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
         r.canonical_bytes(max_receipt_bytes)?;
         if r.operation_id!=cmd.intent.operation_id||r.applied_revision>=revision {return Err(CodecError::Inconsistent)}
         if r.intent_sha256==cmd.intent_sha256 && r.absolute_deadline!=cmd.intent.absolute_deadline{return Err(CodecError::Inconsistent)}
-        if r.intent_sha256==cmd.intent_sha256 && matches!(&r.outcome,WorkerOutcome::Member{fence,..} if fence.identity!=cmd.intent.identity){return Err(CodecError::Inconsistent)}
+        if r.intent_sha256==cmd.intent_sha256 && r.identity!=cmd.intent.identity{return Err(CodecError::Inconsistent)}
         return Ok(if r.intent_sha256==cmd.intent_sha256 {WorkerPlan{changed:None,retired:None,registration_changed:false,receipt:r.clone(),persist_receipt:false,new_clock_floor:None,new_receipt_budget:None,new_worker_budget:None}}
             else {reject(WorkerRejection::Conflict,false)});
     }
@@ -449,7 +507,7 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
     let registration_revision=if registration_changed {revision}else{current.unwrap().registration_revision};
     let member=WorkerMember{registration,fence,lifecycle,registered_at:registered,expires_at,revision,registration_revision};
     let outcome=member_outcome(&member)?;
-    let receipt=WorkerReceipt{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,absolute_deadline:cmd.intent.absolute_deadline,outcome};
+    let receipt=WorkerReceipt{identity:cmd.intent.identity.clone(),operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,absolute_deadline:cmd.intent.absolute_deadline,outcome};
     if let Err(CodecError::Bounds)=receipt.canonical_bytes(max_receipt_bytes){return admit_plan(input,cmd,reject(WorkerRejection::Capacity,true))}
     receipt.canonical_bytes(max_receipt_bytes)?;
     let Some(budget)=input.worker_budget.admit(&cmd.intent.scope_id,current,&member,retired.as_ref())? else{return admit_plan(input,cmd,reject(WorkerRejection::Capacity,true))};
@@ -527,7 +585,7 @@ impl WorkerReceipt {
         if self.applied_revision==0{return Err(CodecError::Bounds)}
         self.absolute_deadline.validate()?;
         let mut out=Vec::new();
-        framed(&mut out,&self.operation_id)?;out.extend(self.intent_sha256);out.extend(self.applied_revision.to_be_bytes());self.absolute_deadline.append(&mut out);
+        framed(&mut out,&self.operation_id)?;self.identity.append(&mut out)?;out.extend(self.intent_sha256);out.extend(self.applied_revision.to_be_bytes());self.absolute_deadline.append(&mut out);
         match &self.outcome{
             WorkerOutcome::NotAdmitted=>return Err(CodecError::Inconsistent),
             WorkerOutcome::Rejected(r)=>{out.push(0);out.push(match r{
@@ -535,6 +593,7 @@ impl WorkerReceipt {
                 WorkerRejection::Absent=>1,WorkerRejection::Fenced=>2,
                 WorkerRejection::Capacity=>3,WorkerRejection::QualificationMismatch=>4,WorkerRejection::InvalidTransition=>5,WorkerRejection::Conflict=>return Err(CodecError::Inconsistent)})},
             WorkerOutcome::Member{fence,lifecycle,registered_at,expires_at,registration_payload_sha256,registration_revision,registration_record_sha256}=>{
+                if fence.identity!=self.identity{return Err(CodecError::Inconsistent)}
                 out.push(1);fence.append(&mut out)?;out.push(lifecycle.tag());
                 registered_at.validate()?;expires_at.validate()?;
                 if registered_at>=expires_at||registered_at.nano%1000!=0||expires_at.nano%1000!=0{return Err(CodecError::Bounds)}
@@ -549,6 +608,7 @@ impl WorkerReceipt {
         if bytes.len()>max_bytes{return Err(CodecError::Bounds)}
         let mut r=Cursor::new(bytes);
         let operation_id=read_frame(&mut r,128)?;
+        let identity=read_identity(&mut r)?;
         let intent_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
         let applied_revision=r.u64()?;let absolute_deadline=InstantValue::read(&mut r)?;
         let outcome=match r.u8()?{
@@ -558,7 +618,7 @@ impl WorkerReceipt {
                 registration_revision:r.u64()?,registration_record_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?},
             _=>return Err(CodecError::Kind)
         };
-        r.finish()?;let v=Self{operation_id,intent_sha256,applied_revision,absolute_deadline,outcome};
+        r.finish()?;let v=Self{identity,operation_id,intent_sha256,applied_revision,absolute_deadline,outcome};
         if v.canonical_bytes(max_bytes)?.as_slice()!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
     }
 }
@@ -582,7 +642,7 @@ impl WorkerCommand {
         self.validate()?;let mut p=Vec::new();self.route.append(&mut p)?;
         let intent=self.intent.canonical_bytes()?;
         p.extend(u32::try_from(intent.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(intent);
-        p.extend(self.intent_sha256);self.observed_at.append(&mut p);
+        p.extend(self.intent_sha256);self.observed_at.append(&mut p);self.authority.append(&mut p)?;
         crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
         if p.len()>max{return Err(CodecError::Bounds)}Ok(p)
     }
@@ -592,8 +652,8 @@ impl WorkerCommand {
         let route=MetaScopeRoute::read(&mut r)?;let n=r.u32()? as usize;
         let intent=WorkerIntent::decode_canonical(r.take(n)?)?;
         let intent_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
-        let observed_at=InstantValue::read(&mut r)?;let archive_evidence=crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;r.finish()?;
-        let v=Self{route,intent,intent_sha256,observed_at,activation_version,archive_evidence};v.validate()?;Ok(v)
+        let observed_at=InstantValue::read(&mut r)?;let authority=WorkerAdmissionAuthority::read(&mut r)?;let archive_evidence=crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;r.finish()?;
+        let v=Self{authority,route,intent,intent_sha256,observed_at,activation_version,archive_evidence};v.validate()?;Ok(v)
     }
 }
 
@@ -617,7 +677,7 @@ mod tests {
  fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:2,authority_epoch:3}}
  fn command(n:u8,op:u8,at:i64,action:WorkerAction)->WorkerCommand{
    let route=route();let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:vec![op],identity:id(n),action,absolute_deadline:t(1000)};
-   let intent_sha256=intent.digest().unwrap();WorkerCommand{route,intent,intent_sha256,observed_at:t(at),activation_version:1,archive_evidence:None}
+   let intent_sha256=intent.digest().unwrap();WorkerCommand{authority:WorkerAdmissionAuthority{certificate_sha256:[1;32],enrollment_revision:1,enrollment_sha256:[2;32],root_authority_epoch:1,registry_authority_epoch:route.authority_epoch,permanent_process_sha256:[3;32]},route,intent,intent_sha256,observed_at:t(at),activation_version:1,archive_evidence:None}
  }
  fn initial()->WorkerCommand{command(1,1,10,WorkerAction::Register{mode:RegisterMode::Initial,expected:None,registration:reg(1),lease_millis:10_000})}
  fn receipt_budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:1,max_receipt_payload:8192,max_count:100,max_bytes:1000000,used_count:0,used_bytes:0}}
@@ -707,11 +767,53 @@ mod tests {
    let c=command(2,3,12,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(exhausted.fence.clone()),registration:reg(2),lease_millis:1000});
    rejection(run(&c,Some(&exhausted),None,None,2),WorkerRejection::Capacity);
  }
+ #[test] fn authority_exact_current_worker_role_identity_route_process_and_immutable_intent(){
+   use crate::root_directory_model::{RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE};
+   let mut c=initial();let mut root=c.route.clone();root.scope_id=ROOT_DIRECTORY_SCOPE.to_vec();root.authority_epoch=9;
+   let identity=c.intent.identity.clone();
+   let actor=RootActorEnrollment{cluster_incarnation:c.route.cluster_incarnation.clone(),certificate_sha256:[7;32],
+      role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),process_incarnation:identity.incarnation_id.clone(),
+      worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:root.authority_epoch,
+      registry_authority_epoch:c.route.authority_epoch,active:true,allowed_scopes:vec![c.route.scope_id.clone()]};
+   let process=RootActorProcess::for_actor(&actor).unwrap();
+   c.authority=WorkerAdmissionAuthority{certificate_sha256:actor.certificate_sha256,enrollment_revision:5,
+      enrollment_sha256:Sha256::digest(actor.encode(5).unwrap()).into(),root_authority_epoch:root.authority_epoch,
+      registry_authority_epoch:c.route.authority_epoch,permanent_process_sha256:Sha256::digest(process.encode(5).unwrap()).into()};
+   let a=&c.authority;
+   assert!(a.matches_current(&identity,&root,&c.route,5,&actor,5,&process).unwrap());
+   assert_eq!(c.intent.digest().unwrap(),c.intent_sha256);
+   let mut wrong=id(2);assert!(!a.matches_current(&wrong,&root,&c.route,5,&actor,5,&process).unwrap());
+   wrong=identity.clone();wrong.admission_domain_id=id(2).incarnation_id;
+   assert!(!a.matches_current(&wrong,&root,&c.route,5,&actor,5,&process).unwrap());
+   let mut revoked=actor.clone();revoked.active=false;
+   assert!(!a.matches_current(&identity,&root,&c.route,6,&revoked,5,&process).unwrap());
+   let mut wrong_group=root.clone();wrong_group.group_id=b"other".to_vec();
+   assert!(!a.matches_current(&identity,&wrong_group,&c.route,5,&actor,5,&process).unwrap());
+   assert!(!a.matches_current(&identity,&root,&c.route,5,&actor,6,&process).unwrap());
+   let mut foreign_cert=process.clone();foreign_cert.certificate_sha256=[8;32];
+   assert!(!a.matches_current(&identity,&root,&c.route,5,&actor,5,&foreign_cert).unwrap());
+   let mut wrong_role=actor.clone();wrong_role.role=RootActorRole::Coordinator;wrong_role.worker_admission_domain_id=None;wrong_role.allowed_scopes=vec![crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec()];
+   let wrong_role_process=RootActorProcess::for_actor(&wrong_role).unwrap();
+   assert!(!a.matches_current(&identity,&root,&c.route,5,&wrong_role,5,&wrong_role_process).unwrap());
+   let mut altered=c.clone();altered.authority.enrollment_sha256[0]^=1;
+   assert_eq!(altered.intent.digest().unwrap(),c.intent_sha256);
+   assert!(!altered.authority.matches_current(&identity,&root,&c.route,5,&actor,5,&process).unwrap());
+ }
+ #[test] fn rejected_receipt_exact_identity_owned_even_without_member_fence(){
+   let c=command(1,8,10,WorkerAction::Renew{expected:WorkerFence{identity:id(1),generation:1,token:1},lease_millis:1000});
+   let receipt=run(&c,None,None,None,1).receipt;
+   assert_eq!(receipt.identity,c.intent.identity);
+   assert!(matches!(receipt.outcome,WorkerOutcome::Rejected(WorkerRejection::Absent)));
+   assert_eq!(WorkerReceipt::decode(&receipt.encode(8192).unwrap(),8192).unwrap(),receipt);
+   let mut foreign=receipt.clone();foreign.identity=id(2);
+   let mut occupied=receipt_budget();occupied.used_count=1;occupied.used_bytes=state_model::operation_receipt_storage_bytes(&c.intent.scope_id,&state_model::OperationReceipt::Worker(foreign.clone()),8192).unwrap();
+   assert!(plan_worker_mutation(WorkerInput{route:&c.route,activation_version:1,clock_floor:t(10),current:None,receipt:Some(&foreign),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&occupied,worker_budget:&worker_budget(None,None)},&c,2).is_err());
+ }
  #[test] fn canonical_payload_strict_trailing_tamper_wrong_scope_and_microtime(){
    let c=initial();let raw=c.encode_payload(1<<20).unwrap();
    assert_eq!(WorkerCommand::decode_payload(&raw,1,1<<20).unwrap(),c);
    let mut extra=raw.clone();extra.push(0);assert!(WorkerCommand::decode_payload(&extra,1,1<<20).is_err());
-   let mut bad=raw.clone();let end=bad.len();bad[end-13]^=1;assert!(WorkerCommand::decode_payload(&bad,1,1<<20).is_err());
+   let mut bad=raw.clone();let end=bad.len();bad[end-121-13]^=1;assert!(WorkerCommand::decode_payload(&bad,1,1<<20).is_err());
    let mut wrong=c.clone();wrong.route.scope_id=b"other".to_vec();assert!(wrong.validate().is_err());
    wrong.intent.scope_id=b"other".to_vec();assert!(wrong.intent.digest().is_err());
    assert!(registration_key(1,b"other",&id(1)).is_err());assert!(lease_key(1,b"other",&id(1)).is_err());
@@ -722,8 +824,12 @@ mod tests {
    assert_eq!(WorkerIntent::decode_canonical(&c.intent.canonical_bytes().unwrap()).unwrap(),c.intent);
  }
  #[test] fn receipt_budget_and_registration_limits_before_mutation(){
-   let c=initial();
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&ReceiptBudget{max_receipt_payload:184,..receipt_budget()},worker_budget:&worker_budget(None,None)},&c,1).unwrap();
+   let mut c=initial();c.intent.identity.worker_id="😀".repeat(128);
+   c.intent.operation_id=vec![1;128];
+   if let WorkerAction::Register{registration,..}=&mut c.intent.action{registration.identity=c.intent.identity.clone();}
+   c.intent_sha256=c.intent.digest().unwrap();
+   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&ReceiptBudget{max_receipt_payload:MIN_WORKER_RECEIPT_PAYLOAD as u32,..receipt_budget()},worker_budget:&worker_budget(None,None)},&c,1).unwrap();
+   assert_eq!(p.receipt.canonical_bytes(MIN_WORKER_RECEIPT_PAYLOAD).unwrap().len(),MIN_WORKER_RECEIPT_PAYLOAD);
    assert!(p.persist_receipt);rejection(p,WorkerRejection::Capacity);
    let mut b=reg(1);b.capability_inventory=vec![0;MAX_INVENTORY+1];assert!(b.append(&mut Vec::new()).is_err());
    let mut b=reg(1);b.data_locality=vec!["x".repeat(MAX_METADATA)];assert!(b.append(&mut Vec::new()).is_err());
@@ -858,7 +964,7 @@ mod tests {
    for (n,action) in actions.into_iter().enumerate(){
      let c=command(1,2+n as u8,11,action);let typed=TypedCommand::Worker(c);
      let bytes=typed.encode_payload(32768).unwrap();
-     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL,1,32768).unwrap(),typed);
+     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL|crate::root_directory_model::FEATURE_ROOT_DIRECTORY,1,32768).unwrap(),typed);
    }
    let mut stale=m.fence.clone();stale.token+=1;
    let drain=command(1,5,11,WorkerAction::BeginDrain{expected:stale});
@@ -1075,7 +1181,7 @@ impl WorkerReceipt{
  pub fn stale_route(command:&WorkerCommand,revision:u64)->Result<Self,CodecError>{
   command.validate()?;
   if revision==0{return Err(CodecError::Bounds)}
-  Ok(Self{operation_id:command.intent.operation_id.clone(),intent_sha256:command.intent_sha256,
+  Ok(Self{identity:command.intent.identity.clone(),operation_id:command.intent.operation_id.clone(),intent_sha256:command.intent_sha256,
    absolute_deadline:command.intent.absolute_deadline,applied_revision:revision,outcome:WorkerOutcome::Rejected(WorkerRejection::StaleRoute)})
  }
  pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{

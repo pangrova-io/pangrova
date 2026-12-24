@@ -1,0 +1,333 @@
+//! One original SQL session owner and frozen query admission under the
+//! co-located security-source scope. Exact same original tenant/principal,
+//! selected immutable revision and properties; later SET or close does not
+//! alter a positively frozen query. No stateless fallback or raw credentials.
+use crate::{authenticated_index::Hash,command_model::{InstantValue,MetaScopeRoute,framed,read_frame,text,opaque},
+    root_directory_model::{SECURITY_SOURCE_PUBLICATION_SCOPE,ROOT_DIRECTORY_SCOPE,RootActorEnrollment,RootActorRole},
+    source_acl_model::FEATURE_SOURCE_PUBLICATION,source_subject_model::OriginalSqlAdmissionEvidence,
+    storage_model::{self,CodecError,Cursor,Kind}};
+use sha2::{Digest,Sha256};
+
+const MAX_RECORD:usize=8192;
+const MAX_REVISION:u64=4096;
+const MAX_LIFETIME_MS:u64=86_400_000;
+fn str_field(p:&mut Vec<u8>,s:&str)->Result<(),CodecError>{text(s)?;if s.contains('\0')||s.encode_utf16().count()>512{return Err(CodecError::Bounds);}framed(p,s.as_bytes())}
+fn read_string(r:&mut Cursor<'_>)->Result<String,CodecError>{let v=String::from_utf8(read_frame(r,2048)?).map_err(|_|CodecError::Utf8)?;str_field(&mut Vec::new(),&v)?;Ok(v)}
+fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
+fn id(r:&mut Cursor<'_>)->Result<[u8;16],CodecError>{let v=r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?;if v==[0;16]{return Err(CodecError::Bounds);}Ok(v)}
+fn digest(v:&[u8])->Hash{Sha256::digest(v).into()}
+fn require_hash(h:&Hash)->Result<(),CodecError>{if h==&[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
+fn hex(h:&Hash)->String{h.iter().map(|b|format!("{b:02x}")).collect()}
+fn uuid_text(id:[u8;16])->String{
+    let h:String=id.iter().map(|b|format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}",&h[..8],&h[8..12],&h[12..16],&h[16..20],&h[20..])
+}
+fn plus_millis(t:InstantValue,n:u64)->Result<InstantValue,CodecError>{
+    t.validate()?;let nanos=u64::from(t.nano)+(n%1000)*1_000_000;
+    let epoch_second=t.epoch_second.checked_add(i64::try_from(n/1000).map_err(|_|CodecError::Bounds)?)
+      .and_then(|s|s.checked_add((nanos/1_000_000_000)as i64)).ok_or(CodecError::Bounds)?;
+    let v=InstantValue{epoch_second,nano:(nanos%1_000_000_000)as u32};v.validate()?;Ok(v)
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlOwner{pub tenant:String,pub principal:String}
+impl SqlOwner{
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{str_field(p,&self.tenant)?;str_field(p,&self.principal)}
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{Ok(Self{tenant:read_string(r)?,principal:read_string(r)?})}
+}
+/// Same four durable original SqlSessionProperties keys; only structural
+/// Rust bounds here. Trusted original authenticated Java issuer MUST invoke
+/// exact original ZoneId/Locale.Builder/SqlSessionProperties validation before
+/// a command can be admitted. No arbitrary map or alternate parser.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SqlProperty{Catalog(String),Schema(String),Timezone(String),Locale(String)}
+impl SqlProperty{
+    fn rank(&self)->u8{match self{Self::Catalog(_)=>1,Self::Schema(_)=>2,Self::Timezone(_)=>3,Self::Locale(_)=>4}}
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        p.push(self.rank());let value=match self{Self::Catalog(v)|Self::Schema(v)|Self::Timezone(v)|Self::Locale(v)=>v};
+        if value.encode_utf16().count()>256||value.chars().any(char::is_control){return Err(CodecError::Bounds);}str_field(p,value)
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let tag=r.u8()?;let v=read_string(r)?;let p=match tag{1=>Self::Catalog(v),2=>Self::Schema(v),3=>Self::Timezone(v),4=>Self::Locale(v),_=>return Err(CodecError::Kind)};p.append(&mut Vec::new())?;Ok(p)}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlProperties(pub Vec<SqlProperty>);
+impl SqlProperties{
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if self.0.len()>4||self.0.windows(2).any(|w|w[0].rank()>=w[1].rank()){return Err(CodecError::NonCanonical);}
+        p.push(self.0.len() as u8);for property in &self.0{property.append(p)?;}Ok(())
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let n=r.u8()? as usize;if n>4{return Err(CodecError::Bounds);}let mut entries=Vec::with_capacity(n);for _ in 0..n{entries.push(SqlProperty::read(r)?);}let v=Self(entries);v.append(&mut Vec::new())?;Ok(v)}
+    fn replace(&self,property:SqlProperty)->Result<Self,CodecError>{
+        let mut values=self.0.clone();match values.binary_search_by_key(&property.rank(),SqlProperty::rank){Ok(i)=>values[i]=property,Err(i)=>values.insert(i,property)}
+        let v=Self(values);v.append(&mut Vec::new())?;Ok(v)
+    }
+    pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"original-sql-session-properties-v17\0".to_vec();self.append(&mut p)?;Ok(digest(&p))}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionHead{
+    pub owner:SqlOwner,pub session_id:[u8;16],pub current_revision:u64,pub opened_at:InstantValue,pub expires_at:InstantValue,
+    pub closed_at:Option<InstantValue>,pub open_key_sha256:Hash,pub lifetime_ms:u64,
+}
+impl SqlSessionHead{
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        self.owner.append(p)?;require_hash(&self.open_key_sha256)?;
+        if self.session_id==[0;16]||self.current_revision>MAX_REVISION||self.lifetime_ms<1000||self.lifetime_ms>MAX_LIFETIME_MS
+            ||plus_millis(self.opened_at,self.lifetime_ms)?!=self.expires_at{return Err(CodecError::Inconsistent);}
+        p.extend(self.session_id);p.extend(self.current_revision.to_be_bytes());self.opened_at.append(p);self.expires_at.append(p);
+        match self.closed_at{None=>p.push(0),Some(at)=>{at.validate()?;if at<self.opened_at{return Err(CodecError::Inconsistent);}p.push(1);at.append(p);}}
+        p.extend(self.open_key_sha256);p.extend(self.lifetime_ms.to_be_bytes());Ok(())
+    }
+    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{owner:SqlOwner::read(r)?,session_id:id(r)?,current_revision:r.u64()?,opened_at:InstantValue::read(r)?,expires_at:InstantValue::read(r)?,
+            closed_at:match r.u8()?{0=>None,1=>Some(InstantValue::read(r)?),_=>return Err(CodecError::NonCanonical)},
+            open_key_sha256:hash(r)?,lifetime_ms:r.u64()?};v.append(&mut Vec::new())?;Ok(v)
+    }
+    pub fn replay_until(&self)->Result<InstantValue,CodecError>{plus_millis(self.expires_at,168*60*60*1000)}
+    pub fn require_active(&self,owner:&SqlOwner,session:[u8;16],revision:u64,now:InstantValue)->Result<(),CodecError>{
+        self.append(&mut Vec::new())?;now.validate()?;
+        if &self.owner!=owner||self.session_id!=session||self.current_revision!=revision||self.closed_at.is_some()||now<self.opened_at||now>=self.expires_at{return Err(CodecError::Inconsistent);}Ok(())
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionRevision{pub session_id:[u8;16],pub revision:u64,pub properties:SqlProperties,pub assigned_operation:Option<Vec<u8>>}
+impl SqlSessionRevision{
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if self.session_id==[0;16]||self.revision>MAX_REVISION||(self.revision==0)!=self.assigned_operation.is_none(){return Err(CodecError::Inconsistent);}
+        p.extend(self.session_id);p.extend(self.revision.to_be_bytes());self.properties.append(p)?;
+        match &self.assigned_operation{None=>p.push(0),Some(op)=>{opaque(op)?;p.push(1);framed(p,op)?;}}Ok(())
+    }
+    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{session_id:id(r)?,revision:r.u64()?,properties:SqlProperties::read(r)?,assigned_operation:match r.u8()?{0=>None,1=>Some(read_frame(r,128)?),_=>return Err(CodecError::NonCanonical)}};
+        v.append(&mut Vec::new())?;Ok(v)
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SqlSessionCell{Head(SqlSessionHead),Revision(SqlSessionRevision),OpenIndex(SqlOpenIndex),TenantRoster(SqlTenantRoster)}
+impl SqlSessionCell{
+    pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
+        if revision==0{return Err(CodecError::Bounds);}let mut p=Vec::new();
+        match self{Self::Head(v)=>{p.push(1);v.append(&mut p)?;},Self::Revision(v)=>{p.push(2);v.append(&mut p)?;},Self::OpenIndex(v)=>{p.push(3);v.append(&mut p)?;},Self::TenantRoster(v)=>{p.push(4);v.append(&mut p)?;}}
+        storage_model::encode(Kind::SourceSqlSession,revision,FEATURE_SOURCE_PUBLICATION,&p,MAX_RECORD)
+    }
+    pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+        let(rev,f,p)=storage_model::decode(Kind::SourceSqlSession,bytes,FEATURE_SOURCE_PUBLICATION,MAX_RECORD)?;
+        if f!=FEATURE_SOURCE_PUBLICATION{return Err(CodecError::Feature);}
+        let mut r=Cursor::new(p);let v=match r.u8()?{1=>Self::Head(SqlSessionHead::read(&mut r)?),2=>Self::Revision(SqlSessionRevision::read(&mut r)?),3=>Self::OpenIndex(SqlOpenIndex::read(&mut r)?),4=>Self::TenantRoster(SqlTenantRoster::read(&mut r)?),_=>return Err(CodecError::Kind)};
+        r.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
+    }
+    pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{match self{Self::Head(h)=>sql_head_key(generation,h.session_id),Self::Revision(r)=>sql_revision_key(generation,r.session_id,r.revision),Self::OpenIndex(x)=>sql_open_index_key(generation,&x.owner,&x.key_sha256),Self::TenantRoster(x)=>sql_tenant_roster_key(generation,&x.tenant)}}
+}
+fn key(generation:u64,tag:u8,fields:&[&[u8]])->Result<Vec<u8>,CodecError>{
+    let mut p=crate::state_model::generation_prefix(generation)?;p.extend([tag,1]);
+    framed(&mut p,SECURITY_SOURCE_PUBLICATION_SCOPE)?;for f in fields{framed(&mut p,f)?;}Ok(p)
+}
+pub fn sql_head_key(g:u64,id:[u8;16])->Result<Vec<u8>,CodecError>{if id==[0;16]{return Err(CodecError::Bounds);}key(g,36,&[&[1],&id])}
+pub fn sql_revision_key(g:u64,id:[u8;16],revision:u64)->Result<Vec<u8>,CodecError>{if id==[0;16]||revision>MAX_REVISION{return Err(CodecError::Bounds);}key(g,36,&[&[2],&id,&revision.to_be_bytes()])}
+pub fn sql_query_admission_key(g:u64,query:&[u8])->Result<Vec<u8>,CodecError>{opaque(query)?;key(g,37,&[query])}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlOpenIndex{pub owner:SqlOwner,pub key_sha256:Hash,pub session_id:[u8;16]}
+impl SqlOpenIndex{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.owner.append(p)?;require_hash(&self.key_sha256)?;if self.session_id==[0;16]{return Err(CodecError::Bounds);}p.extend(self.key_sha256);p.extend(self.session_id);Ok(())}
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{owner:SqlOwner::read(r)?,key_sha256:hash(r)?,session_id:id(r)?};v.append(&mut Vec::new())?;Ok(v)}
+}
+pub fn sql_open_index_key(g:u64,owner:&SqlOwner,digest:&Hash)->Result<Vec<u8>,CodecError>{
+ let mut p=Vec::new();owner.append(&mut p)?;require_hash(digest)?;key(g,36,&[&[3],&p,digest])
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlActiveMember{pub principal:String,pub session_id:[u8;16],pub expires_at:InstantValue}
+/// Exact original bounded tenant active-session index (128 tenant/8 owner).
+/// Expired entries may be removed from this admission index, NEVER from the
+/// underlying immutable session/replay history.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlTenantRoster{pub tenant:String,pub active:Vec<SqlActiveMember>}
+impl SqlTenantRoster{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  str_field(p,&self.tenant)?;if self.active.len()>128||self.active.windows(2).any(|w|w[0].session_id>=w[1].session_id){return Err(CodecError::Bounds);}
+  p.extend((self.active.len()as u16).to_be_bytes());for m in &self.active{str_field(p,&m.principal)?;if m.session_id==[0;16]{return Err(CodecError::Bounds);}p.extend(m.session_id);m.expires_at.validate()?;m.expires_at.append(p);}Ok(())
+ }
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let tenant=read_string(r)?;let n=r.u16()? as usize;if n>128{return Err(CodecError::Bounds);}let mut active=Vec::with_capacity(n);
+  for _ in 0..n{active.push(SqlActiveMember{principal:read_string(r)?,session_id:id(r)?,expires_at:InstantValue::read(r)?});}
+  let v=Self{tenant,active};v.append(&mut Vec::new())?;Ok(v)}
+ pub fn admit(&self,head:&SqlSessionHead,now:InstantValue)->Result<Self,CodecError>{
+  self.append(&mut Vec::new())?;head.append(&mut Vec::new())?;now.validate()?;
+  if self.tenant!=head.owner.tenant||head.opened_at!=now||head.closed_at.is_some(){return Err(CodecError::Inconsistent);}
+  let mut next=self.clone();next.active.retain(|m|m.expires_at>now);
+  if next.active.len()>=128||next.active.iter().filter(|m|m.principal==head.owner.principal).count()>=8{return Err(CodecError::Bounds);}
+  let idx=next.active.binary_search_by_key(&head.session_id,|m|m.session_id).err().ok_or(CodecError::Inconsistent)?;
+  next.active.insert(idx,SqlActiveMember{principal:head.owner.principal.clone(),session_id:head.session_id,expires_at:head.expires_at});next.append(&mut Vec::new())?;Ok(next)
+ }
+ pub fn close(&self,head:&SqlSessionHead,now:InstantValue)->Result<Self,CodecError>{
+  self.append(&mut Vec::new())?;if self.tenant!=head.owner.tenant{return Err(CodecError::Inconsistent);}
+  let mut next=self.clone();
+  if let Ok(i)=next.active.binary_search_by_key(&head.session_id,|m|m.session_id){
+   if next.active[i].principal!=head.owner.principal||next.active[i].expires_at!=head.expires_at{return Err(CodecError::Inconsistent);}
+   next.active.remove(i);
+  }else if head.closed_at.is_none()&&head.expires_at>now{return Err(CodecError::Inconsistent);}
+  next.active.retain(|m|m.expires_at>now);Ok(next)
+ }
+}
+pub fn sql_tenant_roster_key(g:u64,tenant:&str)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();str_field(&mut p,tenant)?;key(g,36,&[&[4],&p])}
+
+/// Original freeze immutable query acceptance identity. The exact selected
+/// current session revision is checked once; later SET/close does not mutate
+/// this positively admitted query, and a new query cannot reuse this record.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct OriginalQueryAdmission{
+    pub owner:SqlOwner,pub query_operation_id:Vec<u8>,pub session_id:[u8;16],pub session_revision:u64,
+    pub admitted_at:InstantValue,pub expires_at:InstantValue,pub raw_request_fingerprint:Hash,
+    pub scoped_request_fingerprint:Hash,pub effective_properties_sha256:Hash,
+}
+impl OriginalQueryAdmission{
+    pub fn scoped_fingerprint(owner:&SqlOwner,session:[u8;16],revision:u64,raw:Hash)->Hash{
+        digest(format!("pangrova-sql-session-v1\0{}\0{}\0{}\0{}",owner.tenant,uuid_text(session),revision,hex(&raw)).as_bytes())
+    }
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        self.owner.append(p)?;opaque(&self.query_operation_id)?;self.admitted_at.validate()?;self.expires_at.validate()?;
+        for h in [&self.raw_request_fingerprint,&self.scoped_request_fingerprint,&self.effective_properties_sha256]{require_hash(h)?;}
+        if self.session_id==[0;16]||self.session_revision>MAX_REVISION||self.admitted_at>=self.expires_at
+            ||self.scoped_request_fingerprint!=Self::scoped_fingerprint(&self.owner,self.session_id,self.session_revision,self.raw_request_fingerprint){return Err(CodecError::Inconsistent);}
+        framed(p,&self.query_operation_id)?;p.extend(self.session_id);p.extend(self.session_revision.to_be_bytes());self.admitted_at.append(p);self.expires_at.append(p);
+        p.extend(self.raw_request_fingerprint);p.extend(self.scoped_request_fingerprint);p.extend(self.effective_properties_sha256);Ok(())
+    }
+    pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"original-query-sql-admission-v17\0".to_vec();self.append(&mut p)?;Ok(digest(&p))}
+    pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
+        if revision==0{return Err(CodecError::Bounds);}let mut p=Vec::new();self.append(&mut p)?;
+        storage_model::encode(Kind::SourceSqlQueryAdmission,revision,FEATURE_SOURCE_PUBLICATION,&p,MAX_RECORD)
+    }
+    pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+        let(rev,f,p)=storage_model::decode(Kind::SourceSqlQueryAdmission,bytes,FEATURE_SOURCE_PUBLICATION,MAX_RECORD)?;
+        if f!=FEATURE_SOURCE_PUBLICATION{return Err(CodecError::Feature);}let mut r=Cursor::new(p);
+        let v=Self{owner:SqlOwner::read(&mut r)?,query_operation_id:read_frame(&mut r,128)?,session_id:id(&mut r)?,session_revision:r.u64()?,
+            admitted_at:InstantValue::read(&mut r)?,expires_at:InstantValue::read(&mut r)?,raw_request_fingerprint:hash(&mut r)?,scoped_request_fingerprint:hash(&mut r)?,effective_properties_sha256:hash(&mut r)?};
+        r.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
+    }
+    pub fn evidence(&self)->Result<OriginalSqlAdmissionEvidence<'_>,CodecError>{
+        Ok(OriginalSqlAdmissionEvidence{query_operation_id:&self.query_operation_id,tenant:&self.owner.tenant,principal:&self.owner.principal,
+            session_id:self.session_id,session_revision:self.session_revision,admitted_at:self.admitted_at,expires_at:self.expires_at,
+            original_query_admission_sha256:self.commitment()?})
+    }
+}
+
+/// Original dedicated authenticated issuer, never an ordinary Coordinator.
+/// Root enrollment is selected with the same current scope/authority and the
+/// original actual Java AuthenticationManager authenticates the foreground user.
+pub struct CurrentSessionIssuer<'a>{
+    pub root:&'a MetaScopeRoute,pub route:&'a MetaScopeRoute,pub enrollment:&'a RootActorEnrollment,pub enrollment_revision:u64,
+    pub certificate_sha256:Hash,pub authenticated_owner:&'a SqlOwner,pub effective_at:InstantValue,
+}
+impl CurrentSessionIssuer<'_>{
+    pub fn require(&self,route:&MetaScopeRoute,owner:&SqlOwner,certificate:&Hash,enrollment_revision:u64)->Result<(),CodecError>{
+        self.root.validate()?;self.route.validate()?;self.effective_at.validate()?;self.enrollment.encode(self.enrollment_revision)?;
+        if route!=self.route||route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE||self.root.scope_id!=ROOT_DIRECTORY_SCOPE
+            ||self.root.cluster_incarnation!=route.cluster_incarnation||self.root.group_id!=route.group_id
+            ||!self.enrollment.active||self.enrollment.role!=RootActorRole::AuthenticationIssuer
+            ||self.enrollment.cluster_incarnation!=route.cluster_incarnation||self.enrollment.root_authority_epoch!=self.root.authority_epoch
+            ||self.enrollment.allowed_scopes.as_slice()!=[SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
+            ||self.enrollment.certificate_sha256!=*certificate||self.certificate_sha256!=*certificate||self.enrollment_revision!=enrollment_revision
+            ||self.authenticated_owner!=owner{return Err(CodecError::Inconsistent);}Ok(())
+    }
+}
+
+pub fn plan_open(owner:&SqlOwner,id:[u8;16],key_digest:Hash,properties:SqlProperties,lifetime_ms:u64,now:InstantValue)
+ ->Result<(SqlSessionHead,SqlSessionRevision),CodecError>{
+    let expires_at=plus_millis(now,lifetime_ms)?;
+    let head=SqlSessionHead{owner:owner.clone(),session_id:id,current_revision:0,opened_at:now,expires_at,closed_at:None,open_key_sha256:key_digest,lifetime_ms};
+    let revision=SqlSessionRevision{session_id:id,revision:0,properties,assigned_operation:None};
+    head.append(&mut Vec::new())?;revision.append(&mut Vec::new())?;Ok((head,revision))
+}
+pub fn plan_set(head:&SqlSessionHead,current:&SqlSessionRevision,owner:&SqlOwner,session:[u8;16],revision:u64,operation:&[u8],property:SqlProperty,now:InstantValue)
+ ->Result<(SqlSessionHead,SqlSessionRevision),CodecError>{
+    head.require_active(owner,session,revision,now)?;current.append(&mut Vec::new())?;
+    if current.session_id!=session||current.revision!=revision||revision>=MAX_REVISION{return Err(CodecError::Inconsistent);}
+    let mut h=head.clone();h.current_revision+=1;let next=SqlSessionRevision{session_id:session,revision:h.current_revision,
+        properties:current.properties.replace(property)?,assigned_operation:Some(operation.to_vec())};next.append(&mut Vec::new())?;Ok((h,next))
+}
+pub fn plan_close(head:&SqlSessionHead,owner:&SqlOwner,session:[u8;16],now:InstantValue)->Result<SqlSessionHead,CodecError>{
+    head.append(&mut Vec::new())?;now.validate()?;if &head.owner!=owner||head.session_id!=session||now<head.opened_at{return Err(CodecError::Inconsistent);}
+    let mut h=head.clone();if h.closed_at.is_none(){h.closed_at=Some(now);}Ok(h)
+}
+pub fn plan_freeze(head:&SqlSessionHead,revision:&SqlSessionRevision,owner:&SqlOwner,session:[u8;16],expected:u64,query:&[u8],raw_fingerprint:Hash,
+    effective_properties:SqlProperties,now:InstantValue)->Result<OriginalQueryAdmission,CodecError>{
+    head.require_active(owner,session,expected,now)?;revision.append(&mut Vec::new())?;
+    if revision.session_id!=session||revision.revision!=expected{return Err(CodecError::Inconsistent);}
+    // Effective query properties may explicitly override the four durable
+    // defaults. The trusted original issuer validates original query receipt
+    // fingerprint and exact properties; require all current defaults remain
+    // present in the effective projection, not equal if explicitly overridden.
+    effective_properties.append(&mut Vec::new())?;
+    if revision.properties.0.iter().any(|p|effective_properties.0.binary_search_by_key(&p.rank(),SqlProperty::rank).is_err()){return Err(CodecError::Inconsistent);}
+    let v=OriginalQueryAdmission{owner:owner.clone(),query_operation_id:query.to_vec(),session_id:session,session_revision:expected,
+        admitted_at:now,expires_at:head.expires_at,raw_request_fingerprint:raw_fingerprint,scoped_request_fingerprint:OriginalQueryAdmission::scoped_fingerprint(owner,session,expected,raw_fingerprint),
+        effective_properties_sha256:effective_properties.commitment()?};
+    v.append(&mut Vec::new())?;Ok(v)
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SessionActor{pub owner:SqlOwner,pub issuer_certificate_sha256:Hash,pub enrollment_revision:u64}
+impl SessionActor{
+ pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.owner.append(p)?;require_hash(&self.issuer_certificate_sha256)?;if self.enrollment_revision==0{return Err(CodecError::Bounds);}p.extend(self.issuer_certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());Ok(())}
+ pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{owner:SqlOwner::read(r)?,issuer_certificate_sha256:hash(r)?,enrollment_revision:r.u64()?};v.append(&mut Vec::new())?;Ok(v)}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SqlSessionMutation{
+ Open{session_id:[u8;16],open_key_sha256:Hash,properties:SqlProperties,lifetime_ms:u64},
+ Set{session_id:[u8;16],expected_revision:u64,assignment_operation_id:Vec<u8>,property:SqlProperty},
+ Close{session_id:[u8;16]},
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionIntent{pub actor:SessionActor,pub mutation:SqlSessionMutation}
+impl SqlSessionIntent{
+ pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  self.actor.append(p)?;
+  match &self.mutation{
+   SqlSessionMutation::Open{session_id,open_key_sha256,properties,lifetime_ms}=>{
+    if *session_id==[0;16]||*lifetime_ms<1000||*lifetime_ms>MAX_LIFETIME_MS{return Err(CodecError::Bounds);}require_hash(open_key_sha256)?;
+    p.push(1);p.extend(session_id);p.extend(open_key_sha256);properties.append(p)?;p.extend(lifetime_ms.to_be_bytes());
+   }
+   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,property}=>{
+    if *session_id==[0;16]||*expected_revision>=MAX_REVISION{return Err(CodecError::Bounds);}p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());opaque(assignment_operation_id)?;framed(p,assignment_operation_id)?;property.append(p)?;
+   }
+   SqlSessionMutation::Close{session_id}=>{if *session_id==[0;16]{return Err(CodecError::Bounds);}p.push(3);p.extend(session_id);}
+  }Ok(())
+ }
+ /// Original keyed open retry may carry a different server-issued random
+ /// candidate UUID; the original key+request determines stable intent.
+ pub(crate) fn append_stable(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  match &self.mutation{
+   SqlSessionMutation::Open{open_key_sha256,properties,lifetime_ms,..}=>{
+    self.append(&mut Vec::new())?;self.actor.owner.append(p)?;p.push(1);p.extend(open_key_sha256);properties.append(p)?;p.extend(lifetime_ms.to_be_bytes());Ok(())
+   }
+   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,property}=>{self.actor.owner.append(p)?;p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());framed(p,assignment_operation_id)?;property.append(p)}
+   SqlSessionMutation::Close{session_id}=>{self.actor.owner.append(p)?;p.push(3);p.extend(session_id);Ok(())}
+  }
+ }
+ pub fn shared_operation_id(&self)->Result<Vec<u8>,CodecError>{
+  let mut p=b"PANGROVA-META-SQL-SESSION-OP-V17\0".to_vec();self.actor.owner.append(&mut p)?;
+  match &self.mutation{
+   SqlSessionMutation::Open{open_key_sha256,..}=>{p.push(1);p.extend(open_key_sha256);}
+   SqlSessionMutation::Set{session_id,assignment_operation_id,..}=>{p.push(2);p.extend(session_id);opaque(assignment_operation_id)?;framed(&mut p,assignment_operation_id)?;}
+   SqlSessionMutation::Close{session_id}=>{p.push(3);p.extend(session_id);}
+  }Ok(digest(&p).to_vec())
+ }
+ pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+  let actor=SessionActor::read(r)?;let mutation=match r.u8()?{
+   1=>SqlSessionMutation::Open{session_id:id(r)?,open_key_sha256:hash(r)?,properties:SqlProperties::read(r)?,lifetime_ms:r.u64()?},
+   2=>SqlSessionMutation::Set{session_id:id(r)?,expected_revision:r.u64()?,assignment_operation_id:read_frame(r,128)?,property:SqlProperty::read(r)?},
+   3=>SqlSessionMutation::Close{session_id:id(r)?},_=>return Err(CodecError::Kind)};
+  let v=Self{actor,mutation};v.append(&mut Vec::new())?;Ok(v)
+ }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct FreezeQueryIntent{
+ pub actor:SessionActor,pub query_operation_id:Vec<u8>,pub session_id:[u8;16],pub expected_revision:u64,pub raw_request_fingerprint:Hash,pub effective_properties:SqlProperties,
+}
+impl FreezeQueryIntent{
+ pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  self.actor.append(p)?;opaque(&self.query_operation_id)?;require_hash(&self.raw_request_fingerprint)?;
+  if self.session_id==[0;16]||self.expected_revision>MAX_REVISION{return Err(CodecError::Bounds);}
+  framed(p,&self.query_operation_id)?;p.extend(self.session_id);p.extend(self.expected_revision.to_be_bytes());p.extend(self.raw_request_fingerprint);self.effective_properties.append(p)
+ }
+ pub fn shared_operation_id(&self)->Result<Vec<u8>,CodecError>{opaque(&self.query_operation_id)?;let mut p=b"PANGROVA-META-SQL-QUERY-FREEZE-V17\0".to_vec();framed(&mut p,&self.query_operation_id)?;Ok(digest(&p).to_vec())}
+ pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{actor:SessionActor::read(r)?,query_operation_id:read_frame(r,128)?,session_id:id(r)?,expected_revision:r.u64()?,
+  raw_request_fingerprint:hash(r)?,effective_properties:SqlProperties::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
+}

@@ -5,7 +5,7 @@
 //! authority fact is independently rechecked afterward.
 use super::{StateMachine,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,apply_core::{Inner,Selected},current_anchor_read::TrustedReadClock,read_deadline::ReadDeadline};
 use crate::{codec::{MetaConfig,log_from_library},peer::{VerifiedPeer,PeerRole}};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},state_model::{self,AnchorState,GroupPlacementIdentity,RelativeValue},storage_model::{PersistedLogId,MembershipLimits,CodecError},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget,GroupDescriptor},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisRecoveryAck},snapshot_admin_role::{self,SnapshotArchiveAdminRole},snapshot_install_grant::SnapshotInstallGrant,snapshot_model::{SnapshotLimits,SnapshotManifest,SnapshotFamily,read_snapshot},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor,retention::ArchiveRetentionPolicy,backup_proof::VerifiedBackupCoverage,index_pages::coverage::OriginalCoverageReader,snapshot_proof::{self,SnapshotArchiveBudget}},immutable_root_ref::ImmutableObjectRef};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},state_model::{self,AnchorState,GroupPlacementIdentity,RelativeValue},storage_model::{PersistedLogId,MembershipLimits,CodecError},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget,GroupDescriptor},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisRecoveryAck},snapshot_admin_role,scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},snapshot_model::{SnapshotLimits,SnapshotManifest,SnapshotFamily,read_snapshot},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor,retention::ArchiveRetentionPolicy,backup_proof::VerifiedBackupCoverage,index_pages::coverage::OriginalCoverageReader,snapshot_proof::{self,SnapshotArchiveBudget}},immutable_root_ref::ImmutableObjectRef};
 use meta_storage::{Family,ReadView};
 use openraft::Raft;
 use sha2::{Digest,Sha256};
@@ -31,29 +31,32 @@ pub trait RootRecoveryArchiveSession:SnapshotArchiveSession+OriginalCoverageRead
 #[derive(Clone,Debug)]
 pub struct LocalRootRecoveryIdentity{pub process_incarnation:Vec<u8>,pub certificate_sha256:[u8;32]}
 #[derive(Clone,Debug,Eq,PartialEq)]
-struct GrantFact{identity:SnapshotGrantIdentity,issued:PersistedLogId,changed:PersistedLogId,target:GroupPlacementIdentity}
+struct GrantFact{identity:SnapshotGrantIdentity,issued:PersistedLogId,target:GroupPlacementIdentity}
 #[derive(Clone,Debug)]
 pub(super) struct RootCaptureFacts{
  pub(super) route:MetaScopeRoute,pub(super) actor:ArchiveActor,pub(super) role_sha256:[u8;32],
- pub(super) applied:PersistedLogId,pub(super) expires_at:InstantValue,pub(super) observed_at:InstantValue,
+ pub(super) applied:PersistedLogId,pub(super) capture_log:PersistedLogId,pub(super) expires_at:InstantValue,pub(super) observed_at:InstantValue,
  pub(super) ready_at:PersistedLogId,history_sha:[u8;32],pub(super) group:GroupDescriptor,root:ArchiveRoot,pub(super) credential:[u8;32],pub(super) completed:Option<meta_protocol::receipt_archive_model::root_backup::CompletedRootBackup>,
- scope_grants:Vec<GrantFact>,max_receipt:usize,max_anchors:usize,pub(super) required_horizon:InstantValue,
+ scope_grants:Vec<GrantFact>,pub(super) purpose:meta_protocol::receipt_archive_model::root_backup::BackupPurpose,group_recovery:Option<meta_state_machine::scope_recovery_roster_apply::SelectedRecoveryRoster>,pub(super) floor_roster:Option<meta_state_machine::scope_recovery_roster_apply::SelectedFloorRoster>,max_receipt:usize,max_anchors:usize,verify_max_receipt:usize,verify_max_anchors:usize,pub(super) required_horizon:InstantValue,
  pub(super) archive_root_sha256:[u8;32],pub(super) policy_sha256:[u8;32],max_archive_object:u64,max_leaf:usize,
  pub(super) floor:Option<meta_protocol::group_recovery_floor::GroupRecoveryFloor>,
  pub(super) transfer:meta_protocol::receipt_archive_model::transfer::ArchiveTransferState,pub(super) backup:meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer,
 }
 impl RootCaptureFacts{
  pub(super) fn same_authority(&self,next:&Self)->bool{
-  self.route==next.route&&self.actor==next.actor&&self.role_sha256==next.role_sha256&&self.credential==next.credential&&self.ready_at==next.ready_at&&self.history_sha==next.history_sha&&self.group==next.group&&self.root==next.root&&self.archive_root_sha256==next.archive_root_sha256&&self.policy_sha256==next.policy_sha256&&self.max_archive_object==next.max_archive_object&&self.max_leaf==next.max_leaf&&self.max_receipt==next.max_receipt&&self.max_anchors==next.max_anchors&&self.completed==next.completed&&self.transfer==next.transfer&&self.backup==next.backup&&self.floor==next.floor&&self.scope_grants==next.scope_grants&&self.applied.at_or_before(next.applied)&&self.observed_at<=next.observed_at
+  self.route==next.route&&self.actor==next.actor&&self.role_sha256==next.role_sha256&&self.credential==next.credential&&self.ready_at==next.ready_at&&self.history_sha==next.history_sha&&self.group==next.group&&self.root==next.root&&self.archive_root_sha256==next.archive_root_sha256&&self.policy_sha256==next.policy_sha256&&self.max_archive_object==next.max_archive_object&&self.max_leaf==next.max_leaf&&self.max_receipt==next.max_receipt&&self.max_anchors==next.max_anchors&&self.verify_max_receipt==next.verify_max_receipt&&self.verify_max_anchors==next.verify_max_anchors&&self.completed==next.completed&&self.transfer==next.transfer&&self.backup==next.backup&&self.floor==next.floor&&self.scope_grants==next.scope_grants&&self.purpose==next.purpose&&self.capture_log==next.capture_log&&match(&self.floor_roster,&next.floor_roster){(None,None)=>true,(Some(a),Some(b))=>a.routes==b.routes&&a.grants==b.grants,_=>false}&&match(&self.group_recovery,&next.group_recovery){(None,None)=>true,(Some(a),Some(b))=>a.roster==b.roster&&a.scopes==b.scopes&&a.grants==b.grants,_=>false}&&self.applied.at_or_before(next.applied)&&self.observed_at<=next.observed_at
  }
+ pub(super) fn can_continue_original_capture(&self,attempt:&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt)->bool{let authority=meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.actor.clone(),credential_sha256:self.credential,scoped_role_sha256:self.role_sha256};attempt.holder==authority&&self.purpose==attempt.capture.purpose&&self.scope_grants.iter().all(|g|g.issued.at_or_before(attempt.capture.applied))&&self.required_horizon<=attempt.capture.required_through&&match &self.purpose{meta_protocol::receipt_archive_model::root_backup::BackupPurpose::InitialRoot=>true,meta_protocol::receipt_archive_model::root_backup::BackupPurpose::ScopeRecovery(p)=>self.group_recovery.as_ref().is_some_and(|r|r.roster.purpose==*p)}}
+ pub(super) fn captured_archive(&self)->io::Result<&meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster>{
+  if let Some(f)=&self.floor{return Ok(&f.captured_archive)}
+  if let Some(a)=&self.backup.attempt{if a.capture.applied==self.capture_log&&a.capture.purpose==self.purpose{return Ok(&a.captured_archive)}}
+  if let Some(c)=&self.completed{if c.proof.applied()==self.capture_log&&c.purpose==self.purpose{return Ok(&c.captured_archive)}}
+  Err(err("exact original captured archive roster not selected"))
+ }
+ pub(super) fn verification_limits(&self)->(usize,usize){(self.verify_max_receipt,self.verify_max_anchors)}
  pub(super) fn archive_limits(&self)->meta_protocol::receipt_archive_model::ArchiveLimits{meta_protocol::receipt_archive_model::ArchiveLimits{max_object_bytes:self.max_archive_object,max_receipt_payload:self.max_receipt,max_roster_anchors:self.max_anchors,max_leaf_bytes:self.max_leaf}}
- pub(super) fn local_grant_identity(&self,placement:&GroupPlacementIdentity)->io::Result<SnapshotGrantIdentity>{Ok(self.grant(placement)?.identity.clone())}
- pub(super) fn can_continue_original_capture(&self,attempt:&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt)->bool{
-  let authority=meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.actor.clone(),credential_sha256:self.credential,scoped_role_sha256:self.role_sha256};
-  attempt.holder==authority&&self.scope_grants.iter().all(|g|g.issued.at_or_before(attempt.capture.applied)&&g.changed.at_or_before(attempt.capture.applied))&&
-    self.required_horizon<=attempt.capture.required_through
- }
- fn grant(&self,placement:&GroupPlacementIdentity)->io::Result<&GrantFact>{self.scope_grants.iter().find(|v|&v.target==placement).ok_or_else(||err("local original recovery grant not present"))}
+ pub(super) fn local_grant_identities(&self,placement:&GroupPlacementIdentity)->io::Result<Vec<SnapshotGrantIdentity>>{let out:Vec<_>=self.scope_grants.iter().filter(|v|&v.target==placement).map(|v|v.identity.clone()).collect();if out.is_empty(){return Err(err("local original recovery grant roster absent"))}Ok(out)}
+ fn grant(&self,placement:&GroupPlacementIdentity)->io::Result<&GrantFact>{self.scope_grants.iter().find(|v|&v.target==placement&&v.identity.route.scope_id==ROOT_DIRECTORY_SCOPE).ok_or_else(||err("local original recovery grant not present"))}
 }
 
 /// Capture authority used by the sole SnapshotOwner's Ready/unreleased backup
@@ -75,13 +78,7 @@ pub(super) fn read_root_backup_authority(inner:&Inner,view:&ReadView<'_>,selecte
 pub(super) fn read_released_floor_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placement:&GroupPlacementIdentity,credential:[u8;32],now:InstantValue,membership_limits:MembershipLimits)->io::Result<RootCaptureFacts>{
  read_root_authority(inner,view,selected,placement,credential,now,membership_limits,None,None,true,false)
 }
-/// Current selected recovery actor may claim/verify a frozen known ACK
-/// after the original capture grants expired or were rebound. This grants
-/// no new START, old snapshot installation or release of that capture.
-pub(super) fn read_known_ack_recovery_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placement:&GroupPlacementIdentity,credential:[u8;32],now:InstantValue,
- membership_limits:MembershipLimits,target:PersistedLogId,sequence:u64)->io::Result<RootCaptureFacts>{
- read_root_authority(inner,view,selected,placement,credential,now,membership_limits,Some(target),Some(sequence),false,true)
-}
+pub(super) fn read_known_ack_recovery_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placement:&GroupPlacementIdentity,credential:[u8;32],now:InstantValue,membership_limits:MembershipLimits,target:PersistedLogId,sequence:u64)->io::Result<RootCaptureFacts>{read_root_authority(inner,view,selected,placement,credential,now,membership_limits,Some(target),Some(sequence),false,true)}
 fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placement:&GroupPlacementIdentity,credential:[u8;32],now:InstantValue,membership_limits:MembershipLimits,target:Option<PersistedLogId>,expected_sequence:Option<u64>,released_floor:bool,known_ack_recovery:bool)->io::Result<RootCaptureFacts>{
  inner.db.require_identity(&super::physical_identity(placement)?).map_err(err)?;
  let actual=inner.entry_limits.membership;
@@ -90,7 +87,7 @@ fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placem
  let target=target.unwrap_or(applied);
  let marker=RootGenesisCommitment::decode(&need(view,Family::HardState,root_genesis::ROOT_GENESIS_KEY)?).map_err(err)?;
  let ready=marker.ready.as_ref().ok_or_else(||err("root Ready not applied locally"))?;
- if marker.retention_released.is_some()!=released_floor||!ready.ready_at.at_or_before(applied)||!ready.ready_at.at_or_before(target){return Err(err("root recovery not in original Ready/unreleased stage"))}
+ if (released_floor&&marker.retention_released.is_none())||!ready.ready_at.at_or_before(applied)||!ready.ready_at.at_or_before(target){return Err(err("root recovery not in original Ready/unreleased stage"))}
  let history_raw=need(view,Family::State,&root_genesis::root_genesis_history_key(selected.generation).map_err(err)?)?;
  let history=RootGenesisHistory::decode(&history_raw).map_err(err)?;history.require_applied(applied).map_err(err)?;
  if history.marker!=marker{return Err(err("root recovery local marker/history differ"))}
@@ -100,9 +97,9 @@ fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placem
  if route.scope_id!=scope||route.group_id!=placement.group_id||route.cluster_incarnation!=placement.cluster_incarnation{return Err(err("root recovery local route mismatch"))}
  let (r,clock_floor)=state_model::decode_clock(&need(view,Family::State,&state_model::clock_key(selected.generation,scope).map_err(err)?)?).map_err(err)?;prior(r,applied)?;
  let (r,budget)=DirectoryBudget::decode(&need(view,Family::State,&root_directory_model::directory_budget_key(selected.generation).map_err(err)?)?).map_err(err)?;prior(r,applied)?;
- if !released_floor&&(budget.scopes!=1||budget.groups!=1||budget.transfers!=0){return Err(err("initial root recovery must contain sole original root scope and roster"))}
+ let later_capture=!released_floor&&marker.retention_released.is_some();if !released_floor&&(budget.groups!=1||budget.transfers!=0||if later_capture{budget.scopes<2}else{budget.scopes!=1}){return Err(err("root recovery exact selected scope roster unavailable"))}
  let role_raw=need(view,Family::State,&snapshot_admin_role::role_key(selected.generation,scope).map_err(err)?)?;
- let role=SnapshotArchiveAdminRole::decode(&role_raw).map_err(err)?;
+ let role_cell=RecoveryRoleSlots::decode(&role_raw).map_err(err)?;let role=&role_cell.current.as_ref().ok_or_else(||err("root ordinary role absent"))?.record;
  let (r,anchor)=AnchorState::decode(&need(view,Family::State,&state_model::anchor_key(selected.generation,scope,&role.actor.execution_id).map_err(err)?)?).map_err(err)?;prior(r,applied)?;
  let mut preimages=meta_state_machine::AdminPreimages::default();
  let Some((role,role_sha256,facts))=meta_state_machine::require_current_admin(view,selected.generation,&route,&role.actor,&anchor,credential,snapshot_admin_role::INSTALL|snapshot_admin_role::RETENTION,applied,membership_limits,clock_floor,now,&mut preimages)?else{return Err(err("original root recovery current local role unavailable"))};
@@ -111,13 +108,32 @@ fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placem
  let mut scope_grants=Vec::new();
  let authority=meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:role.actor.clone(),credential_sha256:credential,scoped_role_sha256:role_sha256};
  let mut grant_rows=Vec::new();
+ let mut group_recovery=None;let mut floor_roster=None;let mut selected_floor=None;let mut purpose=meta_protocol::receipt_archive_model::root_backup::BackupPurpose::InitialRoot;
+ if later_capture{
+  let pending=meta_protocol::root_scope_model::ScopeRecoveryPending::decode(&need(view,Family::State,&meta_protocol::root_scope_model::scope_recovery_pending_key(selected.generation).map_err(err)?)?).map_err(err)?;
+  let old=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&need(view,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?)?).map_err(err)?;old.require_applied(applied).map_err(err)?;
+  let selected_roster=meta_state_machine::scope_recovery_roster_apply::read_group_recovery_roster(view,selected.generation,applied,&pending,&facts.group,&route,&old,target,now,clock_floor,membership_limits)?.ok_or_else(||err("actual complete pending recovery roster unavailable"))?;
+  purpose=meta_protocol::receipt_archive_model::root_backup::BackupPurpose::ScopeRecovery(selected_roster.roster.purpose.clone());expires_at=expires_at.min(selected_roster.roster.minimum_expiry);
+  for g in &selected_roster.grants{scope_grants.push(GrantFact{identity:SnapshotGrantIdentity{route:g.route.clone(),actor:g.actor.clone(),credential_sha256:g.credential,revision:g.revision,sha256:g.sha256},issued:g.issued,target:g.target.clone()});}group_recovery=Some(selected_roster);
+ }else if released_floor{
+  let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&need(view,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?)?).map_err(err)?;floor.require_applied(applied).map_err(err)?;
+  let release=marker.retention_released.as_ref().ok_or_else(||err("root retention release absent"))?;let initial=root_genesis::RootGenesisRetentionProof::decode(history.canonical_release.as_deref().ok_or_else(||err("root original release proof absent"))?).map_err(err)?;
+  if !release.released_at.at_or_before(floor.recorded_at){return Err(err("released recovery floor precedes original root release"))}
+  match &floor.qualification_scope{None=>if floor.recorded_at!=release.released_at||floor.proof_sha256!=release.proof_sha256||floor.backup!=initial.backup||floor.retained_through!=initial.backup.minimum_retained_through().min(initial.acks.iter().map(|a|a.retained_through).min().ok_or_else(||err("empty original voter proof"))?){return Err(err("initial root floor differs from exact original release"))},Some(scope)=>{
+    let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&need(view,Family::State,&meta_protocol::scope_recovery_release::scope_recovery_qualified_key(selected.generation,scope).map_err(err)?)?).map_err(err)?;floor.require_qualification(&q).map_err(err)?;let r=root_directory_model::ScopeRoute::decode(&need(view,Family::State,&root_directory_model::scope_key(selected.generation,scope).map_err(err)?)?).map_err(err)?;q.require_route(&r,applied).map_err(err)?;
+  }}
+  let selected_roster=meta_state_machine::scope_recovery_roster_apply::read_current_floor_roster(view,selected.generation,applied,&facts.group,&route,&floor,now,membership_limits)?.ok_or_else(||err("actual current proven floor complete grant roster unavailable"))?;
+  if !floor.captured_archive.scopes.iter().map(|s|&s.route).eq(selected_roster.routes.iter()){return Err(err("current floor captured scope roster differs from qualified authority"))}
+  expires_at=expires_at.min(selected_roster.minimum_expiry);for g in &selected_roster.grants{scope_grants.push(GrantFact{identity:SnapshotGrantIdentity{route:g.route.clone(),actor:g.actor.clone(),credential_sha256:g.credential,revision:g.revision,sha256:g.sha256},issued:g.issued,target:g.target.clone()});}
+  floor_roster=Some(selected_roster);selected_floor=Some(floor);
+ }else{
  let grants_ok=if released_floor||known_ack_recovery{meta_state_machine::require_floor_read_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,&mut grant_rows)?}else{meta_state_machine::require_capture_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,target,&mut grant_rows)?};
  if !grants_ok{return Err(err("root recovery exact current all-voter grant unavailable"))}
  for ((_,raw),member) in grant_rows.into_iter().zip(facts.group.replica_nodes.iter().filter(|n|n.voter)){
-  let grant=SnapshotInstallGrant::decode(&raw).map_err(err)?;
+  let cell=RecoveryGrantSlots::decode(&raw).map_err(err)?;let version=cell.current.as_ref().ok_or_else(||err("root selected grant absent"))?;let grant=&version.record;
   expires_at=expires_at.min(grant.expires_at);
-  scope_grants.push(GrantFact{identity:SnapshotGrantIdentity{route:route.clone(),actor:role.actor.clone(),credential_sha256:credential,revision:grant.last_change_log.index,sha256:sha(&raw)},issued:grant.issued_log,changed:grant.last_change_log,target:member.placement.clone()});
- }
+  scope_grants.push(GrantFact{identity:SnapshotGrantIdentity{route:route.clone(),actor:role.actor.clone(),credential_sha256:credential,revision:grant.last_change_log.index,sha256:version.record_sha256().map_err(err)?},issued:grant.issued_log,target:member.placement.clone()});
+ }}
  let (r,budget)=state_model::ReceiptBudget::decode(&need(view,Family::State,&state_model::receipt_budget_key(selected.generation,scope).map_err(err)?)?).map_err(err)?;prior(r,applied)?;
  inner.apply_limits.require_committed_budget(&budget)?;
  let policy_raw=need(view,Family::State,&state_model::archive_retention_key(selected.generation,scope).map_err(err)?)?;let (r,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;prior(r,applied)?;
@@ -129,23 +145,18 @@ fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placem
  if transfer.scope_id!=scope||transfer.cluster_incarnation!=route.cluster_incarnation||(!released_floor&&match expected_sequence{None=>!transfer.active.is_idle(),Some(seq)=>transfer.active.backup_sequence()!=Some(seq)}){return Err(err("root recovery original archive transfer unresolved"))}
  let key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(selected.generation).map_err(err)?;
  let (r,backup)=meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::decode(&need(view,Family::State,&key)?).map_err(err)?;prior(r,applied)?;backup.require_owner(&transfer).map_err(err)?;backup.require_applied(r,applied).map_err(err)?;
- if backup.completed.as_ref().is_some_and(|b|!b.completed_at.at_or_before(applied)){return Err(err("original root backup completion not durable"))}
+ if let Some(a)=&backup.attempt{a.capture.require_manifest(&a.canonical_manifest,inner.snapshot_limits,&route.cluster_incarnation,&route.group_id).map_err(err)?;}if backup.completed.as_ref().is_some_and(|b|!b.completed_at.at_or_before(applied)){return Err(err("original root backup completion not durable"))}
  if !released_floor{match (expected_sequence,backup.attempt.as_ref()){
   (None,None)=>(),
-  (Some(sequence),Some(attempt)) if attempt.sequence==sequence&&attempt.capture.applied==target&&(attempt.holder==authority||known_ack_recovery&&attempt.holder.actor.execution_id==authority.actor.execution_id&&attempt.holder.actor.fencing_token<authority.actor.fencing_token)=>(),
+  (Some(sequence),Some(attempt)) if attempt.sequence==sequence&&attempt.capture.applied==target&&(known_ack_recovery||attempt.holder==authority&&attempt.capture.purpose==purpose)=>(),
   _=>return Err(err("original root backup attempt is not exact current holder/capture")),
  }}
- let completed=backup.completed.clone();
- let required_horizon=policy.required_archive_horizon(now).map_err(err)?;
- let floor=if released_floor{
-  let release=marker.retention_released.as_ref().ok_or_else(||err("root retention release absent"))?;
-  let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&need(view,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?)?).map_err(err)?;
-  floor.require_applied(applied).map_err(err)?;
-  let original_proof=root_genesis::RootGenesisRetentionProof::decode(history.canonical_release.as_deref().ok_or_else(||err("root original release proof absent"))?).map_err(err)?;
-  if floor.recorded_at!=release.released_at||floor.proof_sha256!=release.proof_sha256||floor.backup!=original_proof.backup||floor.membership!=original.group.membership_log_id||floor.cluster_incarnation!=route.cluster_incarnation||floor.group_id!=route.group_id||floor.backup.minimum_retained_through()<required_horizon{return Err(err("exact released original recoverable floor absent or below current retention horizon"))}
-  Some(floor)
- }else{None};
- Ok(RootCaptureFacts{route,actor:role.actor,role_sha256,applied,expires_at,observed_at:now,ready_at:ready.ready_at,history_sha:sha(&history_raw),group:facts.group,root,credential,completed,scope_grants,max_receipt:budget.max_receipt_payload as usize,max_anchors:budget.max_roster_anchors as usize,required_horizon,archive_root_sha256,policy_sha256,max_archive_object:limits.max_object_bytes,max_leaf:limits.max_leaf_bytes,floor,transfer,backup})
+ if known_ack_recovery{let a=backup.attempt.as_ref().ok_or_else(||err("original known ACK recovery attempt absent"))?;purpose=a.capture.purpose.clone();}
+ let completed=backup.completed.clone();if !released_floor&&completed.as_ref().is_some_and(|c|c.proof.applied()==target&&c.purpose!=purpose){return Err(err("selected completed backup purpose mismatch"))}
+ let required_horizon=policy.required_archive_horizon(now).map_err(err)?.max(group_recovery.as_ref().map_or(now,|r|r.required_horizon)).max(floor_roster.as_ref().map_or(now,|r|r.required_horizon));
+ let floor=selected_floor;
+
+ Ok(RootCaptureFacts{route,actor:role.actor,role_sha256,applied,capture_log:target,expires_at,observed_at:now,ready_at:ready.ready_at,history_sha:sha(&history_raw),group:facts.group,root,credential,completed,scope_grants,purpose,group_recovery,floor_roster,max_receipt:budget.max_receipt_payload as usize,max_anchors:budget.max_roster_anchors as usize,verify_max_receipt:inner.apply_limits.max_receipt_bytes,verify_max_anchors:inner.apply_limits.max_anchors,required_horizon,archive_root_sha256,policy_sha256,max_archive_object:limits.max_object_bytes,max_leaf:limits.max_leaf_bytes,floor,transfer,backup})
 }
 fn require_peer(facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,peer:&VerifiedPeer)->io::Result<()>{
  let owner=facts.group.replica_nodes.iter().find(|n|&n.placement==placement).ok_or_else(||err("local root voter absent"))?;
@@ -170,7 +181,7 @@ async fn pinned(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIden
    // Read-only fact; possession of the current certificate digest is not
    // provider authorization. The fixed provider session must independently
    // authenticate this same exact original local grant and role.
-   let role=SnapshotArchiveAdminRole::decode(&need(&view,Family::State,&snapshot_admin_role::role_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
+   let cell=RecoveryRoleSlots::decode(&need(&view,Family::State,&snapshot_admin_role::role_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;let role=&cell.current.as_ref().ok_or_else(||err("root ordinary role absent"))?.record;
    let now=require_clock(clock.as_ref(),deadline,Some(now))?;
    let (target,expected)=match target{
     BackupReadTarget::Captured(target)=>(target,None),
@@ -195,7 +206,7 @@ async fn pinned(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIden
 /// this is neither a network bearer grant nor an install selector.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct RootBackupSessionFacts{
- pub route:MetaScopeRoute,pub root:ArchiveRoot,pub grant:SnapshotGrantIdentity,pub proof:VerifiedBackupCoverage,
+ pub route:MetaScopeRoute,pub captured_archive:meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster,pub grants:Vec<SnapshotGrantIdentity>,pub proof:VerifiedBackupCoverage,
  pub expires_at:InstantValue,pub required_horizon:InstantValue,pub max_archive_object:u64,
 }
 pub(crate) async fn root_backup_session_cut(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,
@@ -205,7 +216,7 @@ pub(crate) async fn root_backup_session_cut(raft:&Raft<MetaConfig,StateMachine>,
  tokio::time::timeout_at(deadline.end,raft.with_state_machine(move|sm|Box::pin(async move{
   sm.current_read_core().run(move|inner|{
    let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;
-   let role=SnapshotArchiveAdminRole::decode(&need(&view,Family::State,&snapshot_admin_role::role_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
+   let slots=RecoveryRoleSlots::decode(&need(&view,Family::State,&snapshot_admin_role::role_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;let role=&slots.current.as_ref().ok_or_else(||err("root ordinary role missing"))?.record;
    let now=require_clock(clock.as_ref(),deadline,Some(first))?;
    let f=if released_floor{read_released_floor_authority(inner,&view,&selected,&placement,role.credential_sha256,now,limits.membership)?}else{
     let raw=need(&view,Family::State,&meta_protocol::receipt_archive_model::root_backup::root_backup_key(selected.generation).map_err(err)?)?;
@@ -218,9 +229,9 @@ pub(crate) async fn root_backup_session_cut(raft:&Raft<MetaConfig,StateMachine>,
     if member.process_incarnation!=local.process_incarnation||member.peer_certificate_sha256!=local.certificate_sha256{return Err(err("current original local recovery identity differs"))}
    }
    let proof=if let Some(floor)=&f.floor{floor.backup.clone()}else{f.completed.as_ref().ok_or_else(||err("current completed root backup absent"))?.proof.clone()};
-   if proof.original_refs().0.content_sha256!=expected_manifest||f.root.count!=0{return Err(err("current original backup manifest / root-only closure differs"))}
+   if proof.original_refs().0.content_sha256!=expected_manifest{return Err(err("current original backup manifest differs"))}
    inner.db.check_healthy().map_err(err)?;
-   Ok(RootBackupSessionFacts{route:f.route.clone(),root:f.root.clone(),grant:f.local_grant_identity(&placement)?,proof,expires_at:f.expires_at,
+   Ok(RootBackupSessionFacts{route:f.route.clone(),captured_archive:f.captured_archive()?.clone(),grants:f.local_grant_identities(&placement)?,proof,expires_at:f.expires_at,
      required_horizon:f.required_horizon,max_archive_object:f.max_archive_object})
   }).await
  }))).await.map_err(err)?.map_err(err)?
@@ -253,36 +264,51 @@ struct Session<'a>(&'a mut dyn RootRecoveryArchiveSession);
 impl meta_protocol::immutable_index_pages::OriginalIndexReader for Session<'_>{
  fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.0.read_original(o)}
 }
+impl OriginalCoverageReader for Session<'_>{fn fixed_retention(&mut self,o:&ImmutableObjectRef,required:InstantValue)->Result<meta_protocol::receipt_archive_model::safety::FixedRetentionEvidence,CodecError>{self.0.fixed_retention(o,required)}}
 impl snapshot_proof::AuthorizedSnapshotArchiveReader for Session<'_>{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{self.0.require_current_scope(route,root,manifest,applied)}
 }
 fn require_backup_rows(source:&mut BoundedReader,manifest:&SnapshotManifest,facts:&RootCaptureFacts,limits:SnapshotLimits)->io::Result<()>{
- let mut history=false;let mut role=false;let mut root=false;let mut backup_idle=false;let mut grants=0usize;
+ use std::collections::BTreeSet;use meta_protocol::scope_recovery_slots::RecoveryAttemptIdentity;
+ let captured=facts.captured_archive()?;let mut archive_rows=BTreeSet::new();let mut history=false;let mut root=false;let mut backup_idle=false;let mut roles=BTreeSet::new();let mut grants=BTreeSet::new();
  source.seek(SeekFrom::Start(0))?;
  read_snapshot(source,manifest,&facts.route.cluster_incarnation,&facts.route.group_id,limits,
- |f,k,v|state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,facts.max_receipt,facts.max_anchors).map(|r|r.required_features),|f,k,v|{
-  let rec=state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,facts.max_receipt,facts.max_anchors).map_err(err)?;
-  if rec.scope_id!=ROOT_DIRECTORY_SCOPE{return Err(err("initial root recovery capture contains other scope"))}
+ |f,k,v|state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,facts.verify_max_receipt,facts.verify_max_anchors).map(|r|r.required_features),|f,k,v|{
+  let rec=state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,facts.verify_max_receipt,facts.verify_max_anchors).map_err(err)?;
+  let expected_scope=facts.group_recovery.as_ref().and_then(|r|r.scopes.iter().find(|s|s.route.scope_id==rec.scope_id));
+  if facts.group_recovery.is_some(){if expected_scope.is_none(){return Err(err("pending group recovery capture contains unselected scope"))}}else if rec.scope_id!=ROOT_DIRECTORY_SCOPE{return Err(err("initial root recovery capture contains other scope"))}
+  let original=captured.scope(&rec.scope_id).map_err(err)?;
+  let expected_row=match &rec.value{RelativeValue::Route{..}=>Some((1,original.route_raw_sha256)),RelativeValue::ReceiptBudget(_)=>Some((2,original.budget_raw_sha256)),RelativeValue::ArchiveRoot(_)=>Some((3,original.root_raw_sha256)),RelativeValue::ArchiveRetention(_)=>Some((4,original.policy_raw_sha256)),RelativeValue::ArchiveTransfer(_)=>Some((5,original.transfer_raw_sha256)),_=>None};
+  if let Some((kind,digest))=expected_row{if sha(v)!=digest||!archive_rows.insert((rec.scope_id.clone(),kind)){return Err(err("captured exact original archive root/route/policy/budget/namespace proof differs from immutable snapshot"))}}
   match rec.value{
-   RelativeValue::Directory(row)=>if matches!(row.value,root_directory_model::DirectoryRelativeValue::GenesisHistory(_)){if history||sha(v)!=facts.history_sha{return Err(err("root recovery backup history differs from actual local Ready"))}history=true},
-   RelativeValue::SnapshotArchiveAdminRole(_)=>{if role||sha(v)!=facts.role_sha256{return Err(err("root recovery backup role differs from local current role"))}role=true},
-   RelativeValue::SnapshotInstallGrant(g)=>{let expected=facts.grant(&g.target)?;if sha(v)!=expected.identity.sha256{return Err(err("root recovery backup grant differs from actual current local grant"))}grants=grants.checked_add(1).ok_or_else(||err("root recovery grant roster overflow"))?;},
-   RelativeValue::ArchiveRoot(r)=>{if root||r!=facts.root{return Err(err("root recovery backup archive root differs from current"))}root=true},
+   RelativeValue::Directory(row)=>if matches!(row.value,root_directory_model::DirectoryRelativeValue::GenesisHistory(_)){if history||sha(v)!=facts.history_sha{return Err(err("root recovery backup history differs from actual selected root history"))}history=true},
+   RelativeValue::SnapshotArchiveAdminRole(c)=>{
+    let expected=expected_scope.map_or(facts.role_sha256,|s|s.role_sha256);
+    let version=if rec.scope_id==ROOT_DIRECTORY_SCOPE{let v=c.current.as_ref().ok_or_else(||err("root ordinary role missing in capture"))?;if v.usage!=RecoveryVersionUse::Ordinary||c.pending.is_some(){return Err(err("root ordinary role changed in capture"))}v}else{let r=facts.group_recovery.as_ref().ok_or_else(||err("nonroot recovery roster missing"))?;let a=RecoveryAttemptIdentity{pending_scope_id:r.roster.purpose.pending_scope_id.clone(),created:r.roster.purpose.pending_created};c.pending_for(&a).map_err(err)?};
+    if version.record_sha256().map_err(err)?!=expected||!roles.insert(rec.scope_id){return Err(err("root/scope recovery backup role differs from exact selected roster"))}
+   },
+   RelativeValue::SnapshotInstallGrant(c)=>{
+    let any=c.current.as_ref().or(c.pending.as_ref()).ok_or_else(||err("empty recovery grant cell in capture"))?;let n=any.record.target.node_id;
+    let expected=facts.scope_grants.iter().find(|g|g.identity.route.scope_id==rec.scope_id&&g.target.node_id==n).ok_or_else(||err("original scoped voter grant not selected"))?;
+    let version=if let Some(r)=&facts.group_recovery{let a=RecoveryAttemptIdentity{pending_scope_id:r.roster.purpose.pending_scope_id.clone(),created:r.roster.purpose.pending_created};if let Ok(v)=c.pending_for(&a){v}else if rec.scope_id==ROOT_DIRECTORY_SCOPE{let v=c.current.as_ref().ok_or_else(||err("original root grant not captured"))?;if v.usage!=RecoveryVersionUse::Ordinary{return Err(err("old qualified grant reused for newer capture"))}v}else{return Err(err("pending recovery grant not captured"))}}else{let v=c.current.as_ref().ok_or_else(||err("initial root grant absent"))?;if c.pending.is_some()||v.usage!=RecoveryVersionUse::Ordinary{return Err(err("initial root capture contains staged grant"))}v};
+    if version.record.target!=expected.target||version.record_sha256().map_err(err)?!=expected.identity.sha256||!grants.insert((rec.scope_id,n)){return Err(err("root recovery backup grant differs from exact selected voter grant"))}
+   },
+   RelativeValue::ArchiveRoot(r) if rec.scope_id==ROOT_DIRECTORY_SCOPE=>{if root||r!=original.root{return Err(err("root recovery backup archive root differs from current"))}root=true},
    RelativeValue::RootBackup(v)=>{if backup_idle||v.attempt.is_some(){return Err(err("root backup capture cannot self-reference its own pending attempt"))}backup_idle=true},
    _=>(),
   }Ok(())
  })?;
- if !history||!role||!root||!backup_idle||grants!=facts.scope_grants.len(){return Err(err("root recovery backup lacks exact complete original role/Ready/grant roster"))}Ok(())
+ let scope_count=facts.group_recovery.as_ref().map_or(1,|r|r.scopes.len());if !history||!root||!backup_idle||roles.len()!=scope_count||grants.len()!=facts.scope_grants.len()||archive_rows.len()!=scope_count.checked_mul(5).ok_or_else(||err("scope archive proof count overflow"))?||captured.scopes.len()!=scope_count{return Err(err("recovery backup lacks exact complete original role/history/grant roster"))}Ok(())
 }
 #[allow(clippy::too_many_arguments)]
 fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,peer:&VerifiedPeer,backup:&VerifiedBackupCoverage,manifest:&SnapshotManifest,manifest_bytes:&[u8],authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<(InstantValue,InstantValue)>{
- let grant=facts.local_grant_identity(placement)?;let archive_limits=facts.archive_limits();
+ let grants=facts.local_grant_identities(placement)?;
   let now=require_clock(clock,deadline,Some(facts.observed_at))?;
   let until=backup.required_horizon();
   if until<facts.required_horizon{return Err(err("root recovery backup protection below actual committed policy"))}
   backup.require(&placement.cluster_incarnation,&placement.group_id,facts.ready_at.index,until,now).map_err(err)?;
   let mut session=authority.open_root_recovery(placement,peer,manifest,deadline)?;
-  if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("root recovery provider session local grant differs"))}
+  if session.local_grants()?!=grants{return Err(err("root recovery provider session local grant differs"))}
   let (manifest_ref,content_ref)=backup.original_refs();
   let bound=u64::try_from(meta_protocol::storage_model::max_encoded_envelope_bytes(limits.max_manifest_bytes).map_err(err)?).map_err(err)?;
   manifest_ref.validate(bound).map_err(err)?;content_ref.validate(limits.max_stream_bytes).map_err(err)?;
@@ -295,29 +321,30 @@ fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementI
   let cap=manifest.content.bytes.checked_mul(4).ok_or_else(||err("root recovery cumulative backup byte overflow"))?;
   let reader=session.open_exact_backup(content_ref,cap,deadline)?;
   let mut source=BoundedReader{inner:reader,size:manifest.content.bytes,pos:0,total:0,cap};
-  let verified=VerifiedBackupCoverage::verify(manifest_bytes,&placement.cluster_incarnation,&placement.group_id,manifest_ref.clone(),first,&original_manifest,content_ref.clone(),second,&mut source,until,current,limits,archive_limits.max_receipt_payload,archive_limits.max_roster_anchors)?;
+  let verified=VerifiedBackupCoverage::verify(manifest_bytes,&placement.cluster_incarnation,&placement.group_id,manifest_ref.clone(),first,&original_manifest,content_ref.clone(),second,&mut source,until,current,limits,facts.verify_max_receipt,facts.verify_max_anchors)?;
   if verified.minimum_retained_through()<backup.minimum_retained_through(){return Err(err("root recovery provider COMPLIANCE horizon regressed"))}
   let max_hot=limits.max_records.min(snapshot_proof::MAX_HOT_PROOF_ROWS);
   let page_reads=max_hot.checked_mul(257).ok_or_else(||err("root recovery archive proof count overflow"))?;
   let page_bytes=page_reads.checked_mul(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64).ok_or_else(||err("root recovery archive proof bytes overflow"))?;
-  let budget=SnapshotArchiveBudget{max_scopes:1,max_hot_records:max_hot,max_hot_bytes:limits.max_stream_bytes,max_page_reads:page_reads,max_page_bytes:page_bytes};
-  let proof=snapshot_proof::verify_hot_archive_disjoint(&mut source,manifest_bytes,&placement.cluster_incarnation,&placement.group_id,limits,archive_limits.max_receipt_payload,archive_limits.max_roster_anchors,budget,&mut Session(session.as_mut()))?;
-  proof.require_route_roster(std::iter::once(&facts.route)).map_err(err)?;
+  let scope_count=facts.group_recovery.as_ref().map_or(1,|r|r.scopes.len());let budget=SnapshotArchiveBudget{max_scopes:scope_count,max_hot_records:max_hot,max_hot_bytes:limits.max_stream_bytes,max_page_reads:page_reads,max_page_bytes:page_bytes};
+  let mut proof=snapshot_proof::verify_hot_archive_disjoint(&mut source,manifest_bytes,&placement.cluster_incarnation,&placement.group_id,limits,facts.verify_max_receipt,facts.verify_max_anchors,budget,&mut Session(session.as_mut()))?;
+  if let Some(r)=&facts.group_recovery{proof.require_route_roster(r.scopes.iter().map(|s|&s.route)).map_err(err)?;}else{proof.require_route_roster(std::iter::once(&facts.route)).map_err(err)?;}
+  let mut coverage_clock=current;let reachable=proof.verify_reachable_retention(&mut Session(session.as_mut()),until,current,meta_protocol::receipt_archive_model::index_pages::coverage::CoverageBudget{max_pages:usize::try_from(page_reads).map_err(err)?,max_page_bytes:page_bytes,max_retention_calls:usize::try_from(page_reads.checked_mul(2).ok_or_else(||err("coverage retention count overflow"))?).map_err(err)?,max_logical_receipt_bytes:limits.max_stream_bytes},&mut||{coverage_clock=require_clock(clock,deadline,Some(coverage_clock)).map_err(|_|CodecError::Inconsistent)?;Ok(coverage_clock)}).map_err(err)?;
   require_backup_rows(&mut source,manifest,facts,limits)?;
   // Proof is consumed at this actual qualification boundary, not used to
   // publish a selector. Same existing verifier rechecks original scope.
   proof.consume_for_selector(manifest_bytes,limits,&mut Session(session.as_mut())).map_err(err)?;
-  if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("root recovery grant changed during provider proof"))}
-  let now=require_clock(clock,deadline,Some(current))?;
+  if session.local_grants()?!=grants{return Err(err("root recovery grant changed during provider proof"))}
+  let now=require_clock(clock,deadline,Some(coverage_clock))?;
   let provider_now=session.current_clock()?;if provider_now.nano%1000!=0||provider_now<current{return Err(err("root recovery provider session clock regressed"))}deadline.check(provider_now,Some(current)).map_err(|_|err("root recovery provider session deadline"))?;
-  Ok::<_,io::Error>((now.max(provider_now),verified.minimum_retained_through()))
+  Ok::<_,io::Error>((now.max(provider_now),reachable.map_or(verified.minimum_retained_through(),|v|verified.minimum_retained_through().min(v))))
 
 }
 /// Actual local voter proof; caller supplies authenticated peer context and
 /// this process's own trusted identity, never a request-declared credential.
 pub(crate) struct QualifiedRecoveryAck{pub ack:RootGenesisRecoveryAck,pub observed:InstantValue,pub expires:InstantValue}
-pub(crate) async fn qualify_root_recovery(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,
- backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
+async fn qualify_recovery_common(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,
+ backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<(RootCaptureFacts,RootCaptureFacts,VerifiedBackupCoverage,[u8;32],(InstantValue,InstantValue))>{
  let manifest_sha=sha(&manifest_bytes);let manifest=SnapshotManifest::decode(&manifest_bytes,limits).map_err(err)?;
  backup.require_selected_manifest(&manifest_bytes,limits).map_err(err)?;
  let facts=pinned(raft,placement.clone(),local.clone(),peer.clone(),BackupReadTarget::Captured(backup.applied()),limits,clock.clone(),deadline,None).await?;
@@ -329,13 +356,30 @@ pub(crate) async fn qualify_root_recovery(raft:&Raft<MetaConfig,StateMachine>,pl
   verify_root_backup_session(&selected_facts,&selected_placement,&selected_peer,&selected_backup,&manifest,&manifest_bytes,authority.as_ref(),limits,external_clock.as_ref(),deadline)
  })).await.map_err(err)?.map_err(err)??;
  let final_facts=pinned(raft,placement.clone(),local.clone(),peer,BackupReadTarget::Captured(backup.applied()),limits,clock.clone(),deadline,Some(verified_at.0)).await?;
- finish_root_recovery_ack(&facts,&final_facts,&placement,local,&backup,manifest_sha,verified_at,clock.as_ref(),deadline)
+ Ok((facts,final_facts,backup,manifest_sha,verified_at))
 
+}
+
+pub(crate) async fn qualify_root_recovery(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
+ let(facts,final_facts,backup,manifest_sha,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
+ finish_root_recovery_ack(&facts,&final_facts,&placement,local,&backup,manifest_sha,verified,clock.as_ref(),deadline)
+}
+pub(crate) struct QualifiedScopeRecoveryAck{pub ack:meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck,pub observed:InstantValue,pub expires:InstantValue}
+pub(crate) async fn qualify_scope_recovery(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
+ let(facts,final_facts,backup,_,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
+ finish_scope_recovery_ack(&facts,&final_facts,&placement,local,&backup,verified,clock.as_ref(),deadline)
+}
+#[allow(clippy::too_many_arguments)]
+fn finish_scope_recovery_ack(facts:&RootCaptureFacts,final_facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,local:LocalRootRecoveryIdentity,backup:&VerifiedBackupCoverage,verified:(InstantValue,InstantValue),clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
+ if !facts.same_authority(final_facts)||final_facts.required_horizon>backup.required_horizon(){return Err(err("scope recovery selected authority changed after immutable proof"))}let now=require_clock(clock,deadline,Some(final_facts.observed_at))?;if now>=final_facts.expires_at{return Err(err("scope recovery local grant expired before acknowledgement"))}
+ let selected=final_facts.group_recovery.as_ref().ok_or_else(||err("scope recovery exact pending roster absent"))?;let durable=final_facts.completed.as_ref().ok_or_else(||err("scope recovery exact completed backup absent"))?;if durable.purpose!=final_facts.purpose||!durable.completed_at.at_or_before(final_facts.applied){return Err(err("scope recovery completion purpose or local progress changed"))}
+ let voter=selected.roster.voters.iter().find(|v|&v.target==placement).ok_or_else(||err("local exact voter grant roster absent"))?;let count=u16::try_from(selected.scopes.len()).map_err(err)?;
+ Ok(QualifiedScopeRecoveryAck{observed:now,expires:final_facts.expires_at,ack:meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck{node_id:placement.node_id,storage_generation:placement.storage_generation,process_incarnation:local.process_incarnation,peer_certificate_sha256:local.certificate_sha256,local_applied:final_facts.applied,complete_grant_roster_sha256:voter.grant_roster_sha256,complete_grant_roster_count:count,immutable_backup_sha256:backup.commitment().map_err(err)?,retained_through:verified.1}})
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_root_recovery_ack(facts:&RootCaptureFacts,final_facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,local:LocalRootRecoveryIdentity,backup:&VerifiedBackupCoverage,manifest_sha:[u8;32],verified_at:(InstantValue,InstantValue),clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
- if !facts.same_authority(final_facts)||final_facts.required_horizon>backup.required_horizon(){return Err(err("root recovery current authority changed after original provider verification"))}
+ if facts.purpose!=meta_protocol::receipt_archive_model::root_backup::BackupPurpose::InitialRoot||final_facts.purpose!=facts.purpose||!facts.same_authority(final_facts)||final_facts.required_horizon>backup.required_horizon(){return Err(err("root recovery current authority changed after original provider verification"))}
  let now=require_clock(clock,deadline,Some(final_facts.observed_at))?;
  if now>=final_facts.expires_at{return Err(err("root recovery exact local grant expired before acknowledgement"))}
  let grant=final_facts.grant(placement)?;
@@ -343,25 +387,35 @@ fn finish_root_recovery_ack(facts:&RootCaptureFacts,final_facts:&RootCaptureFact
 }
 
 #[cfg(test)]
-mod tests{
+pub(crate) mod tests{
  use super::*;
  use meta_protocol::snapshot_install_grant;
  use meta_protocol::{command_model::{TypedCommand,TypedResponse},root_directory_model::{RootActorEnrollment,RootActorRole,ReplicaNode,FEATURE_ROOT_DIRECTORY},root_genesis::{RootGenesisBody,RootGenesisAppliedAck,RootGenesisReadyMark,RootGenesisReadyProof},receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},root_backup::{RootBackupTransfer,RootBackupAction,BackupSlotKind,ProviderIdentity,ProviderAdmission,provider_claim_id},safety::FixedRetentionEvidence},state_model::ReceiptBudget,storage_model::{PersistedStoredMembership,PersistedMembership}};
- use meta_storage::{BatchLimits,GroupDirectory};
+ use meta_storage::{BatchLimits,GroupDirectory,GroupDb};
  use openraft::{storage::RaftStateMachine,impls::{Membership,BasicNode},type_config::alias::StoredMembershipOf};
  use std::{collections::{BTreeMap,BTreeSet},fs,path::PathBuf,sync::{atomic::{AtomicU64,Ordering},Arc}};
  fn t(s:i64)->InstantValue{InstantValue{epoch_second:s,nano:0}}
+ fn fixture_time(base:InstantValue,seconds:i64)->InstantValue{InstantValue{epoch_second:base.epoch_second.checked_add(seconds).unwrap(),nano:base.nano}}
  static TEST:AtomicU64=AtomicU64::new(1);
  struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
  fn fresh()->Temp{let path=std::env::temp_dir().join(format!("meta-root-backup-test-{}-{}",std::process::id(),TEST.fetch_add(1,Ordering::Relaxed)));let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(&path).unwrap();Temp(fs::canonicalize(path).unwrap())}
  fn insert(records:&mut Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>,family:SnapshotFamily,key:Vec<u8>,value:Vec<u8>){records.push((family,key[9..].to_vec(),value));}
- fn ready_fixture(place:&GroupPlacementIdentity,membership_limits:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits)->(Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>,StoredMembershipOf<MetaConfig>,MetaScopeRoute,ArchiveActor,meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence){
+ fn ready_fixture(places:&[GroupPlacementIdentity],membership_limits:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64,signed_manifest_sha256:[u8;32])->(Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>,StoredMembershipOf<MetaConfig>,MetaScopeRoute,ArchiveActor,meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+  let place=&places[0];assert_eq!(place.node_id,1);assert!([1,3,5].contains(&places.len()));assert!(places.windows(2).all(|w|w[0].node_id<w[1].node_id));
+  let t=move |n|fixture_time(base,n);
   let initial=PersistedLogId{term:0,node_id:place.node_id,index:0};
-  let group=GroupDescriptor{cluster_incarnation:place.cluster_incarnation.clone(),group_id:place.group_id.clone(),replica_nodes:vec![ReplicaNode{placement:place.clone(),voter:true,failure_domain:"fixture-zone".into(),peer_endpoint:"fixture-root".into(),peer_certificate_sha256:[4;32],process_incarnation:b"fixture-node-inc".to_vec()}],voter_configs:vec![vec![place.node_id]],membership_log_id:initial,minimum_distinct_voter_domains:1,capability_set:1|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT};
+  let nodes=places.iter().enumerate().map(|(i,p)|ReplicaNode{
+   placement:p.clone(),voter:true,failure_domain:format!("fixture-zone-{}",p.node_id),
+   peer_endpoint:if i==0{"fixture-root".into()}else{format!("fixture-root-{}",p.node_id)},
+   peer_certificate_sha256:if i==0{[4;32]}else{[20+i as u8;32]},
+   process_incarnation:if i==0{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},
+  }).collect::<Vec<_>>();
+  let group=GroupDescriptor{cluster_incarnation:place.cluster_incarnation.clone(),group_id:place.group_id.clone(),replica_nodes:nodes,
+   voter_configs:vec![places.iter().map(|p|p.node_id).collect()],membership_log_id:initial,minimum_distinct_voter_domains:1,capability_set:snapshot.supported_features};
   let enrollment=RootActorEnrollment{cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[7;32],role:RootActorRole::Administrator,logical_id:"root-admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
-  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
-  let directory=DirectoryBudget{max_groups:1,max_scopes:1,max_transfers:1,max_actors:2,max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0};
-  let body=RootGenesisBody{group:group.clone(),admin:enrollment.clone(),directory_budget:directory.clone(),receipt_budget:budget.clone(),max_group_records:256,max_group_bytes:4*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:t(2),
+  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:if snapshot.max_records>=4096{64}else{8},max_bytes:if snapshot.max_records>=4096{1024*1024}else{65536},used_count:0,used_bytes:0};
+  let directory=DirectoryBudget{max_groups,max_scopes:if snapshot.max_records>=4096{8}else{2},max_transfers:1,max_actors:if snapshot.max_records>=4096{16}else{3},max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0};
+  let body=RootGenesisBody{operator_signer_sha256:operator_pin,group:group.clone(),admin:enrollment.clone(),directory_budget:directory.clone(),receipt_budget:budget.clone(),max_group_records:snapshot.max_records,max_group_bytes:snapshot.max_stream_bytes,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:t(2),
    archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[9;32],key_prefix:"fixture/root".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
   let dir_route=body.route(1).unwrap();let route=dir_route.binding().unwrap();let g=1;let mut records=Vec::new();
   let process=root_directory_model::RootActorProcess::for_actor(&enrollment).unwrap();
@@ -374,30 +428,47 @@ mod tests{
   insert(&mut records,SnapshotFamily::State,state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).unwrap(),budget.encode(1).unwrap());
   let archive=body.archive().unwrap();let evidence=archive.empty_evidence(&budget).unwrap();let lim=archive.retention.limits(&budget).unwrap();
   for(k,v)in[(state_model::archive_root_key(g,ROOT_DIRECTORY_SCOPE).unwrap(),archive.root.encode(1,lim).unwrap()),(state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).unwrap(),archive.retention.encode(1).unwrap()),(state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap(),archive.transfer.encode(1,lim.max_object_bytes).unwrap()),(state_model::archive_safety_key(g,ROOT_DIRECTORY_SCOPE).unwrap(),archive.barrier.encode(1,lim.max_object_bytes).unwrap()),(meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap(),RootBackupTransfer::empty().encode(1).unwrap())]{insert(&mut records,SnapshotFamily::State,k,v);}
+  insert(&mut records,SnapshotFamily::State,meta_protocol::execution_owner_model::token_key(g).unwrap(),meta_protocol::execution_owner_model::ExecutionTokenHighwater::initial().encode(1).unwrap());
   let actor=ArchiveActor{execution_id:meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID.into(),owner_id:enrollment.logical_id.clone(),owner_incarnation:enrollment.process_incarnation.clone(),fencing_token:1};
   let cap=meta_state_machine::root_genesis_apply::initial_capacity(&body,1,1,apply,snapshot).unwrap();
   insert(&mut records,SnapshotFamily::State,meta_protocol::root_scope_model::group_capacity_key(g).unwrap(),cap.encode(1).unwrap());
   let m=PersistedStoredMembership{log_id:Some(initial),membership:PersistedMembership{configs:group.voter_configs.clone(),nodes:group.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
   let genesis=PersistedLogId{term:1,node_id:place.node_id,index:1};let ready=PersistedLogId{term:1,node_id:place.node_id,index:2};
-  let marker=RootGenesisCommitment{signed_manifest_sha256:[8;32],root_genesis_sha256:body.digest().unwrap(),initial_membership_sha256:sha(&m.encode(membership_limits).unwrap()),unreleased_max_log_entries:body.unreleased_max_log_entries,unreleased_max_log_bytes:body.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
-  let proof=RootGenesisReadyProof{acks:vec![RootGenesisAppliedAck{node_id:place.node_id,storage_generation:place.storage_generation,process_incarnation:group.replica_nodes[0].process_incarnation.clone(),peer_certificate_sha256:[4;32],signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}]};
+  let marker=RootGenesisCommitment{operator_signer_sha256:operator_pin,signed_manifest_sha256,root_genesis_sha256:body.digest().unwrap(),initial_membership_sha256:sha(&m.encode(membership_limits).unwrap()),unreleased_max_log_entries:body.unreleased_max_log_entries,unreleased_max_log_bytes:body.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
+  let proof=RootGenesisReadyProof{acks:group.replica_nodes.iter().map(|node|RootGenesisAppliedAck{
+   node_id:node.placement.node_id,storage_generation:node.placement.storage_generation,process_incarnation:node.process_incarnation.clone(),
+   peer_certificate_sha256:node.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,
+   root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis,
+  }).collect()};
   let history=RootGenesisHistory{marker:RootGenesisCommitment{ready:Some(RootGenesisReadyMark{proof_sha256:proof.digest().unwrap(),ready_at:ready}),..marker},canonical_genesis:body.canonical_bytes().unwrap(),canonical_ready:Some(proof.canonical_bytes().unwrap()),canonical_release:None};
   insert(&mut records,SnapshotFamily::State,root_genesis::root_genesis_history_key(g).unwrap(),history.encode().unwrap());
   records.sort_by(|a,b|(a.0,&a.1).cmp(&(b.0,&b.1)));
-  let membership=Membership::new(vec![BTreeSet::from([place.node_id])],BTreeMap::from([(place.node_id,BasicNode{addr:"fixture-root".into()})])).unwrap();
-  (records,StoredMembershipOf::<MetaConfig>::new(Some(crate::codec::log_to_library(initial)),membership),route,actor,evidence)
+  let membership=Membership::new(vec![places.iter().map(|p|p.node_id).collect::<BTreeSet<_>>()],
+      group.replica_nodes.iter().map(|n|(n.placement.node_id,BasicNode{addr:n.peer_endpoint.clone()})).collect::<BTreeMap<_,_>>()).unwrap();
+  // The controlled Ready setup has the corresponding exact original log
+  // prefix; later real Raft startup can retain the actual matching entries.
+  let entries=vec![
+    openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:crate::codec::log_to_library(initial),payload:openraft::entry::EntryPayload::Membership(membership.clone())},
+    openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:crate::codec::log_to_library(genesis),payload:openraft::entry::EntryPayload::Normal(TypedCommand::RootGenesis(root_genesis::RootGenesisCommand::from_body(&body).unwrap()))},
+    openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:crate::codec::log_to_library(ready),payload:openraft::entry::EntryPayload::Normal(TypedCommand::RootGenesisReady(root_genesis::RootGenesisReadyCommand::from_proof(&proof).unwrap()))},
+  ];
+  (records,StoredMembershipOf::<MetaConfig>::new(Some(crate::codec::log_to_library(initial)),membership),route,actor,evidence,entries)
  }
  async fn facts(sm:&StateMachine,placement:&GroupPlacementIdentity,now:InstantValue,m:MembershipLimits)->io::Result<RootCaptureFacts>{
   let placement=placement.clone();sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_root_capture_authority(inner,&view,&selected,&placement,[7;32],now,m)}).await
  }
- struct FixtureRecoveryClock;
- impl TrustedReadClock for FixtureRecoveryClock{fn now(&self)->io::Result<InstantValue>{Ok(t(4))}}
- #[derive(Clone)]struct FixtureRecoveryProvider{facts:RootCaptureFacts,placement:GroupPlacementIdentity,peer:VerifiedPeer,manifest:Vec<u8>,content:Vec<u8>,proof:VerifiedBackupCoverage}
+ async fn facts_completed(sm:&StateMachine,placement:&GroupPlacementIdentity,now:InstantValue,m:MembershipLimits)->io::Result<RootCaptureFacts>{
+  let placement=placement.clone();sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;let raw=need(&view,Family::State,&meta_protocol::receipt_archive_model::root_backup::root_backup_key(selected.generation).map_err(err)?)?;let(_,backup)=meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::decode(&raw).map_err(err)?;let complete=backup.completed.ok_or_else(||err("fixture original completed backup absent"))?;read_root_backup_authority(inner,&view,&selected,&placement,[7;32],now,m,complete.proof.applied(),None)}).await
+ }
+ #[derive(Clone)]struct FixtureRecoveryProvider{facts:RootCaptureFacts,placement:GroupPlacementIdentity,peer:VerifiedPeer,manifest:Vec<u8>,content:Vec<u8>,proof:VerifiedBackupCoverage,permits:Arc<tokio::sync::Semaphore>}
  struct FixtureClock(InstantValue);impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{Ok(self.0)}}
  impl SnapshotArchiveAuthority for FixtureRecoveryProvider{
-  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{static POOL:std::sync::OnceLock<Arc<tokio::sync::Semaphore>>=std::sync::OnceLock::new();POOL.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone()}
+  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.permits.clone()}
   fn open(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(err("fixture only root recovery"))}
-  fn open_floor_recovery(&self,_:&GroupPlacementIdentity,_:&LocalRootRecoveryIdentity,_:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{Err(err("controlled root fixture does not hydrate a released floor"))}
+  fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
+   if target!=&self.placement||self.facts.floor.as_ref()!=Some(floor)||self.proof!=floor.backup||!self.facts.group.replica_nodes.iter().any(|n|n.placement==*target&&n.voter&&n.process_incarnation==local.process_incarnation&&n.peer_certificate_sha256==local.certificate_sha256){return Err(err("fixture original selected floor session mismatch"))}
+   deadline.check(self.facts.observed_at,None).map_err(|_|err("fixture original floor deadline"))?;Ok(Box::new(self.clone()))
+  }
 
   fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
    if target!=&self.placement||peer.placement!=self.peer.placement||peer.process_incarnation!=self.peer.process_incarnation||manifest.last_applied!=Some(self.proof.applied()){return Err(err("fixture original provider session identity mismatch"))}Ok(Box::new(self.clone()))
@@ -407,15 +478,15 @@ mod tests{
   fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if o!=self.proof.original_refs().0{return Err(CodecError::Inconsistent)}Ok(self.manifest.clone())}
  }
  impl snapshot_proof::AuthorizedSnapshotArchiveReader for FixtureRecoveryProvider{
-  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{if route!=&self.facts.route||root!=&self.facts.root||manifest!=sha(&self.manifest)||applied!=self.proof.applied(){return Err(CodecError::Inconsistent)}Ok(())}
+  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{if self.facts.captured_archive().ok().and_then(|v|v.scope(&route.scope_id).ok()).is_none_or(|s|s.route!=*route||s.root!=*root)||manifest!=sha(&self.manifest)||applied!=self.proof.applied(){return Err(CodecError::Inconsistent)}Ok(())}
  }
  impl SnapshotArchiveSession for FixtureRecoveryProvider{
-  fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>{Ok(vec![self.facts.grant(&self.placement)?.identity.clone()])}
-  fn current_clock(&mut self)->io::Result<InstantValue>{Ok(t(4))}
-  fn local_clock(&self)->Arc<dyn TrustedReadClock>{Arc::new(FixtureRecoveryClock)}
+  fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>{self.facts.local_grant_identities(&self.placement)}
+  fn current_clock(&mut self)->io::Result<InstantValue>{Ok(self.facts.observed_at)}
+  fn local_clock(&self)->Arc<dyn TrustedReadClock>{Arc::new(FixtureClock(self.facts.observed_at))}
  }
  impl OriginalCoverageReader for FixtureRecoveryProvider{
-  fn fixed_retention(&mut self,o:&ImmutableObjectRef,required:InstantValue)->Result<FixedRetentionEvidence,CodecError>{if o!=self.proof.original_refs().0&&o!=self.proof.original_refs().1{return Err(CodecError::Inconsistent)}FixedRetentionEvidence::from_provider_observation(o,t(4),required,t(200),i64::MAX as u64)}
+  fn fixed_retention(&mut self,o:&ImmutableObjectRef,required:InstantValue)->Result<FixedRetentionEvidence,CodecError>{if o!=self.proof.original_refs().0&&o!=self.proof.original_refs().1{return Err(CodecError::Inconsistent)}FixedRetentionEvidence::from_provider_observation(o,self.facts.observed_at,required,fixture_time(self.facts.observed_at,196),i64::MAX as u64)}
  }
  impl RootRecoveryArchiveSession for FixtureRecoveryProvider{
   fn open_exact_backup(&mut self,o:&ImmutableObjectRef,max:u64,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryBackupReader>>{if o!=self.proof.original_refs().1||max<(self.content.len() as u64){return Err(err("fixture original content mismatch"))}Ok(Box::new(io::Cursor::new(self.content.clone())))}
@@ -425,54 +496,116 @@ mod tests{
   let mut out=Vec::new();r.read_to_end(&mut out).unwrap();assert_eq!(out,[1,2,3]);r.seek(SeekFrom::Start(0)).unwrap();out.clear();r.read_to_end(&mut out).unwrap();r.seek(SeekFrom::Start(0)).unwrap();assert!(r.read(&mut [0;1]).is_err());assert!(r.seek(SeekFrom::Start(4)).is_err());
   let mut extra=BoundedReader{inner:Box::new(io::Cursor::new(vec![1,2,3,4])),size:3,pos:0,total:0,cap:6};assert!(extra.read_to_end(&mut Vec::new()).is_err());
  }
- #[tokio::test]
- async fn actual_root_backup_selected_original_role_grants_and_one_shot_stage(){
-  // Controlled Ready domain fixture only. The separate signed fresh node
-  // Genesis/Ready/real provider qualification is not replaced by this test.
-  let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
-  let place=GroupPlacementIdentity{cluster_incarnation:b"root-recovery-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
-  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
-  let features=1|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
-  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
-  let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
-  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:1024*1024};
-  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:256,max_stream_bytes:4*1024*1024,max_key_bytes:2039,max_value_bytes:512*1024};
-  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:1024*1024,artifact_files:16,artifact_bytes:16*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:1024*1024,uniqueness_records:512,uniqueness_bytes:4*1024*1024};
-  let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2))).await.unwrap();
-  let(records,membership,route,actor,evidence)=ready_fixture(&place,member,apply,snapshot);
-  let ready=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(2)),membership,records).await.unwrap();sm.install_snapshot(&ready.meta,ready.snapshot).await.unwrap();
-  assert!(facts(&sm,&place,t(3),member).await.is_err());
-  let apply_command=super::super::snapshot_admin_qualification::apply;
+ pub(crate) struct QualifiedRootFixture{
+  pub(crate) route:MetaScopeRoute,pub(crate) actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,
+  pub(crate) evidence:meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+  pub(crate) floor:meta_protocol::group_recovery_floor::GroupRecoveryFloor,
+  pub(crate) next_index:u64,pub(crate) peer:VerifiedPeer,pub(crate) local:LocalRootRecoveryIdentity,pub(crate) active_scopes:Vec<MetaScopeRoute>,pub(crate) base:InstantValue,original_provider:FixtureRecoveryProvider,
+ }
+ /// Same controlled original Ready fixture, actual typed provider admission,
+ /// immutable exact fixture bytes and real Stage14 proof. No forged release.
+ pub(crate) async fn qualify_initial_root(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits)->QualifiedRootFixture{
+  qualify_initial_root_replicated(db,sm,place,&mut [],member,apply,snapshot).await.0
+ }
+ pub(crate) async fn apply_replicated(states:&[&StateMachine],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,index:u64,command:TypedCommand)->TypedResponse{
+  let apply=super::super::snapshot_admin_qualification::apply;
+  if let Some(last)=entries.last(){assert_eq!(last.log_id.index+1,index);}
+  let response=apply(states[0],index,command.clone()).await;
+  for state in &states[1..]{assert_eq!(apply(state,index,command.clone()).await,response);}
+  entries.push(openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:super::super::snapshot_admin_qualification::id(index),payload:openraft::entry::EntryPayload::Normal(command)});
+  response
+ }
+ /// Controlled Ready prefix only; all later typed control/backup/release
+ /// entries execute on every independently owned actual physical DB.
+ pub(crate) async fn qualify_initial_root_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
+     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits)
+     ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+  qualify_initial_root_replicated_at(db,sm,place,copies,member,apply,snapshot,t(0)).await
+ }
+ /// Real clock-relative fixture for actual post-qualification Raft reads.
+ /// The supplied origin is test-only and never enters a production clock.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn qualify_initial_root_replicated_at(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
+     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue)
+     ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+  qualify_initial_root_replicated_at_with_signer(db,sm,place,copies,member,apply,snapshot,base,[17;32],1).await
+ }
+ /// Explicit signer and directory bound only for controlled Ready fixtures
+ /// whose following root group action independently verifies real Ed25519.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn qualify_initial_root_replicated_at_with_signer(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
+     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64)
+     ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+  qualify_initial_root_with_manifest(db,sm,place,copies,member,apply,snapshot,base,operator_pin,max_groups,[8;32],false).await
+ }
+ pub(crate) fn fixture_genesis_body(place:&GroupPlacementIdentity,member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32])->RootGenesisBody{
+  let(_,_,_,_,_,entries)=ready_fixture(&[place.clone()],member,apply,snapshot,base,operator_pin,1,[8;32]);
+  let openraft::entry::EntryPayload::Normal(TypedCommand::RootGenesis(command))=&entries[1].payload else{panic!("canonical fixture genesis")};command.body().unwrap()
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn qualify_initial_root_with_manifest(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64,signed_manifest_sha256:[u8;32],real_signed_start:bool)
+     ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+  assert!(operator_pin!=[0;32]&&max_groups>=1);
+  assert_eq!(place.node_id,1);let t=move |n|fixture_time(base,n);
+  let places=std::iter::once(place.clone()).chain(copies.iter().map(|(p,_)|p.clone())).collect::<Vec<_>>();
+  let(records,membership,route,actor,evidence,mut entries)=ready_fixture(&places,member,apply,snapshot,base,operator_pin,max_groups,signed_manifest_sha256);
+  if real_signed_start{
+   // This branch is only the actual signed-fresh physical owner constructed
+   // by the test through create_new_root. No seed snapshot or marker write.
+   for entry in &entries[..3]{
+    sm.apply(futures_util::stream::iter([Ok((entry.clone(),None))])).await.unwrap();
+    for(_,copy)in copies.iter_mut(){copy.apply(futures_util::stream::iter([Ok((entry.clone(),None))])).await.unwrap();}
+   }
+   assert_eq!(sm.applied_state().await.unwrap().0,Some(super::super::snapshot_admin_qualification::id(2)));
+   assert_eq!(sm.applied_state().await.unwrap().1,membership);
+  }else{
+   let ready=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(2)),membership.clone(),records.clone()).await.unwrap();sm.install_snapshot(&ready.meta,ready.snapshot).await.unwrap();
+   for (_,copy) in copies.iter_mut(){let ready=copy.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(2)),membership.clone(),records.clone()).await.unwrap();copy.install_snapshot(&ready.meta,ready.snapshot).await.unwrap();}
+  }
+  let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
+  for (state,p) in states.iter().zip(&places){assert!(facts(state,p,t(3),member).await.is_err());}
+  let apply_command=apply_replicated;
+  let extra=(places.len()-1) as u64;
+  let i=|base:u64|base+extra;
   use meta_protocol::{root_actor_command::{RootActorIntent,RootActorChange,RootActorCommand},root_recovery_anchor::{RootRecoveryAnchorIntent,RootRecoveryAnchorAction,RootRecoveryAnchorCommand}};
   let provider=RootActorEnrollment{cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[5;32],role:RootActorRole::BackupProvider,logical_id:"backup-provider".into(),process_incarnation:"provider-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
   let intent=RootActorIntent{operation_id:b"enroll-provider".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(200),change:RootActorChange::Enroll(provider)};
   let cmd=RootActorCommand{route:route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(3),activation_version:1,archive_evidence:Some(evidence.clone())};
-  assert!(matches!(apply_command(&sm,3,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));
+  assert!(matches!(apply_command(&states,&mut entries,3,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));
   let intent=RootRecoveryAnchorIntent{operation_id:b"acquire-root".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(200),lease_millis:300_000,action:RootRecoveryAnchorAction::Acquire};
-  let cmd=RootRecoveryAnchorCommand::from_intent(&intent,route.clone(),t(3),1,Some(evidence)).unwrap();
-  let result=apply_command(&sm,4,TypedCommand::RootRecoveryAnchor(cmd)).await;
+  let cmd=RootRecoveryAnchorCommand::from_intent(&intent,route.clone(),t(3),1,Some(evidence.clone())).unwrap();
+  let result=apply_command(&states,&mut entries,4,TypedCommand::RootRecoveryAnchor(cmd)).await;
   assert!(matches!(result,TypedResponse::RootRecoveryAnchor(ref r) if r.anchor.execution_id==actor.execution_id&&r.anchor.fencing_token==actor.fencing_token));
-  let(_,last)=super::super::snapshot_admin_qualification::issue(&sm,&[(route.clone(),actor.clone())],&place,5,t(3),t(200),40).await;assert_eq!(last,6);
-  let initial=facts(&sm,&place,t(4),member).await.unwrap();assert_eq!(initial.applied.index,6);assert!(initial.completed.is_none());
+  use meta_protocol::snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,GrantIntent,GrantAction,GrantSnapshotInstallCommand,INSTALL,RETENTION};
+  let command=TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(RoleIntent{route:route.clone(),issuer_credential:[7;32],expected_role:None,deadline:t(200),action:RoleAction::Issue{actor:actor.clone(),capabilities:INSTALL|RETENTION,expires_at:t(200)}},t(3),1).unwrap());
+  let role_sha=match apply_command(&states,&mut entries,5,command).await{TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=>record_sha256,r=>panic!("actual replicated root role {r:?}")};
+  for (offset,target) in places.iter().enumerate(){
+   let grant=GrantIntent{route:route.clone(),target:target.clone(),actor:actor.clone(),credential:[7;32],expected_role:role_sha,expected_grant:None,deadline:t(200),action:GrantAction::Issue{maximum_target:PersistedLogId{term:1,node_id:1,index:40+extra},expires_at:t(200)}};
+   let response=apply_command(&states,&mut entries,6+offset as u64,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(grant,t(3),1).unwrap())).await;
+   assert!(matches!(response,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}),"{response:?}");
+  }
+  let initial=facts(sm,place,t(4),member).await.unwrap();assert_eq!(initial.applied.index,i(6));assert!(initial.completed.is_none());
   let local=LocalRootRecoveryIdentity{process_incarnation:b"fixture-node-inc".to_vec(),certificate_sha256:[4;32]};
   let peer=VerifiedPeer{placement:place.clone(),process_incarnation:local.process_incarnation.clone(),role:PeerRole::Voter,membership_log_id:initial.group.membership_log_id};
-  assert!(require_peer(&initial,&place,&local,&peer).is_ok());let mut wrong=local.clone();wrong.certificate_sha256=[9;32];assert!(require_peer(&initial,&place,&wrong,&peer).is_err());
+  assert!(require_peer(&initial,place,&local,&peer).is_ok());let mut wrong=local.clone();wrong.certificate_sha256=[9;32];assert!(require_peer(&initial,place,&wrong,&peer).is_err());
   let original_actor=meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor,credential_sha256:[7;32],scoped_role_sha256:initial.role_sha256};
   // Canonical artifact fixture from actual selected state, not production
   // root recovery capture/SDK qualification; provider versions below synthetic.
-  let (manifest,content)={let records=sm.qualification_records().await.unwrap();let membership=sm.applied_state().await.unwrap().1;let mut portable=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(6)),membership,records).await.unwrap();let m=portable.snapshot.manifest().to_vec();let mut content=Vec::new();portable.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();(m,content)};
+  drop(states);
+  let (manifest,content)={let records=sm.qualification_records().await.unwrap();let membership=sm.applied_state().await.unwrap().1;let mut portable=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(i(6))),membership,records).await.unwrap();let m=portable.snapshot.manifest().to_vec();let mut content=Vec::new();portable.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();(m,content)};
+  let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
   let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
   let budget_key=state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let policy_key=state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let root_key=state_model::archive_root_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let backup_key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap();let transfer_key=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap();
   let control=|actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,action|{let(_,budget)=ReceiptBudget::decode(&db.read(Family::State,&budget_key).unwrap().unwrap()).unwrap();let p=db.read(Family::State,&policy_key).unwrap().unwrap();let(_,policy)=ArchiveRetentionPolicy::decode(&p).unwrap();let lim=policy.limits(&budget).unwrap();let(_,root)=ArchiveRoot::decode(&db.read(Family::State,&root_key).unwrap().unwrap(),lim).unwrap();TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(4),root.commitment(lim).unwrap(),sha(&p),actor,&ArchiveAction::RootBackup(action),lim).unwrap())};
   let updated=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"{r:?}");
   let rejected=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(_),..}),"{r:?}");
-  updated(apply_command(&sm,7,control(&original_actor,RootBackupAction::Begin{manifest:manifest.clone(),content_sha256:sha(&content),required_through:t(100)})).await);
+  updated(apply_command(&states,&mut entries,i(7),control(&original_actor,RootBackupAction::Begin{purpose:meta_protocol::receipt_archive_model::root_backup::BackupPurpose::InitialRoot,manifest:manifest.clone(),content_sha256:sha(&content),required_through:t(100)})).await);
   let(_,backup)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();let attempt=backup.attempt.unwrap();assert_eq!(attempt.sequence,1);
   let object=|v:&meta_protocol::immutable_root_ref::ImmutableObjectTarget,version:&str|ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256};
   let m=object(attempt.manifest.target(),"exact-root-manifest-v1");let d=object(attempt.content.target(),"exact-root-content-v1");
-  updated(apply_command(&sm,8,control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Manifest,absolute_deadline:t(50)})).await);
-  rejected(apply_command(&sm,9,control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Manifest,absolute_deadline:t(50)})).await);
-  rejected(apply_command(&sm,10,control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Content,absolute_deadline:t(50)})).await);
+  updated(apply_command(&states,&mut entries,i(8),control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Manifest,absolute_deadline:t(100)})).await);
+  rejected(apply_command(&states,&mut entries,i(9),control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Manifest,absolute_deadline:t(100)})).await);
+  rejected(apply_command(&states,&mut entries,i(10),control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Content,absolute_deadline:t(100)})).await);
   let (_,active)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),1024*1024).unwrap();
   let provider_raw=db.read(Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap()).unwrap().unwrap();
   let(pr,provider)=RootActorEnrollment::decode(&provider_raw).unwrap();let process=root_directory_model::RootActorProcess::for_actor(&provider).unwrap();
@@ -481,92 +614,326 @@ mod tests{
   let log=|index|PersistedLogId{term:1,node_id:1,index};
   let claim=|kind,start,admit|ProviderAdmission{start_log:log(start),admitted_log:log(admit),provider:provider.clone(),claim_id:provider_claim_id(&active,1,kind,log(start),&provider).unwrap()};
   let admission=|kind,c:&ProviderAdmission|RootBackupAction::ProviderAdmit{sequence:1,kind,start_log:c.start_log,provider_certificate_sha256:c.provider.certificate_sha256,provider_enrollment_revision:c.provider.enrollment_revision,claim_id:c.claim_id};
-  let mc=claim(BackupSlotKind::Manifest,8,12);
+  let mc=claim(BackupSlotKind::Manifest,i(8),i(12));
   let ack=|kind,c:&ProviderAdmission,original|RootBackupAction::Acknowledge{sequence:1,kind,claim:c.clone(),original};
-  rejected(apply_command(&sm,11,control(&original_actor,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
-  updated(apply_command(&sm,12,control(&original_actor,admission(BackupSlotKind::Manifest,&mc))).await);
-  rejected(apply_command(&sm,13,control(&original_actor,admission(BackupSlotKind::Manifest,&mc))).await);
+  rejected(apply_command(&states,&mut entries,i(11),control(&original_actor,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
+  updated(apply_command(&states,&mut entries,i(12),control(&original_actor,admission(BackupSlotKind::Manifest,&mc))).await);
+  rejected(apply_command(&states,&mut entries,i(13),control(&original_actor,admission(BackupSlotKind::Manifest,&mc))).await);
   let mut wrong=original_actor.clone();wrong.credential_sha256=[8;32];
-  rejected(apply_command(&sm,14,control(&wrong,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
-  updated(apply_command(&sm,15,control(&original_actor,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
+  rejected(apply_command(&states,&mut entries,i(14),control(&wrong,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
+  updated(apply_command(&states,&mut entries,i(15),control(&original_actor,ack(BackupSlotKind::Manifest,&mc,m.clone()))).await);
   let retention=|o:&ImmutableObjectRef|FixedRetentionEvidence::from_provider_observation(o,t(4),t(100),t(200),i64::MAX as u64).unwrap();
   let confirm=|kind,o:&ImmutableObjectRef|RootBackupAction::Confirm{sequence:1,kind,original:o.clone(),observed_sha256:o.content_sha256,retention:retention(o)};
-  updated(apply_command(&sm,16,control(&original_actor,confirm(BackupSlotKind::Manifest,&m))).await);
-  updated(apply_command(&sm,17,control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Content,absolute_deadline:t(50)})).await);
-  let dc=claim(BackupSlotKind::Content,17,18);
-  updated(apply_command(&sm,18,control(&original_actor,admission(BackupSlotKind::Content,&dc))).await);
-  rejected(apply_command(&sm,19,control(&original_actor,admission(BackupSlotKind::Content,&dc))).await);
-  updated(apply_command(&sm,20,control(&original_actor,ack(BackupSlotKind::Content,&dc,d.clone()))).await);
-  updated(apply_command(&sm,21,control(&original_actor,confirm(BackupSlotKind::Content,&d))).await);
+  updated(apply_command(&states,&mut entries,i(16),control(&original_actor,confirm(BackupSlotKind::Manifest,&m))).await);
+  updated(apply_command(&states,&mut entries,i(17),control(&original_actor,RootBackupAction::Start{sequence:1,kind:BackupSlotKind::Content,absolute_deadline:t(100)})).await);
+  let dc=claim(BackupSlotKind::Content,i(17),i(18));
+  updated(apply_command(&states,&mut entries,i(18),control(&original_actor,admission(BackupSlotKind::Content,&dc))).await);
+  rejected(apply_command(&states,&mut entries,i(19),control(&original_actor,admission(BackupSlotKind::Content,&dc))).await);
+  updated(apply_command(&states,&mut entries,i(20),control(&original_actor,ack(BackupSlotKind::Content,&dc,d.clone()))).await);
+  updated(apply_command(&states,&mut entries,i(21),control(&original_actor,confirm(BackupSlotKind::Content,&d))).await);
   let mr=retention(&m);let dr=retention(&d);
   let proof=VerifiedBackupCoverage::verify(&manifest,&route.cluster_incarnation,&route.group_id,m,mr,&manifest,d,dr,content.as_slice(),t(100),t(4),snapshot,32768,8).unwrap();
-  updated(apply_command(&sm,22,control(&original_actor,RootBackupAction::Finish{sequence:1,manifest:manifest.clone(),proof:proof.clone()})).await);
+  updated(apply_command(&states,&mut entries,i(22),control(&original_actor,RootBackupAction::Finish{sequence:1,manifest:manifest.clone(),proof:proof.clone()})).await);
   let(_,state)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();assert_eq!(state.completed.unwrap().proof,proof);
   let(_,transfer)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),1024*1024).unwrap();assert!(transfer.active.is_idle());assert_eq!(transfer.highwater,1);
-  let current=facts(&sm,&place,t(4),member).await.unwrap();assert_eq!(current.completed.as_ref().unwrap().proof,proof);
+  let current=facts_completed(sm,place,t(4),member).await.unwrap();assert_eq!(current.completed.as_ref().unwrap().proof,proof);
   let m=SnapshotManifest::decode(&manifest,snapshot).unwrap();let mut input=BoundedReader{inner:Box::new(io::Cursor::new(content.clone())),size:content.len() as u64,pos:0,total:0,cap:content.len() as u64};require_backup_rows(&mut input,&m,&current,snapshot).unwrap();
   // Explicit local fixture provider owns only the exact immutable refs and
   // bytes. The production private verification + final acknowledgement code
   // above is reused; no fabricated release marker or selector write.
   let clock=FixtureClock(t(4));let deadline=ReadDeadline::start(t(4),t(20)).unwrap();
-  let provider=FixtureRecoveryProvider{facts:current.clone(),placement:place.clone(),peer:peer.clone(),manifest:manifest.clone(),content:content.clone(),proof:proof.clone()};
-  let verified=verify_root_backup_session(&current,&place,&peer,&proof,&m,&manifest,&provider,snapshot,&clock,deadline).unwrap();
-  let final_facts=facts(&sm,&place,t(4),member).await.unwrap();let qualified=finish_root_recovery_ack(&current,&final_facts,&place,local,&proof,sha(&manifest),verified,&clock,deadline).unwrap();
+  let mut acks=Vec::with_capacity(states.len());
+  for (state,p) in states.iter().zip(&places){
+   let local_facts=facts_completed(state,p,t(4),member).await.unwrap();
+   let node=local_facts.group.replica_nodes.iter().find(|node|node.placement==*p).unwrap();
+   let local_identity=LocalRootRecoveryIdentity{process_incarnation:node.process_incarnation.clone(),certificate_sha256:node.peer_certificate_sha256};
+   let provider=FixtureRecoveryProvider{facts:local_facts.clone(),placement:p.clone(),peer:peer.clone(),manifest:manifest.clone(),content:content.clone(),proof:proof.clone(),permits:Arc::new(tokio::sync::Semaphore::new(1))};
+   let verified=verify_root_backup_session(&local_facts,p,&peer,&proof,&m,&manifest,&provider,snapshot,&clock,deadline).unwrap();
+   let final_facts=facts_completed(state,p,t(4),member).await.unwrap();
+   let qualified=finish_root_recovery_ack(&local_facts,&final_facts,p,local_identity,&proof,sha(&manifest),verified,&clock,deadline).unwrap();
+   acks.push(qualified.ack);
+  }
   use meta_protocol::root_genesis::{RootGenesisRetentionProof,RootGenesisRetentionCommand,RootRetentionRejection};
-  let completed=current.completed.as_ref().unwrap().completed_at;assert_eq!(completed.index,22);
-  let retention=RootGenesisRetentionProof{completed_at:completed,backup:proof.clone(),acks:vec![qualified.ack]};
-  let mut wrong=retention.clone();wrong.acks[0].grant_sha256=[11;32];
+  let completed=current.completed.as_ref().unwrap().completed_at;assert_eq!(completed.index,i(22));
+  let root_release_proof=RootGenesisRetentionProof{completed_at:completed,backup:proof.clone(),acks};
+  let mut wrong=root_release_proof.clone();wrong.acks[0].grant_sha256=[11;32];
   let cmd=|p:&RootGenesisRetentionProof|TypedCommand::RootGenesisRetention(RootGenesisRetentionCommand::from_proof(p,t(4)).unwrap());
-  assert!(matches!(apply_command(&sm,23,cmd(&wrong)).await,TypedResponse::RootRetentionRejected{reason:RootRetentionRejection::StaleProof,..}));
-  let mut wrong_peer=retention.clone();wrong_peer.acks[0].peer_certificate_sha256=[12;32];
-  assert!(matches!(apply_command(&sm,24,cmd(&wrong_peer)).await,TypedResponse::RootRetentionRejected{reason:RootRetentionRejection::StaleProof,..}));
+  assert!(matches!(apply_command(&states,&mut entries,i(23),cmd(&wrong)).await,TypedResponse::RootRetentionRejected{reason:RootRetentionRejection::StaleProof,..}));
+  let mut wrong_peer=root_release_proof.clone();wrong_peer.acks[0].peer_certificate_sha256=[12;32];
+  assert!(matches!(apply_command(&states,&mut entries,i(24),cmd(&wrong_peer)).await,TypedResponse::RootRetentionRejected{reason:RootRetentionRejection::StaleProof,..}));
   let p=place.clone();assert!(sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(4),member)}).await.is_err());
   let marker=db.read(Family::HardState,root_genesis::ROOT_GENESIS_KEY).unwrap().unwrap();
   assert!(RootGenesisCommitment::decode(&marker).unwrap().retention_released.is_none());
   use openraft::RaftSnapshotBuilder;
+  drop(states);
   {let mut denied_builder=sm.get_snapshot_builder().await;assert!(denied_builder.build_snapshot().await.is_err());}
+  let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
 
-  assert!(matches!(apply_command(&sm,25,cmd(&retention)).await,TypedResponse::ControlApplied{applied_revision:25}));
-  assert!(matches!(apply_command(&sm,26,cmd(&retention)).await,TypedResponse::ControlApplied{applied_revision:25}));
+  assert!(matches!(apply_command(&states,&mut entries,i(25),cmd(&root_release_proof)).await,TypedResponse::ControlApplied{applied_revision} if applied_revision==i(25)));
+  assert!(matches!(apply_command(&states,&mut entries,i(26),cmd(&root_release_proof)).await,TypedResponse::ControlApplied{applied_revision} if applied_revision==i(25)));
   let marker=RootGenesisCommitment::decode(&db.read(Family::HardState,root_genesis::ROOT_GENESIS_KEY).unwrap().unwrap()).unwrap();
-  assert_eq!(marker.retention_released.unwrap().released_at.index,25);
+  assert_eq!(marker.retention_released.unwrap().released_at.index,i(25));
   let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&db.read(Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap()).unwrap().unwrap()).unwrap();
   assert_eq!(floor.backup.applied(),proof.applied());
+  // Actual selected floor and actual verified backup, conservative shorter
+  // all-voter qualification horizon (as reachable cold pages may require).
+  // Test only the local physical admission predicate; no DB write, marker,
+  // release, or synthetic proof is installed.
+  {
+   let view=db.read_view().unwrap();let crate::recovery_floor_guard::Gate::Proven(mut cut)=crate::recovery_floor_guard::selected(&view,Some(place),member).unwrap() else{panic!("actual selected proven floor absent")};
+   assert_eq!(cut.floor,floor);assert!(cut.floor.backup.minimum_retained_through()>t(100));
+   let original=cut.floor.clone();
+   cut.floor.retained_through=t(100);cut.floor.validate().unwrap();
+   assert!(cut.require_time(t(99)).is_ok());assert!(cut.require_time(t(100)).is_err());assert!(cut.require_time(t(150)).is_err());
+   cut.floor=original;cut.floor.authorization_valid_through=t(100);cut.floor.validate().unwrap();assert!(cut.require_time(t(99)).is_ok());assert!(cut.require_time(t(100)).is_err());
+   cut.floor.invalidated_at=Some(PersistedLogId{index:cut.floor.recorded_at.index+1,..cut.floor.recorded_at});cut.floor.validate().unwrap();assert!(cut.require_time(t(99)).is_err());assert!(!cut.permits_purge(cut.floor.floor()).unwrap());assert!(!cut.permits_publish(cut.floor.floor()));
+  }
+
   let p=place.clone();let released=sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(4),member)}).await.unwrap();
   assert_eq!(released.floor.as_ref(),Some(&floor));
 
-  assert!(facts(&sm,&place,t(5),member).await.is_err());assert!(RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap().1.completed.is_some());
-  assert_eq!(sm.applied_state().await.unwrap().0,Some(super::super::snapshot_admin_qualification::id(26)));
+  assert!(facts(sm,place,t(5),member).await.is_err());assert!(RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap().1.completed.is_some());
+  drop(states);
+  let applied=sm.applied_state().await.unwrap();
+  assert_eq!(applied.0,Some(super::super::snapshot_admin_qualification::id(i(26))));
   assert!(floor.permits_purge(proof.applied()).unwrap());assert!(!floor.permits_purge(PersistedLogId{term:1,node_id:1,index:proof.applied().index+1}).unwrap());
-  // Genuine selected-membership interleaving on this same actual physical
-  // released root. Prepare old Proven floor tombstone/publication batches,
-  // apply a new actual full membership LogId, then enter the physical mutex.
-  // The old selected generation/floor bytes remain exactly unchanged.
-  use crate::recovery_floor_guard::{self,Gate};
-  use meta_storage::{AtomicBatch,CommitOutcome};
-  use openraft::{entry::RaftEntry,type_config::alias::EntryOf};
-  let old_floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap();
-  let old_floor=db.read(Family::State,&old_floor_key).unwrap();
-  let old_selector=db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap();
-  let old_snapshot=db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
-  let key=meta_protocol::storage_model::log_key(proof.applied().index);
-  let end=meta_protocol::storage_model::log_key(proof.applied().index+1);
-  let raw=crate::codec::encode_entry(&EntryOf::<MetaConfig>::new_blank(crate::codec::log_to_library(proof.applied())),entry).unwrap();
-  let mut physical=AtomicBatch::new(batch);physical.put(Family::RaftLog,&key,&raw).unwrap();assert_eq!(db.commit(physical).unwrap(),CommitOutcome::Applied);
-  let view=db.read_view().unwrap();let Gate::Proven(cut)=recovery_floor_guard::selected(&view,Some(&place),member).unwrap()else{panic!("actual prior recovery floor not Proven")};drop(view);
-  let mut purge=AtomicBatch::new(batch);purge.delete_log_range(&key,&end).unwrap();cut.compare(&mut purge).unwrap();
-  let mut publish=AtomicBatch::new(batch);publish.compare(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY,old_snapshot.as_deref()).unwrap();
-  publish.put(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY,&manifest).unwrap();cut.compare(&mut publish).unwrap();
-  let current_membership=sm.applied_state().await.unwrap().1.membership().clone();
-  let advanced=EntryOf::<MetaConfig>::new_membership(super::super::snapshot_admin_qualification::id(27),current_membership);
-  sm.apply(futures_util::stream::iter([Ok((advanced,None))])).await.unwrap();
-  assert_eq!(db.read(Family::State,&old_floor_key).unwrap(),old_floor);
-  assert_eq!(db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap(),old_selector);
-  assert_eq!(db.commit_checked(purge,||panic!("stale membership purge reached pre-WAL callback")).unwrap(),CommitOutcome::CompareFailed);
-  assert_eq!(db.commit_checked(publish,||panic!("stale membership publication reached pre-WAL callback")).unwrap(),CommitOutcome::CompareFailed);
-  assert_eq!(db.read(Family::RaftLog,&key).unwrap(),Some(raw));
-  assert_eq!(db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),old_snapshot);
-  let view=db.read_view().unwrap();assert!(matches!(recovery_floor_guard::selected(&view,Some(&place),member).unwrap(),Gate::Historical(_)));drop(view);
+  let expected=sm.qualification_records().await.unwrap();
+  for (_,state) in copies.iter_mut(){assert_eq!(state.applied_state().await.unwrap(),applied);assert_eq!(state.qualification_records().await.unwrap(),expected);}
+  let original_provider=FixtureRecoveryProvider{facts:released,placement:place.clone(),peer:peer.clone(),manifest,content,proof,permits:Arc::new(tokio::sync::Semaphore::new(1))};
+  (QualifiedRootFixture{active_scopes:vec![route.clone()],route,actor:original_actor,evidence,floor,next_index:i(27),peer,local,base,original_provider},entries)
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn begin_scope(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,root:&mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->meta_protocol::root_scope_model::ScopeRecoveryPending{
+  begin_scope_replicated(db,sm,place,&mut [],&mut Vec::new(),root,spec,operation_id).await
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn begin_scope_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
+     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
+     root:&mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->meta_protocol::root_scope_model::ScopeRecoveryPending{
+  let base=root.base;let t=move |n|fixture_time(base,n);
+  use meta_protocol::{root_scope_model::{RootScopeIntent,RootScopeCommand,scope_recovery_pending_key,ScopeRecoveryPending},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,GrantIntent,GrantAction,GrantSnapshotInstallCommand},scope_recovery_slots::{RecoveryAttemptIdentity,RecoveryRoleSlots,RecoveryGrantSlots}};
+  let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+  let scope=spec.policy.scope_id().to_vec();let mut next=sm.applied_state().await.unwrap().0.unwrap().index+1;
+  let places=std::iter::once(place.clone()).chain(copies.iter().map(|(p,_)|p.clone())).collect::<Vec<_>>();
+  let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
+  let intent=RootScopeIntent{operation_id,administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(200),spec};
+  let cmd=TypedCommand::RootScope(RootScopeCommand::from_intent(&intent,root.route.clone(),t(4),1,Some(root.evidence.clone())).unwrap());
+  let apply_command=apply_replicated;let result=apply_command(&states,entries,next,cmd).await;assert!(matches!(&result,TypedResponse::RootScope(_)),"actual scope provision {result:?}");
+  let pending=ScopeRecoveryPending::decode(&db.read(Family::State,&scope_recovery_pending_key(g).unwrap()).unwrap().unwrap()).unwrap();assert_eq!(pending.route.scope_id,scope);assert_eq!(pending.created.index,next);next+=1;
+  let created=root_directory_model::ScopeRoute::decode(&db.read(Family::State,&root_directory_model::scope_key(g,&scope).unwrap()).unwrap().unwrap()).unwrap();assert!(!created.permits_ordinary(&pending.route).unwrap());
+  assert_eq!(meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&db.read(Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap()).unwrap().unwrap()).unwrap(),root.floor);
+  let attempt=RecoveryAttemptIdentity{pending_scope_id:scope.clone(),created:pending.created};
+  for route in root.active_scopes.iter().chain(std::iter::once(&pending.route)){
+   let role=if route.scope_id==ROOT_DIRECTORY_SCOPE{root.actor.scoped_role_sha256}else{
+    let role_intent=RoleIntent{route:route.clone(),issuer_credential:[7;32],expected_role:None,deadline:t(200),action:RoleAction::IssueRecovery{attempt:attempt.clone(),actor:root.actor.actor.clone(),expires_at:t(200)}};
+    let sha=match apply_command(&states,entries,next,TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(role_intent,t(4),1).unwrap())).await{TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=>record_sha256,r=>panic!("actual scoped role {r:?}")};next+=1;sha
+   };
+   for target in &places{
+    let grant=GrantIntent{route:route.clone(),target:target.clone(),actor:root.actor.actor.clone(),credential:[7;32],expected_role:role,expected_grant:None,deadline:t(200),action:GrantAction::IssueRecovery{attempt:attempt.clone(),maximum_target:PersistedLogId{term:1,node_id:1,index:10_000},expires_at:t(200)}};
+    assert!(matches!(apply_command(&states,entries,next,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(grant,t(4),1).unwrap())).await,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}));next+=1;
+   }
+  }
+  let root_old_grant=RecoveryGrantSlots::decode(&db.read(Family::State,&snapshot_install_grant::grant_key(g,ROOT_DIRECTORY_SCOPE,place.node_id).unwrap()).unwrap().unwrap()).unwrap();assert!(root_old_grant.current.is_some());
+  let staged=RecoveryRoleSlots::decode(&db.read(Family::State,&snapshot_admin_role::role_key(g,&scope).unwrap()).unwrap().unwrap()).unwrap();assert!(staged.current.is_none());assert!(staged.pending_for(&attempt).is_ok());root.next_index=next;pending
+ }
+ pub(crate) async fn finish_scope(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,member:MembershipLimits,snapshot:SnapshotLimits,root:&mut QualifiedRootFixture,pending:meta_protocol::root_scope_model::ScopeRecoveryPending)->MetaScopeRoute{
+  finish_scope_replicated(db,sm,place,&mut [],&mut Vec::new(),member,snapshot,root,pending).await
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn finish_scope_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
+     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
+     member:MembershipLimits,snapshot:SnapshotLimits,root:&mut QualifiedRootFixture,pending:meta_protocol::root_scope_model::ScopeRecoveryPending)->MetaScopeRoute{
+  let base=root.base;let t=move |n|fixture_time(base,n);
+  use meta_protocol::{root_scope_model::scope_recovery_pending_key,scope_recovery_release::{ScopeRecoveryReleaseProof,ScopeRecoveryReleaseCommand},scope_recovery_slots::RecoveryRoleSlots,root_genesis::RootRetentionRejection};
+  let route=root.route.clone();let original_actor=root.actor.clone();let peer=root.peer.clone();let apply_command=apply_replicated;
+  let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+  let budget_key=state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let policy_key=state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let root_key=state_model::archive_root_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let backup_key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap();let transfer_key=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap();
+  let control=|actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,action|{let(_,budget)=ReceiptBudget::decode(&db.read(Family::State,&budget_key).unwrap().unwrap()).unwrap();let p=db.read(Family::State,&policy_key).unwrap().unwrap();let(_,policy)=ArchiveRetentionPolicy::decode(&p).unwrap();let lim=policy.limits(&budget).unwrap();let(_,root)=ArchiveRoot::decode(&db.read(Family::State,&root_key).unwrap().unwrap(),lim).unwrap();TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(4),root.commitment(lim).unwrap(),sha(&p),actor,&ArchiveAction::RootBackup(action),lim).unwrap())};
+  let updated=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"{r:?}");
+  let object=|v:&meta_protocol::immutable_root_ref::ImmutableObjectTarget,version:&str|ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256};
+  let retention=|o:&ImmutableObjectRef|FixedRetentionEvidence::from_provider_observation(o,t(4),t(100),t(200),i64::MAX as u64).unwrap();
+  let clock=FixtureClock(t(4));let deadline=ReadDeadline::start(t(4),t(20)).unwrap();
+  let pending_facts=facts(sm,place,t(4),member).await.unwrap();assert_eq!(pending_facts.local_grant_identities(place).unwrap().len(),root.active_scopes.len()+1);let captured=pending_facts.applied.index;
+  let (manifest2,content2)={let records=sm.qualification_records().await.unwrap();let membership=sm.applied_state().await.unwrap().1;let mut portable=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(captured)),membership,records).await.unwrap();let m=portable.snapshot.manifest().to_vec();let mut content=Vec::new();portable.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();(m,content)};
+  let places=std::iter::once(place.clone()).chain(copies.iter().map(|(p,_)|p.clone())).collect::<Vec<_>>();
+  let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
+  for (state,p) in states.iter().zip(&places){
+   let actual=facts(state,p,t(4),member).await.unwrap();
+   assert_eq!(actual.applied,pending_facts.applied);assert_eq!(actual.local_grant_identities(p).unwrap().len(),root.active_scopes.len()+1);
+  }
+  updated(apply_command(&states,entries,captured+1,control(&original_actor,RootBackupAction::Begin{purpose:pending_facts.purpose.clone(),manifest:manifest2.clone(),content_sha256:sha(&content2),required_through:t(100)})).await);
+  let(_,backup2)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();let a=backup2.attempt.unwrap();let sequence=a.sequence;assert_eq!(a.captured_archive.scopes.len(),root.active_scopes.len()+1);
+  let m2=object(a.manifest.target(),&format!("exact-root-manifest-v{sequence}"));let d2=object(a.content.target(),&format!("exact-root-content-v{sequence}"));
+  let mut next=captured+2;for (kind,original) in [(BackupSlotKind::Manifest,&m2),(BackupSlotKind::Content,&d2)]{
+   updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Start{sequence,kind,absolute_deadline:t(100)})).await);let start=PersistedLogId{term:1,node_id:1,index:next};next+=1;
+   let(_,transfer)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),1024*1024).unwrap();
+   let provider_key=root_directory_model::actor_enrollment_key(g,[5;32]).unwrap();let raw=db.read(Family::State,&provider_key).unwrap().unwrap();let(pr,enrollment)=RootActorEnrollment::decode(&raw).unwrap();let process=root_directory_model::RootActorProcess::for_actor(&enrollment).unwrap();let process_raw=db.read(Family::State,&process.key(g).unwrap()).unwrap().unwrap();
+   let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:pr,enrollment_sha256:sha(&raw),process_sha256:sha(&process_raw)};let claim_id=provider_claim_id(&transfer,sequence,kind,start,&provider).unwrap();let admission=ProviderAdmission{start_log:start,admitted_log:PersistedLogId{term:1,node_id:1,index:next},provider:provider.clone(),claim_id};
+   updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::ProviderAdmit{sequence,kind,start_log:start,provider_certificate_sha256:[5;32],provider_enrollment_revision:pr,claim_id})).await);next+=1;
+   updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Acknowledge{sequence,kind,claim:admission,original:original.clone()})).await);next+=1;
+   updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Confirm{sequence,kind,original:original.clone(),observed_sha256:original.content_sha256,retention:retention(original)})).await);next+=1;
+  }
+  let proof2=VerifiedBackupCoverage::verify(&manifest2,&route.cluster_incarnation,&route.group_id,m2.clone(),retention(&m2),&manifest2,d2.clone(),retention(&d2),content2.as_slice(),t(100),t(4),snapshot,32768,8).unwrap();
+  updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Finish{sequence,manifest:manifest2.clone(),proof:proof2.clone()})).await);let complete_log=PersistedLogId{term:1,node_id:1,index:next};next+=1;
+  let completed_facts=facts_completed(sm,place,t(4),member).await.unwrap();assert_eq!(completed_facts.completed.as_ref().unwrap().completed_at,complete_log);let parsed=SnapshotManifest::decode(&manifest2,snapshot).unwrap();
+  let mut acks=Vec::with_capacity(states.len());
+  for (state,p) in states.iter().zip(&places){
+   let local_facts=facts_completed(state,p,t(4),member).await.unwrap();
+   assert_eq!(local_facts.completed.as_ref().unwrap().completed_at,complete_log);
+   let node=local_facts.group.replica_nodes.iter().find(|node|node.placement==*p).unwrap();
+   let local=LocalRootRecoveryIdentity{process_incarnation:node.process_incarnation.clone(),certificate_sha256:node.peer_certificate_sha256};
+   if p==place{assert_eq!(local.process_incarnation,root.local.process_incarnation);assert_eq!(local.certificate_sha256,root.local.certificate_sha256);}
+   let provider=FixtureRecoveryProvider{facts:local_facts.clone(),placement:p.clone(),peer:peer.clone(),manifest:manifest2.clone(),content:content2.clone(),proof:proof2.clone(),permits:Arc::new(tokio::sync::Semaphore::new(1))};
+   let verified=verify_root_backup_session(&local_facts,p,&peer,&proof2,&parsed,&manifest2,&provider,snapshot,&clock,deadline).unwrap();
+   let final_facts=facts_completed(state,p,t(4),member).await.unwrap();
+   let ack=finish_scope_recovery_ack(&local_facts,&final_facts,p,local,&proof2,verified,&clock,deadline).unwrap();
+   assert_eq!(ack.ack.complete_grant_roster_count as usize,root.active_scopes.len()+1);acks.push(ack.ack);
+  }
+  let proof=ScopeRecoveryReleaseProof{pending:pending.clone(),completed_at:complete_log,backup:proof2.clone(),acks};let mut bad=proof.clone();bad.acks[0].complete_grant_roster_sha256=[99;32];let cmd=|v:&ScopeRecoveryReleaseProof|TypedCommand::ScopeRecoveryRelease(ScopeRecoveryReleaseCommand::from_proof(v,t(4)).unwrap());
+  assert!(matches!(apply_command(&states,entries,next,cmd(&bad)).await,TypedResponse::RootRetentionRejected{reason:RootRetentionRejection::StaleProof,..}));next+=1;assert!(db.read(Family::State,&scope_recovery_pending_key(g).unwrap()).unwrap().is_some());
+  assert!(matches!(apply_command(&states,entries,next,cmd(&proof)).await,TypedResponse::ControlApplied{applied_revision} if applied_revision==next));
+  let active=root_directory_model::ScopeRoute::decode(&db.read(Family::State,&root_directory_model::scope_key(g,pending.route.scope_id.as_slice()).unwrap()).unwrap().unwrap()).unwrap();assert!(active.permits_ordinary(&pending.route).unwrap());assert!(db.read(Family::State,&scope_recovery_pending_key(g).unwrap()).unwrap().is_none());
+  let new_floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&db.read(Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap()).unwrap().unwrap()).unwrap();assert_eq!(new_floor.floor(),proof2.applied());assert_eq!(new_floor.qualification_scope.as_deref(),Some(pending.route.scope_id.as_slice()));assert!(new_floor.floor().index>root.floor.floor().index);assert_eq!(new_floor.captured_archive.scopes.len(),root.active_scopes.len()+1);
+  let promoted=RecoveryRoleSlots::decode(&db.read(Family::State,&snapshot_admin_role::role_key(g,pending.route.scope_id.as_slice()).unwrap()).unwrap().unwrap()).unwrap();assert!(promoted.pending.is_none());assert!(promoted.current_for_floor(new_floor.floor()).is_ok());assert!(promoted.current_for_floor(root.floor.floor()).is_err());
+  let p=place.clone();let released=sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(4),member)}).await.unwrap();assert_eq!(released.local_grant_identities(place).unwrap().len(),root.active_scopes.len()+1);assert_eq!(released.floor.as_ref(),Some(&new_floor));root.floor=new_floor;root.active_scopes.push(pending.route.clone());root.next_index=next+1;
+  drop(states);let actual=sm.applied_state().await.unwrap();let records=sm.qualification_records().await.unwrap();
+  for (_,copy) in copies.iter_mut(){assert_eq!(copy.applied_state().await.unwrap(),actual);assert_eq!(copy.qualification_records().await.unwrap(),records);}
+  pending.route
+
+ }
+ #[tokio::test(flavor="multi_thread",worker_threads=2)]
+ async fn actual_root_backup_three_physical_voters_and_exact_log_prefix(){
+  use crate::{codec::MetaConfig,store_adapter::{CanonicalLogCodec,StoreAdapter,StoreLimits,StartupRelation}};
+  use openraft::storage::{RaftLogStorage,IOFlushed};
+  use openraft::type_config::TypeConfigExt;
+  let guards=[fresh(),fresh(),fresh()];
+  let place=|node_id|GroupPlacementIdentity{cluster_incarnation:b"actual-three-voter-root-qualification".to_vec(),group_id:b"root".to_vec(),node_id,storage_generation:1};
+  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+  let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
+  let batch=BatchLimits::new(512,4096,3*1024*1024,64*1024*1024).unwrap();
+  let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
+  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
+  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
+  let permits=Arc::new(tokio::sync::Semaphore::new(4));
+  let mut owners=Vec::new();
+  for (i,guard) in guards.iter().enumerate(){let dir=GroupDirectory::new(&guard.0,std::ffi::OsStr::new("db")).unwrap();
+   owners.push(StateMachine::create_new(&dir,&place(i as u64+1),batch,entry,apply,snapshot,runtime,permits.clone(),Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await.unwrap());}
+  let (db1,mut sm1)=owners.remove(0);let(db2,mut sm2)=owners.remove(0);let(db3,mut sm3)=owners.remove(0);
+  let (mut root,mut entries)={let mut copies=[(place(2),&mut sm2),(place(3),&mut sm3)];
+   qualify_initial_root_replicated(&db1,&mut sm1,&place(1),&mut copies,member,apply,snapshot).await};
+  assert_eq!(root.next_index,29);assert_eq!(entries.len(),29);assert_eq!(root.floor.floor().index,8);
+  use meta_protocol::{root_scope_model::{RootScopeSpec,RegistryProvisionPolicy},coordinator_model::CoordinatorRegistryBudget,receipt_archive_model::transfer::ArchiveNamespace,immutable_root_ref::ObjectProvider};
+  let spec=RootScopeSpec{policy:RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60000,max_members:2,max_retired:4,max_credentials:6,max_bytes:65536,members:0,retired:0,credentials:0,bytes:0}),receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[19;32],key_prefix:"fixture/coordinator".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
+  let previous_floor=root.floor.floor();
+  {
+   let mut copies=[(place(2),&mut sm2),(place(3),&mut sm3)];
+   let pending=begin_scope_replicated(&db1,&mut sm1,&place(1),&mut copies,&mut entries,&mut root,spec,b"create-original-coordinator".to_vec()).await;
+   let scope=finish_scope_replicated(&db1,&mut sm1,&place(1),&mut copies,&mut entries,member,snapshot,&mut root,pending).await;
+   assert_eq!(scope.scope_id,meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE);
+  }
+  assert!(root.floor.floor().index>previous_floor.index);assert_eq!(root.next_index as usize,entries.len());
+  let limits=StoreLimits{batch,max_entries:128,max_bytes:32*1024*1024,page_entries:8,page_bytes:4*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+  for (db,state) in [(db1,sm1),(db2,sm2),(db3,sm3)]{
+   let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
+   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+   logs.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
+   logs.save_committed(Some(entries.last().unwrap().log_id)).await.unwrap();
+   assert_eq!(logs.verify_startup_state(&state).await.unwrap(),StartupRelation::LocalConsistent);
+  }
+ }
+
+ #[tokio::test]
+ async fn actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge(){
+  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+  use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::{alias::LogIdOf,TypeConfigExt}};
+  use meta_protocol::{snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key}};
+  let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+  let place=GroupPlacementIdentity{cluster_incarnation:b"root-recovery-restart".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+  let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
+  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
+  let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
+  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
+  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
+  let limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+  let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let permits=Arc::new(tokio::sync::Semaphore::new(2));
+  let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
+  let(root,entries)=qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot).await;
+  let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
+  let last=entries.last().unwrap().log_id;let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
+  let authority:Arc<dyn SnapshotArchiveAuthority>=Arc::new(root.original_provider.clone());
+  let context=|time|GroupRecoveryRuntime{placement:place.clone(),clock:Arc::new(FixtureClock(time)),crypto:crypto.clone(),authority:authority.clone(),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
+  store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(t(4))).await.unwrap();
+  let first:LogIdOf<MetaConfig>=entries.iter().find(|e|e.log_id.index==4).unwrap().log_id;
+  let next:LogIdOf<MetaConfig>=entries.iter().find(|e|e.log_id.index==5).unwrap().log_id;
+  assert!(crate::codec::log_from_library(&next).at_or_before(root.floor.floor()));
+  // Real hydration of the exact original immutable fixture bytes via
+  // the ordinary production selection owner; never a synthetic selector.
+  let plan=sm.plan_floor_hydration(ReadDeadline::start(t(4),t(20)).unwrap()).await.unwrap().unwrap();
+  let prepared=plan.execute().await.unwrap();sm.publish_floor_hydration(prepared).await.unwrap();
+  let mut outgoing=sm.get_current_snapshot().await.unwrap().unwrap().snapshot.prepare_transfer(snapshot.max_stream_bytes,16).unwrap();
+  assert_eq!(outgoing.next_chunk().unwrap().unwrap().0,0);
+  store.purge(first).await.unwrap();
+  let command=TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(RoleIntent{route:root.route.clone(),issuer_credential:[7;32],expected_role:Some(root.actor.scoped_role_sha256),deadline:t(90),action:RoleAction::Revoke},t(5),1).unwrap());
+  let revoke_id=super::super::snapshot_admin_qualification::id(root.next_index);let revoke=openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:revoke_id,payload:openraft::entry::EntryPayload::Normal(command.clone())};
+  let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(vec![revoke],IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(revoke_id)).await.unwrap();
+  let response=apply_replicated(&[&sm],&mut Vec::new(),root.next_index,command).await;
+  assert!(matches!(response,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}));
+  let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+  let floor=GroupRecoveryFloor::decode(&db.read(Family::State,&group_recovery_floor_key(g).unwrap()).unwrap().unwrap()).unwrap();assert_eq!(floor.invalidated_at,Some(crate::codec::log_from_library(&revoke_id)));
+  assert!(store.purge(next).await.is_err());
+  assert!(outgoing.next_chunk().is_err());drop(outgoing);
+  drop(store);drop(sm);drop(db);
+  let db=GroupDb::open_existing(&dir,&super::super::physical_identity(&place).unwrap(),batch).unwrap();
+  let mut sm=StateMachine::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits.clone(),&place,crypto.clone()).await.unwrap();
+  let mut store=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),limits,permits).await.unwrap();
+  store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(t(201))).await.unwrap();
+  assert_eq!(store.get_log_state().await.unwrap().last_purged_log_id,Some(first));
+  assert_eq!(sm.applied_state().await.unwrap().0,Some(revoke_id));
+  assert!(store.purge(next).await.is_err());assert!(sm.try_create_snapshot_builder(false).await.is_none());
+  let historical=sm.get_current_snapshot().await.unwrap().unwrap();assert!(historical.snapshot.prepare_transfer(snapshot.max_stream_bytes,16).is_err());
+ }
+ #[tokio::test]
+ async fn actual_root_backup_selected_original_role_grants_and_one_shot_stage(){
+  // Controlled Ready domain fixture only. The separate signed fresh node
+  // Genesis/Ready/real provider qualification is not replaced by this test.
+  let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+  let place=GroupPlacementIdentity{cluster_incarnation:b"root-recovery-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+  let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
+  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
+  let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
+  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
+  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
+  let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await.unwrap();
+  let mut root=qualify_initial_root(&db,&mut sm,&place,member,apply,snapshot).await;
+  use meta_protocol::{root_scope_model::{RootScopeSpec,RegistryProvisionPolicy},coordinator_model::CoordinatorRegistryBudget,receipt_archive_model::transfer::ArchiveNamespace,immutable_root_ref::ObjectProvider};
+  let spec=RootScopeSpec{policy:RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60000,max_members:2,max_retired:4,max_credentials:6,max_bytes:65536,members:0,retired:0,credentials:0,bytes:0}),receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[19;32],key_prefix:"fixture/coordinator".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
+  let pending=begin_scope(&db,&mut sm,&place,&mut root,spec,b"create-original-coordinator".to_vec()).await;
+  let scope=finish_scope(&db,&mut sm,&place,member,snapshot,&mut root,pending).await;
+  assert_eq!(scope.scope_id,meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE);
+  // The fixture has a genuine root recovery anchor allocated by the same
+  // global original token command. A canonical checksummed altered snapshot
+  // with a matching reverse row but token beyond the selected counter must
+  // never publish or advance applied state.
+  let before=sm.applied_state().await.unwrap();let original=sm.qualification_records().await.unwrap();let mut forged=original.clone();
+  let execution=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID;
+  let anchor_key=state_model::authoritative_anchor_key(1,execution).unwrap();
+  let row=forged.iter_mut().find(|(family,key,_)|*family==SnapshotFamily::State&&key.as_slice()==&anchor_key[9..]).unwrap();
+  let(revision,mut anchor)=AnchorState::decode(&row.2).unwrap();anchor.anchor.fencing_token=anchor.anchor.fencing_token.checked_add(1).unwrap();
+  row.2=anchor.encode(revision).unwrap();
+  let index_key=state_model::authoritative_owner_index_key(1,&anchor.anchor.owner_id,&anchor.anchor.owner_incarnation,execution).unwrap();
+  let reverse=forged.iter_mut().find(|(family,key,_)|*family==SnapshotFamily::Auxiliary&&key.as_slice()==&index_key[9..]).unwrap();
+  reverse.2=state_model::OwnerIndex{token:anchor.anchor.fencing_token,version:anchor.version}.encode(revision).unwrap();
+  let next=super::super::snapshot_admin_qualification::id(before.0.unwrap().index+1);
+  let denied=match sm.fixture_snapshot(Some(next),before.1.clone(),forged).await{
+   Ok(s)=>sm.install_snapshot(&s.meta,s.snapshot).await.unwrap_err(),Err(e)=>e,
+  };
+  assert!(denied.to_string().contains("snapshot execution fencing token exceeds sole selected global highwater"),"{denied}");
+  assert_eq!(sm.applied_state().await.unwrap(),before);assert_eq!(sm.qualification_records().await.unwrap(),original);
   drop(sm);drop(db);
  }
 }

@@ -1,0 +1,130 @@
+//! Original two archive positive qualification scenarios on genuine selected
+//! Stage14/16 and the sole authenticated ExecutionOwner receipt. Current
+//! maintenance must produce a later proven physical floor before these
+//! positives can pass. No seeding ordinary anchors or fabricated fence.
+use super::{StateMachine,ApplyLimits,SnapshotRuntimeLimits,physical_identity};
+use super::execution_domain_native::{QualifiedExecutionFixture,qualify_execution_domain,fixture_sign};
+use super::root_recovery_local::tests as root;
+use meta_storage::{GroupDb,GroupDirectory,BatchLimits,Family};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedCommand,TypedResponse},storage_model::{MembershipLimits,PersistedLogId},snapshot_model::{SnapshotLimits,SnapshotManifest},entry_model::EntryLimits,state_model::{self,GroupPlacementIdentity,ReceiptBudget,AnchorState,OwnerIndex},root_directory_model::{self,EXECUTION_OWNER_SCOPE,ROOT_DIRECTORY_SCOPE,RootActorEnrollment,RootActorProcess,RootActorRole},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_emergency::{RootEmergencyCommand,RootEmergencyIntent,PreviousRootAnchor},execution_owner_model::{ExecutionAction,ExecutionOwnerIntent,ExecutionOwnerCommand,ExecutionOwnerOutcome},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ReceiptKind,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence,ArchiveAdmissionProof},transfer::{ArchiveAuthority,ArchiveActor,ArchiveTransferState,SlotKind,SlotPhase},safety::{FixedRetentionEvidence,ArchiveSafetyBarrier},backup_proof::VerifiedBackupCoverage,index_pages::{read_path,prepare_page}},immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES},storage_model::CodecError};
+use openraft::{storage::RaftStateMachine,RaftSnapshotBuilder};
+use sha2::{Digest,Sha256};
+use std::{path::PathBuf,sync::{Arc,atomic::{AtomicU64,Ordering}},fs};
+fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
+fn sha(b:&[u8])->[u8;32]{Sha256::digest(b).into()}
+fn value(db:&GroupDb,f:Family,k:&[u8])->Vec<u8>{db.read(f,k).unwrap().unwrap()}
+fn generation(db:&GroupDb)->u64{state_model::decode_active_generation(&value(db,Family::HardState,state_model::ACTIVE_GENERATION_KEY)).unwrap()}
+fn scope()->&'static[u8]{EXECUTION_OWNER_SCOPE}
+fn root_operator()->[u8;32]{let raw="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";let mut out=[0;32];for(i,p)in raw.as_bytes().chunks_exact(2).enumerate(){out[i]=u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()}out}
+static ID:AtomicU64=AtomicU64::new(1);
+struct Fixture{path:PathBuf,dir:GroupDirectory,place:GroupPlacementIdentity,batch:BatchLimits,entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,crypto:Arc<rustls::crypto::CryptoProvider>}
+impl Fixture{
+ fn new()->Self{
+  let path=std::env::temp_dir().join(format!("meta-archive-positive-{}-{}",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));let mut d=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;d.mode(0o700);}d.create(&path).unwrap();let path=fs::canonicalize(path).unwrap();
+  let dir=GroupDirectory::new(&path,std::ffi::OsStr::new("db")).unwrap();let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};let features=1|4|8|32|64|128|256;
+  Self{path,dir,place:GroupPlacementIdentity{cluster_incarnation:b"actual-archive-positive".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1},batch:BatchLimits::new(4096,16384,4*1024*1024,128*1024*1024).unwrap(),entry:EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features},apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024},snapshot:SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:16*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024},runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:16*1024*1024},crypto:Arc::new(rustls::crypto::aws_lc_rs::default_provider())}
+ }
+ async fn qualified(&self)->(GroupDb,StateMachine,QualifiedExecutionFixture){
+  let(db,mut sm)=StateMachine::create_new(&self.dir,&self.place,self.batch,self.entry,self.apply,self.snapshot,self.runtime,Arc::new(tokio::sync::Semaphore::new(2)),self.crypto.clone()).await.unwrap();
+  let(root,_)=root::qualify_initial_root_replicated_at_with_signer(&db,&mut sm,&self.place,&mut [],self.entry.membership,self.apply,self.snapshot,t(0),sha(&root_operator()),1).await;
+  let execution=qualify_execution_domain(&db,&mut sm,&self.place,root,self.entry.membership,self.snapshot,self.apply,&self.crypto).await;(db,sm,execution)
+ }
+ async fn reopen(&self)->(GroupDb,StateMachine){let db=GroupDb::open_existing(&self.dir,&physical_identity(&self.place).unwrap(),self.batch).unwrap();let sm=StateMachine::claim(db.clone(),self.batch,self.entry,self.apply,self.snapshot,self.runtime,Arc::new(tokio::sync::Semaphore::new(2)),&self.place,self.crypto.clone()).await.unwrap();(db,sm)}
+}
+impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.path).unwrap();}}
+async fn apply(sm:&StateMachine,e:&mut QualifiedExecutionFixture,c:TypedCommand)->TypedResponse{let r=root::apply_replicated(&[sm],&mut Vec::new(),e.root.next_index,c).await;e.root.next_index+=1;r}
+fn budget(db:&GroupDb)->ReceiptBudget{ReceiptBudget::decode(&value(db,Family::State,&state_model::receipt_budget_key(generation(db),scope()).unwrap())).unwrap().1}
+fn archive_policy(db:&GroupDb)->(ArchiveRetentionPolicy,Vec<u8>){let b=value(db,Family::State,&state_model::archive_retention_key(generation(db),scope()).unwrap());(ArchiveRetentionPolicy::decode(&b).unwrap().1,b)}
+fn archive_root(db:&GroupDb)->(ArchiveRoot,ArchiveLimits){let limits=archive_policy(db).0.limits(&budget(db)).unwrap();let root=ArchiveRoot::decode(&value(db,Family::State,&state_model::archive_root_key(generation(db),scope()).unwrap()),limits).unwrap().1;(root,limits)}
+fn transfer(db:&GroupDb)->ArchiveTransferState{let (_,l)=archive_root(db);ArchiveTransferState::decode(&value(db,Family::State,&state_model::archive_transfer_key(generation(db),scope()).unwrap()),l.max_object_bytes).unwrap().1}
+fn control(db:&GroupDb,route:&MetaScopeRoute,authority:&ArchiveAuthority,action:ArchiveAction,at:i64)->TypedCommand{let(r,l)=archive_root(db);let(_,p)=archive_policy(db);TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(at),r.commitment(l).unwrap(),sha(&p),authority,&action,l).unwrap())}
+fn updated(reply:TypedResponse){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"expected actual archive control success: {reply:?}")}
+fn denied(reply:TypedResponse){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(_),..}),"expected actual archive denial: {reply:?}")}
+async fn scoped_role(db:&GroupDb,sm:&mut StateMachine,e:&mut QualifiedExecutionFixture,who:ArchiveActor,credential:[u8;32],old:Option<[u8;32]>,at:i64)->ArchiveAuthority{
+ let g=generation(db);let q=ScopeRecoveryQualified::decode(&value(db,Family::State,&scope_recovery_qualified_key(g,scope()).unwrap())).unwrap();let current=root_directory_model::ScopeRoute::decode(&value(db,Family::State,&root_directory_model::scope_key(g,scope()).unwrap())).unwrap();let(policy,raw)=archive_policy(db);let prior=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let witness=ScopedArchiveAuthority::from_selected(&q,&current,&policy,&budget(db),prior).unwrap();
+ let c=ScopedAdminRoleCommand::new(RoleIntent{route:e.route.clone(),issuer_credential:credential,expected_role:old,deadline:t(90),action:RoleAction::IssueScopedArchive{actor:who.clone(),capabilities:INSTALL|RETENTION,expires_at:t(90),witness,expected_policy_sha256:sha(&raw)}},t(at),1).unwrap();
+ let reply=apply(sm,e,TypedCommand::SnapshotArchiveAdminRole(c)).await;let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=reply else{panic!("actual scoped archive role {reply:?}")};ArchiveAuthority{actor:who,credential_sha256:credential,scoped_role_sha256:record_sha256}
+}
+fn renew(e:&QualifiedExecutionFixture,op:&[u8],at:i64,deadline:i64,evidence:Option<ArchiveAdmissionEvidence>)->TypedCommand{
+ let intent=ExecutionOwnerIntent{operation_id:op.to_vec(),execution_id:String::new(),owner:e.coordinator.clone(),absolute_deadline:t(deadline),action:ExecutionAction::RenewOwned{lease_millis:60_000}};
+ TypedCommand::ExecutionOwner(ExecutionOwnerCommand::from_intent(&intent,e.route.clone(),e.certificate,e.enrollment_revision,t(at),1,evidence).unwrap())
+}
+/// Require the actual current physical recovery floor and selected original
+/// backup manifest to cover the new state. Current Stage16 only has the older
+/// capture; the real FloorAdvance must qualify a later one, not forge a seal.
+async fn current_backup(db:&GroupDb,sm:&mut StateMachine,limits:SnapshotLimits,minimum:PersistedLogId)->VerifiedBackupCoverage{
+ let latest=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&value(db,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(generation(db)).unwrap())).unwrap();
+ assert!(minimum.at_or_before(floor.floor())&&floor.floor().at_or_before(latest),"actual FloorAdvance of ordinary receipt state is required before archive safety");
+ let manifest={let mut b=sm.get_snapshot_builder().await;let snapshot=b.build_snapshot().await.unwrap();snapshot.snapshot.manifest().to_vec()};let m=SnapshotManifest::decode(&manifest,limits).unwrap();assert_eq!(m.last_applied,Some(floor.floor()));floor.backup.require_selected_manifest(&manifest,limits).unwrap();floor.backup
+}
+struct Empty;impl OriginalIndexReader for Empty{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("empty selected archive has no provider page")}}
+struct Page(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for Page{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if o!=&self.0{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
+fn target(db:&GroupDb,kind:SlotKind,bytes:&[u8])->ImmutableObjectTarget{let s=transfer(db);ImmutableObjectTarget{provider:s.namespace.provider,scope_sha256:s.namespace.scope_sha256,object_key:s.next_key(kind).unwrap(),size_bytes:bytes.len()as i64,content_sha256:sha(bytes)}}
+fn object(t:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:t.provider,scope_sha256:t.scope_sha256,object_key:t.object_key.clone(),version_id:version.into(),size_bytes:t.size_bytes,content_sha256:t.content_sha256}}
+fn fixed(o:&ImmutableObjectRef,at:i64,l:ArchiveLimits)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(o,t(at),t(200),t(300),l.max_object_bytes).unwrap()}
+async fn prepare(f:&Fixture)->(GroupDb,StateMachine,QualifiedExecutionFixture,ArchiveAuthority,Vec<u8>,Vec<u8>,ArchiveAdmissionEvidence){
+ let(db,mut sm,mut e)=f.qualified().await;let who=e.root.actor.actor.clone();let credential=e.root.actor.credential_sha256;
+ let actor=scoped_role(&db,&mut sm,&mut e,who,credential,None,5).await;
+ let TypedResponse::ExecutionOwner(acquired)=e.operation(&db,&sm,b"acquire", "parent",ExecutionAction::AcquireFresh{lease_millis:60_000},6,20).await else{panic!("actual nonempty acquire")};assert!(matches!(acquired.outcome,ExecutionOwnerOutcome::Anchor{..}));
+ let evidence=super::execution_domain_native::empty_evidence(&db,scope());let c=renew(&e,b"old",10,20,Some(evidence.clone()));let TypedResponse::ExecutionOwner(r)=apply(&sm,&mut e,c).await else{panic!("actual bulk renew")};assert!(matches!(&r.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.len()==1));let original=state_model::receipt_key(generation(&db),scope(),b"old").unwrap();let raw=value(&db,Family::Auxiliary,&original);let acquired=value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap());
+ let c=renew(&e,b"never",11,50,None);assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveUnavailable{..}));
+ let c=renew(&e,b"later",30,80,Some(evidence.clone()));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));assert_eq!(budget(&db).used_count,3);
+ let c=control(&db,&e.route,&actor,ArchiveAction::AdvanceWatermark,30);denied(apply(&sm,&mut e,c).await);
+ (db,sm,e,actor,raw,acquired,evidence)
+}
+async fn issue_and_start(f:&Fixture,db:&GroupDb,sm:&mut StateMachine,e:&mut QualifiedExecutionFixture,actor:&ArchiveAuthority,raw:&[u8])->(u64,ImmutableObjectRef){
+ let minimum=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let backup=current_backup(db,sm,f.snapshot,minimum).await;let c=control(db,&e.route,actor,ArchiveAction::IssueSafetyBarrier{backup},30);updated(apply(sm,e,c).await);
+ let c=control(db,&e.route,actor,ArchiveAction::AdvanceWatermark,30);updated(apply(sm,e,c).await);
+ let (policy,_)=archive_policy(db);assert_eq!(policy.safe_before,t(29));assert!(policy.safe_through_revision>=state_model::decode_operation_receipt(raw,32768,8).unwrap().applied_revision().unwrap());
+ let t=target(db,SlotKind::Receipt,raw);let chunk=object(&t,"original-chunk-fixture-version");let sequence=transfer(db).highwater+1;
+ let c=control(db,&e.route,actor,ArchiveAction::Begin{operation_id:b"old".to_vec(),target:t},30);updated(apply(sm,e,c).await);
+ let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt},30);updated(apply(sm,e,c).await);
+ let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt},30);denied(apply(sm,e,c).await);
+ assert_eq!(value(db,Family::Auxiliary,&state_model::receipt_key(generation(db),scope(),b"old").unwrap()),raw);
+ (sequence,chunk)
+}
+pub(super) async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
+ let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,evidence)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let (root,l)=archive_root(&db);
+ let c=control(&db,&e.route,&actor,ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,original:chunk.clone()},30);updated(apply(&sm,&mut e,c).await);
+ let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,30,l)},30);updated(apply(&sm,&mut e,c).await);
+ let receipt=state_model::decode_operation_receipt(&raw,32768,8).unwrap();let leaf=ArchiveLeaf{scope_id:scope().to_vec(),operation_id:b"old".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap(),absolute_deadline:t(20),applied_revision:receipt.applied_revision().unwrap(),object:chunk,offset:0,length:raw.len()as u64,receipt_sha256:sha(&raw)};
+ let path=read_path(&root,&transfer(&db),scope(),b"old",&mut Empty,l,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,l).unwrap();let it=target(&db,SlotKind::Index,&page);let index=object(&it,"original-index-fixture-version");
+ let retire=||ArchiveAction::Retire{sequence,leaf:leaf.clone(),path:path.clone(),index:index.clone()};
+ for action in [ArchiveAction::ReserveIndex{sequence,leaf:leaf.clone(),path:path.clone(),target:it},ArchiveAction::Start{sequence,kind:SlotKind::Index},ArchiveAction::Acknowledge{sequence,kind:SlotKind::Index,original:index.clone()}]{let c=control(&db,&e.route,&actor,action,30);updated(apply(&sm,&mut e,c).await);}
+ let c=control(&db,&e.route,&actor,retire(),30);denied(apply(&sm,&mut e,c).await);let hot=state_model::receipt_key(generation(&db),scope(),b"old").unwrap();assert_eq!(value(&db,Family::Auxiliary,&hot),raw);
+ let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Index,original:index.clone(),observed_sha256:sha(&page),retention:fixed(&index,30,l)},30);updated(apply(&sm,&mut e,c).await);
+ let before=budget(&db);let c=control(&db,&e.route,&actor,retire(),30);assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));assert_eq!(db.read(Family::Auxiliary,&hot).unwrap(),None);let after=budget(&db);assert_eq!(after.used_count,before.used_count-1);assert_eq!(after.used_count,2);assert_eq!(after.used_bytes,before.used_bytes-(hot.len()+raw.len())as u64);
+ assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap()),acquired);let(root,l)=archive_root(&db);assert_eq!(root.count,1);let transferred=transfer(&db);assert!(transferred.active.is_idle());assert_eq!(transferred.highwater,sequence);
+ let c=renew(&e,b"next",31,40,Some(evidence));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveUnavailable{..}));
+ let mut reader=Page(index,page);let path=read_path(&root,&transferred,scope(),b"old",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let archived=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:Some(raw.clone())},l).unwrap();
+ let view=db.read_view().unwrap();let recovered=meta_state_machine::decide_selected(&view,generation(&db),e.root.next_index-1,meta_state_machine::OperationIdentity{scope:scope(),operation:b"old",kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap()},Some(&archived),None).unwrap();assert_eq!(recovered,meta_protocol::receipt_archive_model::retention::AdmissionDecision::ExactReplay(receipt));drop(view);
+ let path=read_path(&root,&transferred,scope(),b"next",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let absent=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:None},l).unwrap();let c=renew(&e,b"next",31,40,Some(absent));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));
+ let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
+}
+/// Original independently signed operator recovery request against the exact
+/// current root/admin/anchor/process/transfer state. Current product pre-release
+/// restriction rejects it until genuine post-release higher-fence authority
+/// and all-scope UNKNOWN preservation are implemented. No synthetic new token.
+async fn higher_fence(f:&Fixture,db:&GroupDb,sm:&StateMachine,e:&mut QualifiedExecutionFixture)->ArchiveActor{
+ let g=generation(db);let marker=RootGenesisCommitment::decode(&value(db,Family::HardState,ROOT_GENESIS_KEY)).unwrap();let cert=e.root.actor.credential_sha256;let old_raw=value(db,Family::State,&root_directory_model::actor_enrollment_key(g,cert).unwrap());let(rev,old)=RootActorEnrollment::decode(&old_raw).unwrap();let process=value(db,Family::State,&RootActorProcess::for_actor(&old).unwrap().key(g).unwrap());
+ let ar=value(db,Family::State,&state_model::authoritative_anchor_key(g,&e.root.actor.actor.execution_id).unwrap());let(_,a)=AnchorState::decode(&ar).unwrap();let ix=value(db,Family::Auxiliary,&state_model::authoritative_owner_index_key(g,&a.anchor.owner_id,&a.anchor.owner_incarnation,&a.anchor.execution_id).unwrap());let(_,oi)=OwnerIndex::decode(&ix).unwrap();
+ let role=value(db,Family::State,&meta_protocol::snapshot_admin_role::role_key(g,ROOT_DIRECTORY_SCOPE).unwrap());let transfer=value(db,Family::State,&state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap());let backup=value(db,Family::State,&meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap());
+ let mut next=old.clone();next.active=true;next.certificate_sha256=[19;32];next.process_incarnation="actual-higher-fence-root-admin".into();assert_eq!(next.role,RootActorRole::Administrator);
+ let intent=RootEmergencyIntent{route:e.root.route.clone(),operation_id:b"archive-emergency-recover".to_vec(),root_genesis_sha256:marker.root_genesis_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,old_certificate:cert,old_enrollment_revision:rev,old_enrollment_sha256:sha(&old_raw),old_process_sha256:sha(&process),old_anchor:Some(PreviousRootAnchor{token:oi.token,version:oi.version,anchor_sha256:sha(&ar),owner_index_sha256:sha(&ix)}),old_scope_role_sha256:Some(sha(&role)),transfer_sha256:sha(&transfer),backup_transfer_sha256:sha(&backup),new_administrator:next,not_before:t(31),absolute_deadline:t(90),lease_millis:60_000};let body=intent.canonical_bytes().unwrap();let c=RootEmergencyCommand{canonical_body:body.clone(),operator_key:root_operator(),signature:fixture_sign(&f.crypto,&body).to_vec(),presented_certificate_sha256:[19;32],observed_at:t(31),archive_evidence:Some(e.root.evidence.clone())};c.verify(&marker,&f.crypto).unwrap();
+ let reply=apply(sm,e,TypedCommand::RootEmergency(c)).await;let TypedResponse::RootEmergency(r)=reply else{panic!("actual post-release signed higher-fence recovery required: {reply:?}")};assert!(r.anchor.fencing_token>a.anchor.fencing_token);ArchiveActor{execution_id:r.anchor.execution_id,owner_id:r.anchor.owner_id,owner_incarnation:r.anchor.owner_incarnation,fencing_token:r.anchor.fencing_token}
+}
+pub(super) async fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack(){
+ let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,_)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let old_transfer=transfer(&db);
+ let holder=higher_fence(&f,&db,&sm,&mut e).await;let authority=scoped_role(&db,&mut sm,&mut e,holder,[19;32],Some(actor.scoped_role_sha256),31).await;
+ let c=control(&db,&e.route,&authority,ArchiveAction::ClaimRecovery{sequence},31);updated(apply(&sm,&mut e,c).await);
+ let tk=state_model::archive_transfer_key(generation(&db),scope()).unwrap();let bk=state_model::archive_safety_key(generation(&db),scope()).unwrap();let before=value(&db,Family::State,&tk);let barrier=value(&db,Family::State,&bk);
+ let backup=e.root.floor.backup.clone();let c=control(&db,&e.route,&authority,ArchiveAction::RebindRecoveryBarrier{sequence,prior_barrier_sha256:sha(&barrier),backup,receipt:None,index:None},31);denied(apply(&sm,&mut e,c).await);assert_eq!(value(&db,Family::State,&tk),before);assert_eq!(value(&db,Family::State,&bk),barrier);
+ let mut foreign=actor.clone();foreign.credential_sha256=[33;32];let ack=||ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,original:chunk.clone()};let c=control(&db,&e.route,&foreign,ack(),31);denied(apply(&sm,&mut e,c).await);
+ let c=control(&db,&e.route,&actor,ack(),31);updated(apply(&sm,&mut e,c).await);
+ let minimum=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let backup=current_backup(&db,&mut sm,f.snapshot,minimum).await;let c=control(&db,&e.route,&authority,ArchiveAction::RebindRecoveryBarrier{sequence,prior_barrier_sha256:sha(&barrier),backup,receipt:None,index:None},31);updated(apply(&sm,&mut e,c).await);
+ let selected=transfer(&db);assert_eq!(selected.highwater,old_transfer.highwater);assert!(matches!(&selected.active.receipt().unwrap().receipt.phase,SlotPhase::Acknowledged(starter,o) if starter==&actor&&o==&chunk));let(root,l)=archive_root(&db);assert_eq!(root.count,0);
+ let(_,new)=ArchiveSafetyBarrier::decode(&value(&db,Family::State,&bk),l.max_object_bytes).unwrap();let verified=new.verified.unwrap();assert_eq!(verified.actor,authority);let proof=verified.recovery.unwrap();assert_eq!(proof.sequence,sequence);assert_eq!(proof.prior_actor,actor);
+ assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"old").unwrap()),raw);assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap()),acquired);
+ let c=control(&db,&e.route,&authority,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,31,l)},31);updated(apply(&sm,&mut e,c).await);
+ let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
+}

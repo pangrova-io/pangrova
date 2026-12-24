@@ -10,7 +10,7 @@ use sha2::{Digest,Sha256};
 use std::{collections::BTreeMap,future::Future,io,time::Duration,sync::{Arc,RwLock}};
 use tonic::{Request,Response,Status,Streaming,transport::{Certificate,Identity,Server,ServerTlsConfig}};
 use tokio::{net::TcpListener,sync::{Semaphore,OwnedSemaphorePermit}};
-use tokio_stream::wrappers::TcpListenerStream;
+use crate::bounded_transport::{bounded_incoming,payload_charge};
 
 fn invalid(s:&str)->Status{Status::invalid_argument(s.to_owned())}
 fn required<T>(v:Option<T>,name:&str)->Result<T,Status>{v.ok_or_else(||invalid(name))}
@@ -30,6 +30,18 @@ pub struct PeerAssignment {
 pub trait CommittedPeerResolver:Send+Sync+'static{
     fn resolve<'a>(&'a self,verified_leaf_sha256:[u8;32],target:&'a GroupPlacementIdentity)
         ->impl Future<Output=io::Result<PeerAssignment>>+Send+'a;
+}
+/// Explicit root-to-pending-target witness authority. The actual host
+/// implementation re-reads the same original root quorum before each call.
+pub struct GroupBootstrapCollectorClaim{
+    pub root:GroupPlacementIdentity,pub root_process:Vec<u8>,pub root_certificate:[u8;32],
+    pub root_membership:meta_protocol::storage_model::PersistedLogId,
+    pub target:GroupPlacementIdentity,pub root_created:meta_protocol::storage_model::PersistedLogId,
+    pub manifest_sha256:[u8;32],pub authorization_sha256:[u8;32],
+}
+pub trait PendingGroupBootstrapAuthority:Send+Sync{
+    fn authorize<'a>(&'a self,claim:&'a GroupBootstrapCollectorClaim,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
+        ->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap>>+Send+'a>>;
 }
 #[derive(Clone)]
 struct ClaimedRoute {
@@ -117,7 +129,7 @@ struct GroupPeer<R>{placement:GroupPlacementIdentity,ingress:PeerIngress<TlsPeer
 /// A single dedicated listener hosts the exact one/many local Raft owners.
 /// The route is selected only from pre-enrolled actual local placement; every
 /// RPC still resolves authenticated current committed peer authority.
-pub struct PeerService<R>{local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,recovery_timeout:Duration,admission:Arc<Semaphore>,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,max_per_connection:usize}
+pub struct PeerService<R>{bootstrap_authority:Option<Arc<dyn PendingGroupBootstrapAuthority>>,local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,recovery_timeout:Duration,admission:Arc<Semaphore>,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,directory_admission:Arc<Semaphore>,max_per_connection:usize,max_connections:usize}
 /// Bounded process-local routing index only. Registration does NOT grant
 /// peer authority: every method still checks the independently committed
 /// resolver and the actual group-owned limits. Same actual Arc is retained.
@@ -141,19 +153,22 @@ impl<R:CommittedPeerResolver> PeerGroupRegistration<R>{
 impl<R:CommittedPeerResolver> PeerService<R>{
     pub fn new(groups:Vec<Arc<RunningGroup>>,resolver:Arc<R>,archive_authority:Arc<dyn SnapshotArchiveAuthority>,max_groups:usize,timeout:Duration,
         admission:Arc<Semaphore>,max_per_connection:usize,local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,
-        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,recovery_timeout:Duration,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>)->io::Result<(Self,PeerGroupRegistration<R>)>{
-        if groups.is_empty()||groups.len()>max_groups||timeout.is_zero()||recovery_timeout.is_zero()||max_per_connection==0||admission.is_closed()||recovery_admission.is_closed()||role_admission.is_closed()||
+        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,recovery_timeout:Duration,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,directory_admission:Arc<Semaphore>,bootstrap_authority:Option<Arc<dyn PendingGroupBootstrapAuthority>>)->io::Result<(Self,PeerGroupRegistration<R>)>{
+        if groups.is_empty()||groups.len()>max_groups||timeout.is_zero()||recovery_timeout.is_zero()||max_per_connection==0||admission.is_closed()||recovery_admission.is_closed()||role_admission.is_closed()||directory_admission.is_closed()||
+            [&admission,&recovery_admission,&role_admission].into_iter().any(|p|Arc::ptr_eq(p,&directory_admission))||
             Arc::ptr_eq(&admission,&recovery_admission)||Arc::ptr_eq(&admission,&role_admission)||Arc::ptr_eq(&recovery_admission,&role_admission)||
             local_recovery.process_incarnation.is_empty()||local_recovery.process_incarnation.len()>128||local_recovery.certificate_sha256==[0;32]{
             return Err(io::Error::other("positive bounded peer host/group admission required"))
         }
+        let max_connections=[&admission,&recovery_admission,&role_admission,&directory_admission].into_iter().try_fold(0usize,|n,p|n.checked_add(p.available_permits()).ok_or_else(||io::Error::other("peer admission count overflow")))?;
+        payload_charge(max_connections,max_per_connection,wire::canonical_codec::MAX_WIRE_BYTES)?;
         let cluster=groups[0].placement().cluster_incarnation.clone();
         let index=Arc::new(RwLock::new(BTreeMap::new()));
         let registration=PeerGroupRegistration{groups:index.clone(),cluster,resolver,archive_authority,max_groups};
         for group in groups{registration.register(group)?}
         // Fixed canonical cap is already included in actual host-wide
         // reservation. Every group-specific smaller limit is still checked.
-        Ok((Self{local_recovery,clock,groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,recovery_timeout,admission,recovery_admission,role_admission,max_per_connection},registration))
+        Ok((Self{bootstrap_authority,local_recovery,clock,groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,recovery_timeout,admission,recovery_admission,role_admission,directory_admission,max_per_connection,max_connections},registration))
     }
     fn group(&self,claim:&ClaimedRoute)->Result<Arc<GroupPeer<R>>,Status>{
         let map=self.groups.read().map_err(|_|Status::unavailable("peer routing index unavailable"))?;
@@ -239,6 +254,19 @@ impl<R:CommittedPeerResolver> PeerService<R>{
             immutable_archive_proof_sha256:ack.immutable_archive_proof_sha256.to_vec(),retained_through:Some(super::anchor_service::wire_time(ack.retained_through)),
         })
     }
+    async fn scope_recovery_request(&self,request:Request<wire::PeerRootRecoveryRequest>)->Result<wire::PeerScopeRecoveryAck,Status>{
+        let leaf=certificate(&request)?;let req=request.into_inner();let route=required(req.route,"peer scope recovery route")?;
+        let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};let slot=self.group(&context.claim)?;
+        if req.canonical_snapshot_manifest.is_empty()||req.canonical_snapshot_manifest.len()>slot.limits.snapshot.max_manifest_bytes{return Err(invalid("scope recovery manifest exceeds actual group bound"))}
+        let commitment:[u8;32]=req.backup_proof_sha256.try_into().map_err(|_|invalid("exact backup proof SHA-256"))?;
+        if commitment==[0;32]{return Err(invalid("zero scope backup proof"))}
+        let completion=meta_raft::codec::log_from_library(&id(required(req.completed_at,"original completed full LogId")?)?);
+        let absolute=super::anchor_service::time(required(req.absolute_deadline,"scope recovery absolute deadline")?)?;
+        let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(self.clock.now().map_err(peer_error)?,absolute,self.recovery_timeout).map_err(|_|Status::deadline_exceeded("scope recovery deadline"))?;
+        let ack=slot.ingress.scope_recovery_ack(&context,self.local_recovery.clone(),completion,commitment,req.canonical_snapshot_manifest,self.clock.clone(),deadline).await.map_err(peer_error)?;
+        if ack.node_id!=context.claim.target.node_id||ack.storage_generation!=context.claim.target.storage_generation||ack.peer_certificate_sha256!=self.local_recovery.certificate_sha256||ack.process_incarnation!=self.local_recovery.process_incarnation||ack.immutable_backup_sha256!=commitment{return Err(Status::permission_denied("scope recovery responder identity differs"))}
+        Ok(wire::PeerScopeRecoveryAck{reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),process_incarnation:ack.process_incarnation,peer_certificate_sha256:ack.peer_certificate_sha256.to_vec(),local_applied:Some(encode_id(meta_raft::codec::log_to_library(ack.local_applied))),complete_grant_roster_sha256:ack.complete_grant_roster_sha256.to_vec(),complete_grant_roster_count:Some(u32::from(ack.complete_grant_roster_count)),immutable_backup_sha256:ack.immutable_backup_sha256.to_vec(),retained_through:Some(super::anchor_service::wire_time(ack.retained_through))})
+    }
     async fn backup_provider_role_request(&self,request:Request<wire::PeerBackupProviderRoleRequest>)->Result<wire::PeerBackupProviderRoleResponse,Status>{
         let leaf=certificate(&request)?;let req=request.into_inner();let route=required(req.route,"backup provider root peer route")?;
         let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};let slot=self.group(&context.claim)?;
@@ -255,6 +283,87 @@ impl<R:CommittedPeerResolver> PeerService<R>{
             process_incarnation:self.local_recovery.process_incarnation.clone(),peer_certificate_sha256:self.local_recovery.certificate_sha256.to_vec(),
             applied:Some(encode_id(meta_raft::codec::log_to_library(applied))),provider_certificate_sha256:p.certificate_sha256.to_vec(),
             provider_enrollment_revision:Some(p.enrollment_revision),provider_enrollment_sha256:p.enrollment_sha256.to_vec(),permanent_process_sha256:p.process_sha256.to_vec()})
+    }
+    /// Remote-only nonroot placement authority. Unlike same-group
+    /// consensus RPCs, actual root strong-consistency verifies this
+    /// requester is currently enrolled in its own requested group.
+    async fn directory_placement_observation(&self,raw:&wire::PeerDirectoryPlacementRequest,leaf:[u8;32],
+        pending:Option<(meta_protocol::storage_model::PersistedLogId,[u8;32])>)->Result<meta_raft::state_machine::DirectoryPlacementObservation,Status>{
+        let root=GroupPlacementIdentity{cluster_incarnation:raw.cluster_incarnation.clone(),group_id:raw.root_group_id.clone(),
+            node_id:required(raw.root_node_id,"root node presence")?,storage_generation:required(raw.root_storage_generation,"root storage generation")?};
+        let requester=GroupPlacementIdentity{cluster_incarnation:raw.cluster_incarnation.clone(),group_id:raw.requester_group_id.clone(),
+            node_id:required(raw.requester_node_id,"nonroot requester node presence")?,storage_generation:required(raw.requester_storage_generation,"nonroot storage generation")?};
+        root.encode().map_err(|_|invalid("root placement identity"))?;requester.encode().map_err(|_|invalid("requester placement identity"))?;
+        if requester.group_id==root.group_id||raw.requester_process_incarnation.is_empty()||raw.requester_process_incarnation.len()>128{return Err(Status::permission_denied("exact nonroot requester role required"))}
+        let slot={let map=self.groups.read().map_err(|_|Status::unavailable("root directory listener unavailable"))?;
+            map.get(&root.group_id).filter(|g|g.placement==root).cloned().ok_or_else(||Status::permission_denied("exact root responder placement required"))?};
+        let absolute=super::anchor_service::time(required(raw.absolute_deadline.clone(),"root directory deadline")?)?;
+        let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute)
+            .map_err(|_|Status::deadline_exceeded("root directory deadline"))?;
+        let result=match pending{
+            None=>slot.ingress.directory_placement(requester,raw.requester_process_incarnation.clone(),leaf,self.local_recovery.clone(),deadline,self.clock.clone()).await,
+            Some((created,digest))=>slot.ingress.pending_directory_placement(requester,raw.requester_process_incarnation.clone(),leaf,self.local_recovery.clone(),created,digest,deadline,self.clock.clone()).await,
+        }.map_err(|e|match e{
+            meta_raft::state_machine::ReadFailure::PermissionDenied=>Status::permission_denied("current exact nonroot enrollment denied"),
+            meta_raft::state_machine::ReadFailure::DeadlineExceeded=>Status::deadline_exceeded("root placement deadline"),
+            _=>Status::unavailable("fresh current root placement unavailable"),
+        })?;
+        let root_bound=meta_protocol::root_directory_model::max_group_encoded_bytes().map_err(|_|Status::internal("root directory bound"))?;
+        let group_bound=if pending.is_some(){meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(|_|Status::internal("pending group witness bound"))?}else{root_bound};
+        if result.root_descriptor.len()>root_bound||result.group_descriptor.len()>group_bound||result.qualified_witness.as_ref().is_some_and(|v|v.len()>meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().unwrap_or(0)){return Err(Status::internal("actual root directory descriptor bound exceeded"))}
+        Ok(result)
+    }
+    async fn directory_placement_request(&self,request:Request<wire::PeerDirectoryPlacementRequest>)->Result<wire::PeerDirectoryPlacementResponse,Status>{
+        let leaf=certificate(&request)?;let raw=request.into_inner();
+        let result=self.directory_placement_observation(&raw,leaf,None).await?;
+        Ok(wire::PeerDirectoryPlacementResponse{original:Some(raw),canonical_root_descriptor:result.root_descriptor,canonical_requester_group_descriptor:result.group_descriptor,canonical_qualified_group_witness:result.qualified_witness.ok_or_else(||Status::internal("exact current qualified witness missing"))?,
+            root_applied:Some(encode_id(meta_raft::codec::log_to_library(result.applied))),
+            responder_process_incarnation:self.local_recovery.process_incarnation.clone(),responder_certificate_sha256:self.local_recovery.certificate_sha256.to_vec()})
+    }
+    async fn group_bootstrap_applied_request(&self,request:Request<wire::PeerGroupBootstrapAppliedRequest>)->Result<wire::PeerGroupBootstrapAppliedResponse,Status>{
+        let root_certificate=certificate(&request)?;let raw=request.into_inner();
+        let group=|group_id:Vec<u8>,node:Option<u64>,generation:Option<u64>|->Result<GroupPlacementIdentity,Status>{
+            let value=GroupPlacementIdentity{cluster_incarnation:raw.cluster_incarnation.clone(),group_id,node_id:required(node,"bootstrap peer node")?,storage_generation:required(generation,"bootstrap peer storage generation")?};
+            value.encode().map_err(|_|invalid("exact bootstrap peer placement"))?;Ok(value)
+        };
+        let root=group(raw.root_group_id.clone(),raw.root_node_id,raw.root_storage_generation)?;
+        let target=group(raw.target_group_id.clone(),raw.target_node_id,raw.target_storage_generation)?;
+        if root.group_id==target.group_id||raw.root_process_incarnation.is_empty()||raw.root_process_incarnation.len()>128{return Err(invalid("exact distinct root collector role"))}
+        let log=|v:Option<wire::RaftLogId>|->Result<meta_protocol::storage_model::PersistedLogId,Status>{Ok(meta_raft::codec::log_from_library(&id(required(v,"exact bootstrap full LogId")?)?))};
+        let hash=|v:&[u8]|->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact bootstrap digest"))?;if h==[0;32]{return Err(invalid("zero bootstrap digest"))}Ok(h)};
+        let claim=GroupBootstrapCollectorClaim{root,root_process:raw.root_process_incarnation.clone(),root_certificate,root_membership:log(raw.root_membership.clone())?,
+            target:target.clone(),root_created:log(raw.root_created.clone())?,manifest_sha256:hash(&raw.original_manifest_sha256)?,authorization_sha256:hash(&raw.authorization_sha256)?};
+        let body=hash(&raw.bootstrap_body_sha256)?;let initial=hash(&raw.initial_membership_sha256)?;
+        let absolute=super::anchor_service::time(required(raw.absolute_deadline.clone(),"bootstrap witness absolute deadline")?)?;
+        let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute).map_err(|_|Status::deadline_exceeded("bootstrap witness deadline"))?;
+        let authority=self.bootstrap_authority.as_ref().ok_or_else(||Status::permission_denied("listener has no explicit pending target bootstrap role"))?;
+        let slot={let map=self.groups.read().map_err(|_|Status::unavailable("target group routing unavailable"))?;
+            map.get(&target.group_id).filter(|v|v.placement==target).cloned().ok_or_else(||Status::permission_denied("actual pending target group absent"))?};
+        let verified=authority.authorize(&claim,deadline).await.map_err(peer_error)?;
+        if verified.marker().body_sha256!=body||verified.marker().initial_membership_sha256!=initial{return Err(Status::permission_denied("exact original bootstrap digests differ"))}
+        let ack=slot.ingress.group_bootstrap_applied(verified,self.local_recovery.clone()).await.map_err(peer_error)?;
+        // Fresh same-root current pending selection after actual disk witness.
+        let rechecked=authority.authorize(&claim,deadline).await.map_err(peer_error)?;
+        if ack.root_created!=claim.root_created||ack.manifest_sha256!=claim.manifest_sha256||ack.body_sha256!=body||ack.initial_membership_sha256!=initial||
+           ack.authorization_sha256!=claim.authorization_sha256||rechecked.pending().authorization_sha256().map_err(|_|invalid("current pending authorization digest"))?!=ack.authorization_sha256||
+           ack.placement!=target||ack.process_incarnation!=self.local_recovery.process_incarnation||ack.certificate_sha256!=self.local_recovery.certificate_sha256{
+           return Err(Status::permission_denied("current bootstrap applied witness differs"))}
+        deadline.check(self.clock.now().map_err(peer_error)?,Some(rechecked.pending().expires_at())).map_err(|_|Status::deadline_exceeded("bootstrap witness authority expired"))?;
+        let lid=|v|Some(encode_id(meta_raft::codec::log_to_library(v)));
+        Ok(wire::PeerGroupBootstrapAppliedResponse{original:Some(raw),responder_process_incarnation:ack.process_incarnation,
+            responder_certificate_sha256:ack.certificate_sha256.to_vec(),initial_membership:lid(ack.initial_membership),bootstrap_committed:lid(ack.committed_at),
+            local_applied:lid(ack.applied),authorization_sha256:ack.authorization_sha256.to_vec()})
+    }
+    async fn pending_placement_request(&self,request:Request<wire::PeerPendingGroupPlacementRequest>)->Result<wire::PeerPendingGroupPlacementResponse,Status>{
+        let leaf=certificate(&request)?;let raw=request.into_inner();
+        let placement=raw.placement.as_ref().ok_or_else(||invalid("exact pending requester placement"))?;
+        let created=meta_raft::codec::log_from_library(&id(required(raw.root_created.clone(),"exact pending root creation LogId")?)?);
+        let digest:[u8;32]=raw.original_manifest_sha256.as_slice().try_into().map_err(|_|invalid("exact original signed group manifest SHA"))?;
+        if digest==[0;32]||created.index==0{return Err(invalid("invalid pending root identity"))}
+        let result=self.directory_placement_observation(placement,leaf,Some((created,digest))).await?;
+        Ok(wire::PeerPendingGroupPlacementResponse{original:Some(raw),canonical_root_descriptor:result.root_descriptor,canonical_pending_group_witness:result.group_descriptor,
+            canonical_root_scope:result.root_scope,root_applied:Some(encode_id(meta_raft::codec::log_to_library(result.applied))),
+            responder_process_incarnation:self.local_recovery.process_incarnation.clone(),responder_certificate_sha256:self.local_recovery.certificate_sha256.to_vec()})
     }
     async fn snapshot_request(&self,request:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<wire::PeerSnapshotResponse,Status>{
         let leaf=certificate(&request)?;let started=tokio::time::Instant::now();let sender=stream_ttl(&request)?;let mut stream=request.into_inner();
@@ -290,12 +399,13 @@ impl<R:CommittedPeerResolver> PeerService<R>{
     pub async fn serve(self,listener:TcpListener,identity:Identity,trusted_clients:Certificate,
         ready:tokio::sync::oneshot::Sender<()>,shutdown:impl Future<Output=()>+Send+'static)->io::Result<()>{
         let max=self.wire_max;
+        let incoming=bounded_incoming(listener,self.max_connections)?;
         let tls=ServerTlsConfig::new().identity(identity).client_ca_root(trusted_clients).client_auth_optional(false);
-        let router=Server::builder().concurrency_limit_per_connection(self.max_per_connection).tls_config(tls).map_err(|_|io::Error::other("peer TLS configuration rejected"))?
+        let router=Server::builder().concurrency_limit_per_connection(self.max_per_connection).max_concurrent_streams(Some(self.max_per_connection as u32)).tls_config(tls).map_err(|_|io::Error::other("peer TLS configuration rejected"))?
             .add_service(wire::meta_peer_service_server::MetaPeerServiceServer::new(self)
                 .max_decoding_message_size(max).max_encoding_message_size(max));
         ready.send(()).map_err(|_|io::Error::other("peer host startup no longer awaiting listener"))?;
-        router.serve_with_incoming_shutdown(TcpListenerStream::new(listener),shutdown).await
+        router.serve_with_incoming_shutdown(incoming,shutdown).await
             .map_err(|_|io::Error::other("actual peer TLS listener stopped"))
     }
 }
@@ -321,9 +431,25 @@ impl<R:CommittedPeerResolver> wire::meta_peer_service_server::MetaPeerService fo
         let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;
         tokio::time::timeout(self.recovery_timeout,self.root_recovery_request(req)).await.map_err(|_|Status::deadline_exceeded("peer root recovery deadline"))?.map(Response::new)
     }
+    async fn read_scope_recovery(&self,req:Request<wire::PeerRootRecoveryRequest>)->Result<Response<wire::PeerScopeRecoveryAck>,Status>{
+        let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;
+        tokio::time::timeout(self.recovery_timeout,self.scope_recovery_request(req)).await.map_err(|_|Status::deadline_exceeded("peer scope recovery deadline"))?.map(Response::new)
+    }
     async fn read_backup_provider_role(&self,req:Request<wire::PeerBackupProviderRoleRequest>)->Result<Response<wire::PeerBackupProviderRoleResponse>,Status>{
         let _permit=self.role_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded provider role admission"))?;
         tokio::time::timeout(self.timeout,self.backup_provider_role_request(req)).await.map_err(|_|Status::deadline_exceeded("provider role deadline"))?.map(Response::new)
+    }
+    async fn read_directory_placement(&self,req:Request<wire::PeerDirectoryPlacementRequest>)->Result<Response<wire::PeerDirectoryPlacementResponse>,Status>{
+        let _permit=self.directory_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded remote directory admission"))?;
+        tokio::time::timeout(self.timeout,self.directory_placement_request(req)).await.map_err(|_|Status::deadline_exceeded("root directory placement deadline"))?.map(Response::new)
+    }
+    async fn read_pending_group_placement(&self,req:Request<wire::PeerPendingGroupPlacementRequest>)->Result<Response<wire::PeerPendingGroupPlacementResponse>,Status>{
+        let _permit=self.directory_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded pending directory admission"))?;
+        tokio::time::timeout(self.timeout,self.pending_placement_request(req)).await.map_err(|_|Status::deadline_exceeded("pending root directory deadline"))?.map(Response::new)
+    }
+    async fn read_group_bootstrap_applied(&self,req:Request<wire::PeerGroupBootstrapAppliedRequest>)->Result<Response<wire::PeerGroupBootstrapAppliedResponse>,Status>{
+        let _permit=self.directory_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded bootstrap witness admission"))?;
+        tokio::time::timeout(self.timeout,self.group_bootstrap_applied_request(req)).await.map_err(|_|Status::deadline_exceeded("target bootstrap witness deadline"))?.map(Response::new)
     }
     async fn install_snapshot(&self,req:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<Response<wire::PeerSnapshotResponse>,Status>{
         let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;

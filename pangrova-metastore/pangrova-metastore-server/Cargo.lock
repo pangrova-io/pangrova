@@ -738,6 +738,7 @@ dependencies = [
  "meta-storage",
  "openraft",
  "openraft-rt-tokio",
+ "rustls",
  "sha2",
  "tokio",
 ]
@@ -764,9 +765,11 @@ dependencies = [
 name = "meta-service"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "meta-protocol",
  "meta-raft",
  "openraft",
+ "prost",
  "rustls",
  "sha2",
  "tokio",
@@ -780,6 +783,7 @@ version = "0.0.0"
 dependencies = [
  "meta-protocol",
  "meta-storage",
+ "rustls",
  "sha2",
 ]
 

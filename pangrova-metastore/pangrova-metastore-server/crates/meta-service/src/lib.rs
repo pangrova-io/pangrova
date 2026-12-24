@@ -8,3 +8,20 @@ pub mod backup_authority_service;
 pub mod backup_provider_client;
 pub mod backup_archive_authority;
 pub mod root_backup_supervisor;
+pub mod remote_directory_client;
+
+pub mod worker_registry_service;
+mod worker_registry_codec;
+pub mod read_cursor_seal;
+pub mod coordinator_membership_service;
+mod catalog_baseline_service;
+mod execution_owner_codec;
+pub mod root_group_service;
+pub mod source_bootstrap_service;
+pub mod source_authority_service;
+
+pub mod bounded_transport;
+
+pub mod worker_registry_transport;
+
+pub mod directory_route_service;

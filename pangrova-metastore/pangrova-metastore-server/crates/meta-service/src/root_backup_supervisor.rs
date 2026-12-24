@@ -6,8 +6,8 @@ use std::{io::{self,Read,Cursor},sync::Arc,time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
  snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
  receipt_archive_model::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
- root_backup::{BackupSlotKind,RootBackupAction,ProviderAdmission,BackupDispatch,RootBackupSlot},safety::FixedRetentionEvidence,transfer::{ArchiveAuthority,SlotPhase}},
- root_genesis::RootGenesisRetentionProof};
+ root_backup::{BackupSlotKind,RootBackupAction,ProviderAdmission,BackupDispatch,RootBackupSlot,BackupPurpose},safety::FixedRetentionEvidence,transfer::{ArchiveAuthority,SlotPhase}},
+ root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,root_scope_model::ScopeRecoveryPending};
 use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,SnapshotArchiveAuthority,
  TrustedReadClock,RootBackupRecoveryStatus,read_deadline::ReadDeadline}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
@@ -85,9 +85,9 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
    tokio::time::sleep(deadline.remaining_monotonic().min(Duration::from_millis(50))).await;
   }
   match self.root.root_backup_recovery_status(credential,self.clock.clone(),deadline).await?{
-   RootBackupRecoveryStatus::Idle=>self.run_initial(credential,deadline).await,
+   RootBackupRecoveryStatus::Idle=>self.run_capture(credential,deadline).await,
    RootBackupRecoveryStatus::Released(id)=>Ok(RootBackupRunResult{released_at:id,floor_hydration:self.root.hydrate_current_recovery_floor(deadline).await}),
-   RootBackupRecoveryStatus::Completed{completed,route,group,ready,expires}=>{
+   RootBackupRecoveryStatus::Completed{completed,route,group,ready,expires,pending}=>{
     let deadline=deadline.shorten_recovery_to(self.clock.now()?,expires).map_err(|_|err("completed root backup recovery deadline"))?;
     let original=completed.proof.original_refs().0;
     let size=u64::try_from(original.size_bytes).map_err(err)?;
@@ -97,7 +97,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
      required_through:Some(wire_time(completed.proof.minimum_retained_through()))};
     let permit=self.permit(deadline).await?;let manifest=self.read.read_range(claim,deadline).await?.0;drop(permit);
     completed.proof.require_selected_manifest(&manifest,self.limits).map_err(err)?;
-    self.release_completed(completed.completed_at,completed.proof,&manifest,&group,ready,deadline).await
+    self.release_completed(completed.completed_at,completed.proof,completed.purpose,&manifest,&group,ready,pending,deadline).await
    }
    RootBackupRecoveryStatus::Active(mut plan)=>{
     let deadline=deadline.shorten_recovery_to(self.clock.now()?,plan.expires_at()).map_err(|_|err("active root backup recovery deadline"))?;
@@ -144,7 +144,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
   }
  }
 
- async fn run_initial(&self,admin_credential:[u8;32],deadline:ReadDeadline)->io::Result<RootBackupRunResult>{
+ async fn run_capture(&self,admin_credential:[u8;32],deadline:ReadDeadline)->io::Result<RootBackupRunResult>{
   let capture=self.root.capture_root_backup(admin_credential,self.clock.clone(),deadline,CHUNK).await?;
   let plan=capture.plan().clone();let deadline=deadline.shorten_recovery_to(self.clock.now()?,plan.expires_at()).map_err(|_|err("root recovery grant deadline"))?;
   // Preflight both exact deterministic next targets before reservation.
@@ -153,7 +153,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
    self.upload.preflight(wire::MetaBackupPreflightRequest{claim:Some(wire_slot(&slot)),expected_applied:Some(wire_log(plan.applied()))},deadline).await?;
    drop(permit);
   }
-  self.commit(&plan,RootBackupAction::Begin{manifest:plan.manifest().to_vec(),content_sha256:plan.capture().content_sha256,required_through:plan.capture().required_through},deadline).await?;
+  self.commit(&plan,RootBackupAction::Begin{purpose:plan.capture().purpose.clone(),manifest:plan.manifest().to_vec(),content_sha256:plan.capture().content_sha256,required_through:plan.capture().required_through},deadline).await?;
   let manifest=self.write_slot(&plan,BackupSlotKind::Manifest,SealedBackupSource::Manifest(Cursor::new(plan.manifest().to_vec())),deadline).await?;
   let content=self.write_slot(&plan,BackupSlotKind::Content,SealedBackupSource::Capture(capture),deadline).await?;
   self.finish_and_release(plan,manifest,content,deadline).await
@@ -171,28 +171,46 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
    let mut reader=OriginalReader{client:read,rt,plan:p.clone(),object:content.original.clone(),position:0,horizon,deadline};
    let now=clock.now()?;deadline.check(now,None).map_err(|_|err("root backup proof deadline"))?;
    let proof=VerifiedBackupCoverage::verify(p.manifest(),&p.route().cluster_incarnation,&p.route().group_id,manifest.original,manifest.retention,&bytes,
-    content.original,content.retention,&mut reader,p.capture().required_through,now,limits,p.archive_limits().max_receipt_payload,p.archive_limits().max_roster_anchors)?;
+    content.original,content.retention,&mut reader,p.capture().required_through,now,limits,p.verification_limits().0,p.verification_limits().1)?;
    deadline.check(clock.now()?,Some(now)).map_err(|_|err("root backup proof deadline"))?;Ok::<_,io::Error>(proof)
   }).await.map_err(err)??;
   let completed=self.commit(&plan,RootBackupAction::Finish{sequence:plan.sequence(),manifest:plan.manifest().to_vec(),proof:proof.clone()},deadline).await?;
-  self.release_completed(completed,proof,plan.manifest(),plan.group(),plan.ready_at(),deadline).await
+  // Resolve the exact completed typed purpose under a fresh root ReadIndex,
+  // not a historical root release marker (which persists forever).
+  let status=self.root.root_backup_recovery_status(plan.owner().credential_sha256,self.clock.clone(),deadline).await?;
+  let RootBackupRecoveryStatus::Completed{completed:durable,group,ready,pending,..}=status else{return Err(err("current completed backup no longer selected"))};
+  if durable.completed_at!=completed||durable.proof!=proof||durable.purpose!=plan.capture().purpose{return Err(err("completed original backup/purpose differs from actual selected"))}
+  self.release_completed(completed,proof,durable.purpose,plan.manifest(),&group,ready,pending,deadline).await
  }
- async fn release_completed(&self,completed:PersistedLogId,proof:VerifiedBackupCoverage,manifest:&[u8],group:&meta_protocol::root_directory_model::GroupDescriptor,
-  ready:PersistedLogId,deadline:ReadDeadline)->io::Result<RootBackupRunResult>{
-  // Each exact original voter independently verifies the provider bytes.
-  let mut acks=Vec::new();
-  for member in group.replica_nodes.iter().filter(|m|m.voter){
-   let ack=if member.placement==*self.root.placement(){
-    self.root.qualify_local_root_recovery(self.local.clone(),completed,&proof,manifest.to_vec(),self.authority.clone(),self.clock.clone(),deadline).await?
-   }else{
-    self.network.recover(member,group.membership_log_id,ready,completed,&proof,manifest,deadline).await?
-   };acks.push(ack);
-  }
-  acks.sort_by_key(|a|a.node_id);
-  let release=self.root.declare_root_recovery_retention(RootGenesisRetentionProof{completed_at:completed,backup:proof,acks},self.clock.clone(),deadline).await?;
+ async fn release_completed(&self,completed:PersistedLogId,proof:VerifiedBackupCoverage,purpose:BackupPurpose,manifest:&[u8],group:&meta_protocol::root_directory_model::GroupDescriptor,
+  ready:PersistedLogId,pending:Option<ScopeRecoveryPending>,deadline:ReadDeadline)->io::Result<RootBackupRunResult>{
+  let release=match (purpose,pending){
+   (BackupPurpose::InitialRoot,None)=>{
+    let mut acks=Vec::new();
+    for member in group.replica_nodes.iter().filter(|m|m.voter){
+     let ack=if member.placement==*self.root.placement(){
+      self.root.qualify_local_root_recovery(self.local.clone(),completed,&proof,manifest.to_vec(),self.authority.clone(),self.clock.clone(),deadline).await?
+     }else{self.network.recover(member,group.membership_log_id,ready,completed,&proof,manifest,deadline).await?};acks.push(ack);
+    }
+    acks.sort_by_key(|a|a.node_id);
+    self.root.declare_root_recovery_retention(RootGenesisRetentionProof{completed_at:completed,backup:proof,acks},self.clock.clone(),deadline).await?
+   },
+   (BackupPurpose::ScopeRecovery(p),Some(pending)) if p.pending_scope_id==pending.route.scope_id&&p.pending_created==pending.created=>{
+    let mut acks=Vec::new();
+    for member in group.replica_nodes.iter().filter(|m|m.voter){
+     let ack=if member.placement==*self.root.placement(){
+      self.root.qualify_local_scope_recovery(self.local.clone(),completed,&proof,manifest.to_vec(),self.authority.clone(),self.clock.clone(),deadline).await?
+     }else{self.network.recover_scope(member,group.membership_log_id,completed,&proof,manifest,deadline).await?};acks.push(ack);
+    }
+    acks.sort_by_key(|a|a.node_id);
+    self.root.declare_scope_recovery(ScopeRecoveryReleaseProof{pending,completed_at:completed,backup:proof,acks},self.clock.clone(),deadline).await?
+   },
+   _=>return Err(err("original completed backup purpose and current selected pending scope differ")),
+  };
   let floor_hydration=self.root.hydrate_current_recovery_floor(deadline).await;
   Ok(RootBackupRunResult{released_at:release,floor_hydration})
  }
+
 }
 fn read_claim(p:&RootBackupPlan,object:&ImmutableObjectRef,offset:u64,length:u64,horizon:InstantValue,deadline:ReadDeadline)->wire::MetaBackupReadClaim{
  wire::MetaBackupReadClaim{route:Some(wire_route(p.route())),canonical_snapshot_manifest_sha256:p.capture().manifest_sha256.to_vec(),original:Some(wire_ref(object)),

@@ -3,7 +3,7 @@
 //! state-machine stream, never seeded directly.
 use super::StateMachine;
 use crate::codec::MetaConfig;
-use meta_protocol::{command_model::{MetaScopeRoute,AnchorReceipt,InstantValue,TypedCommand,TypedResponse},state_model::{self,GroupPlacementIdentity,AnchorState,OwnerIndex,ReceiptBudget},snapshot_model::SnapshotFamily,storage_model::PersistedLogId,root_directory_model::{self,RootActorEnrollment,RootActorRole,GroupDescriptor,ReplicaNode,CoverageRange,ScopeRoute,RouteState,DirectoryBudget,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},snapshot_install_grant::{self,FEATURE_SNAPSHOT_INSTALL_GRANT,SnapshotInstallGrant},snapshot_admin_role::{self,RoleIntent,RoleAction,GrantIntent,GrantAction,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,SnapshotArchiveAdminRole,AdminOutcome,INSTALL,RETENTION},receipt_archive_model::transfer::ArchiveActor};
+use meta_protocol::{command_model::{MetaScopeRoute,AnchorReceipt,InstantValue,TypedCommand,TypedResponse},state_model::{self,GroupPlacementIdentity,AnchorState,OwnerIndex,ReceiptBudget},snapshot_model::SnapshotFamily,storage_model::PersistedLogId,root_directory_model::{self,RootActorEnrollment,RootActorRole,GroupDescriptor,ReplicaNode,CoverageRange,ScopeRoute,RouteState,DirectoryBudget,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,snapshot_admin_role::{RoleIntent,RoleAction,GrantIntent,GrantAction,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},receipt_archive_model::transfer::ArchiveActor};
 use openraft::{entry::EntryPayload,type_config::alias::{EntryOf,LogIdOf,StoredMembershipOf},impls::{leader_id_adv::LeaderId,BasicNode,Membership}};
 use std::{collections::{BTreeMap,BTreeSet},io};
 use sha2::{Digest,Sha256};
@@ -48,18 +48,18 @@ pub fn seed(mut records:Records,targets:&[GroupPlacementIdentity],target_route:M
  (bootstrap_process.key(1).map_err(err)?,bootstrap_process.encode(baseline).map_err(err)?),
  ];
  let mut actual=0u64;for (k,v) in rows{actual+=u64::try_from(k.len()+v.len()).map_err(err)?;row(&mut records,k,v)?;}
- let directory_budget=DirectoryBudget{max_groups:4,max_scopes:8,max_transfers:2,max_actors:8,max_bytes:1024*1024,groups:1,scopes:2,transfers:0,actors:2,bytes:actual};
+ let directory_budget=DirectoryBudget{max_groups:4,max_scopes:8,max_transfers:2,max_actors:8,max_bytes:1024*1024,groups:1,scopes:2,transfers:0,actors:2,bytes:actual,reserved_group_bytes:0};
  row(&mut records,root_directory_model::directory_budget_key(1).map_err(err)?,directory_budget.encode(baseline).map_err(err)?)?;
  // Explicit synthetic canonical state fixture. Original root genesis + Ready
  // evidence itself remains a separate actual signed bootstrap test.
  use meta_protocol::root_genesis::{RootGenesisBody,RootGenesisCommitment,RootGenesisHistory,RootGenesisAppliedAck,RootGenesisReadyProof,RootGenesisReadyMark,root_genesis_history_key};
  let original_group=GroupDescriptor{replica_nodes:group.replica_nodes.iter().filter(|v|v.voter).cloned().collect(),membership_log_id:PersistedLogId{term:0,node_id:voter,index:0},..group.clone()};
- let original=RootGenesisBody{group:original_group.clone(),admin:bootstrap,directory_budget:DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..directory_budget.clone()},receipt_budget:budget,max_group_records:256,max_group_bytes:4*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock,
+ let original=RootGenesisBody{operator_signer_sha256:[17;32],group:original_group.clone(),admin:bootstrap,directory_budget:DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..directory_budget.clone()},receipt_budget:budget,max_group_records:256,max_group_bytes:4*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock,
  archive_namespace:super::archive_fixture::genesis(&root,clock).transfer.namespace,min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
  let initial_membership=meta_protocol::storage_model::PersistedStoredMembership{log_id:Some(original_group.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:original_group.voter_configs.clone(),nodes:original_group.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
  let limits=meta_protocol::storage_model::MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
  let genesis=PersistedLogId{term:1,node_id:voter,index:1};let ready=PersistedLogId{term:1,node_id:voter,index:2};
- let marker=RootGenesisCommitment{signed_manifest_sha256:[11;32],root_genesis_sha256:original.digest().map_err(err)?,initial_membership_sha256:Sha256::digest(initial_membership.encode(limits).map_err(err)?).into(),unreleased_max_log_entries:original.unreleased_max_log_entries,unreleased_max_log_bytes:original.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
+ let marker=RootGenesisCommitment{operator_signer_sha256:[17;32],signed_manifest_sha256:[11;32],root_genesis_sha256:original.digest().map_err(err)?,initial_membership_sha256:Sha256::digest(initial_membership.encode(limits).map_err(err)?).into(),unreleased_max_log_entries:original.unreleased_max_log_entries,unreleased_max_log_bytes:original.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
  let proof=RootGenesisReadyProof{acks:original_group.replica_nodes.iter().map(|n|RootGenesisAppliedAck{node_id:n.placement.node_id,storage_generation:n.placement.storage_generation,process_incarnation:n.process_incarnation.clone(),peer_certificate_sha256:n.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}).collect()};
  let history=RootGenesisHistory{marker:RootGenesisCommitment{ready:Some(RootGenesisReadyMark{proof_sha256:proof.digest().map_err(err)?,ready_at:ready}),..marker},canonical_genesis:original.canonical_bytes().map_err(err)?,canonical_ready:Some(proof.canonical_bytes().map_err(err)?),canonical_release:None};
  row(&mut records,root_genesis_history_key(1).map_err(err)?,history.encode().map_err(err)?)?;
@@ -83,5 +83,3 @@ pub async fn issue(sm:&StateMachine,routes:&[(MetaScopeRoute,ArchiveActor)],targ
  }
  (grants,index-1)
 }
-pub fn role_from_records(records:&Records,scope:&[u8])->SnapshotArchiveAdminRole{let key=snapshot_admin_role::role_key(1,scope).unwrap();let row=records.iter().find(|(f,k,_)|*f==SnapshotFamily::State&&k.as_slice()==&key[9..]).unwrap();SnapshotArchiveAdminRole::decode(&row.2).unwrap()}
-pub fn grant_from_records(records:&Records,scope:&[u8],node:u64)->SnapshotInstallGrant{let key=snapshot_install_grant::grant_key(1,scope,node).unwrap();let row=records.iter().find(|(f,k,_)|*f==SnapshotFamily::State&&k.as_slice()==&key[9..]).unwrap();SnapshotInstallGrant::decode(&row.2).unwrap()}

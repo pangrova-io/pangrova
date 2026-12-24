@@ -309,27 +309,22 @@ mod tests{
         assert_eq!(staged,0);
     }
     #[test] fn actual_canonical_typed_state_aux_cells_roundtrip(){
-        use crate::command_model::{self,AnchorReceipt,InstantValue,TypedResponse};
-        use crate::state_model::{self,AnchorState,OwnerIndex,PersistedRenewalReceipt,ReceiptBudget};
-        let c=command_model::fixture();
-        let generation=7;let scope=&c.route.scope_id;
+        use crate::command_model::{self,AnchorReceipt,InstantValue};
+        use crate::state_model::{self,AnchorState,OwnerIndex,OperationReceipt,ReceiptBudget};
+        let mut c=command_model::fixture();c.route.scope_id=crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec();let generation=7;let scope=&c.route.scope_id;
         let instant=|sec|InstantValue{epoch_second:sec,nano:0};
-        let anchor=AnchorState{anchor:AnchorReceipt{execution_id:"x".into(),owner_id:c.intent.owner_id.clone(),
-            owner_incarnation:c.intent.owner_incarnation.clone(),fencing_token:4,acquired_at:instant(1),expires_at:instant(5)},
-            version:2,recovery_drain_state:2,coordinator_work_token:Some(4),coordinator_work_identity:None,
-            coordinator_work_exited:false,quality_parent:None};
-        let response=PersistedRenewalReceipt{response:TypedResponse::RenewOwned{operation_id:c.intent.operation_id.clone(),intent_sha256:c.intent_sha256,
-            applied_revision:8,anchors:vec![anchor.anchor.clone()]},absolute_deadline:c.intent.absolute_deadline};
-        let budget=ReceiptBudget{max_roster_anchors:10,max_receipt_payload:32768,max_count:10,max_bytes:65536,used_count:0,used_bytes:0}
-            .admit(scope,&response).unwrap().unwrap();
+        let anchor=AnchorState{anchor:AnchorReceipt{execution_id:"x".into(),owner_id:c.intent.owner_id.clone(),owner_incarnation:c.intent.owner_incarnation.clone(),fencing_token:4,acquired_at:instant(1),expires_at:instant(5)},version:2,recovery_drain_state:2,coordinator_work_token:Some(4),coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
+        use crate::execution_owner_model::{ExecutionOwnerReceipt,ExecutionOwnerOutcome};use crate::coordinator_model::{CoordinatorFence,CoordinatorIdentity};
+        let response=OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:c.intent.operation_id.clone(),intent_sha256:c.intent_sha256,absolute_deadline:instant(120),applied_revision:8,owner:CoordinatorFence{identity:CoordinatorIdentity{coordinator_id:c.intent.owner_id.clone(),incarnation:c.intent.owner_incarnation.clone()},generation:1,token:1},outcome:ExecutionOwnerOutcome::RenewedOwned{anchors:vec![anchor.anchor.clone()]}});
+        let budget=ReceiptBudget{max_roster_anchors:10,max_receipt_payload:32768,max_count:10,max_bytes:65536,used_count:0,used_bytes:0}.admit_encoded_bytes(state_model::operation_receipt_storage_bytes(scope,&response,32768).unwrap()).unwrap().unwrap();
         let mut records=vec![
             (SnapshotFamily::State,state_model::route_key(generation,scope).unwrap(),state_model::encode_route(&c.route,1,7).unwrap()),
-            (SnapshotFamily::State,state_model::anchor_key(generation,scope,"x").unwrap(),anchor.encode(8).unwrap()),
+            (SnapshotFamily::State,state_model::authoritative_anchor_key(generation,"x").unwrap(),anchor.encode(8).unwrap()),
             (SnapshotFamily::State,state_model::clock_key(generation,scope).unwrap(),state_model::encode_clock(instant(3),8).unwrap()),
             (SnapshotFamily::State,state_model::receipt_budget_key(generation,scope).unwrap(),budget.encode(8).unwrap()),
-            (SnapshotFamily::Auxiliary,state_model::owner_index_key(generation,scope,&c.intent.owner_id,&c.intent.owner_incarnation,"x").unwrap(),
+            (SnapshotFamily::Auxiliary,state_model::authoritative_owner_index_key(generation,&c.intent.owner_id,&c.intent.owner_incarnation,"x").unwrap(),
                 OwnerIndex{token:4,version:2}.encode(8).unwrap()),
-            (SnapshotFamily::Auxiliary,state_model::receipt_key(generation,scope,&c.intent.operation_id).unwrap(),state_model::encode_receipt(&response,32768).unwrap())];
+            (SnapshotFamily::Auxiliary,state_model::receipt_key(generation,scope,&c.intent.operation_id).unwrap(),response.encode(32768).unwrap())];
         records.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
         let lim=SnapshotLimits{max_key_bytes:2048,max_value_bytes:65536,max_stream_bytes:65536,..limits()};
         let mut validate=|family,key:&[u8],value:&[u8]|{

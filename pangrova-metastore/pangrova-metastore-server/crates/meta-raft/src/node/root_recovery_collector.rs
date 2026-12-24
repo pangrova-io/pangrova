@@ -23,6 +23,24 @@ impl RunningGroup{
         if now.nano%1000!=0||now>=result.expires||deadline.check(now,Some(result.observed)).is_err(){return Err(err("actual local recovery evidence expired before collection"))}
         Ok(result.ack)
     }
+    pub async fn qualify_local_scope_recovery(&self,local:LocalRootRecoveryIdentity,completed:PersistedLogId,
+        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,
+        clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>{
+        let descriptor=self.local_root_peer_descriptor().await?;
+        let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;
+        if member.process_incarnation!=local.process_incarnation||member.peer_certificate_sha256!=local.certificate_sha256{return Err(err("actual host root process identity differs"))}
+        let peer=VerifiedPeer{placement:self.placement.clone(),process_incarnation:member.process_incarnation.clone(),role:PeerRole::Voter,membership_log_id:descriptor.membership_log_id};
+        let selected=crate::state_machine::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),completed,backup.commitment().map_err(err)?,self.limits.snapshot,clock.clone(),deadline).await?;
+        if &selected!=backup{return Err(err("actual selected pending scope completion differs"))}
+        let result=crate::state_machine::qualify_scope_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,self.limits.snapshot,clock.clone(),deadline).await?;
+        let now=clock.now()?;if now.nano%1000!=0||now>=result.expires||deadline.check(now,Some(result.observed)).is_err(){return Err(err("actual scope recovery evidence expired before collection"))}Ok(result.ack)
+    }
+    pub async fn declare_scope_recovery(&self,proof:meta_protocol::scope_recovery_release::ScopeRecoveryReleaseProof,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<PersistedLogId>{
+        let now=clock.now()?;deadline.check(now,None).map_err(|_|err("scope recovery release deadline"))?;let expected=proof.completed_at;
+        let command=meta_protocol::scope_recovery_release::ScopeRecoveryReleaseCommand::from_proof(&proof,now).map_err(err)?;
+        let(id,response)=self.submit_root_control_with_id(TypedCommand::ScopeRecoveryRelease(command),deadline,clock).await.map_err(|e|err(format!("original scope release outcome unavailable: {e:?}")))?;
+        if !matches!(response,TypedResponse::ControlApplied{applied_revision} if applied_revision==id.index)||!expected.at_or_before(id)||expected.index>=id.index{return Err(err("actual scope recovery proof not committed"))}Ok(id)
+    }
     /// Internal trusted host collector only; deterministic apply rechecks
     /// every current actual original voter/grant/root backup and floor CAS.
     pub async fn declare_root_recovery_retention(&self,proof:RootGenesisRetentionProof,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)

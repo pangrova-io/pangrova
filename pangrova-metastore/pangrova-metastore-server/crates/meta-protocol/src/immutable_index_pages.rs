@@ -180,6 +180,14 @@ impl IndexPage {
 /// authoritative grant. Missing/broken objects are errors, never absence.
 pub trait OriginalIndexReader {
     fn read_original(&mut self, object: &ImmutableObjectRef) -> Result<Vec<u8>, CodecError>;
+    /// Physical traversal provides the exact verified-target context as well
+    /// as its immutable object. Existing exact-object readers still obtain
+    /// the same original object; a witnessed authority reader MUST override
+    /// this method to bind the actual selected subtree height and prefix.
+    fn read_subtree(&mut self,node:&NodeRef,_expected_prefix:Option<Hash>)->Result<Vec<u8>,CodecError>{
+        self.read_original(&node.object)
+    }
+
 }
 
 /// A checked reachable subtree; no caller-created leaf/provider pointer.
@@ -203,6 +211,27 @@ impl VerifiedSubtree {
     }
 }
 
+pub fn verify_subtree_bytes<D: DomainLeaf>(
+    domain: &D, node: &NodeRef, expected_prefix: Option<Hash>, bytes: &[u8],
+    admitted_bytes: u64,
+) -> Result<VerifiedSubtree, CodecError> {
+    let height = usize::from(node.height);
+    node.require(D::DOMAIN, height)?;
+    require_domain_object(domain, &node.object)?;
+    if node.object.size_bytes as u64 > admitted_bytes { return Err(CodecError::Bounds); }
+    if bytes.len() as u64 != node.object.size_bytes as u64 || sha(bytes) != node.object.content_sha256 {
+        return Err(CodecError::Checksum);
+    }
+    let page = IndexPage::decode(bytes, domain)?;
+    let pivot = key(domain, &page.pivot)?;
+    let roots = page.roots(domain)?;
+    if roots[height] != node.tree_sha256
+        || expected_prefix.is_some_and(|p| index::subtree_prefix(pivot, height) != Ok(p)) {
+        return Err(CodecError::Inconsistent);
+    }
+    Ok(VerifiedSubtree { page, key: pivot, roots })
+}
+
 pub fn read_verified_subtree<D: DomainLeaf>(
     domain: &D, node: &NodeRef, expected_prefix: Option<Hash>, reader: &mut impl OriginalIndexReader,
     admitted_bytes: u64,
@@ -211,18 +240,8 @@ pub fn read_verified_subtree<D: DomainLeaf>(
     node.require(D::DOMAIN, height)?;
     require_domain_object(domain, &node.object)?;
     if node.object.size_bytes as u64 > admitted_bytes { return Err(CodecError::Bounds); }
-    let bytes = reader.read_original(&node.object)?;
-    if bytes.len() as u64 != node.object.size_bytes as u64 || sha(&bytes) != node.object.content_sha256 {
-        return Err(CodecError::Checksum);
-    }
-    let page = IndexPage::decode(&bytes, domain)?;
-    let pivot = key(domain, &page.pivot)?;
-    let roots = page.roots(domain)?;
-    if roots[height] != node.tree_sha256
-        || expected_prefix.is_some_and(|p| index::subtree_prefix(pivot, height) != Ok(p)) {
-        return Err(CodecError::Inconsistent);
-    }
-    Ok(VerifiedSubtree { page, key: pivot, roots })
+    let bytes = reader.read_subtree(node,expected_prefix)?;
+    verify_subtree_bytes(domain,node,expected_prefix,&bytes,admitted_bytes)
 }
 
 #[derive(Clone, Debug)]

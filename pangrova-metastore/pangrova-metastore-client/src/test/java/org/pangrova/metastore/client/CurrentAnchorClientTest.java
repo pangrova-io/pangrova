@@ -10,7 +10,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
-import org.pangrova.protocol.meta.v1.ExecutionAnchorReadServiceGrpc;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse;
 
 import java.io.ByteArrayInputStream;
@@ -19,16 +19,18 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.OptionalLong;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CurrentAnchorClientTest {
     @Test
     void actualGrpcCanonicalResponseOnlyAndDeadline() throws Exception {
         String name = InProcessServerBuilder.generateName();
-        var generated = ExecutionAnchorReadServiceGrpc.getReadCurrentExecutionAnchorMethod();
+        var generated = ExecutionOwnerServiceGrpc.getReadCurrentExecutionAnchorMethod();
         var raw = generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<byte[]>() {
             @Override
             public InputStream stream(byte[] value) {
@@ -39,21 +41,20 @@ final class CurrentAnchorClientTest {
             public byte[] parse(InputStream stream) {
                 try {
                     return stream.readAllBytes();
-                }
-                catch (IOException e) {
+                } catch (IOException e) {
                     throw new IllegalStateException(e);
                 }
             }
         }).build();
         AtomicBoolean corrupt = new AtomicBoolean();
         AtomicBoolean late = new AtomicBoolean();
-        var service = ServerServiceDefinition.builder(ExecutionAnchorReadServiceGrpc.SERVICE_NAME)
+        var service = ServerServiceDefinition.builder(ExecutionOwnerServiceGrpc.SERVICE_NAME)
                 .addMethod(raw, ServerCalls.asyncUnaryCall((request, observer) -> {
                     if (late.get()) {
                         try {
-                            Thread.sleep(100);
-                        }
-                        catch (InterruptedException e) {
+                            // A deliberately withheld server response must exceed the actual client deadline.
+                            new CountDownLatch(1).await(100, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             return;
                         }
@@ -88,8 +89,7 @@ final class CurrentAnchorClientTest {
             late.set(true);
             assertThrows(RuntimeException.class, () ->
                     client.read(route, "query", Instant.now().plusMillis(10), OptionalLong.of(2)));
-        }
-        finally {
+        } finally {
             channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
