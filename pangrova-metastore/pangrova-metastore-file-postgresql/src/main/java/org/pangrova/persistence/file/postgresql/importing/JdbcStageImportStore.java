@@ -1091,6 +1091,43 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @Override
+    public StageImportAccess.PredecessorIssuance predecessorIssuance(UUID id, String digest,
+            StageImportAccess.Attempt predecessor, UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var state = lockedState(connection, id, digest, identity, anchor);
+            requireManifestMode(state, predecessor.publicationMode());
+            requireOpen(state);
+            requirePredecessorOwner(anchor, predecessor);
+            try (var query = connection.prepareStatement("""
+                    SELECT attempt_json::text FROM stage_import_copy_admissions
+                    WHERE import_id=? AND task_id=? AND closed_result_sha256 IS NULL FOR SHARE
+                    """)) {
+                query.setObject(1, id);
+                query.setString(2, predecessor.taskId());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next() || !decode(rows.getString(1), StageImportAccess.Attempt.class)
+                            .equals(predecessor) || rows.next()) {
+                        throw denied();
+                    }
+                }
+            }
+            var issuance = authority.predecessorIssuance(connection, state.manifest(), predecessor);
+            if (!predecessor.equals(issuance.attempt())) throw denied();
+            return issuance;
+        });
+    }
+
+    private static void requirePredecessorOwner(ExecutionAnchor anchor, StageImportAccess.Attempt predecessor) {
+        if (!anchor.executionId().equals(predecessor.executionId())
+                || anchor.fencingToken() < predecessor.fencingToken()
+                || anchor.fencingToken() == predecessor.fencingToken()
+                && (!anchor.ownerId().equals(predecessor.ownerId())
+                    || !anchor.ownerIncarnation().equals(predecessor.ownerIncarnation()))) {
+            throw denied();
+        }
+    }
+
+    @Override
     public void closePredecessor(UUID id, String digest, StageImportAccess.Attempt predecessor,
             byte[] canonicalDrain, UserIdentity identity, ExecutionAnchor anchor) {
         byte[] drain = JdbcStageCopyEvidence.boundedResult(canonicalDrain);
@@ -1098,13 +1135,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             var state = lockedState(connection, id, digest, identity, anchor);
             requireManifestMode(state, predecessor.publicationMode());
             requireOpen(state);
-            if (!anchor.executionId().equals(predecessor.executionId())
-                    || anchor.fencingToken() < predecessor.fencingToken()
-                    || anchor.fencingToken() == predecessor.fencingToken()
-                    && (!anchor.ownerId().equals(predecessor.ownerId())
-                        || !anchor.ownerIncarnation().equals(predecessor.ownerIncarnation()))) {
-                throw denied();
-            }
+            requirePredecessorOwner(anchor, predecessor);
             String nonce;
             try (var query = connection.prepareStatement("""
                     SELECT nonce_sha256,attempt_json::text,closed_result_sha256 FROM stage_import_copy_admissions

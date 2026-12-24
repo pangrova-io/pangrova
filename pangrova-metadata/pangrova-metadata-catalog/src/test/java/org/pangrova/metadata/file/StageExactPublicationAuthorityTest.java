@@ -897,6 +897,11 @@ class StageExactPublicationAuthorityTest {
         @Override public void requireCurrent(Connection c, StageImportManifest manifest, UserIdentity actor) {
             if (!USER.equals(actor) || !manifest.tenantId().equals("tenant")) throw new AccessDeniedException("fixture");
         }
+        @Override public StageImportAccess.PredecessorIssuance predecessorIssuance(Connection connection,
+                StageImportManifest manifest, StageImportAccess.Attempt predecessor) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Fixture does not own original Stage predecessor issuance");
+        }
         @Override public void requireAttempt(Connection c, StageImportManifest m, StageImportAccess.Attempt attempt) {
             if (!attempt.workerId().equals("worker") || attempt.cleanupOnly()) throw new AccessDeniedException("fixture");
         }

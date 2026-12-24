@@ -861,6 +861,11 @@ class StageImportLifecyclePostgresTest {
         @Override public void requireCurrent(Connection c, StageImportManifest m, UserIdentity u) {
             if (!allowed) throw new AccessDeniedException("revoked Stage access");
         }
+        @Override public StageImportAccess.PredecessorIssuance predecessorIssuance(Connection connection,
+                StageImportManifest manifest, StageImportAccess.Attempt predecessor) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Fixture does not own original Stage predecessor issuance");
+        }
         @Override public void requireAttempt(Connection c, StageImportManifest m, StageImportAccess.Attempt a) { }
 
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,

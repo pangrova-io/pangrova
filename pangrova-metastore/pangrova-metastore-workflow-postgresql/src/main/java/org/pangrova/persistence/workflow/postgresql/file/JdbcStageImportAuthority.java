@@ -195,6 +195,14 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
     }
 
     @Override
+    public StageImportAccess.PredecessorIssuance predecessorIssuance(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt predecessor) throws SQLException {
+        var issued = issuedTask(connection, manifest, predecessor);
+        return new StageImportAccess.PredecessorIssuance(predecessor, issued.evidence(), issued.timestampMs(),
+                issued.workerHost(), issued.workerHttpPort());
+    }
+
+    @Override
     public void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
             StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
             ExecutionAnchor anchor) throws SQLException {
@@ -463,7 +471,8 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
         }
     }
 
-    private record IssuedTask(TaskAdmissionSealRequest seal, StageImportAccess.OriginalIssuance evidence) {}
+    private record IssuedTask(TaskAdmissionSealRequest seal, StageImportAccess.OriginalIssuance evidence,
+                              long timestampMs, String workerHost, int workerHttpPort) {}
 
     private static TaskAdmissionSealRequest issued(Connection connection, StageImportManifest manifest,
             StageImportAccess.Attempt expected) throws SQLException {
@@ -473,7 +482,8 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
     private static IssuedTask issuedTask(Connection connection, StageImportManifest manifest,
             StageImportAccess.Attempt expected) throws SQLException {
         try (var query = connection.prepareStatement("""
-                SELECT event_id,admission_seal FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
+                SELECT event_id,admission_seal,timestamp_ms,worker_host,worker_http_port
+                FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
                     AND coordinator_id=? AND owner_incarnation=? AND owner_fencing_token=?
                     AND state='SCHEDULED' AND admission_seal IS NOT NULL
                 """)) {
@@ -487,6 +497,9 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
                 if (!rows.next()) throw denied();
                 UUID eventId = rows.getObject(1, UUID.class);
                 byte[] originalSeal = rows.getBytes(2);
+                long timestampMs = rows.getLong(3);
+                String workerHost = rows.getString(4);
+                int workerHttpPort = rows.getInt(5);
                 TaskAdmissionSealRequest seal;
                 try {
                     seal = TaskAdmissionSealRequest.parseFrom(originalSeal);
@@ -511,7 +524,7 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
                     throw denied();
                 }
                 return new IssuedTask(seal, new StageImportAccess.OriginalIssuance(
-                        eventId, expected.admissionSha256(), originalSeal));
+                        eventId, expected.admissionSha256(), originalSeal), timestampMs, workerHost, workerHttpPort);
             }
         }
     }

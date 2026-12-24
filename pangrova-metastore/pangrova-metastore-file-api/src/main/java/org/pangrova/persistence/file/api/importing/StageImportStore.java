@@ -213,6 +213,10 @@ public interface StageImportStore {
     /** Lists open attempts for exact predecessor reconciliation by the current execution owner. */
     List<StageImportAccess.Attempt> openAttempts(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
+    /** Reads the exact original open attempt's immutable issuance under the current recovery owner. */
+    StageImportAccess.PredecessorIssuance predecessorIssuance(UUID id, String manifestSha256,
+            StageImportAccess.Attempt predecessor, UserIdentity identity, ExecutionAnchor anchor);
+
     /** Closes an old attempt only with actual Worker exit evidence under the same or a newer durable owner. */
     void closePredecessor(UUID id, String manifestSha256, StageImportAccess.Attempt predecessor,
             byte[] canonicalDrain, UserIdentity identity, ExecutionAnchor anchor);

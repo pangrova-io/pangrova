@@ -90,6 +90,51 @@ class StageOriginalLateReceiptIntegrationTest {
     Path directory;
 
     @Test
+    void predecessorIssuanceReopensExactHistoricalOwnerWithoutClaimingPhysicalDrain() throws Exception {
+        var db = MigratedPostgres.create();
+        try (var http = new StageExactOssFixture(directory); var source = http.provider()) {
+            var incoming = http.location("incoming");
+            var destination = http.location("managed");
+            var draft = sourceDraft(source.accessor(incoming.profile()), incoming, new byte[]{1, 2, 3});
+            var issued = openIssued(db, destination, draft, 120_000);
+            var old = issued.attempt();
+            var manifest = old.manifest();
+            var attempt = old.request().attempt();
+            int requests = http.requestCount();
+            var original = old.store().predecessorIssuance(manifest.importId(), manifest.sha256(),
+                    attempt, USER, old.owner());
+            assertThat(original.attempt()).isEqualTo(attempt);
+            assertThat(original.original().eventId()).isEqualTo(issued.eventId());
+            assertThat(original.original().admissionSeal()).isEqualTo(issued.seal().toByteArray());
+            assertThat(original.workerHost()).isEqualTo("localhost");
+            assertThat(original.workerHttpPort()).isEqualTo(8080);
+            assertThat(original.timestampMs()).isPositive();
+            var anchors = new JdbcExecutionAnchorStore(db);
+            assertThat(anchors.yield(old.owner())).isTrue();
+            var successor = anchors.tryAcquire(manifest.executionId(), "successor", "next-incarnation",
+                    Duration.ofMinutes(2)).orElseThrow();
+            assertThat(successor.fencingToken()).isGreaterThan(old.owner().fencingToken());
+            assertThatThrownBy(() -> old.store().predecessorIssuance(manifest.importId(), manifest.sha256(),
+                    attempt, USER, old.owner())).isInstanceOf(
+                            org.pangrova.query.api.exception.ExecutionOwnerLostException.class);
+            assertThat(old.store().predecessorIssuance(manifest.importId(), manifest.sha256(),
+                    attempt, USER, successor)).isEqualTo(original);
+            var differentProcess = new StageImportAccess.Attempt(attempt.executionId(), attempt.taskId(),
+                    attempt.workerId(), UUID.randomUUID().toString(), attempt.workerIncarnation(),
+                    attempt.ownerId(), attempt.ownerIncarnation(), attempt.fencingToken(), attempt.controlEpoch(),
+                    attempt.deadlineEpochMs(), attempt.admissionSha256(), attempt.publicationMode(), attempt.cleanupOnly());
+            assertThatThrownBy(() -> old.store().predecessorIssuance(manifest.importId(), manifest.sha256(),
+                    differentProcess, USER, successor)).isInstanceOf(AccessDeniedException.class);
+            var otherActor = new UserIdentity("different", Set.of(), Map.of("tenant_id", "tenant"), Instant.EPOCH);
+            assertThatThrownBy(() -> old.store().predecessorIssuance(manifest.importId(), manifest.sha256(),
+                    attempt, otherActor, successor)).isInstanceOf(AccessDeniedException.class);
+            assertThat(old.store().openAttempts(manifest.importId(), manifest.sha256(), USER, successor))
+                    .containsExactly(attempt);
+            assertThat(http.requestCount()).isEqualTo(requests);
+        }
+    }
+
+    @Test
     void originalSingleAckAfterActualDeadlineIsRetainedWithoutActivePublication() throws Exception {
         var db = MigratedPostgres.create();
         try (var http = new StageExactOssFixture(directory); var source = http.provider();
@@ -214,10 +259,15 @@ class StageOriginalLateReceiptIntegrationTest {
                         new Budget(8L * 1024 * 1024, false)))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("fixture transfer stopped");
             }
+            assertThat(first.store().predecessorIssuance(first.manifest().importId(), first.manifest().sha256(),
+                    first.request().attempt(), USER, first.owner()).original().eventId()).isEqualTo(issued.eventId());
             // All prior local provider work actually joined before issuing the canonical predecessor seal.
             byte[] drain = CanonicalTaskAdmissionSeals.closedWithoutOwner(issued.seal()).toByteArray();
             first.store().closePredecessor(first.manifest().importId(), first.manifest().sha256(),
                     first.request().attempt(), drain, USER, first.owner());
+            assertThatThrownBy(() -> first.store().predecessorIssuance(first.manifest().importId(),
+                    first.manifest().sha256(), first.request().attempt(), USER, first.owner()))
+                    .isInstanceOf(AccessDeniedException.class);
             assertThat(count(db, "stage_import_exact_multipart_part_acks")).isOne();
             assertThat(count(db, "stage_import_exact_receipt_issuances")).isOne();
             var successor = issueExisting(db, first.store(), first.jobs(), first.manifest(), first.owner(),
@@ -834,6 +884,11 @@ class StageOriginalLateReceiptIntegrationTest {
         @Override public java.util.Optional<StageImportAccess.OriginalIssuance> originalIssuance(
                 Connection c, StageImportManifest m, StageImportAccess.Attempt attempt) throws java.sql.SQLException {
             return issuance == null ? java.util.Optional.empty() : issuance.originalIssuance(c, m, attempt);
+        }
+        @Override public StageImportAccess.PredecessorIssuance predecessorIssuance(Connection connection,
+                StageImportManifest manifest, StageImportAccess.Attempt predecessor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no predecessor issuance authority");
+            return issuance.predecessorIssuance(connection, manifest, predecessor);
         }
         @Override public void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
                 StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,

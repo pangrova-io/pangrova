@@ -86,6 +86,15 @@ class StageRegisteredPreparationIntegrationTest {
 
     @Test
     void registeredActualStageHostIsSelectedBeforeDurableIssuanceAndJoinsTheRealWorker() throws Exception {
+        registeredPreparation(false);
+    }
+
+    @Test
+    void originalIssuedPredecessorIsReopenedAndActuallyClosedBeforeReplacementDispatch() throws Exception {
+        registeredPreparation(true);
+    }
+
+    private void registeredPreparation(boolean recoverPredecessor) throws Exception {
         DataSource db = MigratedPostgres.create();
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
                 var tls = new TestTlsAuthority(directory);
@@ -104,14 +113,14 @@ class StageRegisteredPreparationIntegrationTest {
                     incoming.profile().name(), List.of(source));
             worker.tracker.setQuota("tenant", new TenantResourceQuota(
                     StageImportManifest.preparationHeapBytes(bytes.length, false), 1));
-            exercise(db, opened, source, content, http, incoming, tls, worker);
+            exercise(db, opened, source, content, http, incoming, tls, worker, recoverPredecessor);
         }
     }
 
     private void exercise(DataSource db, StageOriginalLateReceiptIntegrationTest.OpenedManifest opened,
             StageImportManifest.Source source, BlobObjectId content, StageExactOssFixture http,
             ObjectLocation incoming, TestTlsAuthority tls,
-            StageExactWorkerAdmissionIntegrationTest.WorkerOwner worker) throws Exception {
+            StageExactWorkerAdmissionIntegrationTest.WorkerOwner worker, boolean recoverPredecessor) throws Exception {
         try (var control = new CoordinatorFixture(db, opened, incoming)) {
             var workerIdentity = tls.issue("worker", "localhost", false);
             var coordinatorIdentity = tls.issue("coordinator", "localhost", false);
@@ -150,7 +159,7 @@ class StageRegisteredPreparationIntegrationTest {
                 workers.registerWorker(workerInfo("port-only", 9443, new WorkerExecutionIdentity(
                         UUID.randomUUID().toString(), UUID.randomUUID().toString()), null));
                 var transport = new IssuedTransport(remote, control, opened, content);
-                var planner = new StageImportPreparationDispatcher(opened.store(), journal, db, workers,
+                var planner = new StageImportPreparationDispatcher(opened.store(), journal, workers,
                         transport, () -> 1L);
                 assertThatThrownBy(() -> planner.prepareExact(opened.manifest(), source, USER, opened.owner()))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("No matching private Stage");
@@ -183,10 +192,44 @@ class StageRegisteredPreparationIntegrationTest {
                     // Restore the actual durable membership, as on Coordinator failover.
                     // Incompatible hosts sort earlier at equal load, but are not eligible.
                     workers.loadFromRegistry();
+                    if (recoverPredecessor) {
+                        int before = http.requestCount();
+                        var drain = new AtomicReference<SchedulerCancelResult>();
+                        var interruptedTransport = new ManagedFilePreparationTransport() {
+                            @Override public SourcePreparationResult prepareManagedFile(
+                                    PrepareStageImportRequest request, Target target) {
+                                // The original issuance and nonce have committed, but no Worker request was sent.
+                                throw new IllegalStateException("fixture stops before original Worker send");
+                            }
+                            @Override public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(
+                                    TaskStateEvent issued) {
+                                return remote.recoverTaskDrain(issued).thenApply(result -> {
+                                    drain.set(result);
+                                    return result;
+                                });
+                            }
+                        };
+                        var recovery = new StageImportPreparationDispatcher(opened.store(), journal, workers,
+                                interruptedTransport, () -> 1L);
+                        assertThatThrownBy(() -> recovery.prepareExact(opened.manifest(), source, USER, opened.owner()))
+                                .hasMessageContaining("fixture stops before original Worker send");
+                        assertThat(issuedCount(db, opened.manifest())).isOne();
+                        assertThat(opened.store().openAttempts(opened.manifest().importId(),
+                                opened.manifest().sha256(), USER, opened.owner())).hasSize(1);
+                        recovery.recoverPredecessors(opened.manifest(), USER, opened.owner());
+                        assertThat(drain.get()).isNotNull();
+                        assertThat(drain.get().isSuccess()).isTrue();
+                        assertThat(drain.get().executionDrainReceipt().getExecutionDrainState()).isEqualTo(
+                                org.pangrova.protocol.v2.ExecutionDrainState
+                                        .EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
+                        assertThat(opened.store().openAttempts(opened.manifest().importId(),
+                                opened.manifest().sha256(), USER, opened.owner())).isEmpty();
+                        assertThat(http.requestCount()).isEqualTo(before);
+                    }
                     var selected = planner.prepareExact(opened.manifest(), source, USER, opened.owner());
                     assertThat(selected.object()).isEqualTo(content);
                     assertThat(selected.revision().scopeSha256()).isEqualTo(capability.backendSha256());
-                    assertThat(issuedCount(db, opened.manifest())).isOne();
+                    assertThat(issuedCount(db, opened.manifest())).isEqualTo(recoverPredecessor ? 2 : 1);
                     assertThat(control.wire.get().scope().workerId()).isEqualTo("worker");
                     worker.requireReleased();
                     small.owner().requireReleased();
