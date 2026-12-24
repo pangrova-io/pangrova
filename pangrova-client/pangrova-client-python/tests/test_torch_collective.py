@@ -3,6 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+import json
+import os
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -70,6 +74,75 @@ def _produce_rank_artifacts(directory, rank):
     (directory / f"{rank}-rng.bin").write_bytes(payload.torch_rng)
 
 
+class _DurableApplicationFixture:
+    """Test-only application owner, shared by separate local processes.
+
+    SQLite here exercises the application's original single CAS and durable
+    receipt lookup, not a new Pangrova metastore or distributed owner.
+    """
+    def __init__(self, database):
+        self.database = database
+
+    def enroll(self, plan, artifacts):
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("CREATE TABLE sole_owner (plan TEXT, current TEXT, receipt TEXT)")
+            con.execute("CREATE TABLE immutable_artifact (digest TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            con.execute("INSERT INTO sole_owner VALUES (?, ?, NULL)", (plan.wire(), plan.previous_commit_sha256))
+            con.executemany("INSERT INTO immutable_artifact VALUES (?, ?)", artifacts.items())
+
+    @staticmethod
+    def _verify_artifacts(con, proposal):
+        for receipt in proposal.receipts:
+            for digest, size in ((receipt.model_optimizer_sha256, receipt.model_optimizer_bytes),
+                                 (receipt.rng_sha256, receipt.rng_bytes)):
+                result = con.execute("SELECT data FROM immutable_artifact WHERE digest=?", (digest,)).fetchone()
+                if result is None or len(result[0]) != size or sha256(result[0]).hexdigest() != digest:
+                    raise DatasetReadError("Application artifact does not match the durable receipt")
+
+    def compare_and_swap(self, proposal):
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            plan, current, previous = con.execute("SELECT plan, current, receipt FROM sole_owner").fetchone()
+            if (plan != proposal.plan.wire() or current != proposal.plan.previous_commit_sha256
+                    or previous is not None):
+                raise DatasetReadError("Original durable application collective owner fenced")
+            self._verify_artifacts(con, proposal)
+            changed = con.execute("UPDATE sole_owner SET current=?, receipt=? WHERE plan=? AND current=?",
+                                  (proposal.commit_sha256, proposal.wire(), plan, current)).rowcount
+            if changed != 1:
+                raise DatasetReadError("Original durable application CAS did not advance once")
+        return proposal.commit_sha256
+
+    def lookup(self, expected):
+        # The original authority, not the proposed wire, proves the commit.
+        with closing(sqlite3.connect(self.database)) as con, con:
+            current, wire = con.execute("SELECT current, receipt FROM sole_owner").fetchone()
+            if current != expected or wire is None:
+                raise DatasetReadError("No exact committed application receipt")
+            proposal = TorchCollectiveStep.from_wire(wire)
+            if proposal.commit_sha256 != current:
+                raise DatasetReadError("Committed durable application receipt differs")
+            self._verify_artifacts(con, proposal)
+            return proposal
+
+
+def _durable_commit(database, proposal_file, lose_ack):
+    proposal = TorchCollectiveStep.from_wire(Path(proposal_file).read_text(encoding="utf-8"))
+    try:
+        receipt = commit_collective_step(proposal, _DurableApplicationFixture(database))
+    except DatasetReadError:
+        sys.exit(4)
+    if lose_ack:
+        # The original owner committed but this worker exits before returning
+        # the receipt. The parent must look up the exact original owner only.
+        os._exit(75)
+    print(receipt)
+
+
+def _durable_lookup(database, expected):
+    print(_DurableApplicationFixture(database).lookup(expected).wire())
+
+
 class TorchCollectiveContractTest(unittest.TestCase):
     def setUp(self):
         from test_integration_contract import IntegrationContractTest
@@ -118,6 +191,107 @@ class TorchCollectiveContractTest(unittest.TestCase):
             with self.assertRaisesRegex(DatasetReadError, "fenced"):
                 commit_collective_step(proposal, authority)
             self.assertEqual(authority.current, proposal.commit_sha256)
+
+
+    def test_canonical_collective_wire_preserves_original_identity_and_rejects_mismatch(self):
+        proposal = TorchCollectiveStep(self.plan, self.receipts)
+        self.assertEqual(TorchCollectivePlan.from_wire(self.plan.wire()), self.plan)
+        self.assertEqual(TorchCollectiveStep.from_wire(proposal.wire()), proposal)
+        self.assertEqual(TorchCollectiveStep.from_wire(proposal.wire()).commit_sha256, proposal.commit_sha256)
+        for value, parse in ((self.plan, TorchCollectivePlan.from_wire), (proposal, TorchCollectiveStep.from_wire)):
+            wire = value.wire()
+            self.assertEqual(parse(wire, max_bytes=len(wire.encode("utf-8"))), value)
+            with self.assertRaisesRegex(ValueError, "byte budget"):
+                parse(wire, max_bytes=len(wire.encode("utf-8")) - 1)
+            with self.assertRaisesRegex(ValueError, "canonical"):
+                parse(wire + " ")
+            with self.assertRaisesRegex(ValueError, "byte budget"):
+                value.wire(max_bytes=1)
+        for key in ("plan_sha256", "generation"):
+            data = json.loads(self.plan.wire())
+            data[key] = "e" * 64 if key == "plan_sha256" else self.plan.generation + 1
+            with self.assertRaisesRegex(ValueError, "digest"):
+                TorchCollectivePlan.from_wire(json.dumps(data, sort_keys=True, separators=(",", ":")))
+        data = json.loads(proposal.wire())
+        data["commit_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "digest"):
+            TorchCollectiveStep.from_wire(json.dumps(data, sort_keys=True, separators=(",", ":")))
+        data = json.loads(proposal.wire())
+        data["receipts"].pop()
+        with self.assertRaisesRegex(DatasetReadError, "every expected rank"):
+            TorchCollectiveStep.from_wire(json.dumps(data, sort_keys=True, separators=(",", ":")))
+
+    def test_actual_rank_processes_durable_cas_unknown_ack_reopen_exact_original_receipt(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            ranks = [subprocess.Popen([sys.executable, "-B", __file__, "--rank-artifacts", directory, str(rank)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                     for rank in range(2)]
+            try:
+                for process in ranks:
+                    out, err = process.communicate(timeout=45)
+                    self.assertEqual(process.returncode, 0, (out + err).decode())
+            finally:
+                for process in ranks:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            states = tuple(((root / f"{rank}-model.bin").read_bytes(), (root / f"{rank}-rng.bin").read_bytes())
+                           for rank in range(2))
+            receipts = tuple(_rank_receipt(self.plan, rank, *state) for rank, state in enumerate(states))
+            proposal = TorchCollectiveStep(self.plan, receipts)
+            authority = _DurableApplicationFixture(root / "external-app.sqlite")
+            authority.enroll(self.plan, {sha256(data).hexdigest(): data for state in states for data in state})
+            candidate = root / "proposal.json"
+            candidate.write_text(proposal.wire(), encoding="utf-8")
+            process = subprocess.run([sys.executable, "-B", __file__, "--durable-commit", str(authority.database),
+                                      str(candidate), "lost"], capture_output=True, timeout=45)
+            self.assertEqual(process.returncode, 75, process.stderr.decode())
+            self.assertEqual(process.stdout, b"")
+            # Independent replacement reads original durable receipt, never
+            # resubmits the unknown operation or guesses from candidate bytes.
+            result = subprocess.run([sys.executable, "-B", __file__, "--durable-lookup",
+                                     str(authority.database), proposal.commit_sha256],
+                                    capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            recovered = TorchCollectiveStep.from_wire(result.stdout.decode().rstrip("\n"))
+            self.assertEqual(recovered, proposal)
+            self.assertEqual(authority.lookup(proposal.commit_sha256), proposal)
+            for rank, receipt in enumerate(recovered.receipts):
+                for previous, current in zip(self.plan.ranks[rank], receipt.checkpoints, strict=True):
+                    self.assertEqual(current.cursor.next_position, previous.cursor.next_position + 1)
+                    self.assertEqual(current.model_state_sha256, sha256(states[rank][0]).hexdigest())
+                    self.assertEqual(current.random_state_sha256, sha256(states[rank][1]).hexdigest())
+
+    def test_competing_separate_processes_share_only_original_durable_cas(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            alt = (b"alternate-model", b"alternate-rng")
+            proposals = (TorchCollectiveStep(self.plan, self.receipts),
+                         TorchCollectiveStep(self.plan, (self.receipts[0], _rank_receipt(self.plan, 1, *alt))))
+            authority = _DurableApplicationFixture(root / "external-app.sqlite")
+            authority.enroll(self.plan, {sha256(data).hexdigest(): data for state in (*self.states, alt)
+                                         for data in state})
+            workers = []
+            try:
+                for rank, proposal in enumerate(proposals):
+                    candidate = root / f"proposal-{rank}.json"
+                    candidate.write_text(proposal.wire(), encoding="utf-8")
+                    workers.append(subprocess.Popen([sys.executable, "-B", __file__, "--durable-commit",
+                                                     str(authority.database), str(candidate), "known"],
+                                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                results = [worker.communicate(timeout=30) for worker in workers]
+                self.assertCountEqual([worker.returncode for worker in workers], [0, 4])
+                winner = next(i for i, worker in enumerate(workers) if worker.returncode == 0)
+                self.assertEqual(results[winner][0].decode().strip(), proposals[winner].commit_sha256)
+                self.assertEqual(authority.lookup(proposals[winner].commit_sha256), proposals[winner])
+                with self.assertRaisesRegex(DatasetReadError, "No exact committed"):
+                    authority.lookup(proposals[1 - winner].commit_sha256)
+            finally:
+                for worker in workers:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait()
 
     def test_missing_duplicate_foreign_or_changed_rank_and_shard_fail_closed(self):
         r0, r1 = self.receipts
@@ -210,3 +384,7 @@ class TorchCollectiveContractTest(unittest.TestCase):
 
 if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--rank-artifacts":
     _produce_rank_artifacts(Path(sys.argv[2]), int(sys.argv[3]))
+elif __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "--durable-commit":
+    _durable_commit(sys.argv[2], sys.argv[3], sys.argv[4] == "lost")
+elif __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--durable-lookup":
+    _durable_lookup(sys.argv[2], sys.argv[3])

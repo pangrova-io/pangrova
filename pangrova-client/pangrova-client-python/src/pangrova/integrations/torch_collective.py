@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Protocol
+import json
 
 from ._checkpoint import ApplicationCheckpoint, _sha
 from ._input import _identity
@@ -17,10 +18,32 @@ from ..dataset import DatasetReadError
 _MAX_RANKS = 1024
 _MAX_SHARDS = 4096
 _MAX_COUNTER = (1 << 63) - 1
+_DEFAULT_WIRE_BYTES = 32 * 1024 * 1024
 
 
 def _counter(value, *, positive=False):
     return type(value) is int and int(positive) <= value <= _MAX_COUNTER
+
+
+def _bound_wire(wire, max_bytes):
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("A positive collective receipt byte budget is required")
+    if type(wire) is not str or len(wire.encode("utf-8")) > max_bytes:
+        raise ValueError("Collective receipt byte budget exhausted")
+    return wire
+
+
+def _canonical(payload, max_bytes):
+    return _bound_wire(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                  separators=(",", ":"), allow_nan=False), max_bytes)
+
+
+def _parse(wire, fields, max_bytes):
+    payload = json.loads(_bound_wire(wire, max_bytes))
+    if (type(payload) is not dict or set(payload) != fields
+            or type(payload["version"]) is not int or payload["version"] != 1):
+        raise ValueError("Unknown collective receipt format")
+    return payload
 
 
 def _shard_key(checkpoint):
@@ -66,6 +89,30 @@ class TorchCollectivePlan:
         object.__setattr__(self, "plan_sha256", _identity(
             "pangrova.torch.collective-plan.v1", self.run_sha256, self.previous_commit_sha256,
             self.epoch, self.generation, self.step, [[cp.wire() for cp in rank] for rank in self.ranks]))
+
+
+    def wire(self, *, max_bytes=_DEFAULT_WIRE_BYTES) -> str:
+        """Serialize the original plan for application-owned durable storage."""
+        return _canonical({"version": 1, "run": self.run_sha256, "previous": self.previous_commit_sha256,
+                           "epoch": self.epoch, "generation": self.generation, "step": self.step,
+                           "ranks": [[cp.wire() for cp in rank] for rank in self.ranks],
+                           "plan_sha256": self.plan_sha256}, max_bytes)
+
+    @classmethod
+    def from_wire(cls, wire: str, *, max_bytes=_DEFAULT_WIRE_BYTES):
+        payload = _parse(wire, {"version", "run", "previous", "epoch", "generation", "step", "ranks",
+                                "plan_sha256"}, max_bytes)
+        ranks = payload["ranks"]
+        if (type(ranks) is not list or not 1 <= len(ranks) <= _MAX_RANKS
+                or any(type(rank) is not list for rank in ranks)
+                or not 1 <= sum(map(len, ranks)) <= _MAX_SHARDS):
+            raise ValueError("Collective shard roster must be nonempty and bounded")
+        value = cls(payload["run"], payload["previous"], payload["epoch"], payload["generation"],
+                    payload["step"], tuple(tuple(ApplicationCheckpoint.from_wire(cp) for cp in rank)
+                                           for rank in ranks))
+        if value.wire(max_bytes=max_bytes) != wire:
+            raise ValueError("Collective plan must be canonical and match its digest")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +180,37 @@ class TorchCollectiveStep:
         object.__setattr__(self, "commit_sha256", _identity(
             "pangrova.torch.collective-step.v1", self.plan.plan_sha256,
             [receipt._wire() for receipt in self.receipts]))
+
+
+    def wire(self, *, max_bytes=_DEFAULT_WIRE_BYTES) -> str:
+        """Persist an exact proposal/receipt; serialization does not confirm CAS."""
+        return _canonical({"version": 1, "plan": self.plan.wire(max_bytes=max_bytes),
+                           "receipts": [receipt._wire() for receipt in self.receipts],
+                           "commit_sha256": self.commit_sha256}, max_bytes)
+
+    @classmethod
+    def from_wire(cls, wire: str, *, max_bytes=_DEFAULT_WIRE_BYTES):
+        """Reconstruct the original digest and verify all rank/shard contracts.
+
+        Only the original application's durable lookup can establish whether
+        these bytes actually committed; parsing never authorizes resubmission.
+        """
+        payload = _parse(wire, {"version", "plan", "receipts", "commit_sha256"}, max_bytes)
+        plan = TorchCollectivePlan.from_wire(payload["plan"], max_bytes=max_bytes)
+        receipts = payload["receipts"]
+        if type(receipts) is not list or len(receipts) != len(plan.ranks):
+            raise DatasetReadError("Collective receipt must cover every expected rank")
+        values = []
+        for rank, receipt in enumerate(receipts):
+            if (type(receipt) is not list or len(receipt) != 7
+                    or type(receipt[6]) is not list or len(receipt[6]) != len(plan.ranks[rank])):
+                raise DatasetReadError("Collective receipt must cover every original logical shard")
+            values.append(TorchRankReceipt(*receipt[:6],
+                                           tuple(ApplicationCheckpoint.from_wire(cp) for cp in receipt[6])))
+        value = cls(plan, tuple(values))
+        if value.wire(max_bytes=max_bytes) != wire:
+            raise ValueError("Collective step must be canonical and match its digest")
+        return value
 
 
 class TorchApplicationCheckpointAuthority(Protocol):
