@@ -1,0 +1,117 @@
+syntax = "proto3";
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+import "pangrova/protocol/meta/v1/execution_anchor_read.proto";
+
+// Test-only companion schema. No service or product activation.
+message FixtureWorkerIdentity {
+  string worker_id = 1;
+  string admission_domain_id = 2;
+  string incarnation_id = 3;
+}
+message FixtureShuffle {
+  string mode = 1;
+  optional string provider = 2;
+}
+message FixtureStage {
+  string mode = 1;
+  string backend_sha256 = 2;
+  optional int64 max_source_bytes = 3;
+  repeated string allowed_mime_types = 4;
+}
+message FixtureRegistration {
+  FixtureWorkerIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional uint32 transport_port = 4;
+  optional uint32 result_port = 5;
+  optional uint32 copy_tls_port = 6;
+  optional uint32 protocol_version = 7;
+  optional string rack_id = 8;
+  repeated string data_locality = 9;
+  string capability_inventory_base64 = 10;
+  FixtureShuffle shuffle = 11;
+  optional bool cdc_ingest_supported = 12;
+  FixtureStage stage = 13;
+}
+message FixtureMembership {
+  FixtureRegistration registration = 1;
+  optional uint64 generation = 2;
+  optional int64 fencing_token = 3;
+  optional uint64 revision = 4;
+  AnchorInstant registered_at = 5;
+  AnchorInstant committed_expires_at = 6;
+  enum Lifecycle {
+    LIFECYCLE_UNSPECIFIED = 0;
+    REGISTERED = 1;
+    READY = 2;
+    DRAINING = 3;
+    LEFT = 4;
+  }
+  Lifecycle lifecycle = 7;
+}
+message FixtureCacheSummary { repeated string paths = 1; }
+message FixtureTelemetry {
+  FixtureWorkerIdentity expected_identity = 1;
+  optional uint64 expected_generation = 2;
+  optional int64 expected_token = 3;
+  string memory_pressure = 4;
+  optional double cpu_utilization = 5;
+  optional int32 in_flight_count = 6;
+  optional int64 available_memory_bytes = 7;
+  FixtureCacheSummary cache_summary = 8;
+  AnchorInstant observed_at = 9; // diagnostic, never grants lease
+}
+message FixtureRenew {
+  FixtureWorkerIdentity expected_identity = 1;
+  optional uint64 expected_generation = 2;
+  optional int64 expected_token = 3;
+  bytes operation_id = 4;
+  bytes request_digest = 5;
+}
+message FixtureDiscovery {
+  ReadRoute route = 1;
+  optional uint64 revision = 2;
+  optional bool watch = 3;
+  bytes continuation = 4;
+  optional uint32 max_members = 5;
+}
+message FixtureDiscoveryPage {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  repeated FixtureMembership members = 3;
+  bytes next_continuation = 4;
+}
+message FixtureKnownAbsent {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  string worker_id = 3;
+}
+message FixtureFenced {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  FixtureWorkerIdentity expected_identity = 3;
+  optional uint64 expected_generation = 4;
+  optional int64 expected_token = 5;
+}
+message FixtureUnknown {}
+message FixtureResync {}
+message FixtureObservation {
+  oneof outcome {
+    FixtureDiscoveryPage page = 1;
+    FixtureKnownAbsent absent = 2;
+    FixtureFenced fenced = 3;
+    FixtureUnknown unknown = 4;
+    FixtureResync resync = 5;
+  }
+}
+message WorkerContractFixture {
+  oneof value {
+    FixtureMembership membership = 1;
+    FixtureTelemetry telemetry = 2;
+    FixtureRenew renew = 3;
+    FixtureObservation observation = 4;
+    FixtureDiscovery discovery = 5;
+  }
+}

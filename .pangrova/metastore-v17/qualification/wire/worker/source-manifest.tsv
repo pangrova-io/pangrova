@@ -1,0 +1,9 @@
+a4c0e3ce488150cc7081654dc30b5e2b27b3f83c	pangrova-common/src/main/java/org/pangrova/common/api/annotation/Stable.java
+32daec6d463fda54919afa932b6e2bf1b9d59240	pangrova-common/src/main/java/org/pangrova/common/file/StagePreparationCapability.java
+099af8213b058be40212e9d3d06c7ea0cc209660	pangrova-common/src/main/java/org/pangrova/common/validation/Preconditions.java
+e30c8d415800684fef6f2d69b2fcf4ff8ba9bf99	pangrova-coordination/pangrova-coordination-api/src/main/java/org/pangrova/coordination/api/membership/WorkerShuffleDeployment.java
+fc5b3ed275fbff874d9623de9d49faab550b5113	pangrova-execution/pangrova-execution-api/src/main/java/org/pangrova/execution/api/ownership/ExecutionAnchor.java
+ca37c9912c2a2823851cfac9c0e9d04ce8f1cffc	pangrova-protocol/src/main/java/org/pangrova/protocol/capability/inventory/CapabilityInventoryCodec.java
+78a681928aeeab11630246aecd1566580ceb278f	pangrova-protocol/src/main/java/org/pangrova/protocol/execution/identity/WorkerExecutionIdentity.java
+2e21a4b6bcafa2f5b5bc9c60a24c57edd18e6317	pangrova-protocol/src/main/java/org/pangrova/protocol/rest/worker/WorkerRegistrationRequest.java
+8d112f484473ed1469816e00555cfdd692328ae7	pangrova-testing/pangrova-testing-kit/src/main/java/org/pangrova/testing/testkit/function/ActualNativeCatalogue.java
