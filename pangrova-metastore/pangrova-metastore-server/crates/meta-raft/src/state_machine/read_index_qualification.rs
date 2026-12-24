@@ -95,6 +95,12 @@ fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Ve
  for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
 }
 
+// This controlled group hosts THREE committed scope budgets, each with
+// 32 stable-node grants + scoped admin role, plus root/registry authority
+// rosters. The old 128-record/2MiB one-scope fixture quota was insufficient.
+// Original production complete-capacity admission remains unchanged.
+const FIXTURE_GROUP_RECORDS:u64=256;
+const FIXTURE_GROUP_BYTES:u64=4*1024*1024;
 fn authority_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
  use meta_protocol::{coordinator_model as cm,root_directory_model as rd,storage_model::PersistedLogId};
  let g=1;let mut r=Vec::new();
@@ -125,7 +131,7 @@ fn authority_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,
  r.push((SnapshotFamily::State,rd::directory_budget_key(g).unwrap(),db.encode(1).unwrap()));
  // Explicit fixture history seeds the canonical snapshot only. It does not
  // qualify the independent signed fresh-node Genesis/Ready transport.
- let initial=meta_protocol::root_genesis::RootGenesisBody{group:desc.clone(),admin,directory_budget:rd::DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..db.clone()},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:128,max_group_bytes:2*1024*1024,unreleased_max_log_entries:128,unreleased_max_log_bytes:8*1024*1024,clock:shift(t,-5),archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
+ let initial=meta_protocol::root_genesis::RootGenesisBody{group:desc.clone(),admin,directory_budget:rd::DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..db.clone()},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:FIXTURE_GROUP_RECORDS,max_group_bytes:FIXTURE_GROUP_BYTES,unreleased_max_log_entries:128,unreleased_max_log_bytes:8*1024*1024,clock:shift(t,-5),archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
  let genesis=PersistedLogId{term:0,node_id:0,index:1};let release=PersistedLogId{term:0,node_id:0,index:2};
  let membership=meta_protocol::storage_model::PersistedStoredMembership{log_id:Some(desc.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:desc.voter_configs.clone(),nodes:desc.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
  let limits=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
@@ -155,8 +161,24 @@ async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureI
  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
  let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT};
  let apply=ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024};
- let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072};
- let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:128,uniqueness_bytes:2*1024*1024};
+ let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:FIXTURE_GROUP_RECORDS,max_stream_bytes:FIXTURE_GROUP_BYTES,max_key_bytes:2048,max_value_bytes:131072};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:FIXTURE_GROUP_RECORDS as usize,uniqueness_bytes:FIXTURE_GROUP_BYTES as usize};
+ // Reuse actual canonical maximum grant/role calculation, not a guessed
+ // per-row count. Include all three committed receipt quotas and the
+ // original bounded root/registry authority rosters. The complete actual
+ // selected snapshot install below independently verifies all remaining
+ // state/archive/history bytes and exact counters.
+ let scope_reserve=[route.scope_id.as_slice(),meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,
+    meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE].into_iter()
+    .map(|s|meta_protocol::snapshot_install_grant::scope_recovery_capacity(s).unwrap())
+    .fold((0u64,0u64),|(count,bytes),(n,b)|(count+n,bytes+b));
+ // Exact scope recovery reserve itself is 99 rows. Receipt budgets add
+ // 24 rows; root+registry authority budgets add 51 rows (root permanent
+ // process index consumes its own original actor slot).
+ let mandatory_records=scope_reserve.0+3*8+35+16;
+ let mandatory_bytes=scope_reserve.1+3*65536+128*1024+65536;
+ assert_eq!(scope_reserve.0,99);assert!(mandatory_records>128);
+ assert!(mandatory_records<snapshot.max_records&&mandatory_bytes<snapshot.max_stream_bytes);
  let permits=Arc::new(Semaphore::new(4));let(db,mut state)=StateMachine::create_new(&directory,&placement,batch,entry,apply,snapshot,runtime,permits.clone()).await.unwrap();
  // Exact verified recovery checkpoint common to these actual replicas. No raw state writes.
  let id=LogId::new(LeaderId{term:0,node_id:0},0);let m=StoredMembership::new(Some(id),members.clone());
