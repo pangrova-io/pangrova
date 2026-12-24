@@ -92,3 +92,52 @@ class IndexPublicationTest(unittest.TestCase):
             self.assertEqual((recorded["row_count"], recorded["manifest_sha256"]), (2, "d"*64))
             with self.assertRaisesRegex(ValueError, "identity differs"):
                 driver._check_published(factory, self.table, "42", self.dataset, "1", self.rows, "e"*64)
+
+    def test_recover_only_existing_published_receipt_by_exact_source_and_full_readback(self):
+        @contextmanager
+        def factory():
+            yield object()
+
+        source = DatasetSourceVersion(self.table, "ICEBERG", "42")
+        manifest = MaterializedDatasetManifest("lake", "media", "release_samples", 1, "d"*64, "a"*64,
+                                               "order-v1", tuple(driver._SCHEMA), 2, 1893456000000, (source,))
+        status = SimpleNamespace(state="PUBLISHED", read_strategy="MATERIALIZED",
+                                 source_versions=(source,), columns=tuple(driver._SCHEMA),
+                                 manifest_sha256=manifest.manifest_sha256, row_count=2)
+        reads = []
+
+        @contextmanager
+        def reader(_, request):
+            rows = self.records()[request.start:request.stop]
+            reads.append((request.start, request.stop))
+            yield [(request.start, request.stop, SimpleNamespace(num_rows=len(rows), to_pylist=lambda: rows))]
+
+        with (patch.object(driver, "_sql", return_value=self.records()) as sql,
+              patch.object(driver, "get_dataset_version_status", return_value=status) as lookup,
+              patch.object(driver, "get_materialized_dataset_manifest", return_value=manifest) as discover,
+              patch.object(driver, "iter_dataset_range", side_effect=reader)):
+            result = driver.recover(factory, self.table, "42", self.dataset, "1", self.rows)
+            self.assertEqual(result, {"dataset": self.dataset, "version": 1, "source": self.table,
+                                     "snapshot": "42", "manifest_sha256": "d"*64, "row_count": 2,
+                                     "selected_sample": None})
+            self.assertEqual(reads, [(0, 1), (1, 2)])
+            self.assertEqual([args.args[1] for args in sql.call_args_list],
+                             [f"SELECT * FROM {self.table} FOR VERSION AS OF 42"])
+            lookup.assert_called_once()
+            discover.assert_called_once()
+
+        for different in (
+                {"state": "PUBLISHING"}, {"state": "DEFINED"},
+                {"source_versions": (DatasetSourceVersion(self.table, "ICEBERG", "43"),)},
+                {"columns": (*driver._SCHEMA, "unrelated")}, {"row_count": 3},
+                {"manifest_sha256": None}, {"manifest_sha256": "e"*64}):
+            with (self.subTest(different=different),
+                    patch.object(driver, "_sql", return_value=self.records()) as sql,
+                    patch.object(driver, "get_dataset_version_status",
+                                 return_value=SimpleNamespace(**(vars(status) | different))),
+                    patch.object(driver, "get_materialized_dataset_manifest", return_value=manifest),
+                    patch.object(driver, "iter_dataset_range") as ranges):
+                with self.assertRaises(ValueError):
+                    driver.recover(factory, self.table, "42", self.dataset, "1", self.rows)
+                ranges.assert_not_called()
+                self.assertTrue(all(call.args[1].startswith("SELECT") for call in sql.call_args_list))

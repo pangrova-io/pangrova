@@ -137,7 +137,7 @@ def _check_published(factory, table, snapshot, dataset, version, expected, known
     with factory() as client:
         manifest = get_materialized_dataset_manifest(client, *key)
     if (manifest.source_versions != (DatasetSourceVersion(table, "ICEBERG", snapshot),)
-            or manifest.row_count != len(expected)):
+            or manifest.columns != tuple(_SCHEMA) or manifest.row_count != len(expected)):
         raise ValueError("Published Dataset changed its exact source or member count")
     if known_manifest is not None and manifest.manifest_sha256 != known_manifest:
         raise ValueError("Reopened Dataset manifest identity differs")
@@ -187,9 +187,32 @@ def publish(factory, table, snapshot, dataset, version, expected, *, sample=None
     return record | {"selected_sample": sample}
 
 
+def recover(factory, table, snapshot, dataset, version, expected, *, sample=None):
+    """Read back an already committed original version whose local receipt was lost.
+
+    Recovery never creates, republishes or resumes a still-running publication.
+    The caller supplies the original index snapshot and selected corpus.
+    """
+    key = (*_qualified(dataset), int(_positive_token(version)))
+    if table == dataset:
+        raise ValueError("Use distinct index and Dataset names")
+    selected = _selected_rows(expected, sample)
+    with factory() as client:
+        verify_snapshot(client, table, snapshot, expected)
+        status = get_dataset_version_status(client, *key)
+        if (status.state != "PUBLISHED" or status.read_strategy != "MATERIALIZED"
+                or status.source_versions != (DatasetSourceVersion(table, "ICEBERG", snapshot),)
+                or status.columns != tuple(_SCHEMA) or status.row_count != len(selected)
+                or type(status.manifest_sha256) is not str
+                or re.fullmatch("[0-9a-f]{64}", status.manifest_sha256) is None):
+            raise ValueError("Recovery requires the exact already published original Dataset version")
+    record = _check_published(factory, table, snapshot, dataset, version, selected, status.manifest_sha256)
+    return record | {"selected_sample": sample}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("index", "publish", "replay"))
+    parser.add_argument("operation", choices=("index", "publish", "recover", "replay"))
     parser.add_argument("--table", required=True)
     parser.add_argument("--stage", required=True)
     parser.add_argument("--prefix", required=True)
@@ -211,15 +234,16 @@ def main():
         return
 
     if not all((args.dataset, args.version, args.snapshot, args.publication)):
-        parser.error("publish/replay require --dataset, --version, --snapshot and --publication")
+        parser.error("publish/recover/replay require --dataset, --version, --snapshot and --publication")
     _qualified(args.dataset)
     _positive_token(args.version)
     _positive_token(args.snapshot)
     selected = _selected_rows(expected, args.sample)
-    if args.operation == "publish":
+    if args.operation in ("publish", "recover"):
         if args.publication.exists() or args.publication.is_symlink():
-            parser.error("publish requires a fresh private --publication path")
-        record = publish(_connect, args.table, args.snapshot, args.dataset, args.version, expected, sample=args.sample)
+            parser.error("publish/recover require a fresh private --publication path")
+        action = publish if args.operation == "publish" else recover
+        record = action(_connect, args.table, args.snapshot, args.dataset, args.version, expected, sample=args.sample)
         descriptor = os.open(args.publication, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             json.dump(record, output, sort_keys=True)
