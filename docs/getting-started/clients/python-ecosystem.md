@@ -129,6 +129,19 @@ independent proof of separate physical hosts. Operator deployment records
 and failures/recovery, throughput and actual GPU/multi-host acceptance
 are separate requirements. The fixture never commits training progress.
 
+For applications with an independently durable collective checkpoint owner,
+`pangrova.integrations.torch_collective` provides the bounded exact
+`TorchCollectivePlan`, `TorchRankReceipt`, `TorchCollectiveStep` and
+`commit_collective_step` contract. It binds the original previous
+application commit, epoch, generation, step and complete exact rank/shard
+roster. Every rank reports content-addressed model/optimizer and RNG artifacts;
+idle ranks cannot manufacture shard progress. The external application must
+verify the durable artifacts and rank identities and atomically compare and
+swap the whole original step. Unknown commit acknowledgement is not retried.
+This SDK contract supplies no external durable store, no collective model
+synchronization and no Pangrova-owned training-progress authority. The existing
+local checkpoint on SQLite is still expressly single-process.
+
 Ray Data:
 
 ```python
