@@ -426,7 +426,10 @@ set is C01–C08 and C10–C12 (11). C09 is retained as an optional
 compatibility identifier; none of the existing 12 synthetic case/offline
 regression selectors is removed. Additional sources qualify only after
 license/privacy admission and actual original-byte/semantic replay, not
-merely by changing the required case name.
+merely by changing the required case name. The VisA PCB3 original-source
+qualification and two independent local FILE/TLS restores bring the
+recorded local real-source count to 8/11; formal production acceptance
+remains 0/11 and all 12 synthetic compatibility selectors are preserved.
 
 ### File transfer, Native performance and engineering
 

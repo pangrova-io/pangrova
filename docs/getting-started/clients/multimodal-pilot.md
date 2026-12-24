@@ -714,12 +714,15 @@ acceptance remain separate evidence requirements.
 
 The mandatory industry set is 11 cases: seven existing independently qualified
 real-source cases (text/SFT, image/text, OCR, audio, video, LeRobot and EuroSAT),
-and four remaining cases (ROS 2/MCAP, multi-sensor driving, industrial visual
-inspection and nonhuman DICOM). This scope revision preserves all 12 synthetic
+and four cases that remained at the scope revision (ROS 2/MCAP, multi-sensor
+driving, industrial visual inspection and nonhuman DICOM). This scope revision preserves all 12 synthetic
 compatibility recipes, including separate KITTI and nuScenes tests; it does not
 claim that twelve real cases or any full production deployment have qualified.
 At the scope revision, real-source evidence is 7/11 and formal production
-acceptance is 0/11. Track new evidence independently by case and exact revision.
+acceptance is 0/11. Subsequent VisA PCB3 original-source acquisition and two
+independent governed FILE/TLS restores bring local real-source evidence to
+8/11; production acceptance remains 0/11. Track new evidence independently
+by case and exact revision.
 
 - Driving combines the former KITTI and nuScenes real-source requirements:
   verify at least two calibrated cameras, LiDAR, source timestamps,
@@ -877,7 +880,19 @@ explicitly local-semantic qualification, not source-acquisition attestation
 or formal deployment acceptance. This small selected-pair test is not proof
 of global image-content uniqueness throughout the entire corpus.
 
-These are candidate sources, not acceptance evidence. For either case use
+The VisA PCB3 qualification acquired the original normal training image
+`0854.JPG`, anomaly test image `004.JPG`, and matching mask `004.png` in
+three exact conditional 206 ranges from the CC BY 4.0 publisher TAR (ETag
+`05c830591a1172938cb714895c9e0cfb-113`). The pinned original split blob
+is `b92269792db47fe3f7de6a67e29c7bb04acee0f2`; decoded dimensions are
+1562 × 960 and the mask contains 22,765 positive pixels. The original
+qualifier and two independent local SDK FILE/TLS restores preserved all five
+exact objects. The preserved positive report SHA-256 is
+`b204cabcf37e96248f7c44bc91b2c08ea6b1262ba3b43674ed84b95dae274782`.
+This is original-source and local governed transport evidence, not full
+deployment, Native, or cloud acceptance. No original media is committed.
+
+Other candidate sources are not acceptance evidence. For a new case use
 the versioned FILE corpus example with an explicit source path/format manifest,
 one fresh isolated Stage prefix, upload once and restore in two independent
 processes to two previously nonexistent directories. Check the original
