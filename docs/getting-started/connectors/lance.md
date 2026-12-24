@@ -511,6 +511,17 @@ an irreversibly aborted candidate is eligible. Accepted ancestry, OSS and any un
 receipt or alias remain held. This does not activate a periodic reclaim or authorize
 external object deletion.
 
+The accepted extent lineage is append-only. Each accepted pack contributes at least one
+new exact data/media member, and later copy-on-write roots retain the original member
+leaf or its authenticated prior link. Thus the current accepted root still depends on
+those ancestor packs even after a separate historical Dataset pin releases. Age and
+release of one pin cannot prove their last reference is gone. The existing bounded
+dependency oracle verifies exact row/member receipt edges and conservatively retains
+the accepted ancestry; it is qualification evidence, not a reclaim grant. An accepted
+pack could become eligible only after a separately supported root replacement actually
+removes its last reference and all original holds and release receipts are proved.
+No such accepted-root replacement is admitted by this append profile.
+
 The independent candidate observer also records an additive V2 stable-row
 segment commitment in its existing bounded field receipt (distinct from
 Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,

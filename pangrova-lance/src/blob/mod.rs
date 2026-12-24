@@ -39,6 +39,10 @@ mod member_page;
 #[cfg(feature = "official-candidate")]
 mod extent_directory;
 
+// Bounded retention evidence oracle; never an accepted-object deletion authority.
+#[cfg(all(feature = "official-candidate", test))]
+mod extent_dependencies;
+
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 

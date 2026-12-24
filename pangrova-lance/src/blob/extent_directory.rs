@@ -186,6 +186,19 @@ pub(super) fn local_row_binding(id: &Identity, entry: &Entry) -> Option<Hash> {
     h.update(entry.id.to_be_bytes());number(&mut h,entry.first);number(&mut h,entry.rows);
     number(&mut h,u64::from(entry.len));h.update(entry.sha);h.update(entry.proof);Some(h.finalize().into())
 }
+/// Prior links carry immutable receipt identity, not a content-only alias.
+#[cfg(test)]
+pub(super) enum DependencyReference<'a> {
+    Row(&'a PriorRow),
+    Member(&'a MemberPriorRef),
+}
+#[cfg(test)]
+pub(super) struct DirectDependencies {
+    pub parent_pack: Option<Hash>,
+    pub rows: BTreeSet<PriorRow>,
+    pub members: BTreeSet<MemberPriorRef>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Seal {
     pub identity: Identity, pub index_bytes: u32, pub index_sha: Hash, pub object_bytes: u32, pub object_sha: Hash,
@@ -378,6 +391,26 @@ impl Directory {
         }
         member_page::verify_local_graph(id.scope,id.version,id.intent,&pages,&link,verify_prior)
     }
+    /// Collect only the actually root-reachable prior receipt edges after the
+    /// original local row/member graph checks. A successful callback attests
+    /// the original accepted prior range/semantic identity, never a new grant.
+    #[cfg(test)]
+    pub(super) fn verify_dependencies(&self, mut load: impl FnMut(Kind,u16)->Option<Vec<u8>>,
+            mut verify: impl FnMut(DependencyReference<'_>)->bool) -> Option<DirectDependencies> {
+        let mut rows = BTreeSet::new();
+        let mut members = BTreeSet::new();
+        let row = load(Kind::RowNode, self.row_node)?;
+        self.verify_row_graph(&row, &mut load, |prior| {
+            if !verify(DependencyReference::Row(prior)) { return false; }
+            rows.insert(prior.clone())
+        })?;
+        self.verify_member_graph(|page| load(Kind::MemberPage,page), |prior| {
+            if !verify(DependencyReference::Member(prior)) { return false; }
+            members.insert(prior.clone())
+        })?;
+        Some(DirectDependencies { parent_pack: self.identity.parent_pack, rows, members })
+    }
+
     /// Lookup a prior node only after caller's original accepted receipt/index/range verifier.
     pub(super) fn prior_row(&self,token:Hash)->Option<&PriorRow>{
         let mut hits=self.prior.iter().filter(|p|p.binding(self.identity.scope,self.identity.field)==token);
