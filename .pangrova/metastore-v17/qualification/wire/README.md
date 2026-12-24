@@ -76,8 +76,8 @@ The golden TSV uses an explicit `-` only for an empty wire byte array; the actua
 The historical isolated descriptor SHA-256 was
 `d05275c7c28d3ac764cdf51134eb57acfdb6e54e213688ecc464f6ab82ff78f7`.
 The now-canonical anchor descriptor SHA-256 is
-`932860c344e11c57dbff3d3cd2539acd38cb7fd1c69a4393116b6a3366c2ed94`; the full Meta v1
-repository descriptor is `d0a18fc1455fb635d969ca341f8b97d5ce44992a62b0e5564b1d0f56f49bc4bb`.
+`63b08d0335a7ca377ad663b897911ac69a9bb71676c688f74b2526f4eb254e2c`; the full Meta v1
+repository descriptor is `4708eafbea351d0b32988b273af53cc1146f9f70cb859405d14e46a113468947`.
 The current canonical replay passed all 54 in each direction and the original
 sealed payload TSV is byte-identical. Vectors include
 high unsigned revision/epoch values, original signed `Long.MAX_VALUE` token,

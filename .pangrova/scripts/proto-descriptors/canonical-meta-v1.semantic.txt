@@ -199,9 +199,354 @@ file {
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type {
+    name: "WorkerProcessIdentity"
+    field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "admission_domain_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "admissionDomainId" }
+    field { name: "incarnation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "incarnationId" }
+  }
+  message_type {
+    name: "WorkerProcessFence"
+    field { name: "identity" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessIdentity" json_name: "identity" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "fencing_token" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "fencingToken" proto3_optional: true }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_fencing_token" }
+  }
+  message_type {
+    name: "WorkerShuffleDeployment"
+    field { name: "mode" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerShuffleDeployment.Mode" json_name: "mode" }
+    field { name: "provider" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "provider" proto3_optional: true }
+    enum_type {
+      name: "Mode"
+      value { name: "MODE_UNSPECIFIED" number: 0 }
+      value { name: "NATIVE" number: 1 }
+      value { name: "LOCAL" number: 2 }
+      value { name: "REMOTE" number: 3 }
+    }
+    oneof_decl { name: "_provider" }
+  }
+  message_type {
+    name: "WorkerStagePreparation"
+    field { name: "mode" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerStagePreparation.Mode" json_name: "mode" }
+    field { name: "backend_scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "backendScopeSha256" }
+    field { name: "max_source_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "maxSourceBytes" proto3_optional: true }
+    field { name: "allowed_mime_types" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "allowedMimeTypes" }
+    enum_type {
+      name: "Mode"
+      value { name: "MODE_UNSPECIFIED" number: 0 }
+      value { name: "EXACT_VERSIONED" number: 1 }
+      value { name: "GOVERNED_CONTENT" number: 2 }
+    }
+    oneof_decl { name: "_max_source_bytes" }
+  }
+  message_type {
+    name: "WorkerRegistration"
+    field { name: "identity" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessIdentity" json_name: "identity" }
+    field { name: "host" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "host" }
+    field { name: "http_port" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "httpPort" proto3_optional: true }
+    field { name: "transport_port" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "transportPort" proto3_optional: true }
+    field { name: "result_port" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "resultPort" proto3_optional: true }
+    field { name: "copy_tls_port" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 3 json_name: "copyTlsPort" proto3_optional: true }
+    field { name: "protocol_version" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 4 json_name: "protocolVersion" proto3_optional: true }
+    field { name: "rack_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 5 json_name: "rackId" proto3_optional: true }
+    field { name: "data_locality" number: 9 label: LABEL_REPEATED type: TYPE_STRING json_name: "dataLocality" }
+    field { name: "capability_inventory" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "capabilityInventory" }
+    field { name: "shuffle" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerShuffleDeployment" json_name: "shuffle" }
+    field { name: "cdc_ingest_supported" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 6 json_name: "cdcIngestSupported" proto3_optional: true }
+    field { name: "stage" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerStagePreparation" json_name: "stage" }
+    oneof_decl { name: "_http_port" }
+    oneof_decl { name: "_transport_port" }
+    oneof_decl { name: "_result_port" }
+    oneof_decl { name: "_copy_tls_port" }
+    oneof_decl { name: "_protocol_version" }
+    oneof_decl { name: "_rack_id" }
+    oneof_decl { name: "_cdc_ingest_supported" }
+  }
+  message_type {
+    name: "RegisterWorker"
+    field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
+    field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "RefreshWorker"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+    field { name: "registration" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
+    field { name: "lease_millis" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ReplaceWorker"
+    field { name: "expected_predecessor" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expectedPredecessor" }
+    field { name: "registration" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
+    field { name: "lease_millis" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "RenewWorker"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+    field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "MarkWorkerReady"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+    field { name: "registration_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "registrationRevision" proto3_optional: true }
+    field { name: "registration_record_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationRecordSha256" }
+    oneof_decl { name: "_registration_revision" }
+  }
+  message_type {
+    name: "BeginWorkerDrain"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+  }
+  message_type {
+    name: "UnregisterWorker"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+  }
+  message_type {
+    name: "WorkerMutationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "register" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RegisterWorker" oneof_index: 0 json_name: "register" }
+    field { name: "refresh" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RefreshWorker" oneof_index: 0 json_name: "refresh" }
+    field { name: "replace" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReplaceWorker" oneof_index: 0 json_name: "replace" }
+    field { name: "renew" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RenewWorker" oneof_index: 0 json_name: "renew" }
+    field { name: "mark_ready" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MarkWorkerReady" oneof_index: 0 json_name: "markReady" }
+    field { name: "begin_drain" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.BeginWorkerDrain" oneof_index: 0 json_name: "beginDrain" }
+    field { name: "unregister" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.UnregisterWorker" oneof_index: 0 json_name: "unregister" }
+    oneof_decl { name: "action" }
+  }
+  message_type {
+    name: "WorkerLease"
+    field { name: "fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "fence" }
+    field { name: "revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "revision" proto3_optional: true }
+    field { name: "registration_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "registrationRevision" proto3_optional: true }
+    field { name: "registration_record_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationRecordSha256" }
+    field { name: "lifecycle" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerLifecycle" json_name: "lifecycle" }
+    field { name: "committed_expires_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedExpiresAt" }
+    oneof_decl { name: "_revision" }
+    oneof_decl { name: "_registration_revision" }
+  }
+  message_type {
+    name: "WorkerMemberApplied"
+    field { name: "lease" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "registered_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
+    field { name: "registration_payload_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationPayloadSha256" }
+  }
+  message_type { name: "WorkerNotAdmitted" }
+  message_type {
+    name: "WorkerMutationRejected"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerMutationRejected.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "STALE_ROUTE" number: 1 }
+      value { name: "FENCED" number: 2 }
+      value { name: "ABSENT" number: 3 }
+      value { name: "CONFLICT" number: 4 }
+      value { name: "CAPACITY" number: 5 }
+      value { name: "QUALIFICATION_MISMATCH" number: 6 }
+      value { name: "INVALID_TRANSITION" number: 7 }
+    }
+  }
+  message_type {
+    name: "WorkerMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "member" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMemberApplied" oneof_index: 0 json_name: "member" }
+    field { name: "not_admitted" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerNotAdmitted" oneof_index: 0 json_name: "notAdmitted" }
+    field { name: "rejected" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMutationRejected" oneof_index: 0 json_name: "rejected" }
+    oneof_decl { name: "outcome" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "WorkerUnavailable"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "NO_QUORUM" number: 1 }
+      value { name: "UNAVAILABLE" number: 2 }
+      value { name: "STALE_ROUTE" number: 3 }
+      value { name: "PERMISSION_DENIED" number: 4 }
+      value { name: "DEADLINE_EXCEEDED" number: 5 }
+      value { name: "CAPACITY" number: 6 }
+    }
+  }
+  message_type {
+    name: "WorkerMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveWorkerOperationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "WorkerReceiptAbsent"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+  }
+  message_type {
+    name: "ResolveWorkerOperationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "absent" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReceiptAbsent" oneof_index: 0 json_name: "absent" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "WorkerReadCut"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "activation_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "activationVersion" proto3_optional: true }
+    field { name: "applied" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "expires_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_activation_version" }
+  }
+  message_type {
+    name: "WorkerMemberObservation"
+    field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
+    field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "registered_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
+  }
+  message_type {
+    name: "GetWorkerRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "worker_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "expected" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "minimum_applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "minimumApplied" }
+  }
+  message_type { name: "WorkerKnownAbsent" }
+  message_type {
+    name: "WorkerFenced"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+  }
+  message_type {
+    name: "WorkerPointObservation"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "worker_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "member" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMemberObservation" oneof_index: 0 json_name: "member" }
+    field { name: "absent" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerKnownAbsent" oneof_index: 0 json_name: "absent" }
+    field { name: "fenced" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerFenced" oneof_index: 0 json_name: "fenced" }
+    oneof_decl { name: "value" }
+  }
+  message_type {
+    name: "GetWorkerResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerPointObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "WorkerWatchPosition"
+    field { name: "sequence" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "sequence" proto3_optional: true }
+    field { name: "producing_log" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "producingLog" }
+    oneof_decl { name: "_sequence" }
+  }
+  message_type {
+    name: "WorkerWatchCursor"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "after" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "after" }
+    field { name: "sealed_token" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sealedToken" }
+    field { name: "activation_version" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "activationVersion" proto3_optional: true }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_activation_version" }
+  }
+  message_type { name: "StartWorkerList" }
+  message_type {
+    name: "ListWorkersRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "max_members" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxMembers" proto3_optional: true }
+    field { name: "max_response_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "maxResponseBytes" proto3_optional: true }
+    field { name: "fresh" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StartWorkerList" oneof_index: 0 json_name: "fresh" }
+    field { name: "page_token" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "pageToken" }
+    field { name: "minimum_applied" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "minimumApplied" }
+    oneof_decl { name: "start" }
+    oneof_decl { name: "_max_members" }
+    oneof_decl { name: "_max_response_bytes" }
+  }
+  message_type {
+    name: "WorkerListPage"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "members" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerMemberObservation" json_name: "members" }
+    field { name: "next_page_token" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nextPageToken" }
+    field { name: "complete_watch_cursor" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchCursor" oneof_index: 0 json_name: "completeWatchCursor" }
+    oneof_decl { name: "continuation" }
+  }
+  message_type { name: "WorkerResyncRequired" }
+  message_type {
+    name: "ListWorkersResponse"
+    field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerListPage" oneof_index: 0 json_name: "page" }
+    field { name: "resync_required" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerResyncRequired" oneof_index: 0 json_name: "resyncRequired" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "WatchWorkersRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "cursor" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchCursor" json_name: "cursor" }
+    field { name: "max_events" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "maxEvents" proto3_optional: true }
+    field { name: "max_response_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxResponseBytes" proto3_optional: true }
+    oneof_decl { name: "_max_events" }
+    oneof_decl { name: "_max_response_bytes" }
+  }
+  message_type {
+    name: "WorkerWatchEvent"
+    field { name: "position" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPosition" json_name: "position" }
+    field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "registration_changed" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "registrationChanged" proto3_optional: true }
+    oneof_decl { name: "_registration_changed" }
+  }
+  message_type {
+    name: "WorkerWatchPage"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "events" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchEvent" json_name: "events" }
+    field { name: "next" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchCursor" json_name: "next" }
+    field { name: "has_more" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "hasMore" proto3_optional: true }
+    oneof_decl { name: "_has_more" }
+  }
+  message_type {
+    name: "WatchWorkersResponse"
+    field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerWatchPage" oneof_index: 0 json_name: "page" }
+    field { name: "resync_required" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerResyncRequired" oneof_index: 0 json_name: "resyncRequired" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  enum_type {
+    name: "WorkerLifecycle"
+    value { name: "WORKER_LIFECYCLE_UNSPECIFIED" number: 0 }
+    value { name: "WORKER_REGISTERED" number: 1 }
+    value { name: "WORKER_READY" number: 2 }
+    value { name: "WORKER_DRAINING" number: 3 }
+    value { name: "WORKER_RETIRED" number: 4 }
+  }
   service {
     name: "ExecutionAnchorReadService"
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
+  }
+  service {
+    name: "WorkerRegistryService"
+    method { name: "MutateWorker" input_type: ".pangrova.protocol.meta.v1.WorkerMutationRequest" output_type: ".pangrova.protocol.meta.v1.WorkerMutationResponse" }
+    method { name: "ResolveWorkerOperation" input_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationResponse" }
+    method { name: "GetWorker" input_type: ".pangrova.protocol.meta.v1.GetWorkerRequest" output_type: ".pangrova.protocol.meta.v1.GetWorkerResponse" }
+    method { name: "ListWorkers" input_type: ".pangrova.protocol.meta.v1.ListWorkersRequest" output_type: ".pangrova.protocol.meta.v1.ListWorkersResponse" }
+    method { name: "WatchWorkers" input_type: ".pangrova.protocol.meta.v1.WatchWorkersRequest" output_type: ".pangrova.protocol.meta.v1.WatchWorkersResponse" server_streaming: true }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"

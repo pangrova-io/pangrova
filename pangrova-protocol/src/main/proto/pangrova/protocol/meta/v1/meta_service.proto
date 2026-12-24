@@ -60,3 +60,300 @@ message ReadCurrentExecutionAnchorResponse {
 service ExecutionAnchorReadService {
   rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
 }
+
+// Worker registry: one exact durable owner, typed actions, no requester role claim.
+// All request actors, process identity and scope permissions are derived from
+// the original authenticated service context before proposing a command.
+message WorkerProcessIdentity {
+  string worker_id = 1;
+  string admission_domain_id = 2;
+  string incarnation_id = 3;
+}
+
+message WorkerProcessFence {
+  WorkerProcessIdentity identity = 1;
+  optional uint64 generation = 2;
+  optional int64 fencing_token = 3;
+}
+
+message WorkerShuffleDeployment {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    NATIVE = 1;
+    LOCAL = 2;
+    REMOTE = 3;
+  }
+  Mode mode = 1;
+  optional string provider = 2; // Present only for REMOTE.
+}
+
+message WorkerStagePreparation {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    EXACT_VERSIONED = 1;
+    GOVERNED_CONTENT = 2;
+  }
+  Mode mode = 1;
+  bytes backend_scope_sha256 = 2;
+  optional int64 max_source_bytes = 3;
+  repeated string allowed_mime_types = 4;
+}
+
+// Only original hard registration metadata. No heartbeat resource metrics.
+message WorkerRegistration {
+  WorkerProcessIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional uint32 transport_port = 4;
+  optional uint32 result_port = 5; // Explicit zero is valid.
+  optional uint32 copy_tls_port = 6; // Explicit zero is valid.
+  optional uint32 protocol_version = 7;
+  optional string rack_id = 8; // Absent and empty are distinct.
+  repeated string data_locality = 9;
+  bytes capability_inventory = 10; // Exact original generated v2 inventory; validated by Meta.
+  WorkerShuffleDeployment shuffle = 11;
+  optional bool cdc_ingest_supported = 12;
+  WorkerStagePreparation stage = 13;
+}
+
+message RegisterWorker {
+  WorkerRegistration registration = 1;
+  optional int64 lease_millis = 2;
+}
+message RefreshWorker {
+  WorkerProcessFence expected = 1;
+  WorkerRegistration registration = 2;
+  optional int64 lease_millis = 3;
+}
+message ReplaceWorker {
+  WorkerProcessFence expected_predecessor = 1;
+  WorkerRegistration registration = 2;
+  optional int64 lease_millis = 3;
+}
+message RenewWorker {
+  WorkerProcessFence expected = 1;
+  optional int64 lease_millis = 2;
+}
+message MarkWorkerReady {
+  WorkerProcessFence expected = 1;
+  optional uint64 registration_revision = 2;
+  bytes registration_record_sha256 = 3;
+}
+message BeginWorkerDrain { WorkerProcessFence expected = 1; }
+message UnregisterWorker { WorkerProcessFence expected = 1; }
+
+message WorkerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3; // Exact original typed intent, re-derived and validated by Meta.
+  AnchorInstant absolute_deadline = 4;
+  oneof action {
+    RegisterWorker register = 5;
+    RefreshWorker refresh = 6;
+    ReplaceWorker replace = 7;
+    RenewWorker renew = 8;
+    MarkWorkerReady mark_ready = 9;
+    BeginWorkerDrain begin_drain = 10;
+    UnregisterWorker unregister = 11;
+  }
+}
+
+enum WorkerLifecycle {
+  WORKER_LIFECYCLE_UNSPECIFIED = 0;
+  WORKER_REGISTERED = 1;
+  WORKER_READY = 2;
+  WORKER_DRAINING = 3;
+  WORKER_RETIRED = 4; // No inference of physical task drain.
+}
+
+message WorkerLease {
+  WorkerProcessFence fence = 1;
+  optional uint64 revision = 2;
+  optional uint64 registration_revision = 3;
+  bytes registration_record_sha256 = 4;
+  WorkerLifecycle lifecycle = 5;
+  AnchorInstant committed_expires_at = 6;
+}
+
+message WorkerMemberApplied {
+  WorkerLease lease = 1;
+  AnchorInstant registered_at = 2;
+  bytes registration_payload_sha256 = 3; // Distinct from the full static record digest.
+}
+message WorkerNotAdmitted {} // No new lease, receipt or occupancy committed.
+message WorkerMutationRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    FENCED = 2;
+    ABSENT = 3;
+    CONFLICT = 4;
+    CAPACITY = 5;
+    QUALIFICATION_MISMATCH = 6;
+    INVALID_TRANSITION = 7;
+  }
+  Reason reason = 1;
+}
+message WorkerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant absolute_deadline = 4;
+  oneof outcome {
+    WorkerMemberApplied member = 5;
+    WorkerNotAdmitted not_admitted = 6;
+    WorkerMutationRejected rejected = 7;
+  }
+}
+message WorkerUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+message WorkerMutationResponse {
+  oneof result {
+    WorkerMutationReceipt receipt = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+message ResolveWorkerOperationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  AnchorInstant absolute_deadline = 4;
+}
+// Strong exact hot-ledger observation, not proof of a safe retry.
+message WorkerReceiptAbsent {
+  WorkerReadCut cut = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+}
+message ResolveWorkerOperationResponse {
+  oneof result {
+    WorkerMutationReceipt receipt = 1;
+    WorkerReceiptAbsent absent = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+message WorkerReadCut {
+  ReadRoute route = 1;
+  optional uint64 generation = 2;
+  optional uint64 activation_version = 3;
+  RaftLogId applied = 4;
+  AnchorInstant observed_at = 5;
+  AnchorInstant expires_at = 6;
+}
+message WorkerMemberObservation {
+  WorkerRegistration registration = 1;
+  WorkerLease lease = 2;
+  AnchorInstant registered_at = 3;
+}
+message GetWorkerRequest {
+  ReadRoute route = 1;
+  string worker_id = 2;
+  WorkerProcessFence expected = 3;
+  AnchorInstant absolute_deadline = 4;
+  RaftLogId minimum_applied = 5; // Only a prior verified observation of exact same route.
+}
+message WorkerKnownAbsent {}
+message WorkerFenced { WorkerProcessFence expected = 1; }
+message WorkerPointObservation {
+  WorkerReadCut cut = 1;
+  string worker_id = 2;
+  oneof value {
+    WorkerMemberObservation member = 3;
+    WorkerKnownAbsent absent = 4;
+    WorkerFenced fenced = 5;
+  }
+}
+message GetWorkerResponse {
+  oneof result {
+    WorkerPointObservation observation = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Dense committed event sequence distinct from the full producing Raft log.
+message WorkerWatchPosition {
+  optional uint64 sequence = 1;
+  RaftLogId producing_log = 2;
+}
+message WorkerWatchCursor {
+  ReadRoute route = 1;
+  optional uint64 generation = 2;
+  RaftLogId applied = 3;
+  WorkerWatchPosition after = 4; // Absent before the first event.
+  bytes sealed_token = 5; // Issued by service, not bearer authorization; bound to verified actor.
+  optional uint64 activation_version = 6;
+}
+message StartWorkerList {}
+message ListWorkersRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  optional uint32 max_members = 3;
+  optional uint32 max_response_bytes = 4;
+  oneof start {
+    StartWorkerList fresh = 5;
+    bytes page_token = 6; // Server-issued, same fixed read cut and actor only.
+  }
+  RaftLogId minimum_applied = 7; // Fresh List only, from prior verified exact route.
+}
+message WorkerListPage {
+  WorkerReadCut cut = 1;
+  repeated WorkerMemberObservation members = 2;
+  oneof continuation {
+    bytes next_page_token = 3;
+    WorkerWatchCursor complete_watch_cursor = 4; // Only after complete exact roster.
+  }
+}
+message WorkerResyncRequired {}
+message ListWorkersResponse {
+  oneof result {
+    WorkerListPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+message WatchWorkersRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  WorkerWatchCursor cursor = 3;
+  optional uint32 max_events = 4;
+  optional uint32 max_response_bytes = 5;
+}
+message WorkerWatchEvent {
+  WorkerWatchPosition position = 1;
+  WorkerLease lease = 2;
+  optional bool registration_changed = 3; // No full static inventory or soft telemetry fanout.
+}
+message WorkerWatchPage {
+  WorkerReadCut cut = 1;
+  repeated WorkerWatchEvent events = 2;
+  WorkerWatchCursor next = 3;
+  optional bool has_more = 4;
+}
+message WatchWorkersResponse {
+  oneof result {
+    WorkerWatchPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// One typed mutation entry point and one original shared receipt authority.
+// Registry discovery is Coordinator-scoped, not an authority to dispatch.
+service WorkerRegistryService {
+  rpc MutateWorker(WorkerMutationRequest) returns (WorkerMutationResponse);
+  rpc ResolveWorkerOperation(ResolveWorkerOperationRequest) returns (ResolveWorkerOperationResponse);
+  rpc GetWorker(GetWorkerRequest) returns (GetWorkerResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc WatchWorkers(WatchWorkersRequest) returns (stream WatchWorkersResponse);
+}
