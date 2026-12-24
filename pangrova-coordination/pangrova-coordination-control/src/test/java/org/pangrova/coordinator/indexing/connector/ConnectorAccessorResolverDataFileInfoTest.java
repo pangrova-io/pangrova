@@ -132,6 +132,14 @@ class ConnectorAccessorResolverDataFileInfoTest {
         assertThat(resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", List.of())).isEmpty();
     }
 
+    @Test
+    void versionlessConnectorCannotSupplyAcceptedSnapshotStatistics() {
+        var paths = List.of("/data/orders_001.parquet");
+        var versionless = new StubConnectorMetadata();
+        assertThat(versionless.getFileStatistics(CATALOG, SCHEMA, TABLE, paths)).hasSize(1);
+        assertThat(versionless.getFileStatistics(CATALOG, SCHEMA, TABLE, "1", paths)).isEmpty();
+    }
+
     // ── Stubs ──
 
     /**
@@ -141,7 +149,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
         @Override
         public ConnectorMetadata getMetadata(ConnectorSession session) {
-            return new StubConnectorMetadata();
+            return new ExactConnectorMetadata();
         }
 
         @Override
@@ -155,10 +163,19 @@ class ConnectorAccessorResolverDataFileInfoTest {
         }
     }
 
+    static final class ExactConnectorMetadata extends StubConnectorMetadata {
+        @Override
+        public List<DataFileStatistics> getFileStatistics(String catalogName, String schemaName, String tableName,
+                String snapshotId, List<String> dataFilePaths) {
+            // The fixture deliberately can return mismatched evidence to exercise the resolver guard.
+            return super.getFileStatistics(catalogName, schemaName, tableName, dataFilePaths);
+        }
+    }
+
     /**
      * Stub ConnectorMetadata that returns known file statistics.
      */
-    static final class StubConnectorMetadata implements ConnectorMetadata {
+    static class StubConnectorMetadata implements ConnectorMetadata {
 
         private static final List<DataFileStatistics> KNOWN_STATS = List.of(
                 new DataFileStatistics("/data/orders_001.parquet", "1",

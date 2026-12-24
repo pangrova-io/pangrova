@@ -569,7 +569,7 @@ class IndexCommitHandlerStatisticsTest {
 
         @Override
         public List<DataFileStatistics> getFileStatistics(
-                String cat, String sch, String tbl, List<String> paths) {
+                String cat, String sch, String tbl, String snapshotId, List<String> paths) {
             return stats;
         }
 
@@ -607,7 +607,7 @@ class IndexCommitHandlerStatisticsTest {
     static final class FailingConnectorMetadata implements ConnectorMetadata {
         @Override
         public List<DataFileStatistics> getFileStatistics(
-                String cat, String sch, String tbl, List<String> paths) {
+                String cat, String sch, String tbl, String snapshotId, List<String> paths) {
             throw new RuntimeException("Simulated connector failure");
         }
 
