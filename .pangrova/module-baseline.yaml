@@ -4326,6 +4326,7 @@ artifacts:
         - pangrova-security-api
       test:
         - pangrova-common
+        - pangrova-config
         - pangrova-protocol
     exportedPackages:
       - org.pangrova.server.bootstrap

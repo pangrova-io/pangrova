@@ -1,0 +1,79 @@
+package org.pangrova.server.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.config.ConfigOptions;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+
+import java.net.URI;
+import java.util.HashMap;
+import java.util.Objects;
+
+/** One route-only parser for distinct explicitly configured private Meta object owners. Not an authorization. */
+@Internal
+public final class MetaPrivateObjectRouteSettings {
+    /** Distinct original private credentials and namespace; no cross-role fallback. */
+    public enum Purpose {
+        BACKUP_PROVIDER("meta.backup-provider.storage."),
+        CATALOG_CONFIG_PROVIDER("meta.catalog-config-provider.storage.");
+
+        private final String prefix;
+
+        Purpose(String prefix) {
+            this.prefix = prefix;
+        }
+    }
+
+    private MetaPrivateObjectRouteSettings() {}
+
+    /** Parse only the explicitly selected role namespace into the original canonical ObjectLocation. */
+    public static ObjectLocation read(PangrovaConfiguration config, Purpose purpose) {
+        String prefix = Objects.requireNonNull(purpose).prefix;
+        StorageType type = StorageType.valueOf(required(config, prefix + "provider"));
+        if (type != StorageType.S3 && type != StorageType.OSS) {
+            throw new IllegalArgumentException("Private Meta object route requires exact versioned S3 or OSS");
+        }
+        var credentials = new HashMap<String, String>();
+        credentials.put("access-key-id", required(config, prefix + "access-key-id"));
+        credentials.put("secret-access-key", required(config, prefix + "secret-access-key"));
+        var token = optional(config, prefix + "session-token");
+        if (token != null) {
+            credentials.put("session-token", token);
+        }
+        var options = new HashMap<String, String>();
+        String route = required(config, prefix + "path-style-access");
+        if (!route.equals("true") && !route.equals("false")) {
+            throw new IllegalArgumentException("Invalid storage route");
+        }
+        options.put("path-style-access", route);
+        options.put("sse-type", required(config, prefix + "sse-type"));
+        var kms = optional(config, prefix + "sse-kms-key-id");
+        if (kms != null) {
+            options.put("sse-kms-key-id", kms);
+        }
+        if (type == StorageType.S3) {
+            options.put("expected-bucket-owner", required(config, prefix + "expected-owner"));
+        }
+        String endpoint = required(config, prefix + "endpoint");
+        if (!"https".equals(URI.create(endpoint).getScheme())) {
+            throw new IllegalArgumentException("Private Meta object route endpoint requires HTTPS");
+        }
+        return ObjectLocation.forRoot(required(config, prefix + "scope-name"), type,
+                required(config, prefix + "root-uri"), endpoint, required(config, prefix + "region"),
+                credentials, options);
+    }
+
+    private static String required(PangrovaConfiguration config, String key) {
+        String value = optional(config, key);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Missing explicit " + key);
+        }
+        return value;
+    }
+
+    private static String optional(PangrovaConfiguration config, String key) {
+        return config.getString(ConfigOptions.key(key).stringType()
+                .withDescription("Explicit local private Meta object route").build());
+    }
+}

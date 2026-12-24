@@ -1,18 +1,17 @@
 package org.pangrova.server.meta.backup;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.ConfigOptions;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings;
 
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
-import java.util.HashMap;
 
 /** Explicit local trusted profile and service bounds; no provider credential enters the wire. */
 record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId, Path processState,
@@ -70,33 +69,7 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
     }
 
     private static ObjectLocation location(PangrovaConfiguration config) {
-        String prefix = "meta.backup-provider.storage.";
-        StorageType type = StorageType.valueOf(required(config, prefix + "provider"));
-        if (type != StorageType.S3 && type != StorageType.OSS) {
-            throw new IllegalArgumentException("Backup provider requires exact versioned S3 or OSS");
-        }
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", required(config, prefix + "access-key-id"));
-        credentials.put("secret-access-key", required(config, prefix + "secret-access-key"));
-        var token = optional(config, prefix + "session-token");
-        if (token != null) credentials.put("session-token", token);
-        var options = new HashMap<String, String>();
-        String route = required(config, prefix + "path-style-access");
-        if (!route.equals("true") && !route.equals("false")) {
-            throw new IllegalArgumentException("Invalid storage route");
-        }
-        options.put("path-style-access", route);
-        options.put("sse-type", required(config, prefix + "sse-type"));
-        var kms = optional(config, prefix + "sse-kms-key-id");
-        if (kms != null) options.put("sse-kms-key-id", kms);
-        if (type == StorageType.S3) options.put("expected-bucket-owner", required(config, prefix + "expected-owner"));
-        String endpoint = required(config, prefix + "endpoint");
-        if (!"https".equals(java.net.URI.create(endpoint).getScheme())) {
-            throw new IllegalArgumentException("Backup storage endpoint requires HTTPS");
-        }
-        return ObjectLocation.forRoot(required(config, prefix + "scope-name"), type,
-                required(config, prefix + "root-uri"), endpoint, required(config, prefix + "region"),
-                credentials, options);
+        return MetaPrivateObjectRouteSettings.read(config, MetaPrivateObjectRouteSettings.Purpose.BACKUP_PROVIDER);
     }
 
     private static Path protectedDirectory(String value) throws java.io.IOException {
