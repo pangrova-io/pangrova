@@ -1,0 +1,150 @@
+name: Linux portable SDK preflight
+
+# Diagnostic qualification only; existing Native/OSS/ASan/UBSan/release gates remain mandatory.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-sdk-portability-probe.yml'
+      - '.pangrova/ci/linux-portable-sdk/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  producer:
+    name: Seal test userspace (${{ matrix.platform.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: x86, machine: x86_64, arch: amd64, runner: ubuntu-24.04, base: 'sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a' }
+          - { name: arm, machine: aarch64, arch: arm64, runner: ubuntu-24.04-arm, base: 'sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563' }
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 25
+    env:
+      ARCH: ${{ matrix.platform.arch }}
+      EXPECTED_MACHINE: ${{ matrix.platform.machine }}
+      BASE: ${{ matrix.platform.base }}
+      PROBE: .pangrova/ci/linux-portable-sdk
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Seal actual Noble userspace and exact JNI witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == "$EXPECTED_MACHINE" ]]
+          grep -Fx 'channel = "1.98.1"' pangrova-lance/rust-toolchain.toml
+          work="$RUNNER_TEMP/portable-probe"
+          mkdir -p "$work"
+          awk -F: '/^(flags|Features)[[:space:]]*:/ {print $2}' /proc/cpuinfo |
+            while IFS= read -r line; do tr ' ' '\n' <<< "$line" | sed '/^$/d' | LC_ALL=C sort -u | paste -sd, -; done |
+            LC_ALL=C sort -u > "$work/host-flags.txt"
+          test -s "$work/host-flags.txt"
+          tag="pangrova-portable-probe:$ARCH"
+          docker build --platform "linux/$ARCH" --pull --build-arg "BASE_IMAGE=ubuntu@$BASE" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$tag" "$PROBE"
+          image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+          [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$image_id" > "$work/image-id.txt"
+          docker image save "$tag" | zstd -q -T2 -3 > "$work/image.tar.zst"
+          cp "$PROBE"/{run-probe.sh,Probe.java,probe.cpp,probe.rs} "$work/"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp --env HOME=/tmp --env EXPECTED_MACHINE \
+            --volume "$work:/probe:rw" --workdir /probe "$tag" bash run-probe.sh build
+          cd "$work"
+          printf '%s\n' "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" "source=$GITHUB_SHA" \
+            "arch=$ARCH" "base=$BASE" > producer.txt
+          sha256sum image.tar.zst image-id.txt host-flags.txt producer.txt run-probe.sh Probe.java probe.cpp probe.rs \
+            build/userspace.txt build/link-inputs.txt build/libprobe.so build/librustprobe.a build/Probe.class \
+            build/result.txt > checksums.sha256
+      - name: Retain exact same-run image and original witness
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-probe-${{ matrix.platform.name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-probe/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  consumer:
+    name: Verify same userspace (${{ matrix.platform.name }}, runner ${{ matrix.sample }})
+    needs: producer
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+        platform:
+          - { name: x86, machine: x86_64, arch: amd64, runner: ubuntu-24.04, base: 'sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a' }
+          - { name: arm, machine: aarch64, arch: arm64, runner: ubuntu-24.04-arm, base: 'sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563' }
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.platform.arch }}
+      EXPECTED_MACHINE: ${{ matrix.platform.machine }}
+      BASE: ${{ matrix.platform.base }}
+      PROBE: .pangrova/ci/linux-portable-sdk
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download original probe image
+        uses: actions/download-artifact@v8
+        with:
+          name: portable-probe-${{ matrix.platform.name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-probe
+          digest-mismatch: error
+      - name: Verify image, rebuild and execute the producer binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == "$EXPECTED_MACHINE" ]]
+          work="$RUNNER_TEMP/portable-probe"
+          for source in run-probe.sh Probe.java probe.cpp probe.rs; do
+            cmp "$PROBE/$source" "$work/$source"
+          done
+          cd "$work"
+          printf '%s\n' "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" "source=$GITHUB_SHA" \
+            "arch=$ARCH" "base=$BASE" | diff -u producer.txt -
+          sha256sum image.tar.zst image-id.txt host-flags.txt producer.txt run-probe.sh Probe.java probe.cpp probe.rs \
+            build/userspace.txt build/link-inputs.txt build/libprobe.so build/librustprobe.a build/Probe.class \
+            build/result.txt | diff -u checksums.sha256 -
+          zstd -qdc image.tar.zst | docker image load
+          tag="pangrova-portable-probe:$ARCH"
+          [[ "$(cat image-id.txt)" == "$(docker image inspect --format '{{.Id}}' "$tag")" ]]
+          rm -f image.tar.zst
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp --env HOME=/tmp --env EXPECTED_MACHINE \
+            --volume "$work:/probe:rw" --workdir /probe "$tag" bash run-probe.sh consume
+          awk -F: '/^(flags|Features)[[:space:]]*:/ {print $2}' /proc/cpuinfo |
+            while IFS= read -r line; do tr ' ' '\n' <<< "$line" | sed '/^$/d' | LC_ALL=C sort -u | paste -sd, -; done |
+            LC_ALL=C sort -u > consumer-host-flags.txt
+          test -s consumer-host-flags.txt
+          if cmp -s host-flags.txt consumer-host-flags.txt; then
+            printf '%s\n' same-host-profile-only > profile-evidence.txt
+          else
+            printf '%s\n' heterogeneous-host-profile > profile-evidence.txt
+          fi
+          # The downloaded original witnesses must also remain immutable after execution.
+          grep -E '  build/(libprobe.so|Probe.class|userspace.txt|link-inputs.txt|result.txt)$' checksums.sha256 | sha256sum --strict -c -
+          echo "Image and JNI ABI checks passed; CPU evidence: $(cat profile-evidence.txt)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain explicit preflight evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-evidence-${{ matrix.platform.name }}-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/portable-probe/consume/userspace.txt
+            ${{ runner.temp }}/portable-probe/consume/link-inputs.txt
+            ${{ runner.temp }}/portable-probe/consume/result.txt
+            ${{ runner.temp }}/portable-probe/consume/producer-result.txt
+            ${{ runner.temp }}/portable-probe/consume/producer-link-inputs.txt
+            ${{ runner.temp }}/portable-probe/host-flags.txt
+            ${{ runner.temp }}/portable-probe/consumer-host-flags.txt
+            ${{ runner.temp }}/portable-probe/profile-evidence.txt
+            ${{ runner.temp }}/portable-probe/image-id.txt
+            ${{ runner.temp }}/portable-probe/producer.txt
+          if-no-files-found: error
+          retention-days: 7
