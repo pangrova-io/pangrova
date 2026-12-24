@@ -179,7 +179,9 @@ jobs:
                 state_machine::execution_domain_native::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal \
                 state_machine::native_qualification::actual_archive_control_root_cas_and_hot_miss_fail_closed \
                 state_machine::native_qualification::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack \
-                state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority; do
+                state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority \
+                state_machine::archive_positive_native_qualification::actual_archive_safety_is_independent_of_replica_local_snapshot_selection \
+                store_adapter::continuous_retention_qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen; do
                 diagnostic_name="${test_name##*::}"
                 (cd "$STORE/crates/meta-raft" && timeout 180s "$actual_raft_test" "$test_name" --exact --nocapture --test-threads=1) > "$diagnostic_dir/$diagnostic_name.log" 2>&1
                 diagnostic_status=$?
