@@ -318,6 +318,67 @@ against a local service. A public cloud account requires a separate run.
 Absent methods, skipped tests, mismatched runtimes and failed assertions have
 separate outcomes. The report records digests and process IDs and omits raw logs.
 
+### Focused original two-Worker temporal and owner recovery observation
+
+The full same-source image regression is the formal release gate. For an
+independent local diagnostic of its temporal and original-result recovery
+cases, prepare the exact Release JNI artifact and install the same reactor
+as in the [build pipeline](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/build-pipeline.md).
+Use a clean checkout, a new frozen stage and the isolated connector layout
+described in the [independent-process suites](../contributing/testing.md#independent-process-suites).
+A working local container runtime is required for the isolated PostgreSQL and
+versioned MinIO fixtures. Prepare the same immutable AI fixture as the
+existing regression, without pointing tests at production accounts.
+
+The original-result continuation fixture needs its exact source commit even
+in local mode. For the isolated local stage, pass
+`pangrova.e2e.dataset.test-source` with the committed source SHA. Do **not**
+pass `pangrova.e2e.local.source-commit`, image provenance or image ID to this
+local command: those properties select the different image runtime mode.
+The test signs only an isolated release fixture with the original observed
+role inventory; the result is not a signed production release.
+
+After installing the candidate artifacts, create a fresh stage and run the
+two exact selectors in separate JVMs. The following Linux example assumes
+`release` is the already built Release directory and `AI_IMAGE_ID` is the
+immutable existing fixture image ID:
+
+```bash
+source_commit="$(git rev-parse HEAD)"
+release="$(cd "$release" && pwd)" || exit 1
+stage="$(mktemp -d)" || exit 1
+.pangrova/scripts/stage-local-runtime.sh "$release" "$stage" --isolated-connector-candidate || exit 1
+native="$release/libpangrova_native.so"
+
+temporal=RemoteShuffleSqlCoalescingE2ETest#temporalV2RequiresEveryOriginalMatchProducerAndSupportsAHotGroupBeyondV1+temporalV2TimeHaloSplitsOneHotGroupWithoutDuplicatingOrMissingReferences+temporalV2CoordinatorLossCannotPublishAnUncommittedMatchCohort
+recovery=OriginalRemoteResultRecoveryE2ETest#sameAuthenticatedRetryRunsOnlyTheUntouchedNativeResultAfterCoordinatorExit+sameAuthenticatedRetryKeepsAlreadyIssuedAdaptiveJoinTasks+sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult+sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence+sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2HaloUnderSuccessorFence
+
+for selector in "$temporal" "$recovery"; do
+  mvn -B -Pnative-runtime,full-regression \
+    -pl pangrova-testing/pangrova-testing-integration-tests \
+    -Dtest="$selector" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
+    -Dpangrova.e2e.excludedGroups=none -Dpangrova.e2e.ai.image-id="$AI_IMAGE_ID" \
+    -Dpangrova.e2e.local.lib-dir="$stage/lib" \
+    -Dpangrova.e2e.local.native-lib="$native" \
+    -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256" \
+    -Dpangrova.e2e.local.isolated-connector-candidate=true \
+    -Dpangrova.e2e.dataset.test-source="$source_commit" test || exit 1
+done
+```
+
+Keep the fresh reports for the two explicitly selected classes; do not reuse
+Surefire outputs from a different run. Verify all eight exact methods ran
+without skips or failures, then capture their same-stage feature rows using
+the local report command above. In particular, the time-halo recovery case
+requires identical retained original HASH input registrations/publications,
+the same original authenticated query ID, twelve exact result rows after
+successor recovery, untouched old producers, newly fenced compute and physical
+drain. It cannot inherit the ordinary recovery or non-halo temporal pass.
+The eight local rows must each report `observed-local`; an absent row, a
+different artifact or a skipped case is not a qualification. This procedure
+does not replace the full image regression, linked OSS qualification, or
+multi-host/cloud/scale evidence.
+
 Run each OSS suite in its own JVM with the OSS reader linked. The
 managed Iceberg and Paimon suites check the original object versions with
 the format SDKs. The Iceberg suite also checks the compaction receipt

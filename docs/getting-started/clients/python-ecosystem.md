@@ -320,6 +320,24 @@ namespace is the caller's responsibility. This is not an automatic
 multipart/framework-worker payload writer, distributed exactly-once or
 provider authorship proof.
 
+The same single-FILE driver also accepts the application's own durable
+checkpoint/attempt implementation through `SingleFileOutputAuthority` and
+`submit_file_output_with_authority(authority, previous, files, stage, intent, payload)`.
+Implement `reserve_file_output`, `pending_file_output`,
+`record_file_output_ack` and `transition_file_output_to_stage` on the one
+original application owner: exact checkpoint/owner comparison, immutable
+intent before first PUT, actual saved positive ACK, and atomic replacement
+by the exact verified Stage intent before its first POST. For already
+verified Stage outputs, the same `StageOutputAuthority` contract is
+`reserve_stage_output` plus `pending_stage_output`; the original Ray/Daft
+driver uses this shared dispatch helper without handing the authority to
+framework Workers. The application must supply its own transactions,
+durability and current owner fence. A replacement may only observe an exact
+saved attempt; unknown FILE must never be repeated or guessed from HEAD.
+Confirm a Stage output in the original application's CAS only after
+`require_published_stage_output` succeeds. Neither adapter creates an
+additional Pangrova service, production state store or provider authority.
+
 For a bounded multi-file output, construct `FileOutputRosterIntent(tuple(file_intents))`
 from 2–64 distinct exact `FileOutputIntent` objects (64 MiB total, one
 current candidate, transform, Stage and destination). Pass a path-to-immutable-bytes
