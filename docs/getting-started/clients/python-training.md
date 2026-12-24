@@ -615,28 +615,33 @@ Each worker opens its own authenticated clients and emits bounded tensors,
 preserving BIGINT IDs as int64. Only the rank's **consuming process** records
 progress, after the example has printed its batch. Reading, tensor conversion,
 queueing and prefetch do not acknowledge consumption. To restart, rerun the
-same command with `--resume` against the same per-rank files. Complete
-ranges open no Flight stream; unacknowledged data is replayed. New runs
-refuse to overwrite existing state. Use a dedicated persistent POSIX directory
-per job/epoch with hard-link and atomic-replace support, one active writer
-per global rank, and storage visible to its replacement. Elastic world size
-or loader-slot reassignment is unsupported. The example does **not** make a
-training update and a JSON file one transaction. For training, persist the
-confirmed per-slot cursors with the corresponding model/optimizer and rank
-checkpoint under the trainer's own coordinated protocol. Plain SQL inputs
-do not provide this restart guarantee.
+same command with `--resume` against the same per-rank SQLite databases
+(`rank-N.sqlite3`). The example uses the SDK's single application checkpoint
+owner, exact immutable assignment marker and per-shard compare-and-swap.
+A replacement fences each prior local shard; stop or drain the previous
+rank before restarting. Completed ranges open no Flight stream; unacknowledged
+data is replayed. New runs refuse to overwrite existing state, and an obsolete
+rank JSON file is rejected without importing or overwriting it. Use a
+dedicated persistent local application directory per job/epoch, one active
+consumer per global rank and the corresponding durable SQLite file available
+to its replacement; this is not shared multi-host SQLite. Elastic world size
+or loader-slot reassignment is unsupported by this fixed-layout example.
+Its confirmation follows printed delivery, not a training update. For real
+training, atomically persist the confirmed per-slot cursors with the
+corresponding model/optimizer and RNG state under the application's existing
+collective checkpoint protocol. Plain SQL inputs do not provide this restart
+guarantee.
 
 Choose batch limits compatible with the deployment. Interleaved DataLoader
 output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
 validates every row and exact per-range projection against the retained
 materialization; running the example alone does not qualify production.
-A local independent-process run used the installed SDK wheel, PyTorch 2.5.1,
-two ranks and two spawned workers per rank. Each slot confirmed one row before
-restart. The resumed readers returned the remaining 12 of 16 rows with their
-original INT64 and INT32 values. Restarting from the completed cursors returned
-zero rows. The separate high-volume gate requires its approved Torch wheelhouse,
-retained source, published Dataset and authenticated deployment.
+The installed-wheel rank/restart qualification independently launches two
+ranks and two spawned workers per rank, compares all original ranges and
+requires a completed restart to open no Flight stream. It is separate from
+the high-volume gate, which requires its approved Torch wheelhouse, retained
+source, published Dataset and authenticated deployment.
 
 A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a

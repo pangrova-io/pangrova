@@ -6,7 +6,6 @@ is performed by this adapter. Importing `pangrova` alone does not import torch.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import os
 from re import fullmatch
 import sys
@@ -23,31 +22,12 @@ from ._input import InputSelection, PhysicalInputShard, WorkerClientFactory
 from ._numeric import dense_column
 from ._reader import open_physical_shard_pages, open_shard_batches
 from ..dataset_physical import PhysicalDatasetCheckpoint
-from ..dataset_client import iter_dataset_range
 from ..errors import ProtocolError
 
 
 def numeric_tensors(batch, columns):
     """Strict dense CPU values, copied out of the read-only Arrow lifetime."""
     return tuple(torch.tensor(dense_column(batch, column)) for column in columns)
-
-
-@contextmanager
-def iter_numeric_materialized_batches(worker_client_factory, request, *, timeout=None):
-    """Use the original range reader for an existing application-owned cursor.
-
-    Invoke within the loader worker, not on the driver. This supports the
-    explicit-range application example without moving its rank/checkpoint
-    policy into the SDK. No callback or yielded batch commits a cursor.
-    """
-    from contextlib import closing
-    with iter_dataset_range(worker_client_factory, request, timeout=timeout) as batches:
-        def converted():
-            for start, stop, batch in batches:
-                yield start, stop, *numeric_tensors(batch, request.columns)
-
-        with closing(converted()) as stream:
-            yield stream
 
 
 class _OutputBudget:

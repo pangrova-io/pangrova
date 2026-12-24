@@ -59,6 +59,8 @@ For standard Arrow supply to numeric training consumers, see the external
 [PyTorch example](../../examples/python/pytorch_arrow.py) and
 [JAX example](../../examples/python/jax_arrow.py). They own framework-specific
 tensor conversion and preserve the SDK's immutable Dataset and stream lifetime.
+The fixed-rank PyTorch resume example uses the original application SQLite
+checkpoint CAS and immutable assignment, not a separate JSON cursor store.
 
 ### Fixed tensor columns in retained Dataset snapshots
 

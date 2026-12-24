@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
 import gc
-import json
 import os
 import subprocess
 import sys
@@ -74,23 +73,48 @@ class ExternalTrainingFrameworkExamplesTest(unittest.TestCase):
         finally:
             jax.config.update("jax_enable_x64", previous)
 
-    def test_spawned_pytorch_worker_finishes_and_rank_exits_with_confirmed_rows(self):
-        from pangrova.dataset import DatasetRangeCheckpoint
-
+    def _run_pytorch_rank(self, folder, workers, *, resume=False):
         cert, _ = self.rest.tls
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("PANGROVA_") and key not in {"RANK", "WORLD_SIZE", "LOCAL_RANK"}}
         env.update(PANGROVA_URL=f"https://localhost:{self.rest.http.server_port}",
                    PANGROVA_REST_CA=cert, PANGROVA_FLIGHT_CA=cert, PANGROVA_TOKEN="framework-token")
+        subprocess.run([sys.executable, str(EXAMPLES / "pytorch_arrow.py"),
+                        "--dataset", "lake.training.samples", "--version", "7", "--column", "id",
+                        "--workers", str(workers), "--checkpoint-dir", folder] + (["--resume"] if resume else []),
+                       env=env, check=True, timeout=60)
+
+    def _confirmed_rank_cursor(self, folder):
+        from pangrova.integrations import ApplicationCheckpoint, LocalCheckpointStore
+        from trainer_rank import RankAssignment, RankCursors, RankLayout
+
+        assignment = RankAssignment.whole_version(RankLayout(0, 1, 1), self.manifest, ("id",))
+        shard = RankCursors._shard(assignment.local[0], 16 * 1024 * 1024, 180)
+        key = ApplicationCheckpoint.begin(shard, "readback-only")
+        state = LocalCheckpointStore(Path(folder) / "rank-0.sqlite3").read(key)
+        state.require_shard(shard)
+        self.assertFalse((Path(folder) / "rank-0.json").exists())
+        return state.cursor
+
+    def test_spawned_pytorch_worker_finishes_and_rank_exits_with_confirmed_rows(self):
         with TemporaryDirectory() as folder:
-            subprocess.run([sys.executable, str(EXAMPLES / "pytorch_arrow.py"),
-                            "--dataset", "lake.training.samples", "--version", "7", "--column", "id",
-                            "--workers", "1", "--checkpoint-dir", folder],
-                           env=env, check=True, timeout=60)
-            state = json.loads((Path(folder) / "rank-0.json").read_text())
-            cursor = DatasetRangeCheckpoint.from_dict(state["cursors"][0])
+            self._run_pytorch_rank(folder, 1)
+            cursor = self._confirmed_rank_cursor(folder)
             self.assertEqual(cursor.next_position, len(self.flight.rows))
             self.assertTrue(cursor.complete)
+            self.exact_reads_closed()
+
+    def test_local_pytorch_rank_completed_sqlite_restart_opens_no_additional_tls_flight(self):
+        with TemporaryDirectory() as folder:
+            self._run_pytorch_rank(folder, 0)
+            cursor = self._confirmed_rank_cursor(folder)
+            self.assertEqual(cursor.next_position, len(self.flight.rows))
+            self.assertTrue(cursor.complete)
+            self.exact_reads_closed()
+            calls, opened = self.flight.calls, self.rest.opened
+            self._run_pytorch_rank(folder, 0, resume=True)
+            self.assertEqual(self._confirmed_rank_cursor(folder), cursor)
+            self.assertEqual((self.flight.calls, self.rest.opened), (calls, opened))
             self.exact_reads_closed()
 
     def test_pytorch_dataloader_resumes_the_application_checkpoint_after_early_close(self):

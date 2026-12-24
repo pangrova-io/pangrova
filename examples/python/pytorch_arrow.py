@@ -18,6 +18,7 @@ and https://docs.pytorch.org/docs/stable/distributed/elastic/run.html.
 import argparse
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -26,7 +27,8 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from pangrova import Client
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest
-from pangrova.integrations.torch import iter_numeric_materialized_batches, local_loader_slot, numeric_tensors
+from pangrova.integrations import WorkerClientFactory, open_shard_batches
+from pangrova.integrations.torch import local_loader_slot, numeric_tensors
 from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
@@ -61,6 +63,19 @@ class NumericArrowBatches(IterableDataset):
                     raise RuntimeError("Query did not finish successfully")
 
 
+@dataclass(frozen=True, slots=True)
+class _ExampleWorkerFactory(WorkerClientFactory):
+    """Only immutable numerical batch limits are sent to the local loader.
+
+    Connections and credentials are always obtained in the worker process.
+    """
+    max_batch_rows: int = 8192
+    max_batch_bytes: int = 16 * 1024 * 1024
+
+    def __call__(self):
+        return _connect(self.max_batch_rows, self.max_batch_bytes)
+
+
 class DatasetOrdinalBatches(IterableDataset):
     """External, caller-assigned materialized ranges; not a training scheduler."""
 
@@ -72,22 +87,33 @@ class DatasetOrdinalBatches(IterableDataset):
         else:
             requests = tuple(DatasetRangeRequest(manifest, start, stop, tuple(columns)) for start, stop in ranges)
             self.layout = RankLayout.for_inputs(len(requests))
-        self.progress = RankCursors(self.layout, requests, checkpoint_dir, resume=resume)
+        self.progress = RankCursors(self.layout, requests, checkpoint_dir, resume=resume,
+                                    max_batch_bytes=max_batch_bytes,
+                                    timeout_seconds=float(os.environ.get("PANGROVA_QUERY_TIMEOUT", "180")))
         self.with_slot = checkpoint_dir is not None
-        self.max_batch_rows = max_batch_rows
-        self.max_batch_bytes = max_batch_bytes
+        self.shards = self.progress.shards
+        self.read_checkpoints = tuple(self.progress.checkpoints)
+        self.factory = _ExampleWorkerFactory("pytorch_arrow", "_connect", max_batch_rows, max_batch_bytes)
+
+    def __getstate__(self):
+        # Spawned DataLoader workers receive immutable read drafts, not the
+        # consuming rank's SQLite application owner.
+        state = self.__dict__.copy()
+        if self.progress is not None:
+            state["read_checkpoints"] = tuple(self.progress.checkpoints)
+        state["progress"] = None
+        return state
 
     def __iter__(self):
         slot = local_loader_slot(self.layout.slots, self.layout.rank) - self.layout.rank * self.layout.slots
-        checkpoint = self.progress.cursors[slot]
-        request = None if checkpoint is None else checkpoint.remaining_request()
-        if request is None:
+        checkpoint = (self.progress.checkpoints[slot] if self.progress is not None else self.read_checkpoints[slot])
+        if checkpoint is None or checkpoint.cursor.remaining_request(self.shards[slot].request) is None:
             return
-        # Every immutable page reauthorizes through a new process-local Client.
-        # The external application, not this iterator, owns durable progress.
-        with iter_numeric_materialized_batches(
-                lambda: _connect(self.max_batch_rows, self.max_batch_bytes), request) as batches:
-            for values in batches:
+        # One standard original shard reader and independent task budget.
+        # The consuming process, not this iterator, confirms progress.
+        with open_shard_batches(self.factory, self.shards[slot], checkpoint=checkpoint.cursor) as batches:
+            for start, stop, batch in batches:
+                values = (start, stop, *numeric_tensors(batch, self.shards[slot].request.columns))
                 yield (slot, *values) if self.with_slot else values
 
 
@@ -100,7 +126,7 @@ def main():
     parser.add_argument("--ranges", type=Path, help="Optional explicit global range file; by default read the entire materialized version across ranks")
     parser.add_argument("--column", action="append", required=True)
     parser.add_argument("--workers", type=int, default=0)
-    parser.add_argument("--checkpoint-dir", type=Path, help="Dedicated POSIX rank-state directory (Dataset only)")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Dedicated local application SQLite rank-state directory (Dataset only)")
     parser.add_argument("--resume", action="store_true", help="Require and resume a checkpoint for this exact rank")
     args = parser.parse_args()
     if args.resume and args.checkpoint_dir is None:
