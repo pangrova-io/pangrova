@@ -82,14 +82,7 @@ class DatasetExternalMediaProofsTest {
     @Test
     void referenceLocalCacheUsesTheOriginalWorkerAndCurrentBoundedAuthority(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
-        // Explicit isolated authority fixture only, not a substitute for the unchanged PostgreSQL test.
-        FileSpaceAuthority authority = new FileSpaceAuthority() {
-            @Override public <T> T read(java.util.function.Supplier<T> operation) { return operation.get(); }
-            @Override public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
-                if (!CALLER.equals(authenticated)) throw new AccessDeniedException("Fixture principal denied");
-                return CALLER;
-            }
-        };
+        FileSpaceAuthority authority = referenceAuthority();
         var backingDelay = new AtomicReference<Runnable>(() -> {});
         var cacheTicks = new AtomicLong();
         try (var backing = new LocalReferenceMediaRangeBackend(parent)) {
@@ -110,6 +103,47 @@ class DatasetExternalMediaProofsTest {
                     DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, controlled),
                     parent, backingDelay, cacheTicks);
         }
+    }
+
+    @Test
+    void preseededReadOnlyReplicaUsesOriginalWorkerAndCurrentAuthority(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
+        verifyPreseededReplica(parent, FileAuthorityTestFixture.authority());
+    }
+
+    @Test
+    void preseededReplicaLocalReferenceUsesOriginalWorker(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
+        verifyPreseededReplica(parent, referenceAuthority());
+    }
+
+    private static FileSpaceAuthority referenceAuthority() {
+        // Explicit isolated authority fixture only, not a substitute for the unchanged PostgreSQL test.
+        return new FileSpaceAuthority() {
+            @Override public <T> T read(java.util.function.Supplier<T> operation) { return operation.get(); }
+            @Override public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
+                if (!CALLER.equals(authenticated)) throw new AccessDeniedException("Fixture principal denied");
+                return CALLER;
+            }
+        };
+    }
+
+    private void verifyPreseededReplica(java.nio.file.Path parent, FileSpaceAuthority authority) throws Exception {
+        // An operator-seeded local reference is not a qualified remote mount.
+        var directory = java.nio.file.Files.createDirectory(parent.resolve("replica"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+        byte[] content = {1, 2, 3};
+        var file = java.nio.file.Files.createFile(directory.resolve(Sha256Digests.sha256Hex(content) + ".bytes"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        java.nio.file.Files.write(file, content);
+        var backing = new ReadOnlyReplicaMediaRangeBackend(directory,
+                ReadOnlyReplicaMediaRangeBackend.Profile.LOCAL_REFERENCE);
+        verifyExactWindow(authority, new DatasetMediaRangeCache(System::nanoTime,
+                DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, backing),
+                null, null, null);
+        assertThat(java.nio.file.Files.readAllBytes(file)).containsExactly(content);
     }
 
     private void verifyExactWindow(FileSpaceAuthority authority, DatasetMediaRangeCache rangeCache,

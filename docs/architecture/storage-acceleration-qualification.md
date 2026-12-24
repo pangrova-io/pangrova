@@ -134,6 +134,45 @@ cache eviction with source object deletion. A provider lacking exact
 object version, immutable retention or required identity semantics cannot
 be admitted to that route.
 
+### Controlled preseeded read-only replicas
+
+The package-private `ReadOnlyReplicaMediaRangeBackend` implements the existing
+`DatasetMediaRangeCache.Backend` contract. It does not change the default
+in-memory backend or expose a new production configuration. The JuiceFS and
+Alluxio profiles require a declared kernel read-only FUSE filesystem type and
+private, stable POSIX directory/file identities. A generic or writable mount
+is not accepted. The local reference profile exists for ordinary fixture
+tests, not for qualification of either provider.
+
+A separate authorized deployment may prepare a private disposable replica
+containing a file named `<verified-window-sha256>.bytes` for an exact interval
+of at most 64 KiB. The complete file must be exactly that independently known
+interval. The owning Coordinator first obtains the original Worker
+`JoinedWindow`; the replica may then enroll a non-owning handle only if the
+original independently verified window digest matches its complete content.
+Every later read checks the same bounded extent, mount/path identity and
+independent digest. The original Dataset/Stage grant, authority, deadline,
+cache key, TTL, accounting, pin and drain remain unchanged. The replica
+never authorizes an object, accepts a new version or reuses a prior
+Coordinator index. Restart is cold. Absent, corrupt or changed bytes are
+a miss; only the original current authorized Worker route can supply them.
+
+The implementation never writes, unlinks, purges, remounts or writes back to
+a source or replica. Discard only releases its enrolled non-owning handle.
+The existing per-process cache budget limits eligible handle/window charges,
+not the independently preseeded volume's physical capacity. That volume and
+its lifecycle remain the explicitly authorized deployment owner's
+responsibility. No automatic population, shared cross-Coordinator cache
+authority or detached SDK read is introduced.
+
+The local contract and original Worker route test exercise this same byte
+backend. They are not real JuiceFS/Alluxio, distributed cache, production
+credential or uninterruptible-I/O evidence. A separately qualified deployment
+must still run the strict mount preflight, original exact source/permission
+tests, provider-specific bounded failure and replacement/restart cases,
+independent origin-traffic comparisons and long-run capacity/drain checks.
+Do not enable a live remote mount merely because the local test passes.
+
 ## Qualification and performance boundaries
 
 The exact B5 baseline was inspected at PR #207 commit `2d6c3536`:
