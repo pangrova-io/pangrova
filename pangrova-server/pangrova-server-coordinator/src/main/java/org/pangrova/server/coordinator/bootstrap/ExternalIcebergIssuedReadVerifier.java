@@ -6,7 +6,7 @@ import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -25,7 +25,7 @@ import java.util.function.Supplier;
 
 /** Verifies prior exact issuance; performs no HTTP authentication, placement or Worker admission. */
 final class ExternalIcebergIssuedReadVerifier {
-    private final JdbcQueryStateJournal journal;
+    private final CommittedTaskIssuanceReader journal;
     private final Function<String, Optional<ExecutionAnchor>> currentAnchor;
     private final CoordinatorTaskTracker tracker;
     private final Supplier<List<WorkerInfo>> registeredWorkers;
@@ -34,7 +34,7 @@ final class ExternalIcebergIssuedReadVerifier {
     private final CatalogRegistry catalogs;
     private final ExternalTableMetadataControl metadata;
 
-    ExternalIcebergIssuedReadVerifier(JdbcQueryStateJournal journal,
+    ExternalIcebergIssuedReadVerifier(CommittedTaskIssuanceReader journal,
             Function<String, Optional<ExecutionAnchor>> currentAnchor,
             CoordinatorTaskTracker tracker, Supplier<List<WorkerInfo>> registeredWorkers,
             LongSupplier controlEpoch, IcebergMixedReadQualification qualification,

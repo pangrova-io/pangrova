@@ -67,6 +67,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.bootstrap.query.audit.QueryAuditServices;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -1622,8 +1623,9 @@ final class QueryBootstrap {
 
     ExternalIcebergIssuedReadVerifier externalIcebergVerifier(
             org.pangrova.protocol.catalog.IcebergMixedReadQualification role, ExternalTableMetadataControl external) {
-        if (!(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal journal)) {
-            throw new IllegalStateException("External Iceberg reads require the original PostgreSQL query journal");
+        if (!(stateJournal instanceof CommittedTaskIssuanceReader journal)) {
+            throw new IllegalStateException(
+                    "External Iceberg reads require the original committed task issuance authority");
         }
         var authority = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         return new ExternalIcebergIssuedReadVerifier(journal, authority::currentDurableExecutionAnchor,
