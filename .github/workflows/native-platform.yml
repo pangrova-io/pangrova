@@ -336,6 +336,7 @@ jobs:
           LINUX_SDK_ID: ${{ inputs.x86-sdk-id || needs.linux-native-sdk.outputs.sdk_artifact_id }}
           LINUX_CACHED_SDK_ID: ${{ inputs.x86-sdk-cached-id || needs.linux-native-sdk.outputs.cached_sdk_id }}
           LINUX_SDK_RESTORE: ${{ steps.linux-sdk-restore.outcome }}
+          LINUX_SDK_SOURCE: ${{ steps.linux-sdk-restore.outputs.sdk-source }}
           LINUX_COMPILER: ${{ steps.linux-compiler-cache.outputs.cache-hit }}
           MACOS_COMPILER: ${{ steps.macos-native-compiler-cache.outputs.cache-hit }}
           NATIVE_SETUP: ${{ steps.native-setup.outcome }}
@@ -355,10 +356,14 @@ jobs:
             echo '| Step | Result |'
             echo '|---|---|'
             if [[ "$RUNNER_OS" == Linux ]]; then
-              if [[ -n "$LINUX_CACHED_SDK_ID" ]]; then
+              if [[ "$LINUX_SDK_SOURCE" == local ]]; then
+                printf '| Release SDK | original local build; foreign host incompatible |\n'
+              elif [[ "$LINUX_SDK_SOURCE" == artifact && -n "$LINUX_CACHED_SDK_ID" ]]; then
                 printf '| Release SDK | exact retained artifact %s |\n' "$LINUX_CACHED_SDK_ID"
-              else
+              elif [[ "$LINUX_SDK_SOURCE" == artifact ]]; then
                 printf '| Release SDK | same-run artifact %s |\n' "$LINUX_SDK_ID"
+              else
+                printf '| Release SDK | not activated |\n'
               fi
               printf '| SDK restore | %s |\n' "${LINUX_SDK_RESTORE:-not started}"
               printf '| Compiler cache | %s |\n' "$(cache_status "$LINUX_COMPILER")"

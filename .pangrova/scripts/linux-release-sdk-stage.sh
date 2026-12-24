@@ -3,6 +3,25 @@
 # consumers still build and test their own current-source engine.
 set -euo pipefail
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# A verified foreign SDK may be incompatible, not corrupt. This reserved status
+# is emitted only after authoritative producer/checksum/archive validation and
+# before private prefix extraction or any global SDK install.
+incompatible() {
+    printf 'Linux Release SDK host incompatible: %s\n' "$*" >&2
+    printf '%s\n' 'verified-host-incompatible-before-activation' > "$RUNNER_TEMP/linux-sdk-incompatibility"
+    exit 42
+}
+compare_identity() {
+    local expected="$1" actual="$2" message="$3" status
+    if diff -u "$expected" "$actual"; then
+        return 0
+    else
+        status=$?
+    fi
+    [[ "$status" == 1 ]] || die "Unable to compare SDK identity: $message"
+    incompatible "$message"
+}
+
 operation="${1:-}"
 bundle="${2:-}"
 root="${PANGROVA_HOME:-$HOME/.pangrova}"
@@ -12,6 +31,23 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${GITHUB_RUN_ID:?missing run}" "${GITHUB_SHA:?missing source}" "${GITHUB_WORKSPACE:?missing workspace}"
 : "${RUNNER_TEMP:?missing runner temp}" "${CC:?missing selected C compiler}" "${CXX:?missing selected C++ compiler}"
 [[ "${PANGROVA_PRODUCTION_BUILD:-OFF}" == OFF ]] || die "Release qualification SDK cannot be a production or sanitizer SDK"
+
+prepare_host() {
+    # Align both sides before identity capture. The pinned Velox installation
+    # still runs its original apt/setup commands; the full post-build identity
+    # remains authoritative if repositories or upstream prerequisites drift.
+    sudo apt-get update
+    if lscpu | grep -q sve; then
+        sudo apt-get install -y gcc-12 g++-12
+    fi
+    sudo apt-get install -y libunwind-dev
+    sudo apt-get install -y build-essential python3-pip ccache curl ninja-build checkinstall git pkg-config libtool wget
+    sudo apt-get install -y libc-ares-dev libcurl4-openssl-dev libssl-dev libicu-dev \
+        libdouble-conversion-dev libgoogle-glog-dev libbz2-dev libgflags-dev libgtest-dev libgmock-dev \
+        libevent-dev liblz4-dev libzstd-dev libre2-dev libsnappy-dev libsodium-dev libelf-dev libdwarf-dev \
+        bison flex libfl-dev tzdata libxxhash-dev
+    sudo apt-get install -y libopenblas-dev libomp-dev
+}
 
 toolchain_identity() {
     printf '%s\n' "pangrova-linux-release-sdk-v1" "workspace=$GITHUB_WORKSPACE" "prefix=$root" \
@@ -49,6 +85,7 @@ toolchain_identity() {
 dependency_identity() (
     export LC_ALL=C
     toolchain_identity
+    printf '%s\n' 'pangrova-sdk-source-roster-v1'
     cd "$GITHUB_WORKSPACE"
     git ls-files -z -- .pangrova/scripts/linux-release-sdk-stage.sh \
         .pangrova/scripts/validate-linux-sdk-archive.py .pangrova/scripts/linux-sdk-install-identity.py \
@@ -89,43 +126,68 @@ verify_outputs() {
         || die "Original Velox archive provenance would be changed by verification"
 }
 
+require_bundle_files() {
+    [[ -d "$bundle" && ! -L "$bundle" ]] || die "Untrusted SDK bundle directory"
+    for member in prefix.tar.zst install.tar.zst install-identity.json unchanged-link-inputs.json \
+        dependency-identity.txt build-abi.txt producer.txt checksums.sha256 handoff.txt; do
+        [[ -f "$bundle/$member" && ! -L "$bundle/$member" ]] || die "Missing or untrusted SDK bundle member: $member"
+    done
+}
+
 validate_bundle() {
     [[ ! -L "$root" && ! -L "$global" && -d "$global" ]] || die "Untrusted SDK extraction root"
-    local expected
-    expected="$(mktemp)"
-    dependency_identity > "$expected"
-    diff -u "$bundle/dependency-identity.txt" "$expected" || { rm -f "$expected"; die "SDK dependency/toolchain identity differs"; }
-    rm -f "$expected"
+    # Validate source binding, exact roster and bytes before classifying any
+    # identity mismatch as a cache miss. A malformed archive never falls back.
     local members=(prefix.tar.zst install.tar.zst install-identity.json unchanged-link-inputs.json dependency-identity.txt build-abi.txt producer.txt)
     (cd "$bundle" && sha256sum "${members[@]}" | diff -u checksums.sha256 -)
+    for path in env.sh native-deps velox; do
+        [[ ! -e "$root/$path" && ! -L "$root/$path" ]] || die "SDK requires fresh private path: $path"
+    done
     python3 "$script_dir/validate-linux-sdk-archive.py" prefix "$bundle/prefix.tar.zst" "$root"
     python3 "$script_dir/validate-linux-sdk-archive.py" install "$bundle/install.tar.zst" "$global" \
         --receipt "$bundle/install-identity.json"
     python3 "$script_dir/linux-sdk-install-identity.py" verify-before "$global" "$bundle/install-identity.json"
-    for path in env.sh native-deps velox; do
-        [[ ! -e "$root/$path" && ! -L "$root/$path" ]] || die "SDK requires fresh private path: $path"
+    python3 "$script_dir/linux-sdk-install-identity.py" verify-unchanged "$global" "$bundle/unchanged-link-inputs.json" \
+        --receipt "$bundle/install-identity.json"
+    local expected before_abi sealed_sources actual_sources
+    expected="$(mktemp)"
+    before_abi="$(mktemp)"
+    sealed_sources="$(mktemp)"
+    actual_sources="$(mktemp)"
+    trap 'rm -f "$expected" "$before_abi" "$sealed_sources" "$actual_sources"' EXIT
+    dependency_identity > "$expected"
+    toolchain_identity > "$before_abi"
+    # The producer's tracked source inputs must match even on a foreign host.
+    # Treat an absent/ambiguous marker, empty roster, or source difference as
+    # a hard provenance failure, never an eligible cold cache miss.
+    for identity in "$bundle/dependency-identity.txt" "$expected"; do
+        [[ "$(grep -Fxc 'pangrova-sdk-source-roster-v1' "$identity")" == 1 ]] \
+            || die "SDK source roster boundary missing or ambiguous"
     done
+    sed -n '/^pangrova-sdk-source-roster-v1$/,$p' "$bundle/dependency-identity.txt" > "$sealed_sources"
+    sed -n '/^pangrova-sdk-source-roster-v1$/,$p' "$expected" > "$actual_sources"
+    [[ "$(wc -l < "$sealed_sources")" -gt 1 ]] || die "Empty SDK source roster"
+    diff -u "$sealed_sources" "$actual_sources" || die "SDK tracked source inputs differ"
+    # Both snapshots are checked before extracting anything. The wrapper may
+    # run the original local build only for this single typed incompatibility.
+    compare_identity "$bundle/dependency-identity.txt" "$expected" "SDK dependency/toolchain identity differs"
+    compare_identity "$bundle/build-abi.txt" "$before_abi" "SDK system dependency/toolchain mismatch before global activation"
+    rm -f "$expected" "$before_abi" "$sealed_sources" "$actual_sources"
+    trap - EXIT
 }
 
 activate_bundle() {
     validate_bundle
     mkdir -p "$root"
     tar -C "$root" --zstd --no-same-owner --same-permissions -xf "$bundle/prefix.tar.zst"
-    # Match the original same-run Linux ASan handoff: source-built dependencies
-    # are archived separately; apt runtime/system prerequisites are installed
-    # normally on the consumer, not captured from the runner.
-    (cd "$root/velox"; sudo apt-get install -y libunwind-dev; \
-        bash scripts/setup-ubuntu.sh install_velox_deps_from_apt install_faiss_deps)
+    # The common host prerequisite stage already installed the original
+    # system packages. No apt operation is allowed after classifying identity.
+    # Recheck exact global preimage immediately before activation.
     python3 "$script_dir/linux-sdk-install-identity.py" verify-before "$global" "$bundle/install-identity.json"
     python3 "$script_dir/validate-linux-sdk-archive.py" install "$bundle/install.tar.zst" "$global" \
         --receipt "$bundle/install-identity.json"
     python3 "$script_dir/linux-sdk-install-identity.py" verify-unchanged "$global" "$bundle/unchanged-link-inputs.json" \
         --receipt "$bundle/install-identity.json"
-    local before_abi
-    before_abi="$(mktemp)"
-    toolchain_identity > "$before_abi"
-    diff -u "$bundle/build-abi.txt" "$before_abi" || { rm -f "$before_abi"; die "SDK system dependency/toolchain mismatch before global activation"; }
-    rm -f "$before_abi"
     sudo tar -C "$global" --zstd --no-same-owner --same-permissions --no-xattrs --no-acls --no-selinux --unlink-first \
         -xf "$bundle/install.tar.zst"
     sudo ldconfig
@@ -141,6 +203,14 @@ activate_bundle() {
 }
 
 case "$operation" in
+    prepare-host)
+        [[ $# == 1 ]] || die "Usage: $0 prepare-host"
+        prepare_host
+        ;;
+    verify-local)
+        [[ $# == 1 ]] || die "Usage: $0 verify-local"
+        verify_outputs
+        ;;
     cache-key)
         [[ $# == 1 ]] || die "Usage: $0 cache-key"
         dependency_identity | sha256sum | cut -d' ' -f1
@@ -176,6 +246,8 @@ case "$operation" in
         ;;
     restore-cached)
         [[ $# == 2 ]] || die "Usage: $0 restore-cached BUNDLE"
+        require_bundle_files
+        rm -f -- "$RUNNER_TEMP/linux-sdk-incompatibility"
         : "${PANGROVA_SDK_PRODUCER_RUN:?missing trusted producer run}"
         : "${PANGROVA_SDK_PRODUCER_REVISION:?missing trusted producer revision}"
         printf '%s\n' "producer-run=$PANGROVA_SDK_PRODUCER_RUN" \
@@ -185,6 +257,8 @@ case "$operation" in
         ;;
     restore)
         [[ $# == 2 ]] || die "Usage: $0 restore BUNDLE"
+        require_bundle_files
+        rm -f -- "$RUNNER_TEMP/linux-sdk-incompatibility"
         printf '%s\n' "producer-run=$GITHUB_RUN_ID" "producer-revision=$GITHUB_SHA" \
             | diff -u "$bundle/producer.txt" - || die "Same-run SDK has a different producer"
         handoff_identity | diff -u "$bundle/handoff.txt" - || die "SDK handoff is not from the requested run"

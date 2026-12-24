@@ -42,6 +42,89 @@ def stream(entries):
 
 
 class LinuxReleaseSdkTest(unittest.TestCase):
+    def test_real_handoff_preflight_distinguishes_host_miss_from_corruption(self):
+        """Execute the real validation gates on a tiny sealed bundle with injected host identities."""
+        script = (SCRIPTS / "linux-release-sdk-stage.sh").read_text()
+        functions = script.split('case "$operation" in', 1)[0]
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            global_root = work / "global"
+            for component in identity.ALLOWED:
+                (global_root / component).mkdir(parents=True)
+            prefix_source = work / "prefix"
+            (prefix_source / "native-deps").mkdir(parents=True)
+            (prefix_source / "velox").mkdir()
+            (prefix_source / "env.sh").write_text("actual")
+            bundle = work / "bundle"
+            bundle.mkdir()
+            subprocess.run(["tar", "--zstd", "-cf", str(bundle / "prefix.tar.zst"), "-C",
+                            str(prefix_source), "env.sh", "native-deps", "velox"], check=True)
+            install = work / "install"
+            (install / "lib").mkdir(parents=True)
+            (install / "lib/a").write_text("new actual library")
+            subprocess.run(["tar", "--zstd", "-cf", str(bundle / "install.tar.zst"), "-C",
+                            str(install), "lib/a"], check=True)
+            (bundle / "install-identity.json").write_text(json.dumps({
+                "lib/a": {"before": None, "after": identity.object_identity(install / "lib/a", install)}
+            }))
+            (bundle / "unchanged-link-inputs.json").write_text("{}")
+            marker = "pangrova-sdk-source-roster-v1"
+            sources = "fake-source-sha  pinned/source"
+            current = f"current-host\n{marker}\n{sources}\n"
+            (bundle / "producer.txt").write_text("producer-run=1\nproducer-revision=test\n")
+            members = ["prefix.tar.zst", "install.tar.zst", "install-identity.json",
+                       "unchanged-link-inputs.json", "dependency-identity.txt", "build-abi.txt", "producer.txt"]
+            exit_marker = work / "linux-sdk-incompatibility"
+            selected = work / "selected"
+            harness = work / "harness.sh"
+            harness.write_text(functions + """
+# Inject only fake host identity and private temp paths. Actual SHA,
+# archive structure, preimage checks and incompatibility logic are unchanged.
+global="$TEST_GLOBAL"
+root="$TEST_ROOT"
+script_dir="$TEST_SCRIPTS"
+bundle="$TEST_BUNDLE"
+dependency_identity() { printf '%s' "$TEST_CURRENT"; }
+toolchain_identity() { printf 'current-abi\n'; }
+validate_bundle
+""")
+            env = dict(os.environ, GITHUB_RUN_ID="1", GITHUB_SHA="test", GITHUB_WORKSPACE=str(work),
+                       RUNNER_TEMP=str(work), CC="cc", CXX="c++", TEST_GLOBAL=str(global_root),
+                       TEST_ROOT=str(selected), TEST_SCRIPTS=str(SCRIPTS), TEST_BUNDLE=str(bundle),
+                       TEST_CURRENT=current)
+
+            def check(sealed, abi, expected, corrupt=False, broken_receipt=False,
+                      broken_unchanged=False):
+                install_entry = {"after": identity.object_identity(install / "lib/a", install)}
+                if not broken_receipt:
+                    install_entry["before"] = None
+                (bundle / "install-identity.json").write_text(json.dumps({"lib/a": install_entry}))
+                (bundle / "unchanged-link-inputs.json").write_text("[]" if broken_unchanged else "{}")
+                exit_marker.unlink(missing_ok=True)
+                (bundle / "dependency-identity.txt").write_text(sealed)
+                (bundle / "build-abi.txt").write_text(abi)
+                with (bundle / "checksums.sha256").open("wb") as out:
+                    subprocess.run(["sha256sum", *members], cwd=bundle, stdout=out, check=True)
+                if corrupt:
+                    (bundle / "build-abi.txt").write_text("tampered")
+                result = subprocess.run(["bash", str(harness)], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(exit_marker.exists(), expected == 42)
+                self.assertFalse(selected.exists())
+                self.assertFalse((global_root / "lib/a").exists())
+
+            check(current, "current-abi\n", 0)
+            check(current.replace("current-host", "other-host"), "current-abi\n", 42)
+            check(current, "other-abi\n", 42)
+            check(current.replace(sources, "different-source"), "current-abi\n", 1)
+            check(current.replace(marker, "unknown"), "current-abi\n", 1)
+            check(current.replace("current-host", "other-host"), "current-abi\n", 1, corrupt=True)
+            check(current.replace("current-host", "other-host"), "current-abi\n", 1,
+                  broken_receipt=True)
+            # A malformed unchanged receipt must also never classify as a miss.
+            check(current.replace("current-host", "other-host"), "current-abi\n", 1,
+                  broken_unchanged=True)
+
     def test_prefix_has_all_roots_and_safe_soname_chain(self):
         entries = [("env.sh", "file", ""), ("native-deps", "dir", ""), ("velox", "dir", ""),
                    ("native-deps/lib", "dir", ""),

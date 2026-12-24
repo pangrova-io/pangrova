@@ -51,6 +51,10 @@ jobs:
         with:
           recover-noble-gflags: ${{ fromJSON(inputs.platform).name == 'linux-x86_64' }}
 
+      - name: Align the original Linux SDK apt prerequisites
+        shell: bash
+        run: bash .pangrova/scripts/linux-release-sdk-stage.sh prepare-host
+
       - name: Compute exact dependency and toolchain identity
         id: identity
         shell: bash
