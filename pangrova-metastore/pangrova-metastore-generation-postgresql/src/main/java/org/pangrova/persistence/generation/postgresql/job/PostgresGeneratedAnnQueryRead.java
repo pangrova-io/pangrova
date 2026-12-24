@@ -23,18 +23,17 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES;
+import static org.pangrova.persistence.generation.api.job.GenerationJobStore.GENERATED_ANN_SOURCE_WINDOW;
 
 /** Replays only original authorized pages and uses both existing physical owners on the query transaction. */
 final class PostgresGeneratedAnnQueryRead {
-    private static final int MAX_SOURCE_WINDOW = 256;
-
     private PostgresGeneratedAnnQueryRead() {}
 
     static GeneratedAnnRead retain(Connection connection, GenerationTransactionAuthority authority,
             ExecutionTransactionFence queryFence, GenerationManifest index, ExecutionAnchor query,
             String principal, Map<String, GeneratedAnnQuerySource> sources,
             GeneratedAnnModelCheck modelCheck) throws SQLException {
-        if (sources.isEmpty() || sources.size() > MAX_SOURCE_WINDOW) {
+        if (sources.isEmpty() || sources.size() > GENERATED_ANN_SOURCE_WINDOW) {
             throw new IllegalArgumentException("Generated ANN read has no bounded exact source window");
         }
         var contract = index.dependencySet().nativeGeneratedVectorIdentity(index.sourceId(), index.sourceSnapshot())
@@ -87,7 +86,7 @@ final class PostgresGeneratedAnnQueryRead {
                 contract.source(), query.executionId());
         requireQuery(connection, queryFence, query, index.tenantId(), principal);
         modelCheck.require(index, originalIndex, originalInput, deployment);
-        return new GeneratedAnnRead(index, query, sources.keySet(), outputs);
+        return new GeneratedAnnRead(index, query, sources, outputs);
     }
 
     private static void requireExactSplits(Connection connection, GenerationManifest index, GenerationManifest input,

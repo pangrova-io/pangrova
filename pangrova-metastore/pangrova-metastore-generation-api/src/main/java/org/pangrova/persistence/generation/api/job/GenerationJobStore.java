@@ -16,11 +16,14 @@ import org.pangrova.generation.api.publication.GenerationManifest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 
 /** Durable, lease-fenced control plane for generic immutable artifact builds. */
 @Internal
 public interface GenerationJobStore {
+    int GENERATED_ANN_SOURCE_WINDOW = 256;
 
     void createJob(
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
@@ -127,12 +130,19 @@ public interface GenerationJobStore {
 
     /** Issued only after revalidating both publishers, exact page receipts and pins on one owned transaction. */
     record GeneratedAnnRead(GenerationManifest manifest, org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
-            java.util.Set<String> sourceObjects, List<GenerationOutput> outputs) {
+            Map<String, GeneratedAnnQuerySource> sources, List<GenerationOutput> outputs) {
         public GeneratedAnnRead {
             java.util.Objects.requireNonNull(manifest);
             java.util.Objects.requireNonNull(anchor);
-            sourceObjects = java.util.Set.copyOf(sourceObjects);
+            sources = Map.copyOf(sources);
+            if (sources.isEmpty() || sources.size() > GENERATED_ANN_SOURCE_WINDOW) {
+                throw new IllegalArgumentException("Generated ANN receipt exceeds its original source window");
+            }
             outputs = List.copyOf(outputs);
+        }
+
+        public Set<String> sourceObjects() {
+            return sources.keySet();
         }
     }
 

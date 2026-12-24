@@ -5,6 +5,8 @@ import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -333,24 +335,126 @@ class PublishedGenerationBindingResolverTest {
         var issued = store.lastGeneratedRead;
         var prepared = Map.of(PublishedGenerationBindingResolver.publicationRead(fixture.binding().getArtifacts(0)),
                 new PublishedInput(manifest, issued.outputs(), issued.sourceObjects(), Optional.empty(),
-                        Optional.of(issued)));
+                        List.of(issued)));
         assertThat(PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
                 selected, prepared, Optional.of(anchor))).isEqualTo(outputs.get(0));
         assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
                 selected, prepared, Optional.of(foreign))).hasMessageContaining("fenced query window");
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {257, 513})
+    void generatedAnnPlanningAndDispatchUseBoundedOriginalReceiptsForManyExactSources(int count) {
+        var fixture = frozenGeneratedVectorIndex(count);
+        var store = fixture.store();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
+        var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        store.generatedQuery = anchor;
+        var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
+                .toList();
+        var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+
+        assertThat(resolver.resolveGeneratedAnn(intent(), selected, scope, identity.source(), "embedding")).isPresent();
+        var expectedWindows = new java.util.ArrayList<>(java.util.Collections.nCopies(count / 256, 256));
+        expectedWindows.add(count % 256);
+        assertThat(store.generatedReadWindowSizes).containsExactlyElementsOf(expectedWindows);
+        var tasks = List.of(selected.subList(0, 128), selected.subList(128, count));
+        var bindings = resolver.materializeForTasks(TENANT, Optional.of(scope), List.of(fixture.binding()), tasks);
+        expectedWindows.addAll(List.copyOf(expectedWindows));
+        assertThat(store.generatedReadWindowSizes).containsExactlyElementsOf(expectedWindows);
+        assertThat(bindings).hasSize(2);
+        assertThat(bindings.get(0).get(0).getArtifacts(0).getSplitObjectsCount()).isEqualTo(128 * 3);
+        assertThat(bindings.get(1).get(0).getArtifacts(0).getSplitObjectsCount()).isEqualTo((count - 128) * 3);
+        for (int task = 0; task < tasks.size(); task++) {
+            var ids = tasks.get(task).stream().map(DataSplit::getDataObjectId)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            assertThat(bindings.get(task).get(0).getArtifacts(0).getSplitObjectsList())
+                    .extracting(org.pangrova.protocol.v2.ArtifactObject::getSourceObjectId)
+                    .containsOnlyElementsOf(ids);
+        }
+    }
+
+    @Test
+    void rejectedLaterGeneratedAnnWindowCannotReturnAPartialDispatch() {
+        var fixture = frozenGeneratedVectorIndex(257);
+        var store = fixture.store();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
+        var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        store.generatedQuery = anchor;
+        store.rejectGeneratedWindow = 2;
+        var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
+                .toList();
+        assertThatThrownBy(() -> resolver.materializeForTasks(TENANT, Optional.of(scope), List.of(fixture.binding()),
+                List.of(selected.subList(0, 128), selected.subList(128, 257))))
+                .hasMessageContaining("later current authority denied");
+        assertThat(store.generatedReadWindowSizes).containsExactly(256, 1);
+    }
+
+    @Test
+    void alteredLaterGeneratedAnnReceiptAndPreparedCatalogIdentityAreRejected() {
+        var fixture = frozenGeneratedVectorIndex(257);
+        var store = fixture.store();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
+        var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        store.generatedQuery = anchor;
+        store.alterGeneratedWindow = 2;
+        var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
+                .toList();
+        assertThatThrownBy(() -> resolver.materializeForTasks(TENANT, Optional.of(scope), List.of(fixture.binding()),
+                List.of(selected.subList(0, 128), selected.subList(128, 257))))
+                .hasMessageContaining("exact fenced source window");
+        assertThat(store.generatedReadWindowSizes).containsExactly(256, 1);
+
+        store.alterGeneratedWindow = 0;
+        var one = List.of(selected.get(0));
+        resolver.materializeForTasks(TENANT, Optional.of(scope), List.of(fixture.binding()), List.of(one));
+        var issued = store.lastGeneratedRead;
+        var key = PublishedGenerationBindingResolver.publicationRead(fixture.binding().getArtifacts(0));
+        var prepared = Map.of(key, new PublishedInput(issued.manifest(), issued.outputs(), issued.sourceObjects(),
+                Optional.empty(), List.of(issued)));
+        var changed = List.of(one.get(0).toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("different")).build());
+        assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
+                changed, prepared, Optional.of(anchor))).hasMessageContaining("fenced query window");
+    }
+
     private record FrozenGeneratedVectorFixture(StoreStub store, OperatorBinding binding, List<DataSplit> splits) {}
 
     private static FrozenGeneratedVectorFixture frozenGeneratedVectorIndex() {
+        return frozenGeneratedVectorIndex(1);
+    }
+
+    private static FrozenGeneratedVectorFixture frozenGeneratedVectorIndex(int count) {
         String source = "catalog.schema.table";
         var physical = new NativeSourceIdentity("exact-selected-source", "a".repeat(64));
         var generated = new GenerationDependencySet.GeneratedVectorPublication("generated-1", "b".repeat(64),
                 "c".repeat(64), "embedding", "d".repeat(64), "e".repeat(64), "f".repeat(64), "0".repeat(64));
         var composite = GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(source, "snapshot-1",
                 new GenerationDependencySet.NativeGeneratedVectorIdentity(physical, generated));
-        var splits = List.of(split("object-a", "snapshot-1"));
-        var ordinary = new StoreStub(versionedOutputs(SHA), false,
+        var splits = count == 1 ? List.of(split("object-a", "snapshot-1"))
+                : java.util.stream.IntStream.range(0, count)
+                        .mapToObj(i -> split("object-%04d".formatted(i), "snapshot-1")).toList();
+        var indexOutputs = count == 1 ? versionedOutputs(SHA)
+                : splits.stream().flatMap(split -> outputs(split.getDataObjectId()).stream())
+                        .map(output -> versionedOutput(output, SHA)).toList();
+        var ordinary = new StoreStub(indexOutputs, false,
                 GenerationDependencySet.nativeSourceSnapshot(source, "snapshot-1", physical));
         var template = new PublishedGenerationBindingResolver(ordinary).resolveTemplate(intent(), splits)
                 .orElseThrow().binding();
@@ -362,7 +466,7 @@ class PublishedGenerationBindingResolverTest {
                 .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(java.util.HexFormat.of().parseHex(composite.sha256()))))
                 .build();
-        return new FrozenGeneratedVectorFixture(new StoreStub(versionedOutputs(SHA), false, composite),
+        return new FrozenGeneratedVectorFixture(new StoreStub(indexOutputs, false, composite),
                 OperatorBinding.newBuilder().setPlanNodeId("retrieval-1")
                         .setCapability(BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef()).addArtifacts(frozen).build(),
                 splits);
@@ -480,16 +584,33 @@ class PublishedGenerationBindingResolverTest {
         private int rangeReads;
         private org.pangrova.execution.api.ownership.ExecutionAnchor generatedQuery;
         private GeneratedAnnRead lastGeneratedRead;
+        private final List<Integer> generatedReadWindowSizes = new java.util.ArrayList<>();
+        private int rejectGeneratedWindow;
+        private int alterGeneratedWindow;
 
         @Override
         public GeneratedAnnRead retainGeneratedAnnRead(GenerationManifest index,
                 org.pangrova.execution.api.ownership.ExecutionAnchor owner, String principal,
                 Map<String, GeneratedAnnQuerySource> sources, GeneratedAnnModelCheck modelCheck) {
-            if (!owner.equals(generatedQuery) || !"owner".equals(principal)
-                    || !sources.keySet().equals(Set.of("object-a"))) {
+            generatedReadWindowSizes.add(sources.size());
+            if (sources.isEmpty() || sources.size() > 256) {
+                throw new IllegalArgumentException("Generated ANN read has no bounded exact source window");
+            }
+            if (!owner.equals(generatedQuery) || !"owner".equals(principal)) {
                 throw new IllegalStateException("wrong test query scope");
             }
-            lastGeneratedRead = new GeneratedAnnRead(index, owner, sources.keySet(), outputs);
+            if (generatedReadWindowSizes.size() == rejectGeneratedWindow) {
+                throw new IllegalStateException("later current authority denied");
+            }
+            var selected = outputs.stream().filter(output -> output.scope() == GenerationOutputScope.GENERATION
+                    || sources.containsKey(output.sourceObjectId())).toList();
+            var actual = sources;
+            if (generatedReadWindowSizes.size() == alterGeneratedWindow) {
+                actual = new java.util.HashMap<>(sources);
+                var key = actual.keySet().iterator().next();
+                actual.put(key, new GeneratedAnnQuerySource(actual.get(key).splitId(), "f".repeat(64)));
+            }
+            lastGeneratedRead = new GeneratedAnnRead(index, owner, actual, selected);
             return lastGeneratedRead;
         }
 

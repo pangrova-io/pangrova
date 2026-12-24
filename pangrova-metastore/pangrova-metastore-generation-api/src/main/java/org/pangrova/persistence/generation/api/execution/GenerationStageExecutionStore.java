@@ -184,20 +184,21 @@ public interface GenerationStageExecutionStore {
         @Override public byte[] originalWireBytes() { return originalWireBytes.clone(); }
     }
 
-    /** Immutable publication evidence already read on the claim connection, not a second pool borrow. */
+    /** Immutable publication evidence read by the original claim or owned query windows.
+     * Generated ANN receipts retain each original transaction, not a synthesized larger proof. */
     record PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
             Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch,
-            Optional<org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnRead> generatedAnn) {
+            List<org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnRead> generatedAnnReads) {
         public PublishedInput {
             outputs = List.copyOf(outputs);
             sourceObjectIds = Set.copyOf(sourceObjectIds);
             originalDispatch = Objects.requireNonNull(originalDispatch);
-            generatedAnn = Objects.requireNonNull(generatedAnn);
+            generatedAnnReads = List.copyOf(generatedAnnReads);
         }
 
         public PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
                 Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch) {
-            this(manifest, outputs, sourceObjectIds, originalDispatch, Optional.empty());
+            this(manifest, outputs, sourceObjectIds, originalDispatch, List.of());
         }
 
         /** Existing non-generated evidence carries no additional writer graph. */

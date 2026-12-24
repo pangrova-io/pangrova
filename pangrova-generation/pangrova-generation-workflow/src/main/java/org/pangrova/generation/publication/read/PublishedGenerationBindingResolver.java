@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import java.util.Set;
 
@@ -139,8 +140,10 @@ public final class PublishedGenerationBindingResolver {
             return Optional.empty();
         }
         if (reader.isPresent()) {
-            requireLiveGeneratedAnn(manifest, reader.orElseThrow(),
-                    queryWindowSplits(manifest.sourceId(), List.of(splits)));
+            // The query template contains no physical outputs. Verify every original
+            // bounded transaction without retaining a query-wide output roster here.
+            forEachGeneratedAnnWindow(manifest, reader.orElseThrow(),
+                    queryWindowSplits(manifest.sourceId(), List.of(splits)), ignored -> {});
         }
         var dispatch = store.findDispatchSpec(manifest.tenantId(), manifest.jobId()).orElseThrow(() ->
                 new IllegalStateException("published artifact has no immutable dispatch specification"));
@@ -293,15 +296,18 @@ public final class PublishedGenerationBindingResolver {
         GenerationManifest manifest = store.findPublishedGeneration(
                 tenantId, read.artifactId(), read.generation(), read.sourceSnapshot())
                 .orElseThrow(() -> new IllegalStateException("pinned artifact generation is no longer published"));
-        var generatedAnn = Optional.<GenerationJobStore.GeneratedAnnRead>empty();
+        List<GenerationJobStore.GeneratedAnnRead> generatedAnn = List.of();
         List<GenerationOutput> scopedOutputs;
         if (requiresQualifiedGeneratedVectorInput(manifest)) {
-            var qualified = requireLiveGeneratedAnn(manifest, liveAnchor.orElseThrow(() ->
+            var receipts = new ArrayList<GenerationJobStore.GeneratedAnnRead>();
+            forEachGeneratedAnnWindow(manifest, liveAnchor.orElseThrow(() ->
                     new IllegalStateException(
                             "Published index lacks its independently qualified generated VECTOR input")),
-                    queryWindowSplits(template.getSourceId(), taskSplits));
-            scopedOutputs = qualified.outputs();
-            generatedAnn = Optional.of(qualified);
+                    queryWindowSplits(template.getSourceId(), taskSplits), receipts::add);
+            // Keep the genuine transaction receipts. Never synthesize a receipt which
+            // claims a larger roster was verified on one original query transaction.
+            generatedAnn = List.copyOf(receipts);
+            scopedOutputs = exactGeneratedAnnOutputs(generatedAnn);
         } else {
             scopedOutputs = store.loadPublishedOutputs(manifest.tenantId(), manifest.jobId(), windowSources);
         }
@@ -327,8 +333,14 @@ public final class PublishedGenerationBindingResolver {
             for (String sourceId : sourceIds) {
                 outputs.addAll(sourceOutputs.getOrDefault(sourceId, List.of()));
             }
+            var partitionReceipts = generatedAnn.stream().filter(receipt ->
+                    !java.util.Collections.disjoint(receipt.sourceObjects(), sourceIds)).toList();
+            if (partitionReceipts.isEmpty() && !generatedAnn.isEmpty()) {
+                // A task without this source may still need the shared generation outputs.
+                partitionReceipts = List.of(generatedAnn.get(0));
+            }
             prepared.get(partition).put(read,
-                    new PublishedInput(manifest, outputs, sourceIds, originalDispatch, generatedAnn));
+                    new PublishedInput(manifest, outputs, sourceIds, originalDispatch, partitionReceipts));
         }
     }
 
@@ -408,13 +420,65 @@ public final class PublishedGenerationBindingResolver {
         return Map.copyOf(selected);
     }
 
-    private GenerationJobStore.GeneratedAnnRead requireLiveGeneratedAnn(GenerationManifest manifest, LiveRead reader,
-            Map<String, GenerationJobStore.GeneratedAnnQuerySource> sources) {
+    private void forEachGeneratedAnnWindow(GenerationManifest manifest, LiveRead reader,
+            Map<String, GenerationJobStore.GeneratedAnnQuerySource> sources,
+            Consumer<GenerationJobStore.GeneratedAnnRead> completed) {
         var check = generatedAnnModels;
         if (check == null) {
             throw new IllegalStateException("Published index lacks its independently qualified generated VECTOR input");
         }
-        return store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(), sources, check);
+        if (sources.isEmpty()) {
+            throw new IllegalStateException("Generated ANN has no exact selected source window");
+        }
+        var ordered = sources.keySet().stream().sorted().toList();
+        for (int first = 0; first < ordered.size();) {
+            int last = first + Math.min(GenerationJobStore.GENERATED_ANN_SOURCE_WINDOW, ordered.size() - first);
+            var selected = new LinkedHashMap<String, GenerationJobStore.GeneratedAnnQuerySource>();
+            for (int i = first; i < last; i++) {
+                var key = ordered.get(i);
+                selected.put(key, sources.get(key));
+            }
+            var receipt = store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(),
+                    Map.copyOf(selected), check);
+            if (!manifest.equals(receipt.manifest()) || !reader.anchor().equals(receipt.anchor())
+                    || !selected.equals(receipt.sources())) {
+                throw new IllegalStateException(
+                        "Generated ANN transaction differs from its exact fenced source window");
+            }
+            completed.accept(receipt);
+            first = last;
+        }
+    }
+
+    private static List<GenerationOutput> exactGeneratedAnnOutputs(List<GenerationJobStore.GeneratedAnnRead> receipts) {
+        var byId = new LinkedHashMap<String, GenerationOutput>();
+        Set<GenerationOutput> common = null;
+        for (var receipt : receipts) {
+            var generation = new HashSet<GenerationOutput>();
+            var localIds = new HashSet<String>();
+            for (var output : receipt.outputs()) {
+                if (!localIds.add(output.objectId())
+                        || (output.scope() != GenerationOutputScope.GENERATION
+                            && (output.scope() != GenerationOutputScope.SOURCE_OBJECT
+                                || !receipt.sourceObjects().contains(output.sourceObjectId())))) {
+                    throw new IllegalStateException("Generated ANN transaction returned an unexpected output scope");
+                }
+                if (output.scope() == GenerationOutputScope.GENERATION) {
+                    generation.add(output);
+                }
+                var previous = byId.putIfAbsent(output.objectId(), output);
+                if (previous != null && (output.scope() != GenerationOutputScope.GENERATION
+                        || !previous.equals(output))) {
+                    throw new IllegalStateException("Generated ANN transaction outputs disagree across source windows");
+                }
+            }
+            if (common != null && !common.equals(generation)) {
+                throw new IllegalStateException(
+                        "Generated ANN transaction shared outputs differ across source windows");
+            }
+            common = generation;
+        }
+        return List.copyOf(byId.values());
     }
 
     private static boolean requiresQualifiedGeneratedVectorInput(GenerationManifest manifest) {
@@ -422,13 +486,35 @@ public final class PublishedGenerationBindingResolver {
                 manifest.sourceId(), manifest.sourceSnapshot()).isPresent();
     }
 
-    private static void requireGeneratedAnnEvidence(PublishedInput evidence, Optional<ExecutionAnchor> owner) {
+    private static void requireGeneratedAnnEvidence(PublishedInput evidence, Optional<ExecutionAnchor> owner,
+            List<DataSplit> splits) {
         if (!requiresQualifiedGeneratedVectorInput(evidence.manifest())) return;
-        var original = evidence.generatedAnn().orElseThrow(() ->
-                new IllegalStateException("Published index lacks its independently qualified generated VECTOR input"));
-        if (owner.filter(original.anchor()::equals).isEmpty() || !original.manifest().equals(evidence.manifest())
-                || !original.sourceObjects().containsAll(evidence.sourceObjectIds())
-                || !new HashSet<>(original.outputs()).containsAll(evidence.outputs())) {
+        var receipts = evidence.generatedAnnReads();
+        if (receipts.isEmpty()) {
+            throw new IllegalStateException("Published index lacks its independently qualified generated VECTOR input");
+        }
+        var allSources = new HashMap<String, GenerationJobStore.GeneratedAnnQuerySource>();
+        for (var original : receipts) {
+            if (owner.filter(original.anchor()::equals).isEmpty() || !original.manifest().equals(evidence.manifest())) {
+                throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
+            }
+            original.sources().forEach((key, source) -> {
+                if (allSources.putIfAbsent(key, source) != null) {
+                    throw new IllegalStateException(
+                            "Generated ANN prepared evidence repeats an original source window");
+                }
+            });
+        }
+        var selected = queryWindowSplits(evidence.manifest().sourceId(), List.of(splits));
+        if (!selected.keySet().equals(evidence.sourceObjectIds())
+                || !allSources.entrySet().containsAll(selected.entrySet())) {
+            throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
+        }
+        var expected = exactGeneratedAnnOutputs(receipts).stream()
+                .filter(output -> output.scope() == GenerationOutputScope.GENERATION
+                        || evidence.sourceObjectIds().contains(output.sourceObjectId())).toList();
+        if (expected.size() != evidence.outputs().size()
+                || !new HashSet<>(expected).equals(new HashSet<>(evidence.outputs()))) {
             throw new IllegalStateException("Generated ANN prepared evidence differs from its fenced query window");
         }
     }
@@ -441,7 +527,7 @@ public final class PublishedGenerationBindingResolver {
             throw new IllegalStateException("Prepared publication source coverage differs from exact task inputs");
         }
         PublishedGenerationBindingValidator.validateTemplateAgainstManifest(template, evidence.manifest());
-        requireGeneratedAnnEvidence(evidence, owner);
+        requireGeneratedAnnEvidence(evidence, owner, splits);
         List<GenerationOutput> outputs = evidence.outputs();
         PublishedGenerationBindingValidator.validateObjectCoverage(
                 template, sourceObjectIds, outputs);
