@@ -311,6 +311,51 @@ class LanceBlobStageEvidenceTest {
     }
 
     @Test
+    void rootOnlyTreeCorroboratesTheOriginalProducerAndRetainedField() {
+        var segment = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("ab".repeat(32))).build();
+        var tree = org.pangrova.protocol.v2.LanceBlobRowTreeSeal.newBuilder()
+                .setFormatVersion(3).setPeakCount(1).setRootSha256(bytes("cd".repeat(32))).build();
+        var inventory = original().toBuilder().setProducerSegmentSeal(segment).setProducerTreeSeal(tree).build();
+        var field = LanceBlobCandidateObserveResult.FieldRows.newBuilder().setFieldId(0)
+                .setRowsSha256(bytes("d1".repeat(32))).setSegmentSeal(segment).setTreeSeal(tree);
+        var observed = LanceBlobCandidateObserveResult.newBuilder().setRows(inventory.getRows())
+                .addFieldRows(field).build();
+        LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observed);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observed.toBuilder().setFieldRows(0, field.clone().clearTreeSeal()).build()))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observed.toBuilder().setFieldRows(0, field.clone().setTreeSeal(
+                        tree.toBuilder().setRootSha256(bytes("ce".repeat(32))))).build()))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(
+                inventory.toBuilder().clearProducerTreeSeal().build(), observed))
+                .hasMessageContaining("differs from its original producer");
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireProducerTree(
+                inventory.toBuilder().clearProducerSegmentSeal().build()))
+                .hasMessageContaining("cannot replace");
+        // New tree evidence alone never qualifies the original metadata roster.
+        assertThatThrownBy(() -> verify(inventory)).isInstanceOf(IllegalArgumentException.class);
+        LanceBlobCandidateCodec.requireTreeSeal(257, tree.toBuilder().setPeakCount(2).build());
+        LanceBlobCandidateCodec.requireTreeSeal(4095, tree.toBuilder().setPeakCount(5).build());
+        LanceBlobCandidateCodec.requireTreeSeal(4096, tree);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4097, tree))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(257, tree))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setFormatVersion(2).build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setRootSha256(bytes("ab".repeat(31))).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var unknown = com.google.protobuf.UnknownFieldSet.newBuilder().addField(100,
+                com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireTreeSeal(4,
+                tree.toBuilder().setUnknownFields(unknown).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void retainsOnlyOneExactSegmentMetadataReceiptWithoutChangingDataMembership() {
         var original = original();
         String text = "fixture-only manifest";
@@ -345,6 +390,13 @@ class LanceBlobStageEvidenceTest {
                 .wireSelection().hasSegmentManifest()).isTrue();
         assertThatThrownBy(() -> verify(with.clone().clearProducerSegmentSeal().build()))
                 .isInstanceOf(IllegalArgumentException.class);
+        var tree = org.pangrova.protocol.v2.LanceBlobRowTreeSeal.newBuilder()
+                .setFormatVersion(3).setPeakCount(1).setRootSha256(bytes("be".repeat(32))).build();
+        var corroborated = verify(with.clone().setProducerTreeSeal(tree).build());
+        assertThat(corroborated.inventory().getProducerTreeSeal()).isEqualTo(tree);
+        var corroboratedRetained = corroborated.verifyReceipts(receipts(corroborated).iterator());
+        assertThat(corroboratedRetained.dataAndMedia()).isEqualTo(retained.dataAndMedia());
+        assertThat(corroboratedRetained.segmentManifest()).isEqualTo(retained.segmentManifest());
     }
 
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {

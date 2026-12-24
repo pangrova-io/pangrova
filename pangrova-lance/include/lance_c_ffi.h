@@ -137,6 +137,9 @@ int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ord
 /* Original stable field's sealed segment count and exactly 32 root bytes. */
 int32_t lance_ffi_blob_stage_field_segment_seal(const LanceCBlobStage* stage, uint32_t ordinal,
     uint32_t* segment_count, uint8_t* root_sha256);
+/* Additional original V3 root corroboration, never a larger row/profile grant. */
+int32_t lance_ffi_blob_stage_field_tree_seal(const LanceCBlobStage* stage, uint32_t ordinal,
+    uint32_t* peak_count, uint8_t* root_sha256);
 int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordinal,
     LanceCBlobStageMember* member);
 /* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
@@ -149,7 +152,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 47u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 48u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 

@@ -1,16 +1,19 @@
-//! Qualification-only candidate V3 tree framing. Not a persisted wire profile,
-//! provider grant or replacement for the original V1/V2 seals. The actual
-//! bounded producer and retained observer exercise this independent proof.
+//! V3 root-only corroboration of the original bounded stable-row population.
+//! It never replaces V1/V2, grants provider access, or authorizes a larger
+//! row extent. The frontier fixture codec is test-only, not persisted wire.
 use sha2::{Digest, Sha256};
 use super::row_segment_seal::SEGMENT_ROWS;
 
 const LEAF_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.segment.v3\0";
 const NODE_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.tree-node.v3\0";
 const ROOT_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.tree-root.v3\0";
-const TEST_ROWS: u64 = 4096;
+pub(super) const BOUNDED_ROWS: u64 = 4096;
 const MAX_PEAKS: usize = 5;
+#[cfg(test)]
 const FIXTURE_MAGIC: &[u8; 4] = b"PGB3";
+#[cfg(test)]
 const HEADER_BYTES: usize = 4 + 4 + 8 + 4;
+#[cfg(test)]
 const PEAK_BYTES: usize = 8 + 8 + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,8 +23,13 @@ struct Peak {
     digest: [u8; 32],
 }
 
+pub(super) fn expected_peak_count(rows: u64) -> Option<u32> {
+    if rows == 0 || rows > BOUNDED_ROWS { return None; }
+    Some((rows / SEGMENT_ROWS).count_ones() + u32::from(rows % SEGMENT_ROWS != 0))
+}
+
 fn root(field: u32, rows: u64, peaks: &[Peak]) -> Option<[u8; 32]> {
-    if rows == 0 || rows > TEST_ROWS || peaks.is_empty() || peaks.len() > MAX_PEAKS {
+    if expected_peak_count(rows)? as usize != peaks.len() || peaks.is_empty() || peaks.len() > MAX_PEAKS {
         return None;
     }
     // Canonical descending complete powers-of-two, then at most one partial
@@ -52,8 +60,8 @@ fn root(field: u32, rows: u64, peaks: &[Peak]) -> Option<[u8; 32]> {
     Some(digest.finalize().into())
 }
 
-/// Test-only frontier proof and bounded canonical fixture codec. It is never
-/// read from a provider or sent to the original public receipt/authority.
+/// Bounded complete frontier. Only its independently corroborated root and
+/// peak count are carried by the original receipt; no frontier is persisted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TreeProof {
     field: u32,
@@ -65,6 +73,9 @@ pub(super) struct TreeProof {
 impl TreeProof {
     pub(super) fn digest(&self) -> [u8; 32] { self.root }
 
+    pub(super) fn peak_count(&self) -> u32 { self.peaks.len() as u32 }
+
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Option<Vec<u8>> {
         if root(self.field, self.rows, &self.peaks)? != self.root { return None; }
         let mut bytes = Vec::with_capacity(HEADER_BYTES + PEAK_BYTES * self.peaks.len() + 32);
@@ -81,6 +92,7 @@ impl TreeProof {
         Some(bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn decode(bytes: &[u8], expected_root: [u8; 32]) -> Option<Self> {
         if bytes.len() < HEADER_BYTES + PEAK_BYTES + 32
             || bytes.len() > HEADER_BYTES + MAX_PEAKS * PEAK_BYTES + 32
@@ -116,12 +128,12 @@ pub(super) struct SegmentTreeSeal {
 
 impl SegmentTreeSeal {
     pub(super) fn new(field: i32, rows: u64) -> Option<Self> {
-        if rows == 0 || rows > TEST_ROWS { return None; }
+        if rows == 0 || rows > BOUNDED_ROWS { return None; }
         Some(Self { field: u32::try_from(field).ok()?, rows, next: 0, peaks: Vec::new(), leaf: None })
     }
 
-    /// The caller has independently re-observed the entire old proof in this
-    /// fixture. Retain only its complete prefix; the caller must provide all
+    /// The original observer has independently re-observed the entire old
+    /// proof. Retain only its complete prefix; the caller must provide all
     /// original partial-tail facts followed by the exact appended facts.
     pub(super) fn resume(old: &TreeProof, old_root: [u8; 32], new_rows: u64) -> Option<Self> {
         if old.root != old_root || root(old.field, old.rows, &old.peaks)? != old_root

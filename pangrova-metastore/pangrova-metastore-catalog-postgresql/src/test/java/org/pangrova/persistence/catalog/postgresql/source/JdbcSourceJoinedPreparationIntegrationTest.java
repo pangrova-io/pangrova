@@ -240,6 +240,24 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setFormatVersion(2).setSegmentCount(1).setRootSha256(ByteString.copyFrom(hash.digest())).build();
     }
 
+    // Structural original PG fixture, not native payload observation: one
+    // explicit null leaf in the same original bounded stable row domain.
+    private static org.pangrova.protocol.v2.LanceBlobRowTreeSeal testTreeSeal(long rows) {
+        if (rows <= 0 || rows > 256) {
+            throw new IllegalArgumentException("Test fixture uses one tree leaf");
+        }
+        var leaf = Sha256Digests.sha256();
+        leaf.update("pangrova.lance.managed-blob.segment.v3\0".getBytes(StandardCharsets.UTF_8));
+        leaf.update(ByteBuffer.allocate(16).putInt(0).putLong(0).putInt((int) rows).array());
+        leaf.update(new byte[(int) rows]);
+        var root = Sha256Digests.sha256();
+        root.update("pangrova.lance.managed-blob.tree-root.v3\0".getBytes(StandardCharsets.UTF_8));
+        root.update(ByteBuffer.allocate(32).putInt(0).putLong(rows).putInt(1).putLong(0).putLong(rows).array());
+        root.update(leaf.digest());
+        return org.pangrova.protocol.v2.LanceBlobRowTreeSeal.newBuilder()
+                .setFormatVersion(3).setPeakCount(1).setRootSha256(ByteString.copyFrom(root.digest())).build();
+    }
+
     private static byte[] testSegmentManifest(long rows) {
         var domain = "pangrova.lance.managed-blob.segment-manifest.v2\0".getBytes(StandardCharsets.UTF_8);
         return ByteBuffer.allocate(domain.length + 48 + 44).put(domain)
@@ -322,6 +340,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(base.snapshot().membershipId()).isEqualTo(parent.reference().membershipId());
         assertThat(base.members()).containsExactlyElementsOf(inherited);
         assertThat(base.wire().getFieldSegmentSeal()).isEqualTo(testSegmentSeal(base.rows()));
+        assertThat(base.wire().getFieldTreeSeal()).isEqualTo(testTreeSeal(base.rows()));
         assertThat(base.wire().hasSegmentManifest()).isTrue();
         assertThat(base.wire().getFieldRowsSha256()).isEqualTo(ByteString.copyFrom(SCHEMA_BYTES));
 
@@ -861,11 +880,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
         }
         // Deliberate test-only observer evidence: S3 historical receipts have V1 only,
-        // OSS exercises immutable storage and replay of the additive V2 metadata.
+        // OSS exercises immutable storage and replay of V2 metadata and the root-only V3 corroboration.
         var fieldRows = LanceBlobCandidateObserveResult.FieldRows.newBuilder()
                 .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES));
         if (reservation.base().datasetUri().startsWith("oss://")) {
             fieldRows.setSegmentSeal(testSegmentSeal(inventory.getRows()));
+            fieldRows.setTreeSeal(testTreeSeal(inventory.getRows()));
         }
         var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
                 .setOriginalObserver(original.issue(observer.invocation()).getOriginalObserver())
@@ -897,6 +917,21 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
             try (var connection = fixture.source().getConnection()) {
                 assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+            }
+        }
+        if (inventory.hasProducerTreeSeal()) {
+            for (var altered : List.of(
+                    actual.getFieldRows(0).toBuilder().clearTreeSeal(),
+                    actual.getFieldRows(0).toBuilder().setTreeSeal(testTreeSeal(inventory.getRows()).toBuilder()
+                            .setRootSha256(ByteString.copyFrom(HexFormat.of().parseHex("25".repeat(32))))))) {
+                var rejected = actual.toBuilder().setFieldRows(0, altered).build();
+                assertThatThrownBy(() -> authority.observeBlobCandidate(reservation, observer.invocation(),
+                        original, rejected.toByteArray())).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("differs from its original producer");
+                assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
+                try (var connection = fixture.source().getConnection()) {
+                    assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+                }
             }
         }
         var observed = authority.observeBlobCandidate(reservation, observer.invocation(),
@@ -960,6 +995,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         // Fixture-only typed sidecar on both original OSS create/append; S3 remains historical V1.
         if (oss) {
             inventory.setProducerSegmentSeal(testSegmentSeal(totalRows));
+            inventory.setProducerTreeSeal(testTreeSeal(totalRows));
         }
         return inventory.build().toByteArray();
     }

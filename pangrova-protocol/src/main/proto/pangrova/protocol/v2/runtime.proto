@@ -1049,6 +1049,15 @@ message LanceBlobRowSegmentSeal {
   bytes root_sha256 = 3;
 }
 
+// Optional V3 root-only corroboration of the same already-bounded complete
+// stable-row population. Existing V1/V2 checks and exact V427 metadata remain
+// mandatory. This is not a larger-row or hierarchical storage profile.
+message LanceBlobRowTreeSeal {
+  uint32 format_version = 1;  // Exactly 3.
+  uint32 peak_count = 2;      // Canonical complete peaks + optional partial tail.
+  bytes root_sha256 = 3;
+}
+
 message LanceBlobAppendBase {
   AcceptedSourceSnapshotRef snapshot = 1;
   LancePartitionReadReceipts receipts = 2;
@@ -1058,6 +1067,7 @@ message LanceBlobAppendBase {
   bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
   LanceBlobRowSegmentSeal field_segment_seal = 7;
   LanceReadObjectReceipt segment_manifest = 8; // Exact original metadata sidecar, not DATA.
+  LanceBlobRowTreeSeal field_tree_seal = 9; // Optional original corroboration, never replaces V1/V2.
 }
 
 // Original elected input set reopened from the write and task journals.
@@ -1174,6 +1184,7 @@ message LanceBlobCandidateObserveResult {
     optional int32 field_id = 1;
     bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
     LanceBlobRowSegmentSeal segment_seal = 3;
+    LanceBlobRowTreeSeal tree_seal = 4; // Independently reproduced only when original producer elected it.
   }
   // One independent seal per original inventory field, in original schema order.
   repeated FieldRows field_rows = 8;
@@ -1214,6 +1225,7 @@ message LanceBlobStageInventory {
   // Original producer's locally reopened root, independently checked by the
   // retained provider observer. V1 member digest framing is unchanged.
   LanceBlobRowSegmentSeal producer_segment_seal = 13;
+  LanceBlobRowTreeSeal producer_tree_seal = 14; // Optional corroboration under the existing row grant.
 }
 
 message PrepareRealtimeEventInitializationRequest {

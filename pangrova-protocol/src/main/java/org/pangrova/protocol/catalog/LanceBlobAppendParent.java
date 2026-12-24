@@ -115,6 +115,13 @@ public final class LanceBlobAppendParent {
             if (observation.getFieldRows(0).hasSegmentSeal()) {
                 wire.setFieldSegmentSeal(observation.getFieldRows(0).getSegmentSeal());
             }
+            if (observation.getFieldRows(0).hasTreeSeal()) {
+                if (segmentManifest.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Blob parent tree proof requires its original V2 metadata receipt");
+                }
+                wire.setFieldTreeSeal(observation.getFieldRows(0).getTreeSeal());
+            }
             var segmentMembers = inventory.getMembersList().stream()
                     .filter(member -> member.getRole() == LanceBlobStageInventory.Member.Role.SEGMENT_MANIFEST)
                     .toList();
@@ -180,6 +187,13 @@ public final class LanceBlobAppendParent {
         }
         if (wire.hasFieldSegmentSeal()) {
             LanceBlobCandidateCodec.requireSegmentSeal(wire.getRows(), wire.getFieldSegmentSeal());
+        }
+        if (wire.hasFieldTreeSeal()) {
+            LanceBlobCandidateCodec.requireTreeSeal(wire.getRows(), wire.getFieldTreeSeal());
+            if (!wire.hasFieldSegmentSeal() || !wire.hasSegmentManifest()) {
+                throw new IllegalArgumentException(
+                            "Blob parent tree proof requires its original V2 metadata receipt");
+            }
         }
         var snapshot = SourceSnapshotCodec.decode(wire.getSnapshot(), catalog);
         if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(wire.getSnapshot())

@@ -19,9 +19,9 @@ mod row_segment_seal;
 #[cfg(feature = "official-candidate")]
 mod segment_manifest;
 
-// Future version's independent proof is qualification-only until the
-// original producer/reader/receipt/retention profile is jointly authorized.
-#[cfg(all(feature = "official-candidate", test))]
+// Root-only corroboration of the original bounded authenticated population;
+// hierarchical storage and any larger-row profile are not admitted.
+#[cfg(feature = "official-candidate")]
 mod segment_tree_seal;
 
 #[cfg(feature = "official-candidate")]

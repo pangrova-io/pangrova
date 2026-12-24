@@ -44,6 +44,7 @@ use crate::read::row_lineage::{stable_blob_row_addresses, BlobRowAddress};
 #[cfg(test)]
 use lance_table::format::RowIdMeta;
 const MAX_ROWS: usize = crate::read::row_lineage::MAX_DENSE_BLOB_ROWS;
+const _: () = assert!(MAX_ROWS as u64 == super::segment_tree_seal::BOUNDED_ROWS);
 // Share the original singleton fact capacity across all media fields. This
 // keeps the private proof bounded independently of empty/very small media.
 const MAX_MEDIA_FACTS: usize = MAX_ROWS;
@@ -269,7 +270,6 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) semantic_schema_sha256: [u8; 32],
     blob_field_ids: Vec<i32>,
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
-    #[cfg(test)]
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
     pub(crate) segment_manifest: Option<PreparedBlobSegmentManifest>,
     pub(crate) transaction_relative_path: String,
@@ -285,6 +285,11 @@ impl PreparedManagedBlob {
     pub(crate) fn segment_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
         self.segment_roots.get(&field).copied()
             .ok_or_else(|| invalid("Missing prepared managed Blob segment root"))
+    }
+
+    pub(crate) fn tree_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
+        self.tree_proofs.get(&field).map(|proof| (proof.peak_count(), proof.digest()))
+            .ok_or_else(|| invalid("Missing original managed Blob tree root"))
     }
 
     /// Stable field IDs in the immutable SDK manifest schema order.
@@ -469,6 +474,7 @@ pub(crate) struct ManagedBlobParent {
     pub(crate) receipts: HashMap<(Option<u32>, Path), ExactObject>,
     rows_digest: [u8; 32],
     segment_root: Option<(u32, [u8; 32])>,
+    tree_root: Option<(u32, [u8; 32])>,
     field_id: i32,
 }
 
@@ -482,6 +488,7 @@ pub(crate) struct ManagedBlobParentExpectation<'a> {
     pub(crate) field_id: i32,
     pub(crate) rows_digest: [u8; 32],
     pub(crate) segment_root: Option<(u32, [u8; 32])>,
+    pub(crate) tree_root: Option<(u32, [u8; 32])>,
     pub(crate) metadata_budget: u64,
 }
 
@@ -493,6 +500,8 @@ impl ManagedBlobParent {
             .ok_or_else(|| invalid("Managed Blob parent member size overflow"))?;
         if original.version == 0 || original.rows == 0 || original.rows >= MAX_ROWS as u64
             || original.field_id < 0 || receipts.is_empty() || receipts.len() >= 256
+            || original.tree_root.is_some_and(|(peaks, _)| original.segment_root.is_none()
+                || peaks != super::segment_tree_seal::expected_peak_count(original.rows).unwrap_or(0))
             || bytes == 0 || bytes >= MAX_STAGE_BYTES
             || manifest_object.size() > original.metadata_budget
             || digest_object_window(&manifest_object, CHUNK).await? != original.manifest_sha256
@@ -519,7 +528,8 @@ impl ManagedBlobParent {
         }
         require_managed_blob_table_policy(schema.metadata())?;
         Ok(Self { root, manifest, manifest_object, receipts,
-            rows_digest: original.rows_digest, segment_root: original.segment_root, field_id: original.field_id })
+            rows_digest: original.rows_digest, segment_root: original.segment_root,
+            tree_root: original.tree_root, field_id: original.field_id })
     }
 
     fn overlay(&self, stage: Arc<GeneratedStageStore>, metadata_budget: u64)
@@ -869,43 +879,47 @@ async fn prepare_managed_blob_fields(
             .is_none_or(|observed| observed.as_slice() != facts.as_slice())) {
         return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
     }
-    // The test profile independently combines the observed whole original
-    // prefix (including its partial tail) with the original input suffix.
-    // This is not the published V1/V2 receipt and never skips original I/O.
-    #[cfg(test)]
+    // V3 independently combines the observed whole original prefix
+    // (including its partial tail) with the original input suffix. It
+    // corroborates V1/V2 and never skips the original inherited I/O.
     {
-        use super::segment_tree_seal::{SegmentTreeSeal, TreeProof};
+        use super::segment_tree_seal::SegmentTreeSeal;
         for (&field, input_facts) in &expected {
             let mut tree = if preceding_rows == 0 {
                 SegmentTreeSeal::new(field, total_rows)
             } else {
                 let (prior_field, prior_proof, prior_tail) = actual.inherited_tree.as_ref()
-                    .ok_or_else(|| invalid("Missing qualification-only inherited tree proof"))?;
+                    .ok_or_else(|| invalid("Missing original Blob inherited tree proof"))?;
                 if *prior_field != field {
-                    return Err(invalid("Qualification-only inherited tree field differs"));
+                    return Err(invalid("Original Blob inherited tree field differs"));
                 }
-                let prior_bytes = prior_proof.encode()
-                    .ok_or_else(|| invalid("Invalid qualification-only inherited tree codec"))?;
-                let verified = TreeProof::decode(&prior_bytes, prior_proof.digest())
-                    .ok_or_else(|| invalid("Qualification-only inherited tree codec differs"))?;
-                let mut resumed = SegmentTreeSeal::resume(&verified, prior_proof.digest(), total_rows)
-                    .ok_or_else(|| invalid("Invalid qualification-only inherited tree extent"))?;
+                #[cfg(test)]
+                {
+                    let bytes = prior_proof.encode()
+                        .ok_or_else(|| invalid("Invalid original Blob inherited tree codec"))?;
+                    if super::segment_tree_seal::TreeProof::decode(&bytes, prior_proof.digest()).as_ref()
+                        != Some(prior_proof) {
+                        return Err(invalid("Qualification-only inherited tree codec differs"));
+                    }
+                }
+                let mut resumed = SegmentTreeSeal::resume(prior_proof, prior_proof.digest(), total_rows)
+                    .ok_or_else(|| invalid("Invalid original Blob inherited tree extent"))?;
                 if resumed.next_row().checked_add(prior_tail.len() as u64) != Some(preceding_rows) {
-                    return Err(invalid("Qualification-only original partial-tail extent differs"));
+                    return Err(invalid("Original Blob tree partial-tail extent differs"));
                 }
                 for fact in prior_tail {
                     resumed.push(fact.as_ref().map(|fact| (fact.size, &fact.digest)))
-                        .ok_or_else(|| invalid("Invalid qualification-only original partial tail"))?;
+                        .ok_or_else(|| invalid("Invalid original Blob tree partial tail"))?;
                 }
                 Some(resumed)
-            }.ok_or_else(|| invalid("Invalid qualification-only producer tree extent"))?;
+            }.ok_or_else(|| invalid("Invalid original Blob producer tree extent"))?;
             for fact in input_facts {
                 tree.push(fact.as_ref().map(|fact| (fact.size, &fact.digest)))
-                    .ok_or_else(|| invalid("Invalid qualification-only original input tree fact"))?;
+                    .ok_or_else(|| invalid("Invalid original Blob input tree fact"))?;
             }
-            let proof = tree.finish().ok_or_else(|| invalid("Incomplete qualification-only producer tree"))?;
+            let proof = tree.finish().ok_or_else(|| invalid("Incomplete original Blob producer tree"))?;
             if actual.tree_proofs.get(&field) != Some(&proof) {
-                return Err(invalid("Qualification-only producer tree differs from actual retained rows"));
+                return Err(invalid("Original Blob producer tree differs from actual retained rows"));
             }
         }
     }
@@ -931,7 +945,6 @@ async fn prepare_managed_blob_fields(
     Ok(PreparedManagedBlob {
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids, segment_roots: actual.segment_roots,
-        #[cfg(test)]
         tree_proofs: actual.tree_proofs,
         segment_manifest,
         transaction_relative_path, transaction_bytes,
@@ -983,11 +996,9 @@ pub(crate) struct ObservedManagedBlobCandidate {
     /// V2 root computed from the same actual independent payload observations.
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
     segment_manifests: BTreeMap<i32, Vec<u8>>,
-    #[cfg(test)]
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
-    // Qualification only: retained actual parent proof + its bounded partial
+    // Independently observed original parent proof and bounded partial
     // tail, which the original input-side accumulator must independently feed.
-    #[cfg(test)]
     inherited_tree: Option<(i32, super::segment_tree_seal::TreeProof, MediaRows)>,
     /// Stable ID of the first newly appended fact (zero for CREATE).
     first_row: u64,
@@ -1022,6 +1033,11 @@ impl ObservedManagedBlobCandidate {
     pub(crate) fn segment_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
         self.segment_roots.get(&field).copied()
             .ok_or_else(|| invalid("Missing observed managed Blob segment root"))
+    }
+
+    pub(crate) fn tree_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
+        self.tree_proofs.get(&field).map(|proof| (proof.peak_count(), proof.digest()))
+            .ok_or_else(|| invalid("Missing original managed Blob tree root"))
     }
 
     pub(crate) fn require_segment_manifest(&self, field: i32, bytes: &[u8]) -> Result<()> {
@@ -1217,16 +1233,14 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         super::row_segment_seal::RowSegmentSeal::new(field, original.rows)
             .map(|seal| (field, seal)).ok_or_else(|| invalid("Invalid managed Blob segment extent"))
     }).collect::<Result<BTreeMap<_, _>>>()?;
-    #[cfg(test)]
     let mut trees = original.blob_field_ids.iter().map(|&field| {
         super::segment_tree_seal::SegmentTreeSeal::new(field, original.rows)
-            .map(|seal| (field, seal)).ok_or_else(|| invalid("Invalid qualification-only retained tree extent"))
+            .map(|seal| (field, seal)).ok_or_else(|| invalid("Invalid original Blob retained tree extent"))
     }).collect::<Result<BTreeMap<_, _>>>()?;
-    #[cfg(test)]
     let mut inherited_tree = parent.map(|prior| {
         super::segment_tree_seal::SegmentTreeSeal::new(prior.field_id, preceding_rows)
             .map(|seal| (prior.field_id, seal, Vec::new()))
-            .ok_or_else(|| invalid("Invalid qualification-only inherited tree extent"))
+            .ok_or_else(|| invalid("Invalid original Blob inherited tree extent"))
     }).transpose()?;
     let mut segments = original.blob_field_ids.iter().map(|&field| {
         (field, Vec::with_capacity(original.rows.div_ceil(256) as usize))
@@ -1275,15 +1289,14 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             update_rows_sha256(seals.get_mut(&field)
                 .ok_or_else(|| invalid("Missing observed managed Blob field seal"))?, &fact);
             let segment_fact = fact.as_ref().map(|value| (value.size, &value.digest));
-            #[cfg(test)]
             {
                 trees.get_mut(&field).and_then(|tree| tree.push(segment_fact))
-                    .ok_or_else(|| invalid("Invalid qualification-only retained tree fact"))?;
+                    .ok_or_else(|| invalid("Invalid original Blob retained tree fact"))?;
                 if id < preceding_rows {
                     if let Some((prior_field, tree, tail)) = inherited_tree.as_mut() {
                         if *prior_field == field {
                             tree.push(segment_fact)
-                                .ok_or_else(|| invalid("Invalid qualification-only inherited tree fact"))?;
+                                .ok_or_else(|| invalid("Invalid original Blob inherited tree fact"))?;
                             if id >= preceding_rows - preceding_rows % super::row_segment_seal::SEGMENT_ROWS {
                                 tail.push(fact.clone());
                             }
@@ -1335,18 +1348,21 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         super::segment_manifest::encode(field, original.rows, &facts, root)
             .map(|bytes| (field, bytes)).ok_or_else(|| invalid("Invalid observed segment manifest"))
     }).collect::<Result<BTreeMap<_, _>>>()?;
-    #[cfg(test)]
     let tree_proofs = trees.into_iter().map(|(field, tree)| tree.finish()
-        .map(|proof| (field, proof)).ok_or_else(|| invalid("Incomplete qualification-only retained tree")))
+        .map(|proof| (field, proof)).ok_or_else(|| invalid("Incomplete original Blob retained tree")))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    #[cfg(test)]
     let inherited_tree = inherited_tree.map(|(field, tree, tail)| tree.finish()
         .map(|proof| (field, proof, tail))
-        .ok_or_else(|| invalid("Incomplete qualification-only inherited tree"))).transpose()?;
+        .ok_or_else(|| invalid("Incomplete original Blob inherited tree"))).transpose()?;
+    if let Some(expected) = parent.and_then(|prior| prior.tree_root) {
+        let proof = inherited_tree.as_ref().map(|(_, proof, _)| (proof.peak_count(), proof.digest()))
+            .ok_or_else(|| invalid("Missing independently observed original Blob tree root"))?;
+        if proof != expected {
+            return Err(invalid("Managed Blob APPEND differs from the independently observed inherited tree root"));
+        }
+    }
     Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, segment_manifests,
-        #[cfg(test)]
         tree_proofs,
-        #[cfg(test)]
         inherited_tree,
         first_row: preceding_rows, media })
 }
@@ -1576,6 +1592,7 @@ pub(crate) mod tests {
                 field_id: old.qualified_blob_field_id().unwrap(),
                 rows_digest: ObservedManagedBlobCandidate::rows_sha256(&row_facts),
                 segment_root: None,
+                tree_root: None,
                 metadata_budget: 4 * 1024 * 1024,
             };
             // Compare the new bounded accepted scope against the original
@@ -1666,6 +1683,16 @@ pub(crate) mod tests {
                 .to_string().contains("independently observed inherited segment root"));
             assert_eq!(parent.manifest.version, 1);
             parent.segment_root = Some(prior_segments);
+            let prior_tree = old.tree_root(field).unwrap();
+            let mut wrong_tree = prior_tree;
+            wrong_tree.1[0] ^= 1;
+            parent.tree_root = Some(wrong_tree);
+            let rejected = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
+                8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &"2f".repeat(32),
+                Uuid::new_v4(), 2300, &parent).await;
+            assert!(rejected.err().expect("Incorrect inherited tree root must reject APPEND")
+                .to_string().contains("independently observed inherited tree root"));
+            parent.tree_root = Some(prior_tree);
 
             // Actual private generated-stage part and concat over the same
             // retained parent. The selected managed source is its own

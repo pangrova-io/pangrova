@@ -19,6 +19,7 @@ use crate::{
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
         lance_blob_candidate_observe_result::FieldRows,
         LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult, LanceBlobRowSegmentSeal,
+        LanceBlobRowTreeSeal, LanceBlobStageInventory,
         OriginalArrowRetainedMediaInput,
     },
     storage::exact_object::ExactObject,
@@ -488,13 +489,62 @@ async fn resolve_exact_retained_append_input(
 }
 
 /// Encode the one original field witness for both S3 and OSS source owners.
-fn observed_field_rows(observation: &ObservedManagedBlobCandidate) -> Result<Vec<FieldRows>, String> {
+fn observed_field_rows(observation: &ObservedManagedBlobCandidate,
+        inventory: &LanceBlobStageInventory) -> Result<Vec<FieldRows>, String> {
     observation.field_rows().map_err(|error| error.to_string())?.into_iter().map(|(id, rows)| {
         let (segment_count, root) = observation.segment_root(id).map_err(|e| e.to_string())?;
+        let tree_seal = if let Some(expected) = inventory.producer_tree_seal.as_ref() {
+            let (peak_count, root_sha256) = observation.tree_root(id).map_err(|e| e.to_string())?;
+            if (peak_count, root_sha256) != tree_root(inventory.rows, expected)? {
+                return Err("Independent managed Blob tree root differs from its original producer".into());
+            }
+            Some(LanceBlobRowTreeSeal { format_version: 3, peak_count, root_sha256: root_sha256.to_vec() })
+        } else { None };
         Ok(FieldRows { field_id: Some(id), rows_sha256: rows.to_vec(),
             segment_seal: Some(LanceBlobRowSegmentSeal { format_version: 2,
-                segment_count, root_sha256: root.to_vec() }) })
+                segment_count, root_sha256: root.to_vec() }), tree_seal })
     }).collect()
+}
+
+fn tree_root(rows: u64, seal: &LanceBlobRowTreeSeal) -> Result<(u32, [u8; 32]), String> {
+    if rows == 0 || rows > 4096 || seal.format_version != 3
+        || seal.peak_count != (rows / 256).count_ones() + u32::from(rows % 256 != 0) {
+        return Err("Invalid original managed Blob tree seal format or extent".into());
+    }
+    let root = seal.root_sha256.as_slice().try_into()
+        .map_err(|_| "Missing original managed Blob tree root".to_owned())?;
+    Ok((seal.peak_count, root))
+}
+
+fn original_tree_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32])>, String> {
+    base.field_tree_seal.as_ref().map(|seal| {
+        if original_segment_root(base)?.is_none() || base.segment_manifest.is_none() {
+            return Err("Original Blob parent tree requires its retained V2 metadata receipt".into());
+        }
+        tree_root(base.rows, seal)
+    }).transpose()
+}
+
+/// This root-only addition never replaces the original V1/V2 evidence, and
+/// an already corroborated parent cannot be downgraded by a later producer.
+fn require_tree_profile(inventory: &LanceBlobStageInventory,
+        base: Option<&LanceBlobAppendBase>, has_segment_manifest: bool) -> Result<(), String> {
+    if let Some(seal) = inventory.producer_tree_seal.as_ref() {
+        tree_root(inventory.rows, seal)?;
+        let segment = inventory.producer_segment_seal.as_ref()
+            .ok_or("Blob producer tree requires its original V2 segment seal")?;
+        if !has_segment_manifest || segment.format_version != 2
+            || u64::from(segment.segment_count) != inventory.rows.div_ceil(256)
+            || segment.root_sha256.len() != 32 {
+            return Err("Blob producer tree requires its original V2 metadata receipt".into());
+        }
+    }
+    if let Some(base) = base {
+        if original_tree_root(base)?.is_some() && inventory.producer_tree_seal.is_none() {
+            return Err("Blob APPEND cannot omit its inherited tree commitment".into());
+        }
+    }
+    Ok(())
 }
 
 async fn read_segment_manifest(object: &ExactObject) -> Result<Vec<u8>, String> {
@@ -567,6 +617,7 @@ pub(crate) async fn reopen_blob_append_parent(
         || selected.complete_data_objects != selected.objects.len() as u64 {
         return Err("Blob APPEND parent differs from its original accepted selection".into());
     }
+    let tree_root = original_tree_root(base)?;
     let digest = digest32(selected.complete_membership_sha256.as_ref())?;
     if digest32(selected.selected_membership_sha256.as_ref())? != digest
         || lance_object_membership_digest(dataset_uri, scope, &selected.objects)? != digest {
@@ -608,6 +659,7 @@ pub(crate) async fn reopen_blob_append_parent(
         rows_digest: base.field_rows_sha256.as_slice().try_into()
             .map_err(|_| "Missing original Blob parent row seal")?,
         segment_root: original_segment_root(base)?,
+        tree_root,
         field_id, metadata_budget,
     };
     ManagedBlobParent::reopen(source.root.clone(), manifest, receipts, &original).await
@@ -635,6 +687,7 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
         || selected.complete_data_objects != selected.objects.len() as u64 {
         return Err("Blob APPEND parent differs from its original accepted selection".into());
     }
+    let tree_root = original_tree_root(base)?;
     let digest = digest32(selected.complete_membership_sha256.as_ref())?;
     if digest32(selected.selected_membership_sha256.as_ref())? != digest
         || lance_object_membership_digest(dataset_uri, scope, &selected.objects)? != digest {
@@ -691,6 +744,7 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
         rows_digest: base.field_rows_sha256.as_slice().try_into()
             .map_err(|_| "Missing original Blob parent row seal")?,
         segment_root: original_segment_root(base)?,
+        tree_root,
         field_id, metadata_budget,
     };
     let parent = ManagedBlobParent::reopen(source.root().clone(), manifest, receipts, &original).await
@@ -748,6 +802,7 @@ async fn run_candidate(
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
+    require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;
     let intent = crate::write::write_identity::hex_digest(&sha(&inventory.publication_intent_sha256)?);
     let transaction_id = uuid::Uuid::from_slice(&inventory.transaction_uuid).map_err(|error| error.to_string())?;
     storage.require_binding(catalog, &security.tenant_id)?;
@@ -906,7 +961,7 @@ async fn run_candidate(
             physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            field_rows: observed_field_rows(&observation)?,
+            field_rows: observed_field_rows(&observation, inventory)?,
             rows: observation.manifest.next_row_id, sdk_joined: true,
             original_observer: request.original_observer.clone(),
         })
@@ -956,6 +1011,7 @@ fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) ->
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
+    require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;
     Ok(())
 }
 
@@ -1013,6 +1069,7 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
         || receipts.objects.len() + selection.data_and_media.len() > 256 {
         return Err("Original OSS Blob APPEND differs from its exact same-source parent".into());
     }
+    require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;
     Ok(())
 }
 
@@ -1153,7 +1210,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
             .map_err(|error| error.to_string())?.to_vec(),
         semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-        field_rows: observed_field_rows(&observation)?,
+        field_rows: observed_field_rows(&observation, inventory)?,
         rows: observation.manifest.next_row_id, sdk_joined: true,
         original_observer: request.original_observer.clone(),
     })
@@ -1807,7 +1864,7 @@ mod original_append_owner_tests {
                     objects, selected_membership_sha256: Some(membership.clone()),
                     complete_membership_sha256: Some(membership), physical_projection: vec![],
                 }), rows: 4, semantic_schema_sha256: old.semantic_schema_sha256.to_vec(),
-                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(), field_segment_seal: None, segment_manifest: None,
+                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(), field_segment_seal: None, segment_manifest: None, field_tree_seal: None,
             };
             let selected = base.receipts.as_ref().unwrap();
             let mut receipts = vec![selected.manifest.as_ref().unwrap()];

@@ -7,6 +7,7 @@ import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobRowSegmentSeal;
+import org.pangrova.protocol.v2.LanceBlobRowTreeSeal;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
@@ -248,6 +249,11 @@ public final class LanceBlobCandidateCodec {
                         || inventory.getBlobFieldIds(0) != value.wire().getBlobFieldId()).orElse(false)) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob inventory");
         }
+        requireProducerTree(inventory);
+        if (parent.map(value -> value.wire().hasFieldTreeSeal()).orElse(false)
+                && !inventory.hasProducerTreeSeal()) {
+            throw new IllegalArgumentException("Blob APPEND cannot omit its inherited tree commitment");
+        }
     }
 
     private static void requireMembers(LanceBlobCandidateObserveRequest request) {
@@ -297,6 +303,7 @@ public final class LanceBlobCandidateCodec {
         }
         if (data.hasNext() || manifests != 1 || transactions != 1
                 || segmentManifests != (selection.hasSegmentManifest() ? 1 : 0)
+                || (inventory.hasProducerTreeSeal() && segmentManifests != 1)
                 || metadataBytes > selection.getMetadataBudgetBytes() || dataBytes <= 0 || dataBytes > MAX_STAGE_BYTES
                 || metadataBytes + dataBytes != inventory.getTotalBytes()) {
             throw new IllegalArgumentException("Incomplete bounded retired candidate member closure");
@@ -431,6 +438,10 @@ public final class LanceBlobCandidateCodec {
                 && !result.getFieldRows(0).hasSegmentSeal()) {
             throw new IllegalArgumentException("Blob APPEND cannot omit its inherited segment commitment");
         }
+        if (selection.hasAppendBase() && selection.getAppendBase().hasFieldTreeSeal()
+                && !result.getFieldRows(0).hasTreeSeal()) {
+            throw new IllegalArgumentException("Blob APPEND cannot omit its inherited tree commitment");
+        }
         return result;
     }
 
@@ -440,6 +451,26 @@ public final class LanceBlobCandidateCodec {
                 || seal.getSegmentCount() != (rows + SEGMENT_ROWS - 1) / SEGMENT_ROWS
                 || seal.getRootSha256().size() != 32 || !seal.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Invalid original managed Blob segment seal");
+        }
+    }
+
+    /** V3 corroborates the same bounded stable-row facts; it is not a scalable read grant. */
+    static void requireTreeSeal(long rows, LanceBlobRowTreeSeal seal) {
+        if (rows <= 0 || rows > MAX_ROWS || seal.getFormatVersion() != 3
+                || seal.getPeakCount() != Long.bitCount(rows / SEGMENT_ROWS)
+                        + (rows % SEGMENT_ROWS == 0 ? 0 : 1)
+                || seal.getRootSha256().size() != 32 || !seal.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Invalid original managed Blob tree seal");
+        }
+    }
+
+    static void requireProducerTree(LanceBlobStageInventory inventory) {
+        if (inventory.hasProducerTreeSeal()) {
+            requireTreeSeal(inventory.getRows(), inventory.getProducerTreeSeal());
+            if (!inventory.hasProducerSegmentSeal()) {
+                throw new IllegalArgumentException("Blob tree proof cannot replace the original segment commitment");
+            }
+            requireSegmentSeal(inventory.getRows(), inventory.getProducerSegmentSeal());
         }
     }
 
@@ -460,6 +491,15 @@ public final class LanceBlobCandidateCodec {
                     expected.getRootSha256().toByteArray(), field.getSegmentSeal().getRootSha256().toByteArray())) {
                 throw new IllegalArgumentException("SDK candidate segment root differs from its original producer");
             }
+        }
+        requireProducerTree(inventory);
+        if (field.hasTreeSeal()) {
+            requireTreeSeal(inventory.getRows(), field.getTreeSeal());
+        }
+        if (field.hasTreeSeal() != inventory.hasProducerTreeSeal()
+                || (field.hasTreeSeal() && (!field.hasSegmentSeal()
+                        || !field.getTreeSeal().equals(inventory.getProducerTreeSeal())))) {
+            throw new IllegalArgumentException("SDK candidate tree root differs from its original producer");
         }
         if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
                 || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {

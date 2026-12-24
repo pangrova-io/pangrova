@@ -323,6 +323,25 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_field_segment_seal(
     })
 }
 
+/// Read an additional bounded V3 corroboration from the same sealed producer.
+/// This never replaces the original segment seal or changes its member grant.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_field_tree_seal(
+    stage: *const LanceCBlobStage, ordinal: u32, count: *mut u32, root: *mut u8,
+) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_ref() }.ok_or("Missing managed Blob stage")?;
+        if count.is_null() || root.is_null() { return Err("Missing tree seal output".into()); }
+        let field = stage.field_id(ordinal as usize)?;
+        let (peaks, digest) = stage.prepared.tree_root(field).map_err(|e| e.to_string())?;
+        unsafe {
+            count.write(peaks);
+            std::ptr::copy_nonoverlapping(digest.as_ptr(), root, digest.len());
+        }
+        Ok(0)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_blob_stage_member(
     stage: *const LanceCBlobStage, ordinal: u32, out: *mut LanceCBlobStageMember,
@@ -445,6 +464,37 @@ mod tests {
             &mut segment_count, segment_root.as_mut_ptr()) }, 0);
         assert_eq!(unsafe { lance_ffi_blob_stage_field_segment_seal(stage.0, 0,
             std::ptr::null_mut(), segment_root.as_mut_ptr()) }, -1);
+        let mut peak_count = 0;
+        let mut tree_root = [0_u8; 32];
+        assert_eq!(unsafe { lance_ffi_blob_stage_field_tree_seal(stage.0, 0,
+            &mut peak_count, tree_root.as_mut_ptr()) }, 0);
+        assert_eq!(peak_count, 1);
+        // Independent explicit V3 leaf/root framing over the same actual
+        // NULL, empty, inline and managed original SDK payloads.
+        let mut leaf = Sha256::new();
+        leaf.update(b"pangrova.lance.managed-blob.segment.v3\0");
+        leaf.update((expected_id as u32).to_be_bytes());
+        leaf.update(0_u64.to_be_bytes());
+        leaf.update(4_u32.to_be_bytes());
+        leaf.update([0_u8]);
+        for payload in [Vec::new(), b"abc".to_vec(), vec![7_u8; 2 * 1024 * 1024]] {
+            leaf.update([1_u8]);
+            leaf.update((payload.len() as u64).to_be_bytes());
+            leaf.update(Sha256::digest(&payload));
+        }
+        let mut tree = Sha256::new();
+        tree.update(b"pangrova.lance.managed-blob.tree-root.v3\0");
+        tree.update((expected_id as u32).to_be_bytes());
+        tree.update(4_u64.to_be_bytes());
+        tree.update(1_u32.to_be_bytes());
+        tree.update(0_u64.to_be_bytes());
+        tree.update(4_u64.to_be_bytes());
+        tree.update(leaf.finalize());
+        assert_eq!(tree_root, <[u8; 32]>::from(tree.finalize()));
+        assert_ne!(unsafe { lance_ffi_blob_stage_field_tree_seal(stage.0, 1,
+            &mut peak_count, tree_root.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { lance_ffi_blob_stage_field_tree_seal(stage.0, 0,
+            std::ptr::null_mut(), tree_root.as_mut_ptr()) }, -1);
         assert_ne!(info.physical_schema_sha256, info.semantic_schema_sha256);
 
         let mut inventory = Sha256::new();
@@ -500,6 +550,8 @@ mod tests {
         assert_ne!(unsafe { lance_ffi_blob_stage_field_id(stage.0, 0, &mut id) }, 0);
         assert_ne!(unsafe { lance_ffi_blob_stage_field_segment_seal(stage.0, 0,
             &mut segment_count, segment_root.as_mut_ptr()) }, 0);
+        assert_ne!(unsafe { lance_ffi_blob_stage_field_tree_seal(stage.0, 0,
+            &mut peak_count, tree_root.as_mut_ptr()) }, 0);
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
         assert_eq!(unsafe { lance_ffi_blob_stage_retire(stage.0) }, 0);
         drop(stage);

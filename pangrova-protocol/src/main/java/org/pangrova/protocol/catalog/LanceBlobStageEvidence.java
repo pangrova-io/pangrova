@@ -282,6 +282,7 @@ public final class LanceBlobStageEvidence {
             if (inventory.hasProducerSegmentSeal()) {
                 LanceBlobCandidateCodec.requireSegmentSeal(inventory.getRows(), inventory.getProducerSegmentSeal());
             }
+            LanceBlobCandidateCodec.requireProducerTree(inventory);
             return inventory;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Invalid Native managed Blob inventory", malformed);
@@ -411,6 +412,7 @@ public final class LanceBlobStageEvidence {
         }
         if (manifests != 1 || transactions != 1 || segmentManifests > 1
                 || (segmentManifests == 1 && !report.hasProducerSegmentSeal())
+                || (report.hasProducerTreeSeal() && segmentManifests != 1)
                 || data == 0 || dataAndMedia > MAX_DATA_MEMBERS || stage > expected.stageBytes()
                 || metadata > expected.metadataBytes() || stage + metadata != report.getTotalBytes()
                 || !MessageDigest.isEqual(digest.digest(), report.getInventorySha256().toByteArray())) {

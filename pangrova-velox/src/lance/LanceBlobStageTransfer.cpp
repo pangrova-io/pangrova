@@ -525,6 +525,15 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
   seal->set_format_version(2);
   seal->set_segment_count(segmentCount);
   seal->set_root_sha256(rootSha256, sizeof(rootSha256));
+  uint32_t peakCount = 0;
+  uint8_t treeRootSha256[32]{};
+  if (lance_ffi_blob_stage_field_tree_seal(stage_.get(), 0, &peakCount, treeRootSha256) != 0) {
+    throw sdkFailure("Getting original managed Blob producer tree seal");
+  }
+  auto* tree = result.mutable_producer_tree_seal();
+  tree->set_format_version(3);
+  tree->set_peak_count(peakCount);
+  tree->set_root_sha256(treeRootSha256, sizeof(treeRootSha256));
   result.set_version(info_.version);
   result.set_rows(info_.row_count);
   result.set_total_bytes(info_.total_bytes);

@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(evidence.encoders_and_uploads_joined, 0);
         assert_eq!(evidence.private_stage_cleaned, 0);
         assert_eq!(unsafe { lance_ffi_writer_destroy(ptr::null_mut()) }, -1);
-        assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 47);
+        assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 48);
     }
 
     #[test]
