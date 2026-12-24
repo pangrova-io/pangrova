@@ -463,7 +463,14 @@ CREATE TABLE lake_lance.sales.assets (
   'lance.blob.managed' = 'true',
   'lance.blob.column.payload' = 'true'
 );
+```
 
+For the separately qualified extent-pack route, stop after the definition
+and complete source-scoped enrollment below before submitting the first
+INSERT. The example uses the original explicit managed declaration; ordinary
+CREATE TABLE AS SELECT does not carry these Blob properties and is unchanged.
+
+```sql
 INSERT INTO lake_lance.sales.assets
 SELECT CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR));
 ```
@@ -474,7 +481,7 @@ values to the official writer. The SDK chooses placement in file format
 struct is SQL NULL. A present struct with missing data or an external URI
 is rejected. A failed write does not advance the accepted version.
 
-The table holds at most 4,096 rows on this route. The Worker enforces a
+On the existing legacy route, the table holds at most 4,096 rows. The Worker enforces a
 16 MiB batch limit including Arrow overhead. A statement can stage up to
 16 Arrow objects, 8 MiB each and 16 MiB in total. The existing snapshot,
 staged input and output must each meet their corresponding object and byte
@@ -482,21 +489,145 @@ budgets. Overwrite, row mutations and schema changes are unavailable for
 this profile.
 
 An independently signed, source-scoped extent-pack release is an explicit
-opt-in to the original managed append owner. The Coordinator accepts
-`--lance-blob-extent-trust-key` and `--lance-blob-extent-release` only together;
-the original trusted release verifier requires the exact ABI49 packaged
-artifacts and canonical registered Worker inventory, and a single
-`LANCE:S3:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` or corresponding OSS
-cohort. A previously enrolled legacy attempt is not upgraded. The original
-producer's transaction binds the actual Worker incarnation; the independent
-observer must be another currently qualified process. The producer first
-freezes and independently verifies the original prefix receipts, then seals
-one exact versioned extent pack; the retired observer independently reopens
-the actual pack and the original legacy parent before the existing source
-publication owner can prepare it. No release is installed by default; a
-signed declaration alone is not evidence of the required linked Native,
-provider, and read-path acceptance. Do not enable this candidate from
-component-only test reports. The existing public legacy limits remain exact.
+opt-in to the original managed publication owner. The source implements
+three distinct origins under that owner:
+
+- Direct CREATE uses a real allocated version-zero definition and the
+  original CREATE reservation. The first accepted version is 1, with no
+  parent pack or fabricated accepted parent. Its initial bounds remain
+  4,096 rows, 256 data/media members and 256 MiB of data/media bytes;
+  the original input, stage and pack budgets also apply.
+- First conversion from an accepted legacy snapshot reopens its complete
+  bounded legacy membership. A previously enrolled legacy attempt is
+  not upgraded.
+- Typed APPEND reopens its exact accepted extent parent, with the same
+  stable source scope and an actual prior pack receipt.
+
+All three use the existing journal, preparation and publication CAS.
+The producer's transaction binds its actual Worker incarnation; an
+independent observer must be another currently qualified process. The
+producer freezes the original prefix receipts before sealing the exact
+versioned extent pack. The retired observer independently reopens that
+pack and the applicable original evidence before publication. A missing
+qualification does not authorize a typed write; the existing bounded legacy
+route is not silently reinterpreted as typed. No release is installed by
+default, and source or component tests do not qualify a deployment.
+
+#### Provision an exact source-scoped extent qualification
+
+This is an operator procedure, not a SQL capability for signing releases.
+A new table's identity is allocated when the existing managed definition
+is created, so a previously signed scope for another table cannot qualify
+it. To prepare a direct typed first INSERT:
+
+1. Create only the explicit managed definition shown above, under the
+   original authorized catalog owner. Do not insert rows yet. For an OSS
+   deployment, use only the corresponding independently admitted managed
+   definition route; a typed source implementation is not public OSS
+   CREATE qualification.
+2. An authorized metastore operator can inspect the exact version-zero
+   definition with a read-only, consistent metadata snapshot. The following
+   example uses psql variables already set to the intended catalog, tenant,
+   schema and table. It neither reserves a publication nor modifies metadata.
+
+   ```sql
+   BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+
+   SELECT h.catalog_name, h.catalog_incarnation,
+          d.revision AS catalog_revision, h.tenant_id,
+          h.schema_name, h.table_name, h.table_id,
+          h.dataset_uri, h.generation, h.visible_version, h.row_count,
+          encode(h.schema_sha256, 'hex') AS physical_schema_sha256,
+          d.provider, d.properties ->> 'warehouse' AS managed_warehouse,
+          d.properties ->> 'native.storage.s3.endpoint' AS s3_endpoint,
+          d.properties ->> 'native.storage.s3.region' AS s3_region,
+          d.properties ->> 'native.storage.s3.tls-enabled' AS s3_tls,
+          d.properties ->> 'native.storage.s3.path-style-access' AS s3_path_style,
+          d.properties ->> 'native.storage.oss.endpoint' AS oss_endpoint,
+          d.properties ->> 'native.storage.oss.region' AS oss_region,
+          d.properties ->> 'native.storage.oss.tls-enabled' AS oss_tls,
+          d.properties ->> 'native.storage.oss.path-style-access' AS oss_path_style,
+          d.properties ->> 'native.storage.oss.addressing-mode' AS oss_addressing,
+          d.properties ->> 'native.storage.oss.sse-type' AS oss_sse,
+          d.properties ->> 'native.storage.oss.sse-kms-key-id' AS oss_kms_key_id,
+          (SELECT count(*) FROM managed_source_publications p
+           WHERE p.catalog_name = h.catalog_name
+             AND p.catalog_incarnation = h.catalog_incarnation
+             AND p.tenant_id = h.tenant_id AND p.table_id = h.table_id
+             AND p.generation = h.generation) AS publications
+   FROM managed_source_heads h
+   JOIN catalog_definitions d
+     ON d.name = h.catalog_name
+    AND d.incarnation_id = h.catalog_incarnation AND d.state = 'ACTIVE'
+   WHERE h.catalog_name = :'catalog' AND h.tenant_id = :'tenant'
+     AND h.schema_name = :'schema' AND h.table_name = :'table';
+
+   COMMIT;
+   ```
+
+   Require exactly one Lance definition with visible version, row count and
+   publication count all zero. Observe the original managed warehouse and
+   current catalog revision's nonsecret endpoint, region, TLS and addressing
+   settings. For OSS, also observe its original encryption policy and KMS
+   key identifier when applicable. Do not export credentials or table payloads.
+   A later catalog revision, table generation or replacement identity requires
+   a fresh scope check.
+3. Compute the provider revision scope using the same original route
+   projection as the publication owner. For S3, this is
+   `JdbcSourceNamespace.exactRevisionScope`, using
+   `ObjectLocation.forRoot` with the `managed-source-v2` profile,
+   actual dataset URI, endpoint, region and literal path-style option.
+   For OSS, use the original **write** projection
+   `JdbcSourceNamespace.projectManagedOssWriteLocation`, including
+   `CatalogStorageRoutingContract.originalOssEncryptionOptions`;
+   a read-only OSS route without the original encryption options is not
+   the same identity. These projections do not obtain credentials.
+
+   The separate stable source digest uses the canonical
+   `LanceBlobExtentProfile.sourceScope` domain: SHA-256 over the ASCII
+   domain `pangrova.lance.managed-blob.stable-source.v1` followed by a NUL
+   byte; length-framed UTF-8 catalog and catalog incarnation; the catalog
+   revision as an eight-byte big-endian integer; length-framed UTF-8 tenant
+   and allocated table ID; the generation as an eight-byte big-endian
+   integer; length-framed UTF-8 dataset URI; and the raw 32-byte physical
+   schema and provider revision digests, in that order. A UTF-8 frame uses
+   a four-byte big-endian length followed by its bytes. Use the allocated
+   identity, not the SQL table name. This is a scope calculation only,
+   not independent acceptance or a storage grant.
+4. An external independent authority must supply an actual positive,
+   same-release qualification report and detached Ed25519 signature for
+   `LANCE_BLOB_EXTENT_PACK`, with exactly one
+   `LANCE:S3:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` or
+   `LANCE:OSS:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` cohort.
+   Use the existing [signed deployment format](../../configuration/coordinator.md#signed-dataset-deployment),
+   including the installed Coordinator, Worker and Native artifact digests,
+   actual registered capability inventory and independent report digest.
+   A scope report, a capability advertisement, or a test-fixture signature
+   is not sufficient. Do not generate a production acceptance in the
+   Coordinator or Worker.
+5. Install the operator-owned trust key and signed release on the
+   Coordinator with both `--lance-blob-extent-trust-key` and
+   `--lance-blob-extent-release`. Install these same options on at least two
+   independently registered qualified Workers, together with
+   `--lance-blob-extent-coordinator-artifact` pointing to the actual
+   Coordinator artifact. Use absolute paths. The existing verifier checks
+   the signature, exact ABI49 packaged artifacts and registered inventory;
+   the Worker verifies the running artifact at startup. The original
+   dispatch requires distinct eligible Worker identities and rechecks
+   the current qualification.
+6. Recheck the unchanged allocated definition and exact signed cohort
+   before the original first INSERT. The original typed CREATE enrollment,
+   preparation, independent observation and publication CAS establish
+   version 1; retries reconcile the original intent, not a second producer.
+   An unknown outcome retains the original reservation and objects for
+   recovery. Do not force-drop the definition or delete candidate objects
+   to make a retry succeed.
+
+The repository contains the source and formal fixture for this procedure,
+not an externally issued production acceptance. In particular, linked
+Native, actual provider and historical read acceptance are independent
+qualification requirements. Do not enable it using component-only reports.
+The existing legacy limits remain exact.
 
 A qualified successor reopens the exact accepted parent and only
 root-reachable prior pack references. Discovery and verification reject

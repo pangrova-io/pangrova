@@ -40,8 +40,14 @@ The production Lance C FFI archive is built from the official Lance 15 cohort an
 declares C ABI 49. ABI 48 added bounded managed Blob V3 tree-root corroboration
 to the existing V1/V2 evidence. ABI 49 adds an explicit extent-pack stage and
 independent observer without changing the original C structs or legacy
-semantics. The original first conversion still independently reopens the
+semantics. A directly qualified version-zero managed definition uses the original
+CREATE reservation to seal version 1 without an accepted parent or parent
+pack. The original first conversion still independently reopens the
 complete bounded legacy parent; no 4,096-row grant is silently widened.
+Typed successors reopen the exact accepted extent parent and original prior
+pack receipts. See [source-scoped qualification](lance.md#provision-an-exact-source-scoped-extent-qualification)
+for the existing operator trust chain. These source routes do not qualify
+linked Native execution or an actual provider deployment by themselves.
 The source requires a matching ABI49 Native build and canonical protocol;
 mixed ABI48/49 processes do not silently join. Ordinary, Iceberg and Paimon exact readers use only
 the filesystem ABI. The filesystem transport owns the shared canonical binding
