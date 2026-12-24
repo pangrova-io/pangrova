@@ -75,6 +75,28 @@ final class WorkerRegistryWatchProjectionTest {
         return projection;
     }
 
+    @Test void immutableWireValuesCannotExposeMutableStateAndMonotonicOverflowRejects() {
+        byte[] raw = {1, 2};
+        var immutable = ByteString.copyFrom(raw);
+        var route = new Route(immutable, immutable, ROUTE.scope(), 1, 1, 1);
+        raw[0] = 9;
+        route.cluster().toByteArray()[0] = 8;
+        assertEquals(1, route.cluster().byteAt(0));
+        assertThrows(java.nio.ReadOnlyBufferException.class, () -> route.group().asReadOnlyByteBuffer().put((byte) 8));
+        var stat = record(fence("worker", 1, 1, 2), 2, "inventory");
+        var old = stat.registration();
+        old.toBuilder().setHost("other").build();
+        stat.digest().toByteArray()[0] = 0;
+        assertEquals("worker.example", stat.registration().getHost());
+        assertEquals(stat.digest(), StaticIdentity.of(lease(stat, 2, Lifecycle.READY)).sha256());
+        var sealed = cursor(2, 1, 2);
+        sealed.sealedToken().toByteArray()[0] = 0;
+        assertEquals("fixture-seal", sealed.sealedToken().toStringUtf8());
+        assertThrows(IllegalArgumentException.class,
+                () -> new WorkerRegistryWatchProjection(1, 1024, Duration.ofSeconds(Long.MAX_VALUE)));
+        assertThrows(IllegalArgumentException.class, () -> new WorkerRegistryWatchProjection(1, 1024, Duration.ZERO));
+    }
+
     @Test void fixedListPublishesOnlyCompleteAndRejectsMixedCutOrDuplicates() {
         var p = new WorkerRegistryWatchProjection(8, 16384, Duration.ofSeconds(30));
         var a = record(fence("a", 1, 1, 1), 1, "a");

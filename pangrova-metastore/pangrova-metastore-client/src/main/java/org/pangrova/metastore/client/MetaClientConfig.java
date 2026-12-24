@@ -34,7 +34,7 @@ public record MetaClientConfig(
         certificateChain = material(certificateChain);
         privateKey = material(privateKey);
         Sha256Digests.requireSha256(peerCertificateSha256, "peerCertificateSha256");
-        if (!peerCertificateSha256.equals(peerCertificateSha256.toLowerCase(java.util.Locale.ROOT))) {
+        if (!peerCertificateSha256.matches("[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Peer pin must be canonical lowercase SHA-256");
         }
     }

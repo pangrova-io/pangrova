@@ -261,7 +261,7 @@ final class RegistryClient {
     }
 
     /** Bounded gRPC stream; acknowledge only after the caller applied a complete page. */
-    final class WatchSession implements RegistryWatchSession {
+    static final class WatchSession implements RegistryWatchSession {
         private final WatchWorkersRequest request;
         private final MetaCallDeadline deadline;
         private final ClientCall<WatchWorkersRequest, WatchWorkersResponse> call;

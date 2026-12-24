@@ -181,7 +181,7 @@ public final class WorkerRegistryWatchProjection {
 
     private final int maxMembers;
     private final long maxStaticBytes;
-    private final Duration maxViewLifetime;
+    private final long maxViewLifetimeNanos;
     private final LongSupplier monotonicNanos;
     private Instant lastWall;
     private long lastTick;
@@ -205,13 +205,18 @@ public final class WorkerRegistryWatchProjection {
 
     WorkerRegistryWatchProjection(int maxMembers, long maxStaticBytes, Duration maxViewLifetime,
                                   LongSupplier monotonicNanos) {
-        this.maxViewLifetime = Objects.requireNonNull(maxViewLifetime);
+        Objects.requireNonNull(maxViewLifetime);
         this.monotonicNanos = Objects.requireNonNull(monotonicNanos);
         if (maxMembers <= 0 || maxStaticBytes <= 0 || maxViewLifetime.isZero() || maxViewLifetime.isNegative()) {
             throw new IllegalArgumentException("invalid registry view bounds");
         }
         // All elapsed arithmetic uses signed-difference nanoTime semantics.
-        maxViewLifetime.toNanos();
+        try {
+            this.maxViewLifetimeNanos = maxViewLifetime.toNanos();
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Registry view lifetime exceeds monotonic range", overflow);
+        }
+        if (maxViewLifetimeNanos <= 0) throw new IllegalArgumentException("Invalid monotonic view lifetime");
         this.maxMembers = maxMembers;
         this.maxStaticBytes = maxStaticBytes;
     }
@@ -427,8 +432,9 @@ public final class WorkerRegistryWatchProjection {
             }
         }
         Duration remaining = Duration.between(sample.wall(), cut.expiresAt());
-        Duration budget = remaining.compareTo(maxViewLifetime) > 0 ? maxViewLifetime : remaining;
-        lastObservedCut = new ViewDeadline(cut, sample.ticks(), budget.toNanos());
+        long budget = remaining.compareTo(Duration.ofNanos(maxViewLifetimeNanos)) > 0
+                ? maxViewLifetimeNanos : remaining.toNanos();
+        lastObservedCut = new ViewDeadline(cut, sample.ticks(), budget);
         return lastObservedCut;
     }
 

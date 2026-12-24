@@ -114,6 +114,7 @@ public final class ImmutableFilterBoundary {
                 "SE_BAD_FIELD", false);
         verifyCandidatePaths(Filter.parseFilter(args[10]));
         verifyCandidatePaths(full);
+        verifyRegistryProjection(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
             String[] part = line.split("\\\\|", -1);
             Filter borrowed = Filter.parseFilter(part[0]);
@@ -173,6 +174,43 @@ public final class ImmutableFilterBoundary {
         check(full, owner, "<init>", params + "I", "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", params, "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP", false);
         check(full, owner, "<init>", params, "V", "other", fieldType, "EI_EXPOSE_REP2", false);
+    }
+
+    private static void verifyRegistryProjection(Filter filter) {
+        String owner = "org.pangrova.metastore.client.WorkerRegistryWatchProjection$";
+        String[][] rows = {
+            {"Route", "cluster", "", "com.google.protobuf.ByteString", "cluster", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "cluster", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Route", "group", "", "com.google.protobuf.ByteString", "group", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "group", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Route", "scope", "", "com.google.protobuf.ByteString", "scope", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "scope", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Cursor", "sealedToken", "", "com.google.protobuf.ByteString", "sealedToken", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Cursor", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route,long,long,org.pangrova.metastore.client.WorkerRegistryWatchProjection$LogId,java.util.Optional,com.google.protobuf.ByteString", "void", "sealedToken", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Lease", "staticSha256", "", "com.google.protobuf.ByteString", "staticSha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Lease", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,long,com.google.protobuf.ByteString,org.pangrova.metastore.client.WorkerRegistryWatchProjection$Lifecycle,java.time.Instant", "void", "staticSha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"StaticIdentity", "sha256", "", "com.google.protobuf.ByteString", "sha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"StaticIdentity", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,com.google.protobuf.ByteString", "void", "sha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"StaticRecord", "digest", "", "com.google.protobuf.ByteString", "digest", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"StaticRecord", "registration", "", "org.pangrova.protocol.meta.v1.WorkerRegistration", "registration", "org.pangrova.protocol.meta.v1.WorkerRegistration", "EI_EXPOSE_REP"},
+        };
+        for (String[] row : rows) {
+            String classname = owner + row[0];
+            String signature = SignatureUtil.createMethodSignature(row[2], row[3]);
+            int close = signature.indexOf(')');
+            String params = signature.substring(1, close), result = signature.substring(close + 1);
+            String fieldType = SignatureUtil.createFieldSignature(row[5]);
+            check(filter, classname, row[1], params, result, row[4], fieldType, row[6], true);
+            check(filter, classname + "Other", row[1], params, result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1] + "Other", params, result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params + "I", result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params, "[B", row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params, result, row[4] + "Other", fieldType, row[6], false);
+            check(filter, classname, row[1], params, result, row[4], "[B", row[6], false);
+            check(filter, classname, row[1], params, result, row[4], fieldType, "UNSAFE_HASH_EQUALS", false);
+        }
+        check(filter, owner + "StaticRecord", "<init>", "", "V", "registration",
+                "Lorg/pangrova/protocol/meta/v1/WorkerRegistration;", "EI_EXPOSE_REP2", false);
     }
 
     private static void verifyCandidatePaths(Filter filter) {

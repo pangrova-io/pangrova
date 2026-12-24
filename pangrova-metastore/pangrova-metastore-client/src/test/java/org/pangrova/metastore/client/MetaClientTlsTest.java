@@ -25,7 +25,9 @@ import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class MetaClientTlsTest {
     @TempDir
@@ -63,6 +65,9 @@ final class MetaClientTlsTest {
                     .sslContext(ssl).addService(service).build().start();
             try {
                 var route = new MetaRoute(new byte[] {1}, new byte[] {2}, new byte[] {3}, 1, 1, 1);
+                assertThrows(IllegalArgumentException.class, () -> new MetaClientConfig("localhost",
+                        server.getPort(), new byte[] {1}, new byte[] {2}, authority.root(),
+                        clientIdentity.certificateChain(), clientIdentity.privateKey(), "AB".repeat(32)));
                 var config = new MetaClientConfig("localhost", server.getPort(), new byte[] {1}, new byte[] {2},
                         authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin);
                 try (var client = new MetaClient(config)) {
@@ -86,8 +91,7 @@ final class MetaClientTlsTest {
                     }
                 }
                 assertEquals(2, calls.get());
-            }
-            finally {
+            } finally {
                 server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             }
         }
