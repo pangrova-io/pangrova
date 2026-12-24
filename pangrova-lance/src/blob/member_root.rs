@@ -245,3 +245,67 @@ fn exact_presence_absence_and_append_no_replacement() {
     assert_eq!(hex(new.root.commitment()),"e5907eead9559115c4dc72bffbdf397d580f1712f09bced799ad2ef9c52200f0");
     assert_eq!(next.finish(),Some(new.root));
 }
+
+/// Exact Java original NativeDatasetReadReceiptCodec.encodeObject vectors,
+/// decoded and re-encoded by the actual generated Rust prost types. These are
+/// synthetic qualification receipts, never real provider authority.
+#[cfg(feature = "official-candidate")]
+#[test]
+fn java_canonical_s3_oss_receipt_wire_and_member_proof() {
+    use crate::canonical::pangrova::protocol::v2::{LanceReadObjectReceipt, exact_object_revision_ref::Provider};
+    use prost::Message;
+    fn unhex(s:&str)->Vec<u8> {
+        s.as_bytes().chunks_exact(2).map(|p|u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()).collect()
+    }
+    for (name,provider,wire,receipt_hex,root_hex,absence_hex) in [
+        ("s3",Provider::S3,
+            concat!("0a11646174612f706172742d612e6c616e6365124408011220",
+                "eb67cdbe1007dc169918971398aa2cb5e3221816b8c03f270790ea0307ebd422",
+                "1a1664622f742f646174612f706172742d612e6c616e63652204762d30312864",
+                "1a24080112202ac5c94b67a49210be45a2d52a8743e78d79123e12d0bcbe83857c4aac403fea"),
+            "5938c592bf6ea8378b93370baefd57d5d728ab4c3ecf189746c1ff94020f096e",
+            "f18f838980e02392120c3c2c5b98f1a252541774ba8f503caa85b0411e732ea5",
+            "00010000f244c9f48e9baf6384376292b15b04a1d67ac24b37801e54d3482bc81f58997f"),
+        ("oss",Provider::Oss,
+            concat!("0a11646174612f706172742d612e6c616e6365124408021220",
+                "79f898e9717d5bff96df61ae9aaa3d329d4c7f600398625d2c2cf245be94acfe",
+                "1a1664622f742f646174612f706172742d612e6c616e63652204762d30312864",
+                "1a24080112202ac5c94b67a49210be45a2d52a8743e78d79123e12d0bcbe83857c4aac403fea"),
+            "6c29760934d77bfea9b3f3ef5177f92d942d0bdd5b8d0a12319680d28dbb0d55",
+            "b325fc628e7ec6fde639401ad53ca9917bcd061b65d69981999d6e5596860612",
+            "0001000082e3bf9591b30b5f82fa12e02461bd6dbd388d547cf0df093f732374f12f221c")
+    ] {
+        let bytes=unhex(wire);
+        let receipt=LanceReadObjectReceipt::decode(bytes.as_slice()).unwrap();
+        assert_eq!(receipt.encode_to_vec(),bytes);
+        let revision=receipt.revision.as_ref().unwrap();
+        assert_eq!(revision.provider,provider as i32);
+        assert_eq!(revision.scope_sha256,hash(&[format!("synthetic original {name} scope").as_bytes()]));
+        assert_eq!(revision.object_key,"db/t/data/part-a.lance");
+        assert_eq!(revision.version_id,"v-01");
+        assert_eq!(revision.size_bytes,Some(100));
+        assert_eq!(receipt.content_sha256.as_ref().unwrap().digest,hash(&[b"actual source payload fixture"]));
+        let scope=hash(&[format!("synthetic accepted {name} root").as_bytes()]);
+        let intent=hash(&[b"synthetic accepted intent"]);
+        let digest=hash(&[&receipt.encode_to_vec()]);
+        assert_eq!(digest.as_slice(),unhex(receipt_hex));
+        let member=Member{relative_path:receipt.relative_path.clone(),role:3,created_version:1,
+            created_intent:intent,size:100,receipt:digest};
+        let reference=Reference::build(scope,1,intent,&[member.clone()]).unwrap();
+        let expected=reference.root.commitment();
+        assert_eq!(expected.as_slice(),unhex(root_hex));
+        let proof=Proof::decode(&[0,0]).unwrap();
+        assert!(reference.root.verify(scope,1,intent,expected,&member,&proof));
+        let absence=reference.prove("data/part-b.lance").unwrap().encode().unwrap();
+        assert_eq!(absence,unhex(absence_hex));
+        assert!(reference.root.absent(scope,1,intent,expected,"data/part-b.lance",
+            &Proof::decode(&absence).unwrap()));
+        let mut next=receipt.clone();next.revision.as_mut().unwrap().version_id="v-02".into();
+        let wrong=Member{receipt:hash(&[&next.encode_to_vec()]),..member.clone()};
+        assert!(!reference.root.verify(scope,1,intent,expected,&wrong,&proof));
+        let mut foreign=receipt.clone();
+        foreign.revision.as_mut().unwrap().provider=if provider==Provider::S3 {Provider::Oss} else {Provider::S3} as i32;
+        let wrong=Member{receipt:hash(&[&foreign.encode_to_vec()]),..member.clone()};
+        assert!(!reference.root.verify(scope,1,intent,expected,&wrong,&proof));
+    }
+}
