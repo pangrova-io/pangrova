@@ -19,6 +19,7 @@ case "$stage" in core|sdk) ;; *) die "Unknown stage: $stage";; esac
 : "${GITHUB_SHA:?missing revision identity}"
 : "${GITHUB_WORKSPACE:?missing workspace path}"
 : "${PANGROVA_LLVM_PREFIX:?missing selected compiler}"
+: "${PANGROVA_FLEX_PREFIX:?missing qualified Flex prefix}"
 : "${SDKROOT:?missing selected macOS SDK}"
 : "${MACOSX_DEPLOYMENT_TARGET:?missing macOS deployment target}"
 
@@ -30,6 +31,14 @@ toolchain_identity() {
     "$PANGROVA_LLVM_PREFIX/bin/clang++" --version
     LC_ALL=C shasum -a 256 "$PANGROVA_LLVM_PREFIX/bin/clang++"
     xcrun --sdk macosx --show-sdk-version
+    printf '%s\n' "flex=$PANGROVA_FLEX_PREFIX"
+    "$PANGROVA_FLEX_PREFIX/bin/flex" --version
+    LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/bin/flex" "$PANGROVA_FLEX_PREFIX/include/FlexLexer.h"
+    if [[ -s "$PANGROVA_FLEX_PREFIX/lib/libfl.a" ]]; then
+        LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/lib/libfl.a"
+    else
+        LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/lib/libfl.dylib"
+    fi
     brew list --versions openssl@3 libevent
 }
 

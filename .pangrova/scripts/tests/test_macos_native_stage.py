@@ -25,6 +25,7 @@ class MacOSNativeStageTest(unittest.TestCase):
         self.bin = self.temp / "bin"
         self.bundle = self.temp / "bundle"
         self.llvm = self.temp / "llvm"
+        self.flex = self.temp / "flex"
         for path in (self.home, self.bin, self.llvm / "bin"):
             path.mkdir(parents=True)
         (self.bin / "python3").symlink_to(sys.executable)
@@ -47,10 +48,16 @@ fi
 echo "openssl@3 ${TEST_OPENSSL_VERSION:-3.5.1}"
 echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
 """)
+        (self.flex / "bin").mkdir(parents=True)
+        (self.flex / "include").mkdir()
+        (self.flex / "lib").mkdir()
+        self.executable(self.flex / "bin/flex", 'echo "flex 2.7.21"')
+        (self.flex / "include/FlexLexer.h").write_text("fixture header\n")
+        (self.flex / "lib/libfl.a").write_text("fixture archive\n")
         self.executable(self.llvm / "bin/clang++", 'echo "clang version ${TEST_CLANG_VERSION:-18.1.8}"')
         self.env = dict(os.environ, HOME=str(self.home),
                         PATH=f"{self.bin}{os.pathsep}{os.defpath}",
-                        PANGROVA_LLVM_PREFIX=str(self.llvm),
+                        PANGROVA_LLVM_PREFIX=str(self.llvm), PANGROVA_FLEX_PREFIX=str(self.flex),
                         PANGROVA_HOME=str(self.root),
                         SDKROOT="/test/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET="13.0",
                         GITHUB_RUN_ID="12",
@@ -268,6 +275,22 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.fresh()
         self.assert_ok(self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42", GITHUB_SHA="b" * 40))
         self.assertTrue((self.root / "velox/_build/release/lib/libvelox.a").is_file())
+
+    def test_exact_flex_header_and_runtime_changes_reject_staged_restore(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        for member in ("bin/flex", "include/FlexLexer.h", "lib/libfl.a"):
+            path = self.flex / member
+            original = path.read_bytes()
+            try:
+                with path.open("ab") as stream:
+                    stream.write(b"changed\n")
+                result = self.run_stage("restore-staged", "core")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.root.exists())
+            finally:
+                path.write_bytes(original)
 
     def test_cached_sdk_rejects_runner_image_and_toolchain_changes_before_extraction(self):
         self.prepare(sdk=True)

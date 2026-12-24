@@ -60,7 +60,7 @@ if [[ "$OS" == "Darwin" ]]; then
   source "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/resolve-darwin-openssl.sh"
   configure_darwin_openssl "$PANGROVA_BREW" install
   BISON_PREFIX="$("$PANGROVA_BREW" --prefix bison 2>/dev/null || true)"
-  FLEX_PREFIX="$("$PANGROVA_BREW" --prefix flex 2>/dev/null || true)"
+  FLEX_PREFIX="${PANGROVA_FLEX_PREFIX:-$("$PANGROVA_BREW" --prefix flex 2>/dev/null || true)}"
 fi
 # A caller's explicit build limit must reach both our builds and Velox's
 # dependency installer. CPU count alone does not describe available memory.
@@ -856,7 +856,7 @@ build_velox() {
     velox_platform_args+=("-DSnappy_DIR=$INSTALL_PREFIX/lib/cmake/Snappy")
     velox_platform_args+=("-DOPENSSL_ROOT_DIR=$OPENSSL_PREFIX")
     velox_prefix_path+=";$OPENSSL_PREFIX"
-    [[ -n "$FLEX_PREFIX" ]] && velox_platform_args+=("-DFLEX_INCLUDE_DIR=$FLEX_PREFIX/include")
+    [[ -n "$FLEX_PREFIX" ]] && velox_platform_args+=("-DFLEX_EXECUTABLE=$FLEX_PREFIX/bin/flex" "-DFLEX_INCLUDE_DIR=$FLEX_PREFIX/include")
     [[ -n "$HOMEBREW_PREFIX" ]] && velox_prefix_path+=";$HOMEBREW_PREFIX"
   fi
   "${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/materialize-velox-patch.py" \
