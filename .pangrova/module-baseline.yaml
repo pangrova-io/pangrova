@@ -1041,7 +1041,6 @@ artifacts:
         - pangrova-ai-control
         - pangrova-batch
         - pangrova-common
-        - pangrova-config
         - pangrova-connector-api
         - pangrova-connector-runtime
         - pangrova-coordination-api

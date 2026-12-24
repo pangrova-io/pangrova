@@ -2,7 +2,6 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.config.DatasetMediaCacheSettings;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.access.StageObjectRetention;
@@ -10,6 +9,7 @@ import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -31,19 +31,17 @@ public final class DatasetExternalMediaProofs {
         this(fileAccess, workers, new DatasetMediaRangeCache());
     }
 
+    /** Explicit deployment replica type; local test/reference storage is not a deployment option. */
+    public enum ReplicaProfile { JUICEFS, ALLUXIO }
+
     /** Deployment factory for the one original cache and the exact original Worker authority. */
     public static DatasetExternalMediaProofs configured(FileSpaceAccessService fileAccess, WorkerFileClient workers,
-            DatasetMediaCacheSettings settings) throws IOException {
-        Objects.requireNonNull(settings);
-        if (!settings.externalReplica()) {
-            return new DatasetExternalMediaProofs(fileAccess, workers);
-        }
-        var profile = switch (settings.mode()) {
+            ReplicaProfile replicaProfile, Path privateRoot) throws IOException {
+        var profile = switch (Objects.requireNonNull(replicaProfile)) {
             case JUICEFS -> ReadOnlyReplicaMediaRangeBackend.Profile.JUICEFS;
             case ALLUXIO -> ReadOnlyReplicaMediaRangeBackend.Profile.ALLUXIO;
-            case MEMORY -> throw new IllegalStateException("Expected an explicit external byte replica mode");
         };
-        var backend = new ReadOnlyReplicaMediaRangeBackend(settings.privateRoot().orElseThrow(), profile);
+        var backend = new ReadOnlyReplicaMediaRangeBackend(Objects.requireNonNull(privateRoot), profile);
         return new DatasetExternalMediaProofs(fileAccess, workers, new DatasetMediaRangeCache(System::nanoTime,
                 DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, backend));
     }

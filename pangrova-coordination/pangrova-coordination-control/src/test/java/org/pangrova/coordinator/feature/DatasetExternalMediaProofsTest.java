@@ -216,16 +216,13 @@ class DatasetExternalMediaProofsTest {
                 var privateDirectory = java.nio.file.Files.createDirectory(referenceDirectory.resolve("private"),
                         java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                                 java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
-                for (var mode : List.of(org.pangrova.config.enums.DatasetMediaCacheMode.JUICEFS,
-                        org.pangrova.config.enums.DatasetMediaCacheMode.ALLUXIO)) {
-                    var settings = new org.pangrova.config.DatasetMediaCacheSettings(mode,
-                            java.util.Optional.of(privateDirectory));
-                    assertThatThrownBy(() -> DatasetExternalMediaProofs.configured(issuer, workerClient, settings))
+                for (var mode : DatasetExternalMediaProofs.ReplicaProfile.values()) {
+                    assertThatThrownBy(() -> DatasetExternalMediaProofs.configured(
+                            issuer, workerClient, mode, privateDirectory))
                             .isInstanceOf(java.io.IOException.class).hasMessageContaining("read-only filesystem type");
                 }
             }
-            var access = rangeCache == null ? DatasetExternalMediaProofs.configured(issuer, workerClient,
-                    org.pangrova.config.DatasetMediaCacheSettings.defaults())
+            var access = rangeCache == null ? new DatasetExternalMediaProofs(issuer, workerClient)
                     : new DatasetExternalMediaProofs(issuer, workerClient, rangeCache);
             assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON,
                     new StageObjectRetention.Window(9, 3), () -> {})).hasMessageContaining("admitted member interval");

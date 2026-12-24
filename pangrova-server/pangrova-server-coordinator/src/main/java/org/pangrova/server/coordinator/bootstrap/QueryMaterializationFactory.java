@@ -215,8 +215,15 @@ final class QueryMaterializationFactory {
         var access = new FileSpaceAccessService(new JdbcFileSpaceRegistry(database),
                 new JdbcStorageProfileRegistry(database), dependencies.accessControl(), context);
         try {
-            return java.util.Optional.of(DatasetExternalMediaProofs.configured(
-                    access, WorkerFileClient.create(secret), config.datasetMediaCache()));
+            var workers = WorkerFileClient.create(secret);
+            var cache = config.datasetMediaCache();
+            return java.util.Optional.of(switch (cache.mode()) {
+                case MEMORY -> new DatasetExternalMediaProofs(access, workers);
+                case JUICEFS -> DatasetExternalMediaProofs.configured(access, workers,
+                        DatasetExternalMediaProofs.ReplicaProfile.JUICEFS, cache.privateRoot().orElseThrow());
+                case ALLUXIO -> DatasetExternalMediaProofs.configured(access, workers,
+                        DatasetExternalMediaProofs.ReplicaProfile.ALLUXIO, cache.privateRoot().orElseThrow());
+            });
         } catch (java.io.IOException invalidReplica) {
             throw new IllegalStateException("Configured Dataset media replica is unavailable", invalidReplica);
         }
