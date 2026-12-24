@@ -46,6 +46,23 @@ impl Fixture{
                 uniqueness_records:128,uniqueness_bytes:1024*1024},
         }
     }
+    fn require_root_fixture_capacity(&mut self){
+        // The root feature admits the original canonical backup attempt
+        // in State. Derive actual fixture bounds from that model, never
+        // weaken StateMachine::require_configuration.
+        let value=meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().unwrap()
+            .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
+            .max(meta_protocol::storage_model::max_encoded_envelope_bytes(self.apply.max_receipt_bytes).unwrap());
+        let key=meta_protocol::state_model::max_state_key_bytes();
+        let record=key.checked_add(value).unwrap();let mutation=record.checked_add(key).unwrap();
+        self.snapshot.max_value_bytes=self.snapshot.max_value_bytes.max(value);
+        self.apply.scan_bytes=self.apply.scan_bytes.max(record);
+        self.runtime.stage_bytes=self.runtime.stage_bytes.max(mutation);
+        self.runtime.gc_bytes=self.runtime.gc_bytes.max(mutation);
+        let configured_key=self.snapshot.max_key_bytes.checked_add(9).unwrap();
+        let total=configured_key.checked_add(self.snapshot.max_value_bytes).unwrap().checked_mul(16).unwrap().max(8*1024*1024);
+        self.batch=BatchLimits::new(512,configured_key.max(4096),self.snapshot.max_value_bytes.max(3*1024*1024),total).unwrap();
+    }
     async fn create(&self)->(GroupDb,StateMachine){
         StateMachine::create_new(&self.dir,&self.placement,self.batch,self.entry,self.apply,self.snapshot,self.runtime,
             Arc::new(Semaphore::new(2))).await.unwrap()
@@ -233,7 +250,7 @@ async fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack(){
     use sha2::{Digest,Sha256};
     use super::snapshot_admin_qualification as admin;
     let mut f=Fixture::new();f.entry.supported_features|=meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY;f.snapshot.supported_features=f.entry.supported_features;
-    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;
+    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;f.require_root_fixture_capacity();
     let(db,mut sm)=f.create().await;
     let scope=b"original-owner-scope";
     let t=|epoch_second|InstantValue{epoch_second,nano:0};let route=MetaScopeRoute{cluster_incarnation:f.placement.cluster_incarnation.clone(),group_id:f.placement.group_id.clone(),scope_id:scope.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
@@ -357,7 +374,7 @@ async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
     struct Page(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for Page{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if &self.0!=o{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
     use super::snapshot_admin_qualification as admin;
     let mut f=Fixture::new();f.entry.supported_features|=meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY;f.snapshot.supported_features=f.entry.supported_features;
-    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;
+    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;f.require_root_fixture_capacity();
     let(db,mut sm)=f.create().await;
     let scope=b"original-owner-scope";
     let t=|epoch_second|InstantValue{epoch_second,nano:0};let route=MetaScopeRoute{cluster_incarnation:f.placement.cluster_incarnation.clone(),group_id:f.placement.group_id.clone(),scope_id:scope.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
@@ -455,7 +472,7 @@ async fn actual_colocated_root_admin_issue_grant_and_revoke_prior_authority(){
     use meta_protocol::{snapshot_admin_role::{AdminOutcome,RoleIntent,RoleAction,ScopedAdminRoleCommand,GrantIntent,GrantAction,GrantSnapshotInstallCommand},snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,root_directory_model::FEATURE_ROOT_DIRECTORY,receipt_archive_model::transfer::ArchiveActor,storage_model::PersistedLogId,command_model::TypedResponse};
     use sha2::{Digest,Sha256};
     let mut f=Fixture::new();f.entry.supported_features|=FEATURE_ROOT_DIRECTORY|FEATURE_SNAPSHOT_INSTALL_GRANT;f.snapshot.supported_features=f.entry.supported_features;
-    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;
+    f.snapshot.max_records=256;f.snapshot.max_stream_bytes=4*1024*1024;f.runtime.max_inactive_records=512;f.runtime.max_inactive_bytes=8*1024*1024;f.runtime.uniqueness_records=512;f.runtime.uniqueness_bytes=4*1024*1024;f.runtime.artifact_bytes=16*1024*1024;f.require_root_fixture_capacity();
     let(db,mut sm)=f.create().await;
     let route=MetaScopeRoute{cluster_incarnation:f.placement.cluster_incarnation.clone(),group_id:f.placement.group_id.clone(),scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
     let actor=ArchiveActor{execution_id:"parent".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:6};
