@@ -22,6 +22,48 @@ import static org.awaitility.Awaitility.await;
 
 class CoordinatorExecutionAuthorityIntegrationTest {
     @Test
+    void authoritativeReadUsesSharedBackendRatherThanLocalQueryCache() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("shared_owner_read");
+        var store = new JdbcExecutionAnchorStore(source);
+        var peerStore = new JdbcExecutionAnchorStore(source);
+        var lease = Duration.ofMinutes(2);
+        try (var authority = new CoordinatorExecutionAuthority(store, "reader", "reader-boot", lease);
+                var ha = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), store)) {
+            ha.bindExecutionAuthority(authority);
+            assertThat(ha.currentDurableExecutionAnchor("remote-query")).isEmpty();
+            var old = peerStore.tryAcquire("remote-query", "peer", "peer-boot", lease).orElseThrow();
+            assertThat(ha.currentDurableExecutionAnchor("remote-query")).contains(old);
+            assertThatThrownBy(() -> ha.requireExecutionAnchor("remote-query"))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(ha.validateDurableExecutionToken("remote-query", old.fencingToken())).isTrue();
+            assertThat(peerStore.yield(old)).isTrue();
+            assertThat(ha.currentDurableExecutionAnchor("remote-query")).isEmpty();
+            var next = peerStore.claimExpired("replacement", "new-boot", lease, 1).get(0);
+            assertThat(next.fencingToken()).isGreaterThan(old.fencingToken());
+            assertThat(ha.currentDurableExecutionAnchor("remote-query")).contains(next);
+            assertThat(ha.validateDurableExecutionToken("remote-query", old.fencingToken())).isFalse();
+            assertThat(ha.validateDurableExecutionToken("remote-query", next.fencingToken())).isTrue();
+            assertThat(peerStore.release(next)).isTrue();
+            assertThat(ha.currentDurableExecutionAnchor("remote-query")).isEmpty();
+        }
+    }
+
+    @Test
+    void authoritativeReadPropagatesUnavailableBackendRatherThanReportingAbsent() {
+        var source = (DataSource) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    throw new java.sql.SQLException("fixture storage unavailable");
+                });
+        var store = new JdbcExecutionAnchorStore(source);
+        try (var ha = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), store)) {
+            assertThatThrownBy(() -> ha.currentDurableExecutionAnchor("remote-query"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(java.sql.SQLException.class);
+        }
+    }
+
+    @Test
     void qualityChildSharesOnlyItsLiveParentsChargeUntilPhysicalRetirement() throws Exception {
         var source = SharedPostgresContainer.migratedDataSource("quality_parent");
         var store = new JdbcExecutionAnchorStore(source);

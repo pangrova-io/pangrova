@@ -344,6 +344,11 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         return ownership.isCurrentToken(queryId, fencingToken);
     }
 
+    /** Reads the selected backend, including a remote owner's exact live grant, never the local stamping cache. */
+    public Optional<ExecutionAnchor> currentDurableExecutionAnchor(String executionId) {
+        return ownership.currentDurableAnchor(executionId);
+    }
+
     /** Performs an authoritative store check at a side-effecting commit boundary. */
     public boolean validateDurableExecutionToken(String queryId, long fencingToken) {
         return ownership.isDurablyCurrent(queryId, fencingToken);

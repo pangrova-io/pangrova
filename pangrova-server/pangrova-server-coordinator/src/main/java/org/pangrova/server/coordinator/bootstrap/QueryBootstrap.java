@@ -1625,10 +1625,10 @@ final class QueryBootstrap {
         if (!(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal journal)) {
             throw new IllegalStateException("External Iceberg reads require the original PostgreSQL query journal");
         }
-        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
-                metadataDataSource);
-        return new ExternalIcebergIssuedReadVerifier(journal, anchors, taskTracker, workerManager::getActiveWorkers,
-                coordinationService::getCurrentEpoch, role, metadataBootstrap.catalogRegistry(), external);
+        var authority = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
+        return new ExternalIcebergIssuedReadVerifier(journal, authority::currentDurableExecutionAnchor,
+                taskTracker, workerManager::getActiveWorkers, authority::getCurrentEpoch,
+                role, metadataBootstrap.catalogRegistry(), external);
     }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }
     /** Exposed for lifecycle tests; this server only carries control-plane statements. */
