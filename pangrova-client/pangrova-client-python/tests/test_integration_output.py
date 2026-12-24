@@ -152,20 +152,20 @@ class DurableStageOutputTest(unittest.TestCase):
                                  "11111111-1111-1111-1111-111111111111",
                                  "22222222-2222-2222-2222-222222222222", (source,))
 
-    def test_old_schema_lost_post_takeover_rollback_and_exact_receipt(self):
+    def test_reopened_current_schema_lost_post_takeover_rollback_and_exact_receipt(self):
         fixture = test_integration_contract.IntegrationContractTest()
         fixture.setUp()
         initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "original")
         intent = self.intent(initial)
         with TemporaryDirectory() as directory:
             database = Path(directory) / "application.db"
-            # The historical original checkpoint row has no pending column.
+            # Reopen the exact current owner with its original pending column.
             with sqlite3.connect(database) as con:
                 con.execute("""CREATE TABLE pangrova_application_checkpoint (
                             selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
-                            PRIMARY KEY(selection, shard, epoch))""")
-                con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?, ?, ?, ?)",
-                            (initial.selection_digest, initial.shard_id, initial.epoch, initial.wire()))
+                            pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
+                con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?, ?, ?, ?, ?)",
+                            (initial.selection_digest, initial.shard_id, initial.epoch, initial.wire(), None))
                 con.execute("CREATE TABLE output_receipts (key TEXT PRIMARY KEY, manifest TEXT NOT NULL)")
             store = LocalCheckpointStore(database)
             self.assertEqual(store.read(initial), initial)
@@ -315,13 +315,13 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             directory = Path(directory)
             db = directory / "app.db"
-            # Historical original four-column owner upgrade remains valid.
+            # Reopen a pre-existing exact current checkpoint owner.
             with sqlite3.connect(db) as con:
                 con.execute("""CREATE TABLE pangrova_application_checkpoint (
                             selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
-                            PRIMARY KEY(selection, shard, epoch))""")
-                con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?,?,?,?)",
-                            (initial.selection_digest, initial.shard_id, initial.epoch, initial.wire()))
+                            pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
+                con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?,?,?,?,?)",
+                            (initial.selection_digest, initial.shard_id, initial.epoch, initial.wire(), None))
             store = LocalCheckpointStore(db)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
                 state["before_put"] = lambda: self.assertEqual(
