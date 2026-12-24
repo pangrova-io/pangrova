@@ -132,6 +132,33 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     }
 
     @Override
+    public List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
+            String targetCatalog, String schema, String table, String snapshotId, List<String> paths) {
+        scope.require(targetCatalog, schema);
+        return PaimonIndexAccessors.getFileStatistics(catalog, schema, table, snapshotId, paths);
+    }
+
+    @Override
+    public List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getSelectedFileStatistics(
+            ConnectorReadSelection source, List<String> paths) {
+        if (!(source.handle() instanceof PaimonTableHandle handle)
+                || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
+                || handle.incrementalRange().isPresent()) {
+            return List.of();
+        }
+        scope.require(handle);
+        var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
+        var snapshot = PaimonReadBinder.validateSelected(table, handle, source.sourceIdentity());
+        if (snapshot == null || snapshot.id() != source.snapshotId().orElseThrow()
+                || source.physicalOwner().filter(owner -> !"main".equals(table.snapshotManager().branch())
+                        || !owner.identity().equals(PaimonReadBinder.identity(table, null))).isPresent()) {
+            throw new IllegalStateException("Selected Paimon statistics source identity differs");
+        }
+        var selected = PaimonSnapshotScanView.open(table, handle, snapshot);
+        return PaimonIndexAccessors.readSelectedStatistics(selected, Long.toString(snapshot.id()), paths);
+    }
+
+    @Override
     public Optional<SnapshotPinProvider> getSnapshotPinProvider() {
         return Optional.of(new PaimonSnapshotPinProvider(catalog, scope));
     }

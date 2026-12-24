@@ -717,21 +717,6 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
         return Optional.of(new PaimonIndexCapabilities(this, catalog, PaimonIndexScope.capture(catalogName, session)));
     }
 
-    @Override
-    public java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName,
-            java.util.List<String> dataFilePaths) {
-        return PaimonIndexAccessors.getFileStatistics(catalog, schemaName, tableName, dataFilePaths);
-    }
-
-    @Override
-    public java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName, String snapshotId,
-            java.util.List<String> dataFilePaths) {
-        java.util.Objects.requireNonNull(snapshotId, "snapshotId");
-        return PaimonIndexAccessors.getFileStatistics(catalog, schemaName, tableName, snapshotId, dataFilePaths);
-    }
-
     // --- Branch/Tag SPI overrides ---
 
     @Override

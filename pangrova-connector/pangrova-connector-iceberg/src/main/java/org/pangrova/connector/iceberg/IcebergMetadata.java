@@ -32,7 +32,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.common.file.CopyFilePublication;
-import org.pangrova.connector.api.index.statistics.DataFileStatistics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
@@ -630,19 +629,6 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
             getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return Optional.of(indexAccessors.datasetSourceHoldPinProvider(session));
-    }
-
-    @Override
-    public List<DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName,
-            List<String> dataFilePaths) {
-        return indexAccessors.getFileStatistics(schemaName, tableName, dataFilePaths);
-    }
-
-    @Override
-    public List<DataFileStatistics> getFileStatistics(String targetCatalogName, String schemaName, String tableName,
-            String snapshotId, List<String> dataFilePaths) {
-        return indexAccessors.getFileStatistics(schemaName, tableName, snapshotId, dataFilePaths);
     }
 
     @Override

@@ -335,7 +335,9 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         // metrics are allowed, but evidence from a different read must never replace this batch.
         var paths = List.copyOf(dataFilePaths);
         var remaining = new HashSet<>(paths);
-        var statistics = List.copyOf(metadata.getFileStatistics(catalogName, schemaName, tableName, snapshotId, paths));
+        var statistics = List.copyOf(metadata.getScopedIndexSupport(session)
+                .map(support -> support.getFileStatistics(catalogName, schemaName, tableName, snapshotId, paths))
+                .orElseGet(List::of));
         for (var file : statistics) {
             if (!snapshotId.equals(file.snapshotId()) || !remaining.remove(file.dataFilePath())) {
                 throw new IllegalStateException("File statistics do not match the commit snapshot and unique paths");

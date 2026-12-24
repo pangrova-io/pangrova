@@ -31,8 +31,6 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -48,8 +46,6 @@ import java.util.Set;
  * statistics extraction.
  */
 final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
-
-    private static final Logger LOG = LoggerFactory.getLogger(IcebergIndexAccessors.class);
 
     private final Catalog catalog;
     private final FileIO fileIO;
@@ -282,32 +278,14 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         }
     }
 
-    /**
-     * Extracts per-file column statistics (min/max/null count) from manifest
-     * bounds for the requested data file paths.
-     */
-    List<DataFileStatistics> getFileStatistics(String schemaName, String tableName,
-                                               List<String> dataFilePaths) {
-        reads.requireOrdinaryTable(new SchemaTableName(schemaName, tableName));
-        try {
-            TableIdentifier tableId = TableIdentifier.of(schemaName, tableName);
-            Table table = catalog.loadTable(tableId);
-            Schema schema = table.schema();
-            Set<String> targetPaths = new HashSet<>(dataFilePaths);
-            Snapshot snapshot = table.currentSnapshot();
-            if (snapshot == null) {
-                return List.of();
-            }
-            return scanFileStatistics(table, schema, targetPaths, snapshot);
-        } catch (Exception e) {
-            LOG.warn("action=get_file_statistics_failed schema={} table={} error={}",
-                    schemaName, tableName, e.getMessage());
-            return List.of();
-        }
-    }
-
-    List<DataFileStatistics> getFileStatistics(String schemaName, String tableName,
+    @Override
+    public List<DataFileStatistics> getFileStatistics(String catalogName, String schemaName, String tableName,
             String snapshotId, List<String> dataFilePaths) {
+        requireSchema(schemaName);
+        if (!session.getCatalog().equals(Optional.of(catalogName))) {
+            throw new SecurityException("Iceberg statistics differ from the authenticated catalog");
+        }
+        Objects.requireNonNull(snapshotId, "snapshotId");
         reads.requireOrdinaryTable(new SchemaTableName(schemaName, tableName));
         Table table = catalog.loadTable(TableIdentifier.of(schemaName, tableName));
         Snapshot snapshot = table.snapshot(Long.parseLong(snapshotId));

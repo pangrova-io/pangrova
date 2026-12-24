@@ -137,7 +137,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
     void oldIndividualCapabilitiesAreNotAnAvailableAuthority() {
         assertThat(java.util.Arrays.stream(ConnectorMetadata.class.getMethods()).map(java.lang.reflect.Method::getName))
                 .doesNotContain("getIndexSupport", "getFileSystemAccessor", "getNativeIndexEvaluator",
-                        "nativeIndexCapabilities", "getSnapshotAwareMetadata", "listDataFiles");
+                        "nativeIndexCapabilities", "getSnapshotAwareMetadata", "listDataFiles", "getFileStatistics");
         assertThatThrownBy(() -> resolver.resolve(CATALOG)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("FileSystemAccessor");
         assertThat(resolver.resolveNativeIndexEvaluator(CATALOG)).isNull();
@@ -149,8 +149,8 @@ class ConnectorAccessorResolverDataFileInfoTest {
     void versionlessConnectorCannotSupplyAcceptedSnapshotStatistics() {
         var paths = List.of("/data/orders_001.parquet");
         var versionless = new StubConnectorMetadata();
-        assertThat(versionless.getFileStatistics(CATALOG, SCHEMA, TABLE, paths)).hasSize(1);
-        assertThat(versionless.getFileStatistics(CATALOG, SCHEMA, TABLE, "1", paths)).isEmpty();
+        assertThat(versionless.fixtureStatistics(paths)).hasSize(1);
+        assertThat(versionless.getScopedIndexSupport(StatementTestSessions.connector(CATALOG, SCHEMA))).isEmpty();
     }
 
     // ── Stubs ──
@@ -178,10 +178,15 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
     static final class ExactConnectorMetadata extends StubConnectorMetadata {
         @Override
-        public List<DataFileStatistics> getFileStatistics(String catalogName, String schemaName, String tableName,
-                String snapshotId, List<String> dataFilePaths) {
-            // The fixture deliberately can return mismatched evidence to exercise the resolver guard.
-            return super.getFileStatistics(catalogName, schemaName, tableName, dataFilePaths);
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(
+                ConnectorSession session) {
+            return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
+                @Override public List<DataFileStatistics> getFileStatistics(String catalog, String schema,
+                        String table, String snapshotId, List<String> paths) {
+                    // Deliberately mismatched evidence exercises the resolver's exact snapshot check.
+                    return fixtureStatistics(paths);
+                }
+            });
         }
     }
 
@@ -196,10 +201,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
                 new DataFileStatistics("/data/orders_002.parquet", "1",
                         75_000L, 6_144_000L, List.of()));
 
-        @Override
-        public List<DataFileStatistics> getFileStatistics(
-                String catalogName, String schemaName, String tableName,
-                List<String> dataFilePaths) {
+        List<DataFileStatistics> fixtureStatistics(List<String> dataFilePaths) {
             return KNOWN_STATS.stream()
                     .filter(s -> dataFilePaths.contains(s.dataFilePath()))
                     .toList();

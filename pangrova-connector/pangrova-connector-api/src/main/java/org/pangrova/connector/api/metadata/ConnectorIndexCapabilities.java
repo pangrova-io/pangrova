@@ -144,4 +144,20 @@ public interface ConnectorIndexCapabilities {
     default Optional<SnapshotPinProvider> getSnapshotPinProvider() {
         return Optional.empty();
     }
+    /** Exact statistics of the admitted snapshot; never substitute the current head. */
+    default List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
+            String catalog, String schema, String table, String snapshotId, List<String> paths) {
+        return List.of();
+    }
+
+    /**
+     * Statistics projected through this actual immutable query selection's schema.
+     * The selected source, not the current table head, supplies the file inventory.
+     * This differs from a commit event's explicitly historical snapshot schema.
+     */
+    default List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getSelectedFileStatistics(
+            ConnectorReadSelection source, List<String> paths) {
+        return List.of();
+    }
+
 }
