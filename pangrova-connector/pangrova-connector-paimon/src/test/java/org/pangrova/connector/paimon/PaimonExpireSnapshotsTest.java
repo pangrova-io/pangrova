@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Tests for G-CONN-07: Paimon expire_snapshots procedure.
  *
- * <p>Verifies that the procedure uses Paimon's proper {@code ExpireSnapshots} API:
+ * <p>Verifies that the procedure uses Paimon's proper {@code ExpireSnapshots} API:</p>
  * <ol>
  *   <li>Tagged snapshots are never deleted (tag reference check)</li>
  *   <li>Earliest-snapshot invariant is maintained</li>
@@ -44,6 +44,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * @see PaimonMetadata#executeProcedure
  */
 class PaimonExpireSnapshotsTest {
+    private static final org.pangrova.connector.api.session.ConnectorSession INDEX_SESSION =
+            PaimonIndexAccessorTest.indexSession("test_catalog", "db");
 
     @TempDir
     Path warehouse;
@@ -133,7 +135,8 @@ class PaimonExpireSnapshotsTest {
         String tag = SnapshotPinTags.forSnapshot(owner.indexId(), 1, owner.attemptId(), token);
         table.createTag(tag, snapshot, java.time.Duration.ofDays(1));
         commitData(1);
-        var pins = new PaimonSnapshotPinProvider(catalog);
+        var pins = new PaimonSnapshotPinProvider(catalog,
+                new PaimonIndexScope("test-tenant", "index-test", "cat", "db"));
         assertThatThrownBy(() -> pins.pinSnapshot("cat", "db", "test_expire", token, owner))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
         assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, owner))
@@ -179,7 +182,8 @@ class PaimonExpireSnapshotsTest {
         for (String tag : unknown) {
             table.createTag(tag, snapshot, null);
         }
-        var pins = new PaimonSnapshotPinProvider(catalog);
+        var pins = new PaimonSnapshotPinProvider(catalog,
+                new PaimonIndexScope("test-tenant", "index-test", "cat", "db"));
         assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, first))
                 .isInstanceOf(SnapshotExpiredException.class);
         pins.pinSnapshot("cat", "db", "test_expire", token, first);
@@ -189,7 +193,8 @@ class PaimonExpireSnapshotsTest {
         Options options = new Options();
         options.set("warehouse", warehouse.toUri().toString());
         try (Catalog reopened = CatalogFactory.createCatalog(CatalogContext.create(options))) {
-            var reopenedPins = new PaimonSnapshotPinProvider(reopened);
+            var reopenedPins = new PaimonSnapshotPinProvider(reopened,
+                new PaimonIndexScope("test-tenant", "index-test", "cat", "db"));
             reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, first);
             reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, second);
             assertThat(reopenedPins.getPinnedSnapshots("cat", "db", "test_expire")).containsExactly(token);
@@ -222,7 +227,8 @@ class PaimonExpireSnapshotsTest {
         commitData(1);
         table = (FileStoreTable) catalog.getTable(tableId);
         table.createTag(current, table.snapshotManager().latestSnapshotId(), null);
-        var pins = new PaimonSnapshotPinProvider(catalog);
+        var pins = new PaimonSnapshotPinProvider(catalog,
+                new PaimonIndexScope("test-tenant", "index-test", "cat", "db"));
         assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, owner))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "test_expire", token, owner))
@@ -248,7 +254,8 @@ class PaimonExpireSnapshotsTest {
                 Map.of("arg0", "db.test_expire", "retain_max", "1"));
         assertThat(((FileStoreTable) catalog.getTable(tableId)).snapshotManager().snapshotExists(snapshot)).isFalse();
 
-        var pins = new PaimonSnapshotPinProvider(catalog);
+        var pins = new PaimonSnapshotPinProvider(catalog,
+                new PaimonIndexScope("test-tenant", "index-test", "cat", "db"));
         pins.pinSnapshot("cat", "db", "test_expire", token, newOwner);
         pins.validateSnapshotPin("cat", "db", "test_expire", token, newOwner);
         assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "test_expire", newOwner.indexId()))
@@ -300,7 +307,7 @@ class PaimonExpireSnapshotsTest {
         commitData(1);
         FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);
         long oldSnapshot = table.snapshotManager().latestSnapshotId();
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow().getSnapshotPinProvider().orElseThrow();
         String oldToken = Long.toString(oldSnapshot);
         String currentToken;
         var firstOwner = new SnapshotPinOwner("index-one", 0, "attempt-1");
@@ -322,7 +329,7 @@ class PaimonExpireSnapshotsTest {
         assertThat(((FileStoreTable) catalog.getTable(tableId))
                 .snapshotManager().snapshotExists(oldSnapshot)).isFalse();
         var reopened = new PaimonMetadata(catalog, "test_catalog", new PaimonSplitRegistry());
-        var reopenedPins = reopened.getIndexSupport().orElseThrow()
+        var reopenedPins = reopened.getScopedIndexSupport(INDEX_SESSION).orElseThrow()
                 .getSnapshotPinProvider().orElseThrow();
         assertThat(reopenedPins.getSnapshotPinsForIndex(
                 "test_catalog", "db", "test_expire", "index-one"))
@@ -357,7 +364,7 @@ class PaimonExpireSnapshotsTest {
         String token = Long.toString(snapshot);
         String legacyTag = SnapshotPinTags.indexPrefix("index-one");
         table.createTag(legacyTag, snapshot, null);
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow().getSnapshotPinProvider().orElseThrow();
         var owner = new SnapshotPinOwner("index-one", 0, "attempt-1");
 
         assertThatThrownBy(() -> pins.validateSnapshotPin("test_catalog", "db", "test_expire", token, owner))

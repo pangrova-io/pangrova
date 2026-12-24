@@ -163,7 +163,9 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
                 assertThat(candidates).allMatch(pin -> pin.physicalOwner().isPresent());
                 var deferred = new DeferredSnapshotPinProvider(indexes, null, resolver);
                 assertThat(deferred.cleanupDrainedScalarPins(() -> true)).isZero();
-                var actualPins = connector.getMetadata(null).getIndexSupport().orElseThrow()
+                var scoped = org.pangrova.coordinator.query.session.SessionContextConverter
+                        .toConnectorSession(session(), "cat", "db");
+                var actualPins = connector.getMetadata(scoped).getScopedIndexSupport(scoped).orElseThrow()
                         .getSnapshotPinProvider().orElseThrow().getSnapshotPinsForIndex("cat", "db", "items", indexId);
                 for (var candidate : candidates) {
                     assertThat(indexes.findScalarSnapshotPin(candidate.owner()).orElseThrow().state())

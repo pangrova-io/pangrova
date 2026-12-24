@@ -101,7 +101,7 @@ final class SqlCompilerFactory {
                                 indexMetadataStore, tenantId,
                                 table -> java.util.Optional.ofNullable(
                                         plannedSnapshotToken(session, readBindings, table)),
-                                table -> snapshotAwareMetadata(session, table));
+                                table -> snapshotAwareMetadata(readBindings, table));
         // A retained physical vector must not resolve or pin a substitute publication.
         if (PlanningSnapshotSelectors.hasExactSourceScope(session)) {
             return new PangrovaPlanner(rootSchema, path,
@@ -137,11 +137,10 @@ final class SqlCompilerFactory {
     }
 
     private java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> snapshotAwareMetadata(
-            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver readBindings,
             org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
         try {
-            var catalog = metadataBootstrap.catalogRegistry().getCatalog(table.catalog());
-            return catalog.getMetadata(session).getSnapshotAwareMetadata(table.schema(), table.table());
+            return readBindings.snapshotAwareMetadata(table);
         } catch (RuntimeException unavailable) {
             return java.util.Optional.empty();
         }
