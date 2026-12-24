@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.LegacyMemberOrigin;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -116,9 +117,9 @@ class JdbcLanceBlobExtentClosureMigrationTest {
             var probe = probe(c);
             var proof = JdbcLanceBlobExtentParents.originalLegacyOrigins(probe.connection(), reservation);
             assertThat(proof.members()).hasSize(4);
-            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::version))
+            assertThat(proof.members().stream().map(LegacyMemberOrigin::version))
                     .containsExactlyInAnyOrder(1L, 1L, 2L, 2L);
-            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::membershipId))
+            assertThat(proof.members().stream().map(LegacyMemberOrigin::membershipId))
                     .containsExactlyInAnyOrder(first, first, latest, latest);
             assertThat(proof.prior().objects()).isEqualTo(4);
             assertThat(proof.prior().packSha256()).isEmpty();

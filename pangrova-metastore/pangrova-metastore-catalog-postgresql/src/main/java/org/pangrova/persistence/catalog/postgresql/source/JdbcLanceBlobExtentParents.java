@@ -14,7 +14,8 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
 import org.pangrova.protocol.catalog.LanceBlobExtentSuccessorParent;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.ExtentWriteCatalog;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.LegacyMemberOrigin;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.PriorExtent;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobAppendParent;
@@ -29,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Objects;
 
 /** Private typed rehydration under the existing accepted publication/retention transaction. No read grant. */
 final class JdbcLanceBlobExtentParents {
@@ -46,19 +46,6 @@ final class JdbcLanceBlobExtentParents {
 
     /** The same accepted original typed root; cumulative totals are never a legacy digest. */
     record ExtentParent(AcceptedSourceClosure closure, PriorExtent prior) {}
-
-    /** The original accepted creator of each bounded legacy receipt, not the current parent version. */
-    record LegacyMemberOrigin(ExactReceipt receipt, String membershipId, long version,
-            LanceBlobStageInventory.Member.Role role) {
-        LegacyMemberOrigin {
-            Objects.requireNonNull(receipt);
-            if (!Sha256Digests.isSha256Hex(membershipId) || version <= 0
-                    || (role != LanceBlobStageInventory.Member.Role.DATA
-                            && role != LanceBlobStageInventory.Member.Role.MEDIA)) {
-                throw invalid();
-            }
-        }
-    }
 
     record LegacyOrigins(AcceptedSourceClosure closure, PriorExtent prior, List<LegacyMemberOrigin> members) {
         LegacyOrigins {
@@ -166,11 +153,10 @@ final class JdbcLanceBlobExtentParents {
 
     /** Reopen only the typed current parent and its exact manifest/pack, not any flat member roster. */
     static LanceBlobExtentSuccessorParent originalSuccessor(Connection c,
-            SourcePublicationReservation reservation, CatalogExecutionBinding catalog) throws SQLException {
+            SourcePublicationReservation reservation, ExtentWriteCatalog catalog) throws SQLException {
         var reference = reservation.baseSnapshot().orElseThrow();
         var accepted = original(c, reservation);
-        return LanceBlobExtentSuccessorParent.original(reference, accepted.closure(),
-                accepted.prior().semanticSchema(), catalog);
+        return catalog.parent(reference, accepted.closure(), accepted.prior().semanticSchema());
     }
 
     /** First conversion only. Read the complete already bounded V1 closure with each true receipt owner. */
@@ -254,7 +240,7 @@ final class JdbcLanceBlobExtentParents {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var receipt = receipt(rows, reference, "");
-                    var role = LanceBlobStageInventory.Member.Role.valueOf(rows.getString("origin_role"));
+                    var role = rows.getString("origin_role");
                     origins.add(new LegacyMemberOrigin(receipt, rows.getString("origin_fingerprint"),
                             rows.getLong("origin_version"), role));
                 }

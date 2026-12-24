@@ -5,10 +5,14 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobAppendBase;
 import org.pangrova.protocol.v2.LanceBlobMemberProof;
@@ -43,6 +47,127 @@ public final class LanceOriginalInputCohort {
     private static final long MAX_EXTENT_TOTAL_ROWS = 1L << 32;
 
     private LanceOriginalInputCohort() {}
+
+    /** Exact immutable creator of an accepted bounded legacy member. */
+    public record LegacyMemberOrigin(ExactReceipt receipt, String membershipId, long version, String role) {
+        public LegacyMemberOrigin {
+            Objects.requireNonNull(receipt);
+            if (!Sha256Digests.isSha256Hex(membershipId) || version <= 0
+                    || (!"DATA".equals(role) && !"MEDIA".equals(role))) {
+                throw new IllegalStateException(
+                        "Original accepted Blob extent parent evidence is unavailable or differs");
+            }
+        }
+
+        public int roleNumber() {
+            return LanceBlobStageInventory.Member.Role.valueOf(role).getNumber();
+        }
+    }
+
+    /** Retain the original canonical catalog binding without exposing the wire type to persistence. */
+    public static final class ExtentWriteCatalog {
+        private final CatalogExecutionBinding catalog;
+
+        private ExtentWriteCatalog(CatalogExecutionBinding catalog) {
+            this.catalog = catalog;
+        }
+
+        public LanceBlobExtentSuccessorParent parent(AcceptedSourceSnapshot reference,
+                AcceptedSourceClosure closure, ByteString semanticSchema) {
+            return LanceBlobExtentSuccessorParent.original(reference, closure, semanticSchema, catalog);
+        }
+    }
+
+    /** Capture the same original immutable successor catalog from its canonical binding. */
+    public static ExtentWriteCatalog successorCatalog(byte[] wire) {
+        try {
+            var binding = WriteOutputBinding.parseFrom(wire);
+            if (!binding.hasLance() || !Arrays.equals(binding.toByteArray(), wire)) {
+                throw new IllegalArgumentException("Extent successor requires its original immutable write binding");
+            }
+            return new ExtentWriteCatalog(binding.getLance().getCatalog());
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original extent successor binding", malformed);
+        }
+    }
+
+    /** Genesis validation precedes the independently elected original request, as before. */
+    public static GenesisRequest genesisRequest(byte[] wire, SourcePublicationReservation reservation) {
+        try {
+            var binding = WriteOutputBinding.parseFrom(wire);
+            var lance = binding.getLance();
+            if (!binding.hasLance() || !Arrays.equals(binding.toByteArray(), wire)
+                    || !binding.getUnknownFields().asMap().isEmpty() || !lance.getUnknownFields().asMap().isEmpty()
+                    || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                    || lance.getExpectedReadVersion() != 0 || lance.hasBaseSnapshot()
+                    || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
+                    || reservation.base().rows() != 0 || reservation.baseSnapshot().isPresent()
+                    || reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3) {
+                throw new IllegalArgumentException("Original extent CREATE requires its elected eager genesis input");
+            }
+            return new GenesisRequest(reservation, lance.getCatalog());
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original extent CREATE binding", malformed);
+        }
+    }
+
+    public static final class GenesisRequest {
+        private final SourcePublicationReservation reservation;
+        private final CatalogExecutionBinding catalog;
+
+        private GenesisRequest(SourcePublicationReservation reservation, CatalogExecutionBinding catalog) {
+            this.reservation = reservation;
+            this.catalog = catalog;
+        }
+
+        /** Assemble genesis only after the original elected input was independently verified. */
+        public LanceBlobStageAuthority.ExtentInput complete(InputRequest original) {
+            if (original.appendParent().isPresent() || !original.datasetUri().equals(reservation.base().datasetUri())) {
+                throw new IllegalArgumentException("Original extent CREATE cannot inherit data");
+            }
+            var genesis = LanceBlobExtentProfile.genesis(reservation, catalog);
+            var request = original.wireRequest().toBuilder()
+                    .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK)
+                    .setCreateReservation(genesis.reservation()).build();
+            if (request.getSerializedSize() > MAX_WIRE) {
+                throw new IllegalArgumentException("Original extent CREATE request exceeds its existing bound");
+            }
+            return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), genesis);
+        }
+    }
+
+    /** Extend only the accepted bounded legacy cohort; no independent source ownership. */
+    public static LanceBlobStageAuthority.ExtentInput extentConversion(InputRequest original,
+            AcceptedSourceClosure closure, LanceBlobExtentStageSeal.PriorExtent prior,
+            List<LegacyMemberOrigin> origins) {
+        var parent = original.appendParent().orElseThrow();
+        var retained = origins.stream().map(LegacyMemberOrigin::receipt).toList();
+        if (!closure.publication().equals(SourceRetentionIdentity.from(parent.snapshot()))
+                || !parent.members().equals(retained) || parent.rows() != prior.rows()
+                || parent.wire().getBlobFieldId() != prior.field()
+                || !parent.wire().getSemanticSchemaSha256().equals(prior.semanticSchema())
+                || parent.memberBytes() != prior.bytes()
+                || Math.addExact(parent.rows(), original.rows()) > LanceBlobAppendParent.MAX_ROWS
+                || !prior.packSha256().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Original extent origins differ from the bounded accepted legacy parent");
+        }
+        var input = original.wireRequest().toBuilder()
+                .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+        var wireParent = parent.wire().toBuilder();
+        for (int ordinal = 0; ordinal < origins.size(); ordinal++) {
+            var origin = origins.get(ordinal);
+            wireParent.addLegacyOrigins(LanceBlobLegacyMemberOrigin.newBuilder()
+                    .setRelativePath(parent.wire().getReceipts().getObjects(ordinal).getRelativePath())
+                    .setRole(origin.roleNumber()).setCreatedVersion(origin.version())
+                    .setCreatedIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(origin.membershipId()))));
+        }
+        var request = input.setAppendBase(wireParent).build();
+        if (request.getSerializedSize() > MAX_WIRE) {
+            throw new IllegalArgumentException("Original extent conversion input exceeds its existing request bound");
+        }
+        return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), prior);
+    }
 
     /** The immutable elected request, not an admission grant; only the dispatch owner needs its wire form. */
     public record InputRequest(LanceBlobStageInputRequest wireRequest, String datasetUri) {

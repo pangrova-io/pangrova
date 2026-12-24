@@ -73,7 +73,7 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             var prior = original.prior();
             var facts = new ArrayList<Fact>();
             original.members().forEach(origin -> facts.add(new Fact(
-                    wire(ref.datasetUri(), origin.receipt()), origin.role().getNumber(),
+                    wire(ref.datasetUri(), origin.receipt()), origin.roleNumber(),
                     origin.version(), HEX.parseHex(origin.membershipId()))));
             String path = "data/" + candidate.id() + ".lance";
             String uri = ref.datasetUri();

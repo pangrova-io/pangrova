@@ -8,6 +8,9 @@ import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.PriorExtent;
 import org.pangrova.protocol.catalog.LanceBlobExtentSuccessorParent;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
@@ -45,7 +48,7 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                     "b".repeat(64), "extent-second");
             c.setAutoCommit(false);
             assertThat(JdbcLanceBlobExtentParents.originalIsExtent(c, secondReservation)).isTrue();
-            var firstParent = JdbcLanceBlobExtentParents.originalSuccessor(c, secondReservation, catalog(first));
+            var firstParent = JdbcLanceBlobExtentParents.originalSuccessor(c, secondReservation, writeCatalog(first));
             assertThat(firstParent.rows()).isEqualTo(4096);
             c.commit();
             c.setAutoCommit(true);
@@ -57,7 +60,7 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                 var probe = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
                 assertThat(JdbcLanceBlobExtentParents.originalIsExtent(probe.connection(), thirdReservation)).isTrue();
                 var parent = JdbcLanceBlobExtentParents.originalSuccessor(probe.connection(), thirdReservation,
-                        catalog(second));
+                        writeCatalog(second));
                 assertThat(parent.rows()).isEqualTo(4098);
                 assertThat(parent.prior().packSha256()).isEqualTo(parent.closure().extentPack().root().getPackSha256());
                 assertThat(parent.closure().extentPack().root().getParentPackSha256())
@@ -98,6 +101,11 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                 ByteString.fromHex(Sha256Digests.sha256Hex("synthetic member root " + intent)),
                 Sha256Digests.sha256Hex("synthetic pack " + intent));
         return JdbcLanceBlobExtentClosureMigrationTest.acceptedReference(c, intent);
+    }
+
+    private static LanceOriginalInputCohort.ExtentWriteCatalog writeCatalog(AcceptedSourceSnapshot reference) {
+        return LanceOriginalInputCohort.successorCatalog(WriteOutputBinding.newBuilder()
+                .setLance(LanceWriteBinding.newBuilder().setCatalog(catalog(reference))).build().toByteArray());
     }
 
     private static CatalogExecutionBinding catalog(AcceptedSourceSnapshot snapshot) {

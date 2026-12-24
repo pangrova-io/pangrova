@@ -144,7 +144,7 @@ class JdbcLanceBlobExtentStageFinalizationTest {
             var origin = origins.members().get(i);
             wireParent.addLegacyOrigins(LanceBlobLegacyMemberOrigin.newBuilder()
                     .setRelativePath(parent.wire().getReceipts().getObjects(i).getRelativePath())
-                    .setRole(origin.role().getNumber()).setCreatedVersion(origin.version())
+                    .setRole(origin.roleNumber()).setCreatedVersion(origin.version())
                     .setCreatedIntentSha256(ByteString.copyFrom(java.util.HexFormat.of().parseHex(origin.membershipId()))));
         }
         var input = new LanceBlobStageAuthority.ExtentInput(new LanceOriginalInputCohort.InputRequest(
