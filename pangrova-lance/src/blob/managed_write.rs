@@ -1596,6 +1596,41 @@ pub(crate) mod tests {
         assert!(!reader.require_leaf(0, &LeafObservation { first: 1, ..original_leaf }));
         assert!(!reader.require_leaf(0, &LeafObservation { scope: [0; 32], ..original_leaf }));
         assert_eq!(reader.encode(), Some(bytes));
+
+        // Candidate packs use exactly one original private retained object.
+        // The producer and independently observed leaf generate the same directory
+        // and root; reopen only the exact bound index and selected member ranges.
+        use super::super::extent_pack::{Index, single_leaf};
+        let (pack, seal) = single_leaf(scope, field as u32, prepared.manifest.version,
+            prepared.manifest.next_row_id, &sidecar.bytes, producer.children[0].proof).unwrap();
+        let (independent_pack, independent_seal) = single_leaf(scope, field as u32,
+            observed.manifest.version, observed.manifest.next_row_id, &retained_bytes, proof).unwrap();
+        assert_eq!(seal, independent_seal);
+        assert_eq!(pack, independent_pack);
+        let pack_path = prepared.stage.root().clone().join("_pangrova").join("extent-fixture")
+            .join(format!("{}.pack", prepared.manifest.version));
+        let private = Arc::new(crate::write::physical_stage::BoundedStore::private_metadata(
+            pack_path.clone(), pack.len() as u64));
+        private.put(&pack_path, pack.into()).await.unwrap();
+        let stat = observe(private.as_ref(), &pack_path, None).await.unwrap();
+        let object = ExactObject::new(private, stat, 64 * 1024).unwrap();
+        assert_eq!(object.size(), seal.object_bytes);
+        async fn range(object: &ExactObject, from: std::ops::Range<u64>) -> Vec<u8> {
+            object.stream_range(from, 64 * 1024).await.unwrap().try_collect::<Vec<_>>()
+                .await.unwrap().concat()
+        }
+        let directory = range(&object, 0..seal.index_bytes).await;
+        let index = Index::verify(&directory, &independent_seal).unwrap();
+        let root_bytes = range(&object, index.range(1).unwrap()).await;
+        let packed_leaf = range(&object, index.resolve_root_leaf(&root_bytes, 0, 0).unwrap()).await;
+        assert!(index.verify_range(0, &packed_leaf));
+        assert_eq!(packed_leaf, retained_bytes);
+        let packed_root = index.root(&root_bytes).unwrap();
+        assert_eq!(packed_root.children[0].proof, proof);
+        // The old and successor sample each contain only a partial tail;
+        // do not adopt the old leaf as complete subtree evidence.
+        assert!(index.reuse_prior_leaf(&root_bytes, 0, 0, &packed_leaf, receipt,
+            scope, field as u32, prepared.manifest.version + 1).is_none());
         reader
     }
 
