@@ -146,6 +146,25 @@ commit and retained artifact evidence; the SDK checks the complete canonical
 step, including original owners and generation. An absent, inaccessible or
 different receipt is not permission to submit again. This is not a latest
 training-step lookup or a membership handoff.
+The repository's `examples/python/torch_collective_owner.py` is a bounded
+local application-owned reference, not a core service. It stores the verified
+model/optimizer and rank CPU RNG bytes, complete collective receipt and
+confirmed original shard cursors atomically in one private local SQLite
+transaction. It permits a trusted application to enroll the original next
+plan or fence an uncommitted generation without changing its cursor;
+competing or stale owners cannot commit. A lost acknowledgement is recovered
+only through the original exact current receipt and independent rank artifact
+readback. Fresh CPU objects can restore via the existing `TorchCPUState`
+contract. Use a private directory and explicit artifact capacities; this
+reference separately bounds retained receipt wire bytes (including when
+artifact digests are reused) and immutable artifact bytes. It retains history
+until either logical capacity is reached and does not automatically delete
+history. SQLite metadata, journal and page overhead are not part of these
+logical byte budgets; the application provides a separately bounded volume. It does not
+authenticate remote ranks, provide a multi-host durable store, perform DDP
+collectives, qualify GPU state or substitute for the application's external
+distributed control plane.
+
 This SDK contract supplies no external durable store, no collective model
 synchronization and no Pangrova-owned training-progress authority. The existing
 local checkpoint on SQLite is still expressly single-process.
