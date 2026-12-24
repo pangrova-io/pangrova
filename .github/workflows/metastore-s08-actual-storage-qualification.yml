@@ -146,6 +146,49 @@ jobs:
           evidence_status=$?
           python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
           provenance_status=$?
+          # A libtest process abort loses its buffered earlier failure output.
+          # Keep the exact aggregate result above authoritative and retain bounded
+          # same-product, same-target diagnostics in separate evidence only.
+          if [ "$cargo_status" != 0 ]; then
+            diagnostic_dir="$RUNNER_TEMP/s08-evidence/raft-isolated-diagnostics"
+            mkdir -p "$diagnostic_dir"
+            # Use the already freshly built workspace executable. A new
+            # package-only Cargo invocation could select another feature graph.
+            actual_raft_test=$(python3 -c '
+          import hashlib,json,pathlib,sys
+          record=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          source=pathlib.Path(sys.argv[2]).resolve(strict=True)
+          target=pathlib.Path(sys.argv[3]).resolve(strict=True)
+          manifest=pathlib.Path(sys.argv[4]).resolve(strict=True)/"crates/meta-raft/Cargo.toml"
+          assert pathlib.Path(record["source_root"])==source
+          assert pathlib.Path(record["target_root"])==target
+          items=[item for item in record["executables"] if item["crate"]=="meta-raft"]
+          assert len(items)==1
+          item=items[0]
+          executable=pathlib.Path(item["executable"]).resolve(strict=True)
+          assert pathlib.Path(item["manifest"])==manifest
+          assert executable.is_relative_to(target/"debug/deps") and executable.is_file()
+          with executable.open("rb") as stream:
+              assert hashlib.file_digest(stream,"sha256").hexdigest()==item["sha256"]
+          pathlib.Path(sys.argv[5]).write_text(json.dumps(item,sort_keys=True)+"\n")
+          print(executable)
+          ' "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$STORE" "$diagnostic_dir/executable.json")
+            diagnostic_identity_status=$?
+            if [ "$diagnostic_identity_status" = 0 ]; then
+              for test_name in \
+                state_machine::execution_domain_native::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal \
+                state_machine::native_qualification::actual_archive_control_root_cas_and_hot_miss_fail_closed \
+                state_machine::native_qualification::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack \
+                state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority; do
+                diagnostic_name="${test_name##*::}"
+                (cd "$STORE/crates/meta-raft" && timeout 180s "$actual_raft_test" "$test_name" --exact --nocapture --test-threads=1) > "$diagnostic_dir/$diagnostic_name.log" 2>&1
+                diagnostic_status=$?
+                printf '%s\t%s\n' "$test_name" "$diagnostic_status" >> "$diagnostic_dir/status.tsv"
+              done
+            else
+              printf 'verified original executable unavailable\t%s\n' "$diagnostic_identity_status" > "$diagnostic_dir/status.tsv"
+            fi
+          fi
           # Build and execute the actual sole product CLI even when the raw
           # official Suite failed; no alternate workspace or cached binary.
           cargo build --manifest-path "$STORE/Cargo.toml" --locked -p meta-server --bin meta-server --message-format=json > "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl"

@@ -1126,7 +1126,7 @@ mod tests{
         let worker=StageWorker{fence:fence.clone(),certificate_sha256:[3;32],enrollment_revision:3,registration_revision:5};
         let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[3;32],role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),
          process_incarnation:identity.incarnation_id.clone(),worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:2,registry_authority_epoch:2,active:true,allowed_scopes:vec![crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()]};
-        let member=WorkerMember{registration:WorkerRegistration{identity,host:"host".into(),http_port:1,transport_port:2,protocol_version:2,rack_id:None,data_locality:vec![],
+        let member=WorkerMember{qualified_worker_pool_id:None,registration:WorkerRegistration{identity,host:"host".into(),http_port:1,transport_port:2,protocol_version:2,rack_id:None,data_locality:vec![],
          result_port:3,capability_inventory:vec![1,2,3],copy_tls_port:4,shuffle:None,cdc_ingest_supported:false,stage:None},
          fence,lifecycle:WorkerLifecycle::Ready,registered_at:at(1),expires_at:at(100),revision:6,registration_revision:5};
         let release=SignedSourceQualification{stable_scope_sha256:plan.source.stable_scope(&plan.base_schema_sha256).unwrap(),acceptance_sha256:[18;32],
