@@ -263,8 +263,17 @@ async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
     // typed manifest validation; physical provider version/retention facts
     // remain explicitly synthetic here, actual SDK tests separate.
     use std::io::Read;use openraft::RaftSnapshotBuilder;
-    let mut builder=sm.get_snapshot_builder().await;let mut backup=builder.build_snapshot().await.unwrap();
-    let manifest_bytes=backup.snapshot.manifest().to_vec();let mut content_bytes=Vec::new();backup.snapshot.read_handle().unwrap().read_to_end(&mut content_bytes).unwrap();
+    // The consumed builder still owns its original ApplyCore/GroupDb Arc.
+    // Release the builder and snapshot handle after copying exact bytes,
+    // before later testing a true RocksDB close and independent reopen.
+    let (manifest_bytes,content_bytes)={
+        let mut builder=sm.get_snapshot_builder().await;
+        let mut backup=builder.build_snapshot().await.unwrap();
+        let manifest=backup.snapshot.manifest().to_vec();
+        let mut content=Vec::new();
+        backup.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();
+        (manifest,content)
+    };
     let backup_ref=|key:&str,bytes:&[u8]|ImmutableObjectRef{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[9;32],object_key:key.into(),version_id:"exact-backup-fixture".into(),size_bytes:bytes.len() as i64,content_sha256:Sha256::digest(bytes).into()};
     let manifest_ref=backup_ref("fixture/backup-manifest",&manifest_bytes);let content_ref=backup_ref("fixture/backup-content",&content_bytes);
     let manifest_retention=FixedRetentionEvidence::from_provider_observation(&manifest_ref,t(30),t(200),t(300),i64::MAX as u64).unwrap();

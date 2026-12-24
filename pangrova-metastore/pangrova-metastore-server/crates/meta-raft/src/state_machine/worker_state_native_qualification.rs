@@ -42,8 +42,13 @@ impl Fixture{
    scope_id:worker_model::WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
   let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
-  Self{root,dir,placement,route,max_receipts,batch:BatchLimits::new(256,2048,6*1024*1024,64*1024*1024).unwrap(),
-   entry:EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:5*1024*1024,membership,supported_features},
+  // The physical value quota must include the canonical entry envelope,
+  // not just the payload cap. Preserve the production admission check.
+  let entry=EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:5*1024*1024,membership,supported_features};
+  let encoded_entry=entry.max_encoded_entry_bytes().unwrap();
+  let batch=BatchLimits::new(256,2048,encoded_entry,64*1024*1024).unwrap();
+  assert!(batch.covers(1,8,encoded_entry,encoded_entry.checked_add(8).unwrap()));
+  Self{root,dir,placement,route,max_receipts,batch,entry,
    apply:ApplyLimits{max_anchors:8,max_receipt_bytes:8192,scan_records:16,scan_bytes:8*1024*1024},
    snapshot:SnapshotLimits{membership,supported_features,max_manifest_bytes:8192,max_records:64,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:5*1024*1024},
    runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:8,artifact_bytes:64*1024*1024,
