@@ -1298,7 +1298,9 @@ public final class TrainingDatasetStatementService {
                 throw invalid("Paged derived Dataset requires its original raw multi-source paged ancestry");
             }
             boolean derived = original.has("external_media_derivation");
-            if (nested || derived) {
+            boolean multi = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original);
+            boolean managed = !nested && !derived && !multi;
+            if (nested || derived || managed) {
                 var version = requireVersion(input);
                 if (version.state() != TrainingDatasetState.PUBLISHED
                         || !version.definition().retentionUntil().isAfter(clock.instant())
@@ -1315,9 +1317,10 @@ public final class TrainingDatasetStatementService {
                 if (derived && !ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
                     throw invalid("Ordinary recursive paged delivery requires independently retained Iceberg outputs");
                 }
+                if (managed) requireManagedPagedSource(version);
             }
             if (!derived) {
-                if (!org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original)) {
+                if (!multi && !managed) {
                     throw invalid("Paged derived Dataset requires its original raw multi-source paged ancestry");
                 }
                 return rootRecipe;
@@ -1327,6 +1330,13 @@ public final class TrainingDatasetStatementService {
             nested = true;
         }
         throw invalid("Ordinary paged Dataset ancestry exceeds its original bounded depth");
+    }
+
+    private static void requireManagedPagedSource(Version source) {
+        if (source.definition().publicSnapshotVector()
+                || !ConnectorFormat.LANCE.formatName().equals(source.definition().source().format())) {
+            throw invalid("Paged managed media requires its original retained single Lance FILE snapshot");
+        }
     }
 
     private static DatasetExternalMediaDerivation ordinaryPagedOutput(
@@ -1377,10 +1387,10 @@ public final class TrainingDatasetStatementService {
         var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
         if (!recipe.pagedOutput()) {
             original.requireSingletonDerivation();
-        } else if (original.paged() == null
-                || (original.sourceOwners().isEmpty() && original.derivedAuthority().isEmpty())
-                || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null) {
-            throw invalid("Paged derived Dataset requires its raw multi-source original");
+        } else if (original.paged() == null || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null) {
+            throw invalid("Paged derived Dataset requires its qualified original paged input");
+        } else if (original.sourceOwners().isEmpty() && original.derivedAuthority().isEmpty()) {
+            requireManagedPagedSource(requireVersion(inputKey));
         }
         if (original.retainThrough().isBefore(outputHorizon)) {
             throw invalid("Derived media retention cannot outlive its exact required original input");
@@ -1418,7 +1428,10 @@ public final class TrainingDatasetStatementService {
         requireOwner.run();
         var witness = lifecycle.beginDerivedMediaAuthority(
                 target, intent, mediaAuthoritySubject(session.userIdentity()), clock.instant());
-        if (witness.complete()) return Optional.of(witness);
+        if (witness.complete()) {
+            requireManagedPagedWitness(recipe, inputs, witness);
+            return Optional.of(witness);
+        }
         var cursor = witness.next();
         boolean input = cursor.role() == DatasetDerivedMediaAuthority.Role.INPUT;
         var sourceKey = input ? recipe.requireOriginalInput(target) : recipe.requirePredecessor(target).orElseThrow();
@@ -1426,13 +1439,26 @@ public final class TrainingDatasetStatementService {
         var authority = input ? inputs.input() : inputs.predecessor();
         var page = originalMediaPage(sourceKey, authority, cursor.ordinal(), reference.mediaRootSha256());
         if (recipe.pagedOutput() && !page.declaration().managedPublications().isEmpty()) {
-            throw invalid("Managed original custody is not qualified for ordinary paged derived delivery");
+            if (!input || !inputs.input().sourceOwners().isEmpty() || inputs.input().derivedAuthority().isPresent()) {
+                throw invalid("Managed original custody requires the original single Lance FILE snapshot");
+            }
+            requireManagedPagedSource(requireVersion(sourceKey));
         }
         requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
                 page.declaration().members());
         // The exact managed input custody is independently rechecked in the durable authority acknowledgement.
         requireOwner.run();
-        return Optional.of(lifecycle.recordDerivedMediaAuthority(target, intent, witness, cursor, clock.instant()));
+        var updated = lifecycle.recordDerivedMediaAuthority(target, intent, witness, cursor, clock.instant());
+        if (updated.complete()) requireManagedPagedWitness(recipe, inputs, updated);
+        return Optional.of(updated);
+    }
+
+    private static void requireManagedPagedWitness(DatasetExternalMediaDerivation recipe, DerivedMediaInputs inputs,
+            DatasetDerivedMediaAuthority witness) {
+        if (recipe.pagedOutput() && inputs.input().sourceOwners().isEmpty()
+                && inputs.input().derivedAuthority().isEmpty() && witness.managedInputPage() < 0) {
+            throw invalid("Paged managed media requires at least one independently acknowledged original managed FILE");
+        }
     }
 
     private void requireDerivedPublicationAvailable(Key key, String manifest,

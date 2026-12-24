@@ -2071,10 +2071,60 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         return recipe;
     }
 
+    @Test
+    void ordinaryManagedPagedOutputRequiresActualOriginalManagedEvidence() throws Exception {
+        verifyManagedPagedOutputMissingCustody(SharedPostgresContainer.migratedDataSource("managed_paged_output"));
+    }
+
+    static void verifyManagedPagedOutputMissingCustody(DataSource db) throws SQLException {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var raw = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "managed_raw"), 1);
+        var basePages = pages(9, false);
+        var input = preparePagedDerivedFixture(store, raw, basePages, null, false, true);
+        var base = provePagedDerivedFixture(store, input, basePages, false);
+        assertThat(store.markPagedSnapshotPublished(raw, input.publication(), input.intent(), base, input.now()).state())
+                .isEqualTo(TrainingDatasetState.PUBLISHED);
+        String root = store.externalMediaPage(raw, 0).orElseThrow().rootSha256();
+        var output = pages(9, false, false, false, false, true);
+        var targetKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "managed_target"), 1);
+        var target = preparePagedDerivedFixture(store, targetKey, output,
+                pagedDerivedRecipe(store, input, root, output.header()), false);
+        var witness = completeDerivedWitness(store, target, store.beginDerivedMediaAuthority(
+                targetKey, target.intent(), "d".repeat(64), target.now()));
+        assertThat(witness.complete()).isTrue();
+        assertThat(witness.managedInputPage()).isEqualTo(-1);
+        var outputProof = provePagedDerivedFixture(store, target, output, false);
+        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(targetKey, target.publication(),
+                target.intent(), outputProof, witness, target.now()))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.externalMediaPage(targetKey, 0)).isEmpty();
+
+        // A plausible managed publication ID with the same retained URI/bytes has no original Stage winner.
+        var ordinary = basePages.pages().get(0).declaration().members().get(0);
+        var claimed = new DatasetExternalMediaManifest.Declaration(List.of(ordinary),
+                Map.of(ordinary.memberId(), UUID.randomUUID()));
+        var page = new DatasetMediaPageDeclaration.Page(0, claimed, List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 1,
+                DatasetMediaPageDeclaration.leafSha256(0, 1, page.canonicalWire()));
+        var incorrect = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "managed_missing_winner"), 1);
+        var missing = preparePagedDerivedFixture(store, incorrect, new CommittedPages(header, List.of(page)),
+                null, false, true);
+        assertThatThrownBy(() -> store.requirePagedMediaPublicationCustody(
+                incorrect, missing.intent(), 0, missing.now()))
+                .hasMessageContaining("not retained by the original accepted FILE snapshot");
+        assertThat(store.externalMediaPage(incorrect, 0)).isEmpty();
+    }
+
     private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
             CommittedPages media, com.fasterxml.jackson.databind.JsonNode recipe, boolean qualityRequired) {
+        return preparePagedDerivedFixture(store, key, media, recipe, qualityRequired, false);
+    }
+
+    private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
+            CommittedPages media, com.fasterxml.jackson.databind.JsonNode recipe, boolean qualityRequired,
+            boolean lance) {
         var quality = qualityRequired ? qualityPages(media) : null;
-        var logical = enroll(store, key, media.header(), quality == null ? null : quality.header(), recipe);
+        var logical = enroll(store, key, media.header(), quality == null ? null : quality.header(), recipe, lance);
         var now = logical.createdAt();
         for (var page : media.pages()) {
             var admitted = quality == null ? page : new DatasetMediaPageDeclaration.Page(page.ordinal(),
@@ -2131,6 +2181,12 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality,
             com.fasterxml.jackson.databind.JsonNode recipe) {
+        return enroll(store, key, header, quality, recipe, false);
+    }
+
+    private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
+            DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality,
+            com.fasterxml.jackson.databind.JsonNode recipe, boolean lance) {
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
         var document = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
@@ -2149,7 +2205,11 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 original.normalizedPlan(), original.normalizedPlanSha256(), original.splitKind(), original.splitSeed(),
                 original.splitSpecJson(), original.schemaJson(), original.lineageJson(), json,
                 Sha256Digests.sha256Hex(json), original.createdAt());
-        var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
+        var originalSource = source.source();
+        var retained = lance ? new TrainingDatasetLifecycleStore.Source(originalSource.id(), originalSource.snapshot(),
+                "LANCE", originalSource.uuid(), originalSource.location(), originalSource.schemaFingerprint())
+                : originalSource;
+        var definition = new Definition(key, retained, source.columns(), source.outputSchemaBase64(),
                 source.outputSchemaSha256(), source.retentionUntil(),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.id().datasetName()
                         + (key.version() == 1 ? "" : "-v" + key.version()))).id(),

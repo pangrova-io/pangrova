@@ -9,6 +9,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.config.file.FileStorageConfig;
@@ -177,6 +178,104 @@ final class IndependentManagedStageDatasetAssertion {
         processes.verifyInstalledManagedStageMedia("deny", "managed_stage_derived", derivedManifest, derivedRoot);
         assertThat(storage.managedQualificationRequests()).isEqualTo(beforeDenied);
         processes.verifyInstalledManagedStageMedia("raw", "managed_stage_dataset", manifest, mediaRoot);
+        verifyManagedPaged(processes, storage, horizon, name, original.version(), member,
+                reference.publicationId(), corrected);
+    }
+
+    private static void verifyManagedPaged(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            Instant horizon, String originalTable, long originalSnapshot,
+            DatasetExternalMediaManifest.DeclaredMember member, UUID publication,
+            DatasetExternalMediaManifest.DeclaredMember corrected) throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        String inputName = "managed_stage_paged";
+        String inputPath = "/v1/training-datasets/spec_catalog/default/" + inputName + "/versions/1";
+        var actual = new DatasetExternalMediaManifest.Declaration(List.of(member),
+                Map.of(member.memberId(), publication));
+        var inputHeader = singlePage(actual);
+        var input = definition(originalTable, originalSnapshot, horizon, member, publication);
+        input.set("external_media", mapper.valueToTree(inputHeader));
+        create(processes, inputName, input);
+        processes.verifyInstalledManagedStageMedia("paged_publish", inputName,
+                mapper.writeValueAsString(inputHeader), mapper.writeValueAsString(List.of(actual)));
+        var inputStatus = api.get(inputPath);
+        String inputManifest = inputStatus.required("manifestSha256").asText();
+        String inputRoot = api.get(inputPath + "/external-media?manifestSha256=" + inputManifest)
+                .required("mediaRootSha256").asText();
+        processes.verifyInstalledManagedStageMedia("paged_raw", inputName, inputManifest, inputRoot);
+        UUID annotationId = UUID.randomUUID();
+        UUID submit = UUID.randomUUID();
+        UUID approve = UUID.randomUUID();
+        String annotationSha = Sha256Digests.sha256Hex("correct-original-managed-paged-byte");
+        var target = mapper.createObjectNode().put("manifestSha256", inputManifest)
+                .put("mediaRootSha256", inputRoot).put("memberId", member.memberId()).put("offset", member.offset())
+                .put("length", member.length()).put("taxonomySha256", "8".repeat(64));
+        String annotationPath = inputPath + "/external-media/annotation-events";
+        var authored = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + processes.coordinatorPort()
+                + annotationPath)).timeout(Duration.ofSeconds(30))
+                .header("Authorization", processes.insertedFixtureAuthentication().authorizationHeader())
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(
+                        annotation(annotationId, submit, null, "SUBMIT", annotationSha, target).toString())).build();
+        var submitted = HttpClient.newHttpClient().send(authored, HttpResponse.BodyHandlers.ofString());
+        assertThat(submitted.statusCode()).as(submitted.body()).isEqualTo(200);
+        api.json("POST", annotationPath, annotation(annotationId, approve, submit, "APPROVE", annotationSha, target));
+        // Independent retained Iceberg label table. No managed copy assertion on output.
+        String outTable = "spec_catalog.default.managed_paged_labels";
+        processes.command("CREATE TABLE " + outTable + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + outTable + " VALUES (1)", ResultProtocol.GRPC_TLS);
+        long snapshot;
+        try (var c = processes.openJdbc(); var q = c.createStatement();
+                var rows = q.executeQuery("SELECT snapshot_id FROM " + outTable + "$refs WHERE name='main'")) {
+            assertThat(rows.next()).isTrue();
+            snapshot = rows.getLong(1);
+            assertThat(rows.next()).isFalse();
+        }
+        var output = new DatasetExternalMediaManifest.Declaration(List.of(corrected));
+        var outputHeader = singlePage(output);
+        String outputName = "managed_stage_paged_derived";
+        String outputPath = "/v1/training-datasets/spec_catalog/default/" + outputName + "/versions/1";
+        var definition = definition(outTable, snapshot, horizon, corrected, null);
+        definition.set("external_media", mapper.valueToTree(outputHeader));
+        var recipe = definition.putObject("external_media_derivation").put("programVersion", "first-byte-paged-v1")
+                .put("programSha256", "3".repeat(64)).put("parametersSha256", "4".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", inputStatus.required("schemaSha256").asText());
+        recipe.set("outputDeclaration", mapper.valueToTree(outputHeader));
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", inputName).put("version", 1).put("manifestSha256", inputManifest)
+                .put("mediaRootSha256", inputRoot);
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", annotationId.toString())
+                .put("eventId", approve.toString()).put("annotationSha256", annotationSha);
+        create(processes, outputName, definition);
+        processes.verifyInstalledManagedStageMedia("paged_publish", outputName,
+                mapper.writeValueAsString(outputHeader), mapper.writeValueAsString(List.of(output)));
+        String outputManifest = api.get(outputPath).required("manifestSha256").asText();
+        String outputRoot = api.get(outputPath + "/external-media?manifestSha256=" + outputManifest)
+                .required("mediaRootSha256").asText();
+        assertThat(outputRoot).isNotEqualTo(inputRoot);
+        processes.command("INSERT INTO " + outTable + " VALUES (2)", ResultProtocol.GRPC_TLS);
+        processes.verifyInstalledManagedStageMedia("paged_derived", outputName, outputManifest, outputRoot);
+        IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, outputPath, outputManifest, List.of(1L));
+        var opened = api.json("POST", outputPath + "/open-snapshot",
+                mapper.createObjectNode().put("manifestSha256", outputManifest));
+        String readId = opened.required("readId").asText();
+        String subject = org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
+                processes.authenticatedFixtureActor());
+        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "ACTIVE");
+        api.json("POST", annotationPath,
+                annotation(annotationId, UUID.randomUUID(), approve, "WITHDRAW", annotationSha, target));
+        org.awaitility.Awaitility.await("original managed paged approval withdrawal drains its descendant")
+                .atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED"));
+        int before = storage.managedQualificationRequests();
+        processes.verifyInstalledManagedStageMedia("paged_deny", outputName, outputManifest, outputRoot);
+        assertThat(storage.managedQualificationRequests()).isEqualTo(before);
+    }
+
+    private static DatasetMediaPageDeclaration.Header singlePage(DatasetExternalMediaManifest.Declaration declaration) {
+        var page = new DatasetMediaPageDeclaration.Page(0, declaration, List.of());
+        return new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 1,
+                DatasetMediaPageDeclaration.leafSha256(0, 1, page.canonicalWire()));
     }
 
     private static ObjectNode annotation(UUID annotation, UUID event, UUID predecessor, String action,

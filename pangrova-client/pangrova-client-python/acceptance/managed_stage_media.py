@@ -1,4 +1,5 @@
 """Installed client witness for the actual winning Native Stage import's managed bytes and Flight rows."""
+import json
 import os
 import sys
 from hashlib import sha256
@@ -6,13 +7,14 @@ from pangrova import Client
 from pangrova.dataset_client import get_snapshot_dataset_manifest, open_snapshot_dataset
 from pangrova.dataset_external_media import (
     discover_external_media, read_external_media_windows, read_external_media_window,
-    ExternalMediaWindowRequest, ExternalMediaManifest, ExternalMediaMember,
+    ExternalMediaWindowRequest, ExternalMediaManifest, ExternalMediaMember, iter_external_media_selections,
 )
 from pangrova.errors import RequestError
+from pangrova.dataset_media_declaration import append_media_declaration, build_media_declaration, publish_paged_media
 
 mode, name, digest, root = sys.argv[1:]
 original = bytearray((i * 73 + 4) & 255 for i in range(128 * 1024 + 5))
-if mode in ("derived", "deny"):
+if mode in ("derived", "deny", "paged_derived", "paged_deny"):
     original[0] ^= 1
 original = bytes(original)
 with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
@@ -20,12 +22,25 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
+    if mode == "paged_publish":
+        header = json.loads(digest)
+        declarations = json.loads(root)
+        with build_media_declaration(declarations) as original_pages:
+            assert original_pages.header == header and header["memberCount"] == 1
+            for ordinal, declaration, siblings in original_pages.pages():
+                assert append_media_declaration(client, "spec_catalog", "default", name, 1,
+                                                header, ordinal, declaration, siblings) == header
+        progress = publish_paged_media(client, "spec_catalog", "default", name, 1, header)
+        assert progress["state"] == "PUBLISHED"
+        assert progress["verifiedPages"] == 1 and progress["authorityCheckedPages"] == 1
+        print("Managed Stage Dataset media=" + digest + " root=" + root + " mode=" + mode)
+        sys.exit(0)
     dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, 1)
     assert dataset.manifest_sha256 == digest
-    if mode == "deny":
-        stale = ExternalMediaManifest(dataset, root, (
-            ExternalMediaMember("derived-output", 0, len(original), sha256(original).hexdigest()),
-        ))
+    if mode in ("deny", "paged_deny"):
+        members = (ExternalMediaMember("derived-output", 0, len(original), sha256(original).hexdigest()),)
+        stale = (ExternalMediaManifest(dataset, root, members, "dataset-proof-external-s3-v2", 1)
+                 if mode == "paged_deny" else ExternalMediaManifest(dataset, root, members))
         for read in (
             lambda: discover_external_media(client, dataset),
             lambda: read_external_media_window(client, stale, "derived-output", offset=0, length=1),
@@ -44,7 +59,11 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
         except RequestError as denied:
             assert denied.status == 403
     else:
-        media = discover_external_media(client, dataset)
+        if mode.startswith("paged_"):
+            (media,) = iter_external_media_selections(client, dataset)
+            assert media.member_count == 1
+        else:
+            media = discover_external_media(client, dataset)
         assert media.media_root_sha256 == root
         (member,) = media.members
         assert member.object_sha256 == sha256(original).hexdigest()
