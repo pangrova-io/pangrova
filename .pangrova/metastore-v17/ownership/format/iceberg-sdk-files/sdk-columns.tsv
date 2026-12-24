@@ -1,0 +1,11 @@
+table_schema	table_name	column_name	data_type	character_maximum_length	is_nullable
+v17_sdk_inventory	iceberg_namespace_properties	catalog_name	character varying	255	NO
+v17_sdk_inventory	iceberg_namespace_properties	namespace	character varying	255	NO
+v17_sdk_inventory	iceberg_namespace_properties	property_key	character varying	255	NO
+v17_sdk_inventory	iceberg_namespace_properties	property_value	character varying	1000	YES
+v17_sdk_inventory	iceberg_tables	catalog_name	character varying	255	NO
+v17_sdk_inventory	iceberg_tables	table_namespace	character varying	255	NO
+v17_sdk_inventory	iceberg_tables	table_name	character varying	255	NO
+v17_sdk_inventory	iceberg_tables	metadata_location	character varying	1000	YES
+v17_sdk_inventory	iceberg_tables	previous_metadata_location	character varying	1000	YES
+v17_sdk_inventory	iceberg_tables	iceberg_type	character varying	5	YES
