@@ -75,7 +75,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
                 + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
-                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+                .timeout(headTimeout(grant)).POST(HttpRequest.BodyPublishers.noBody());
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
@@ -84,6 +84,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             if (response.statusCode() != HTTP_OK) throw headFailed();
             var stat = mapper.readValue(response.body(), FileStat.class);
             if (stat == null || !grant.path().equals(stat.path())) throw headFailed();
+            requireHeadGrantLive(grant);
             return stat;
         } catch (IOException | IllegalArgumentException failure) {
             throw headFailed();
@@ -174,6 +175,17 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 "Worker could not prove immutable Stage object retention");
     }
 
+    private Duration headTimeout(FileAccessGrant grant) {
+        long now = requireHeadGrantLive(grant);
+        return Duration.ofMillis(Math.min(TIMEOUT.toMillis(), grant.expiresAtEpochMillis() - now));
+    }
+
+    private long requireHeadGrantLive(FileAccessGrant grant) {
+        long now = clock.getAsLong();
+        if (now >= grant.expiresAtEpochMillis()) throw headFailed();
+        return now;
+    }
+
     private static PangrovaException headFailed() {
         return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                 "Worker Stage metadata receipt unavailable");
@@ -190,6 +202,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             if (result.hasMore() || result.files().stream().anyMatch(file -> !file.path().equals(grant.path()))) {
                 throw invalidListing();
             }
+            requireHeadGrantLive(grant);
             return result;
         }
         return list(grant, pageToken, DEFAULT_LIST_PAGE_SIZE);
@@ -207,11 +220,12 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
 
     private FileListing page(FileAccessGrant grant, String pageToken, int pageSize, String endpoint) {
         FileListing.requireToken(pageToken);
+        boolean exact = "head".equals(grant.operation());
         URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space" + endpoint);
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .timeout(TIMEOUT)
+                .timeout(exact ? headTimeout(grant) : TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(
                         body(new ListRequest(grant.descriptor(), grant.signature(),
                                 pageToken, pageSize))));
@@ -225,7 +239,9 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                         "Worker listing failed with HTTP " + response.statusCode()
                                 + " at " + grant.workerUrl());
             }
-            return listing(response.body(), grant.path(), pageToken, pageSize);
+            var result = listing(response.body(), grant.path(), pageToken, pageSize);
+            if (exact) requireHeadGrantLive(grant);
+            return result;
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "Worker listing failed at " + grant.workerUrl() + ": "

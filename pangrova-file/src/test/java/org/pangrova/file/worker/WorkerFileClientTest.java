@@ -264,8 +264,52 @@ class WorkerFileClientTest {
     }
 
     @Test
+    void exactHeadCannotAcceptReceiptsAfterOriginalGrantExpiry() throws IOException {
+        verifyExpiredExactGrant(false);
+    }
+
+    @Test
+    void exactLookupCannotAcceptReceiptsAfterOriginalGrantExpiry() throws IOException {
+        verifyExpiredExactGrant(true);
+    }
+
+    private void verifyExpiredExactGrant(boolean lookup) throws IOException {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000);
+        var expire = new java.util.concurrent.atomic.AtomicBoolean();
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        byte[] stat = mapper.writeValueAsBytes(new org.pangrova.filesystem.api.object.FileStat(
+                "images/a.jpg", 10, java.time.Instant.EPOCH, "etag", "image/jpeg", "v1", null, "v1"));
+        byte[] listing = listingJson().getBytes(StandardCharsets.UTF_8);
+        java.util.function.Function<byte[], com.sun.net.httpserver.HttpHandler> reply = payload -> exchange -> {
+            try (exchange) {
+                requests.incrementAndGet();
+                if (expire.get()) clock.set(2_000);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        };
+        server.createContext("/v1/file-space/head", reply.apply(stat));
+        server.removeContext("/v1/file-space/lookup");
+        server.createContext("/v1/file-space/lookup", reply.apply(listing));
+        var client = new WorkerFileClient(HttpClient.newHttpClient(), SECRET, clock::get);
+        var exact = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature",
+                "head", "images/a.jpg", 2_000);
+        java.util.function.Supplier<String> observation = lookup
+                ? () -> client.list(exact, null).files().get(0).providerVersion()
+                : () -> client.head(exact).immutableVersionId();
+        assertThat(observation.get()).isEqualTo("v1");
+        expire.set(true);
+        assertThatThrownBy(observation::get).isInstanceOf(PangrovaException.class);
+        int count = requests.get();
+        assertThat(requests).hasValue(2);
+        assertThatThrownBy(observation::get).isInstanceOf(PangrovaException.class);
+        assertThat(requests).hasValue(count);
+    }
+
+    @Test
     void exactSelectionRejectsChildrenCursorsAndUnprovenAbsence() {
-        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", 0);
+        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", System.currentTimeMillis() + 5000);
         var client = client();
         assertThat(client.list(grant, null).files()).singleElement().satisfies(file ->
                 assertThat(file.providerVersion()).isEqualTo("v1"));
