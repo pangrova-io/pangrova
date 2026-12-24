@@ -79,6 +79,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
@@ -667,12 +668,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var oracle = new SparseOracle(root.getSourceScopeSha256().toByteArray(), facts);
         var carrier = facts.stream().filter(fact -> fact.role() == 3).findFirst().orElseThrow();
         var payload = inline ? carrier : facts.stream().filter(fact -> fact.role() == 4).findFirst().orElseThrow();
-        var selected = authority.selectOriginalExtentMedia(scope, identity, List.of(oracle.proof(carrier)));
+        var selected = authority.selectOriginalExtentMedia(scope, identity, List.of(MemberProof.fromWire(oracle.proof(carrier))));
         var selection = org.pangrova.protocol.catalog.NativeLanceBlobCodec.bindExtent(held, catalog,
                 0, 0, 0L, "payload", selected, 65536, 65536, 65536,
                 extentDigest("synthetic fixture role qualification"));
         var payloadProof = oracle.proof(payload);
-        assertThat(authority.selectOriginalExtentMedia(scope, identity, List.of(payloadProof)).receipts())
+        assertThat(authority.selectOriginalExtentMedia(scope, identity, List.of(MemberProof.fromWire(payloadProof))).receipts())
                 .containsExactly(payload.wire());
         var payloadBytes = payload.wire().getRevision().getSizeBytes();
         var plan = org.pangrova.protocol.v2.LanceBlobPlanResult.newBuilder().setSdkJoined(true)
@@ -1187,17 +1188,19 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var chosen = root.getRows() % 256 == 0 ? List.<Fact>of() : facts.stream().filter(fact ->
                 root.getRows() <= 256 || fact.version() == reference.version()).toList();
         var proofs = chosen.stream().map(oracle::proof).toList();
-        var selected = authority.selectOriginalExtentAppendMembers(reservation, grant, proofs);
+        var selected = authority.selectOriginalExtentAppendMembers(reservation, grant,
+                MemberProof.fromWireList(proofs));
         assertThat(selected.receipts()).containsExactlyElementsOf(chosen.stream().map(Fact::wire).toList());
         if (!proofs.isEmpty()) {
             var bad = proofs.get(0).toBuilder().setCreatedVersion(1).setCreatedIntentSha256(ByteString.fromHex(
                     "0".repeat(64))).build();
-            assertThatThrownBy(() -> authority.selectOriginalExtentAppendMembers(reservation, grant, List.of(bad)))
+            assertThatThrownBy(() -> authority.selectOriginalExtentAppendMembers(reservation, grant,
+                    List.of(MemberProof.fromWire(bad))))
                     .isInstanceOf(reference.version() == 1
                             ? IllegalArgumentException.class : IllegalStateException.class);
         } else {
             assertThatThrownBy(() -> authority.selectOriginalExtentAppendMembers(reservation, grant,
-                    List.of(oracle.proof(facts.get(0))))).isInstanceOf(IllegalArgumentException.class);
+                    List.of(MemberProof.fromWire(oracle.proof(facts.get(0)))))).isInstanceOf(IllegalArgumentException.class);
         }
         var witness = LanceBlobExtentSuccessorWitness.newBuilder().addAllTailProofs(proofs)
                 .addAllTailReceipts(selected.receipts());

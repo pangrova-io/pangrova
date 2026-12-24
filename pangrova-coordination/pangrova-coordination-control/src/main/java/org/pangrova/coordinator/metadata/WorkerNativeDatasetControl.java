@@ -1841,17 +1841,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
+            var selectedProofs = org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof
+                    .fromWireList(proofs);
             final SourceExactClosureAuthority.ExtentSelectedMembers selectedMembers;
             if (appendOwner.isPresent()) {
                 var write = appendOwner.orElseThrow();
                 selectedMembers = write.authority().selectOriginalExtentAppendMembers(
-                        write.reservation(), write.grant(), proofs);
+                        write.reservation(), write.grant(), selectedProofs);
             } else if (originalMedia) {
                 selectedMembers = extentAuthority().selectOriginalExtentMedia(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+                        scope, SourceRetentionIdentity.from(snapshot), selectedProofs);
             } else {
                 selectedMembers = extentAuthority().selectOriginalExtent(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+                        scope, SourceRetentionIdentity.from(snapshot), selectedProofs);
             }
             requireSameExtentSnapshot(snapshot, selectedMembers.held());
             if (!selectedMembers.held().closure().equals(held.closure())

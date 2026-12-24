@@ -371,7 +371,7 @@ class NativeLanceBlobExtentCodecTest {
             var held = held(f);
             var selection = f.selection();
             var selected = new SourceExactClosureAuthority.ExtentSelectedMembers(
-                    held, List.of(f.dataProof()), List.of(f.data()));
+                    held, List.of(LanceBlobMemberProofVerifier.MemberProof.fromWire(f.dataProof())), List.of(f.data()));
             assertThat(NativeLanceBlobCodec.bindExtent(held, f.catalog(), 4, 2, 5, "payload",
                     selected, selection.getMetadataBudgetBytes(), selection.getDecodedByteBudget(),
                     selection.getObjectReadBudgetBytes(), selection.getExtentRoleSha256())).isEqualTo(selection);
@@ -441,7 +441,7 @@ class NativeLanceBlobExtentCodecTest {
                     partition.getPartitionId(), partition.getPhysicalRows(),
                     List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/carrier.lance", 100)));
             var selected = new SourceExactClosureAuthority.ExtentSelectedMembers(
-                    held, List.of(f.dataProof()), List.of(f.data()));
+                    held, List.of(LanceBlobMemberProofVerifier.MemberProof.fromWire(f.dataProof())), List.of(f.data()));
             var bound = NativeLanceExtentPartitionCodec.bindSelected(manifest, requirements, selected, List.of("id"));
             assertThat(NativeLanceExtentPartitionCodec.requireSelected(bound).objects()).containsExactly(f.data());
             assertThat(bound.getExactReadReceipts().getPhysicalProjectionList()).containsExactly("id");
@@ -523,7 +523,7 @@ class NativeLanceBlobExtentCodecTest {
                 partition.getPhysicalRows(),
                 List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/carrier.lance", 100)));
         var selected = new SourceExactClosureAuthority.ExtentSelectedMembers(
-                held(f), List.of(f.dataProof()), List.of(f.data()));
+                held(f), List.of(LanceBlobMemberProofVerifier.MemberProof.fromWire(f.dataProof())), List.of(f.data()));
         var bound = NativeLanceExtentPartitionCodec.bindSelected(manifest, requirements, selected, List.of("id"));
         var source = f.snapshot();
         return org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(

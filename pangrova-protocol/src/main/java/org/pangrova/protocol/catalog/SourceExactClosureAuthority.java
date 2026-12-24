@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceBlobExtentPriorNeed;
@@ -127,33 +128,34 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     /** Explicitly selected extent receipts; the selected digest is not a legacy complete seal. */
     final class ExtentSelectedMembers {
         private final ExtentReadSnapshot held;
-        private final List<LanceBlobMemberProof> proofs;
+        private final List<MemberProof> proofs;
         private final List<LanceReadObjectReceipt> receipts;
         private final String selectedMembershipSha256;
 
         /** Recheck bounded receipt framing; only the existing owner operation grants selection. */
-        public ExtentSelectedMembers(ExtentReadSnapshot held, List<LanceBlobMemberProof> proofs,
+        public ExtentSelectedMembers(ExtentReadSnapshot held, List<MemberProof> proofs,
                 List<ExactReceipt> supplied) {
             this.held = Objects.requireNonNull(held);
             this.proofs = List.copyOf(proofs);
             proofs = this.proofs;
             var selected = List.copyOf(supplied);
             var reference = held.snapshot().reference();
-            var root = held.closure().extentPack().root();
+            var extent = held.closure().extentPack();
             var scope = new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(), reference.datasetUri());
             if (proofs.size() != selected.size() || proofs.size() > MAX_SELECTED_MEMBERS
-                    || proofs.size() > root.getDataObjects()) {
+                    || proofs.size() > extent.dataObjects()) {
                 throw new IllegalArgumentException("Invalid bounded original extent selection");
             }
             var verified = new java.util.ArrayList<LanceReadObjectReceipt>(selected.size());
             String previous = "";
             for (int i = 0; i < proofs.size(); i++) {
                 var proof = proofs.get(i);
-                if (proof.getRelativePath().compareTo(previous) <= 0) {
+                if (proof.relativePath().compareTo(previous) <= 0) {
                     throw new IllegalArgumentException("Extent selection differs from its ordered original receipts");
                 }
-                previous = proof.getRelativePath();
-                verified.add(LanceBlobMemberProofVerifier.requireExact(reference, root, proof, selected.get(i)));
+                previous = proof.relativePath();
+                verified.add(LanceBlobMemberProofVerifier.requireExact(
+                        reference, extent.root(), proof.wire(), selected.get(i)));
             }
             this.receipts = List.copyOf(verified);
             var complete = CatalogObjectMembership.verifyExact(scope, selected.stream()
@@ -163,7 +165,7 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
         }
 
         public ExtentReadSnapshot held() { return held; }
-        public List<LanceBlobMemberProof> proofs() { return proofs; }
+        public List<LanceBlobMemberProof> proofs() { return proofs.stream().map(MemberProof::wire).toList(); }
         public List<LanceReadObjectReceipt> receipts() { return receipts; }
         public String selectedMembershipSha256() { return selectedMembershipSha256; }
     }
@@ -236,7 +238,7 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
 
     /** Resolve selected typed receipts under the original retained-media hold. */
     default ExtentSelectedMembers selectOriginalExtentMedia(OriginalInputDefinitionScope scope,
-            SourceRetentionIdentity identity, List<LanceBlobMemberProof> proofs) {
+            SourceRetentionIdentity identity, List<MemberProof> proofs) {
         throw new UnsupportedOperationException("Original typed retained media is not qualified");
     }
 
@@ -259,7 +261,7 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
 
     /** Validate the same original active Query pin and resolve official selected proofs in the same transaction. */
     default ExtentSelectedMembers selectOriginalExtent(OriginalInputDefinitionScope scope,
-            SourceRetentionIdentity identity, List<LanceBlobMemberProof> proofs) {
+            SourceRetentionIdentity identity, List<MemberProof> proofs) {
         throw new UnsupportedOperationException("Original typed extent read is not qualified");
     }
 

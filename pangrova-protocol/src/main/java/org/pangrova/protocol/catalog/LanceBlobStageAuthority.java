@@ -208,7 +208,7 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
     /** Resolve bounded exact selected tail receipts only through their original accepted member owner. */
     default SourceExactClosureAuthority.ExtentSelectedMembers selectOriginalExtentAppendMembers(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
-            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+            List<LanceBlobMemberProofVerifier.MemberProof> proofs) {
         throw new UnsupportedOperationException("Original extent append member witness is unavailable");
     }
 

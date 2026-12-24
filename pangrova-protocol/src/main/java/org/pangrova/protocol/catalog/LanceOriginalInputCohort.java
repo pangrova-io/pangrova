@@ -4,10 +4,17 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobAppendBase;
+import org.pangrova.protocol.v2.LanceBlobMemberProof;
+import org.pangrova.protocol.v2.LanceBlobPlacement;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
 import org.pangrova.protocol.v2.LanceWriteBinding;
@@ -48,6 +55,13 @@ public final class LanceOriginalInputCohort {
 
         public byte[] sha256() { return Sha256Digests.sha256().digest(wireRequest.toByteArray()); }
 
+        /** Exact selected carrier/payload proof plan from the same elected retained-media input. */
+        public Optional<ExtentMediaReceipts> extentMediaReceipts() {
+            var allocation = wireRequest.getAllocation();
+            return allocation.hasRetainedMedia()
+                    ? Optional.of(ExtentMediaReceipts.fromWire(allocation.getRetainedMedia())) : Optional.empty();
+        }
+
         /** Reopen the exact parent already included in the canonical original request. */
         public Optional<LanceBlobAppendParent> appendParent() {
             if (!wireRequest.hasAppendBase()) return Optional.empty();
@@ -55,6 +69,64 @@ public final class LanceOriginalInputCohort {
             LanceBlobExtentProfile.requireLegacyAppend(parent);
             return Optional.of(LanceBlobAppendParent.decode(parent, parent.getSnapshot().getCatalog(), datasetUri,
                     HexFormat.of().formatHex(parent.getSnapshot().getExactRevisionScopeSha256().toByteArray())));
+        }
+    }
+
+    /** The original ordered exact retained-media proofs and expected wire receipts, not a read grant. */
+    public static final class ExtentMediaReceipts {
+        private record MediaReceipt(MemberProof proof, LanceReadObjectReceipt receipt) {}
+
+        private final List<MediaReceipt> selected;
+
+        private ExtentMediaReceipts(List<MediaReceipt> selected) {
+            this.selected = List.copyOf(selected);
+        }
+
+        private static ExtentMediaReceipts fromWire(OriginalArrowRetainedMediaInput media) {
+            var selection = media.getSelection();
+            if (selection.getMemberProofsCount() != selection.getDescriptorObjectsCount()) {
+                throw new IllegalArgumentException("Original extent media lacks its exact carrier proofs");
+            }
+            var selected = new java.util.TreeMap<String, MediaReceipt>();
+            for (int i = 0; i < selection.getMemberProofsCount(); i++) {
+                put(selected, selection.getMemberProofs(i), selection.getDescriptorObjects(i));
+            }
+            if (media.hasPayloadMemberProof()) {
+                put(selected, media.getPayloadMemberProof(), media.getPayload());
+            } else {
+                var inline = selected.get(media.getPayload().getRelativePath());
+                if (inline == null || inline.proof().wire().getRole() != 3
+                        || !inline.receipt().equals(media.getPayload())
+                        || media.getOriginalPlan().getBlobDescriptor().getPlacement()
+                                != LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE) {
+                    throw new IllegalArgumentException("Original extent inline media lacks its exact DATA carrier");
+                }
+            }
+            return new ExtentMediaReceipts(List.copyOf(selected.values()));
+        }
+
+        private static void put(java.util.Map<String, MediaReceipt> selected, LanceBlobMemberProof proof,
+                LanceReadObjectReceipt receipt) {
+            var next = new MediaReceipt(MemberProof.fromWire(proof), receipt);
+            var existing = selected.putIfAbsent(proof.getRelativePath(), next);
+            if (!proof.getRelativePath().equals(receipt.getRelativePath())
+                    || (existing != null && !existing.equals(next))) {
+                throw new IllegalArgumentException("Original extent media carrier receipts disagree");
+            }
+        }
+
+        public List<MemberProof> proofs() {
+            return selected.stream().map(MediaReceipt::proof).toList();
+        }
+
+        /** Compare the exact original canonical wire receipts from the selected authorized creators. */
+        public void requireActual(AcceptedSourceSnapshot reference, List<ExactReceipt> actual) {
+            var encoded = actual.stream()
+                    .map(receipt -> NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), receipt))
+                    .toList();
+            if (!encoded.equals(selected.stream().map(MediaReceipt::receipt).toList())) {
+                throw new IllegalArgumentException("Original extent media differs from its retained creator receipts");
+            }
         }
     }
 

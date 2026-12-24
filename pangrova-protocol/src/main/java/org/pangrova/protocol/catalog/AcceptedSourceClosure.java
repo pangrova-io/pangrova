@@ -26,6 +26,7 @@ public final class AcceptedSourceClosure {
             Objects.requireNonNull(pack);
         }
 
+        public long dataObjects() { return root.getDataObjects(); }
         public long packBytes() { return root.getPackBytes(); }
         public long packIndexBytes() { return root.getPackIndexBytes(); }
         public String sourceScopeSha256() {

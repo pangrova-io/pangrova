@@ -69,6 +69,7 @@ import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
@@ -5232,7 +5233,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override public ExtentSelectedMembers selectOriginalExtentAppendMembers(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected grant, List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+            LanceBlobStageEvidence.Expected grant, List<MemberProof> proofs) {
         var selection = List.copyOf(proofs);
         if (selection.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
             throw new IllegalArgumentException("Original extent append tail exceeds its bounded selected cohort");
@@ -6007,20 +6008,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public ExtentSelectedMembers selectOriginalExtent(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+            List<MemberProof> proofs) {
         return selectOriginalExtent(scope, identity, proofs, SnapshotPinOwner.forBlobRead(scope.executionId()));
     }
 
     @Override public ExtentSelectedMembers selectOriginalExtentMedia(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+            List<MemberProof> proofs) {
         return selectOriginalExtent(scope, identity, proofs,
                 SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()));
     }
 
     private ExtentSelectedMembers selectOriginalExtent(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs, SnapshotPinOwner owner) {
+            List<MemberProof> proofs, SnapshotPinOwner owner) {
         var selection = List.copyOf(proofs);
         if (selection.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
             throw new IllegalArgumentException("Original extent selection exceeds the bounded receipt cohort");

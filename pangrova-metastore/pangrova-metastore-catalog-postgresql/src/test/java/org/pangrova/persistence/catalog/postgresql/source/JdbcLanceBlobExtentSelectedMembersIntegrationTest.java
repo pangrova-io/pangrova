@@ -18,6 +18,7 @@ import org.pangrova.query.api.exception.ExecutionOwnerLostException;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceBlobMemberProof;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -95,21 +96,21 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             var proofs = facts.stream().map(oracle::proof).toList();
             c.setAutoCommit(false);
             var observed = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
-            var selected = JdbcLanceBlobExtentSelectedMembers.selected(observed.connection(), accepted, proofs);
+            var selected = selectedWire(observed.connection(), accepted, proofs);
             assertThat(selected).containsExactlyElementsOf(facts.stream().map(Fact::wire).toList());
             assertThat(observed.statements()).hasSize(3).noneMatch(sql -> sql.contains("closure_members"));
             assertThat(proofs).allMatch(proof -> proof.getSparseProof().size() > 2);
-            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of())).isEmpty();
-            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(proofs.get(0))))
+            assertThat(selectedWire(c, accepted, List.of())).isEmpty();
+            assertThat(selectedWire(c, accepted, List.of(proofs.get(0))))
                     .containsExactly(facts.get(0).wire());
-            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted,
+            assertThatThrownBy(() -> selectedWire(c, accepted,
                     List.of(proofs.get(0), proofs.get(0)))).isInstanceOf(IllegalStateException.class);
             assertOrdinaryMismatches(c, accepted, proofs, prior.version(), legacy);
             var extra = proofs.get(proofs.size() - 1).toBuilder().setRelativePath("data/zz-extra.lance").build();
             var excessive = new ArrayList<>(proofs);
             excessive.add(extra);
             var tooMany = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
-            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
+            assertThatThrownBy(() -> selectedWire(
                     tooMany.connection(), accepted, excessive))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(tooMany.statements()).hasSize(2);
@@ -149,12 +150,12 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
         var identity = SourceRetentionIdentity.from(accepted);
         verifyTrainingOwnerProfile(authority, scope, key, reservation.baseSnapshot().orElseThrow(), accepted,
                 originalSemantic);
-        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         var held = authority.pinOriginalExtent(scope, identity);
         assertThat(held.snapshot().reference().membershipId()).isEqualTo(accepted.membershipId());
         assertThat(held.semanticSchemaSha256()).isEqualTo(originalSemantic);
-        var selected = authority.selectOriginalExtent(scope, identity, proofs);
+        var selected = authority.selectOriginalExtent(scope, identity, MemberProof.fromWireList(proofs));
         assertThat(selected.receipts()).containsExactlyElementsOf(expected);
         assertThat(Sha256Digests.isSha256Hex(selected.selectedMembershipSha256())).isTrue();
         var actual = new ArrayList<ExactReceipt>();
@@ -168,20 +169,20 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 first.revision().scopeSha256(), first.revision().objectKey(), "another-original-version",
                 first.revision().sizeBytes()), first.sha256()));
         assertThatThrownBy(() -> new org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentSelectedMembers(
-                held, proofs, actual)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> authority.selectOriginalExtent(another, identity, proofs))
+                held, MemberProof.fromWireList(proofs), actual)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> authority.selectOriginalExtent(another, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         verifyOriginalMediaOwner(authority, scope, another, key, identity,
                 SourceRetentionIdentity.from(reservation.baseSnapshot().orElseThrow()), proofs, expected);
         // The legacy reader never inherits the typed route or its pin.
         assertThatThrownBy(() -> authority.acceptedExactClosure(accepted)).isInstanceOf(IllegalStateException.class);
         authority.unpinRetainedSnapshot(key, identity, SnapshotPinOwner.forBlobRead(read));
-        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> authority.pinOriginalExtent(scope, identity))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(anchors.release(owner)).isTrue();
-        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(ExecutionOwnerLostException.class);
     }
 
@@ -191,24 +192,24 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             SourceRetentionIdentity historical, List<LanceBlobMemberProof> proofs,
             List<LanceReadObjectReceipt> expected) {
         // An existing ordinary BlobRead pin is not the original retained-media APPEND owner.
-        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> authority.pinOriginalExtentMedia(scope, historical))
                 .isInstanceOf(RuntimeException.class);
         var held = authority.pinOriginalExtentMedia(scope, identity);
         assertThat(held.snapshot().reference().membershipId()).isEqualTo(identity.membershipId());
-        var selected = authority.selectOriginalExtentMedia(scope, identity, proofs);
+        var selected = authority.selectOriginalExtentMedia(scope, identity, MemberProof.fromWireList(proofs));
         assertThat(selected.receipts()).containsExactlyElementsOf(expected);
-        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(another, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(another, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         var altered = proofs.get(0).toBuilder().setCreatedIntentSha256(ByteString.fromHex("0".repeat(64))).build();
-        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, List.of(altered)))
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, MemberProof.fromWireList(List.of(altered))))
                 .isInstanceOf(RuntimeException.class);
         authority.unpinRetainedSnapshot(key, identity, SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()));
-        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, proofs))
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, MemberProof.fromWireList(proofs)))
                 .isInstanceOf(IllegalStateException.class);
         // Releasing media ownership leaves the ordinary query hold intact.
-        assertThat(authority.selectOriginalExtent(scope, identity, proofs).receipts())
+        assertThat(authority.selectOriginalExtent(scope, identity, MemberProof.fromWireList(proofs)).receipts())
                 .containsExactlyElementsOf(expected);
     }
 
@@ -274,11 +275,18 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 .findFirst().orElseThrow();
         var outdated = current.toBuilder().setCreatedVersion(formerVersion)
                 .setCreatedIntentSha256(ByteString.fromHex(formerIntent)).build();
-        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(outdated)))
+        assertThatThrownBy(() -> selectedWire(c, accepted, List.of(outdated)))
                 .isInstanceOf(IllegalStateException.class);
         var incompatible = current.toBuilder().setSparseProof(ByteString.copyFrom(new byte[]{0, 0})).build();
-        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(incompatible)))
+        assertThatThrownBy(() -> selectedWire(c, accepted, List.of(incompatible)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static List<LanceReadObjectReceipt> selectedWire(Connection c,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted, List<LanceBlobMemberProof> proofs)
+            throws Exception {
+        return JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, MemberProof.fromWireList(proofs)).stream()
+                .map(receipt -> wire(accepted.datasetUri(), receipt)).toList();
     }
 
     record Fact(LanceReadObjectReceipt wire, int role, long version, byte[] creator) {}

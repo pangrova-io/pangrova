@@ -56,6 +56,7 @@ import org.pangrova.protocol.v2.LanceBlobExtentProofRequest;
 import org.pangrova.protocol.v2.LanceBlobExtentProofResult;
 import org.pangrova.protocol.v2.LanceBlobExtentRoot;
 import org.pangrova.protocol.v2.LanceBlobMemberProof;
+import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.v2.LancePartitionObjectRequirement;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.RuntimeCommand;
@@ -168,13 +169,13 @@ class WorkerNativeExtentScalarReadTest {
                             assertThat(args[0]).isEqualTo(scope);
                             assertThat(args[1]).isEqualTo(SourceRetentionIdentity.from(source));
                             var selected = (List<?>) args[2];
-                            if (selected.equals(List.of(dataProof))) {
+                            if (selected.equals(List.of(MemberProof.fromWire(dataProof)))) {
                                 yield new SourceExactClosureAuthority.ExtentSelectedMembers(
-                                        held, List.of(dataProof), List.of(carrier));
+                                        held, List.of(MemberProof.fromWire(dataProof)), List.of(carrier));
                             }
-                            assertThat(selected).isEqualTo(List.of(payloadProof));
+                            assertThat(selected).isEqualTo(List.of(MemberProof.fromWire(payloadProof)));
                             yield new SourceExactClosureAuthority.ExtentSelectedMembers(
-                                    held, List.of(payloadProof), List.of(media));
+                                    held, List.of(MemberProof.fromWire(payloadProof)), List.of(media));
                         }
                         case "releaseOriginalMediaBeforeWrite" -> {
                             assertThat(closed.get() && drained.get() && active.get() == 0).isTrue();
@@ -523,8 +524,9 @@ class WorkerNativeExtentScalarReadTest {
                             yield held;
                         }
                         case "selectOriginalExtent" -> {
-                            assertThat(args).containsExactly(scope, SourceRetentionIdentity.from(source), List.of(proof));
-                            yield new SourceExactClosureAuthority.ExtentSelectedMembers(held, List.of(proof), List.of(data));
+                            assertThat(args).containsExactly(scope, SourceRetentionIdentity.from(source), List.of(MemberProof.fromWire(proof)));
+                            yield new SourceExactClosureAuthority.ExtentSelectedMembers(held,
+                                    List.of(MemberProof.fromWire(proof)), List.of(data));
                         }
                         case "unpinRetainedSnapshot" -> {
                             assertThat(closed.get() && drained.get() && active.get() == 0).isTrue();

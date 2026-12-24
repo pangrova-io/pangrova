@@ -31,8 +31,59 @@ public final class LanceBlobMemberProofVerifier {
 
     private LanceBlobMemberProofVerifier() {}
 
+    /** Immutable original sparse proof; semantic lookup fields are available without exposing wire ownership. */
+    public static final class MemberProof {
+        private final LanceBlobMemberProof wire;
+
+        private MemberProof(LanceBlobMemberProof wire) {
+            this.wire = Objects.requireNonNull(wire);
+        }
+
+        public static MemberProof fromWire(LanceBlobMemberProof wire) {
+            return new MemberProof(wire);
+        }
+
+        public static java.util.List<MemberProof> fromWireList(java.util.List<LanceBlobMemberProof> supplied) {
+            return supplied.stream().map(MemberProof::fromWire).toList();
+        }
+
+        public String relativePath() { return wire.getRelativePath(); }
+        public long createdVersion() { return wire.getCreatedVersion(); }
+        public String createdIntentSha256() {
+            return HexFormat.of().formatHex(wire.getCreatedIntentSha256().toByteArray());
+        }
+
+        /** The only two eligible original retained creator roles. */
+        public String role() {
+            return switch (wire.getRole()) {
+                case DATA -> "DATA";
+                case MEDIA -> "MEDIA";
+                default -> throw invalid();
+            };
+        }
+
+        public void requireShape(AcceptedSourceSnapshot reference) {
+            LanceBlobMemberProofVerifier.requireShape(reference, wire);
+        }
+
+        /** Return the same exact original creator receipt only after the canonical sparse proof verifies. */
+        public ExactReceipt verifyExact(AcceptedSourceSnapshot reference, AcceptedSourceClosure.ExtentPack extent,
+                ExactReceipt receipt) {
+            LanceBlobMemberProofVerifier.requireExact(reference, extent.root(), wire, receipt);
+            return receipt;
+        }
+
+        LanceBlobMemberProof wire() { return wire; }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof MemberProof that && wire.equals(that.wire);
+        }
+
+        @Override public int hashCode() { return wire.hashCode(); }
+    }
+
     /** Validate the exact original proof before any caller performs its bounded catalog lookup. */
-    public static void requireShape(AcceptedSourceSnapshot reference, LanceBlobMemberProof proof) {
+    static void requireShape(AcceptedSourceSnapshot reference, LanceBlobMemberProof proof) {
         Objects.requireNonNull(reference);
         Objects.requireNonNull(proof);
         String path = proof.getRelativePath();
@@ -51,7 +102,7 @@ public final class LanceBlobMemberProofVerifier {
      * Rebuild the exact original root from the catalog's canonical receipt and a bounded sparse proof.
      * The caller must separately retain the accepted publication and bind the receipt to its original creator.
      */
-    public static LanceReadObjectReceipt requireExact(AcceptedSourceSnapshot reference, LanceBlobExtentRoot root,
+    static LanceReadObjectReceipt requireExact(AcceptedSourceSnapshot reference, LanceBlobExtentRoot root,
             LanceBlobMemberProof proof, ExactReceipt receipt) {
         LanceBlobExtentProfile.requireRoot(root, reference);
         requireShape(reference, proof);
