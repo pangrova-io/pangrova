@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -35,12 +36,14 @@ public record IcebergOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBind
 
     /** Install the same explicitly qualified role against its existing host catalog and original journal. */
     public OriginalSdkWriteRuntime open(PluginConnectorHandleFactory plugins, SecretResolver secrets,
-            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs) {
-        return openRuntime(plugins, secrets, models, data, catalogs);
+            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs,
+            Function<String, Optional<ExecutionAnchor>> currentOwner) {
+        return openRuntime(plugins, secrets, models, data, catalogs, currentOwner);
     }
 
     IcebergOriginalSdkWriteRuntime openRuntime(PluginConnectorHandleFactory plugins, SecretResolver secrets,
-            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs) {
-        return new IcebergOriginalSdkWriteRuntime(this, plugins, secrets, models, data, catalogs);
+            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs,
+            Function<String, Optional<ExecutionAnchor>> currentOwner) {
+        return new IcebergOriginalSdkWriteRuntime(this, plugins, secrets, models, data, catalogs, currentOwner);
     }
 }

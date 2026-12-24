@@ -606,7 +606,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
         var originalRole = new org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment(
                 (actual, tenant) -> binding.equals(actual) && "tenant".equals(tenant), drafts);
-        var original = originalRole.open(authority, db);
+        var original = originalRole.open(authority, db, new JdbcExecutionAnchorStore(db)::current);
         String sql = "CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
                 + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
         try (var statement = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
@@ -716,7 +716,21 @@ public class PaimonIssuedWorkerIntegrationTest {
                     if (round == 7) {
                         interruptPublication(db, () -> original.commit(owner, descriptor, issued.handle(), intent));
                     }
-                    recoverNonemptyAppend(db, originalRole.open(discover(db), db), descriptor, catalog, table,
+                    var anchors = new JdbcExecutionAnchorStore(db);
+                    var unrelated = anchors.tryAcquire(UUID.randomUUID().toString(), "unrelated",
+                            UUID.randomUUID().toString(), Duration.ofMinutes(2)).orElseThrow();
+                    try {
+                        var misrouted = originalRole.open(discover(db), db,
+                                ignored -> anchors.current(unrelated.executionId()));
+                        int beforeLookup = providerRequests.getAsInt();
+                        assertThat(misrouted.recover(descriptor, issued.handle(), intent, unrelated.fencingToken()))
+                                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.DEFERRED);
+                        assertThat(providerRequests.getAsInt()).isEqualTo(beforeLookup);
+                    } finally {
+                        assertThat(anchors.release(unrelated)).isTrue();
+                    }
+                    recoverNonemptyAppend(db, originalRole.open(discover(db), db, anchors::current),
+                            descriptor, catalog, table,
                             providerRequests, owner, issued, intent, plan, round == 7);
                     continue;
                 }

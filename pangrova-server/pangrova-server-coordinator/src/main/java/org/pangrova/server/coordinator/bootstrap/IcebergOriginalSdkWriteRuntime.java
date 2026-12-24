@@ -21,7 +21,6 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWri
 import org.pangrova.persistence.catalog.postgresql.source.JdbcWriteCommitObjectAuthority;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -71,19 +70,20 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     private final CurrentModelAuthority models;
     private final DataSource data;
     private final Function<String, Optional<CatalogDescriptor>> catalogs;
-    private final JdbcExecutionAnchorStore owners;
+    private final Function<String, Optional<ExecutionAnchor>> currentOwner;
     private final JdbcIcebergOriginalWriteReads reads;
 
     IcebergOriginalSdkWriteRuntime(IcebergOriginalSdkWriteDeployment deployment,
             PluginConnectorHandleFactory plugins, org.pangrova.security.api.secret.SecretResolver secrets,
-            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs) {
+            CurrentModelAuthority models, DataSource data, Function<String, Optional<CatalogDescriptor>> catalogs,
+            Function<String, Optional<ExecutionAnchor>> currentOwner) {
         this.deployment = Objects.requireNonNull(deployment);
         this.plugins = Objects.requireNonNull(plugins);
         this.secrets = Objects.requireNonNull(secrets);
         this.models = Objects.requireNonNull(models);
         this.data = Objects.requireNonNull(data);
         this.catalogs = Objects.requireNonNull(catalogs);
-        owners = new JdbcExecutionAnchorStore(data);
+        this.currentOwner = Objects.requireNonNull(currentOwner);
         reads = new JdbcIcebergOriginalWriteReads(data);
     }
 
@@ -238,8 +238,9 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     @Override public WriteRecoveryOutcome recoverCreate(CatalogDescriptor descriptor, WriteCommitEntry intent,
             long claimedToken) {
         if (!supportsCreateRecovery(descriptor, intent)) return WriteRecoveryOutcome.QUARANTINED;
-        var owner = owners.current(intent.queryId()).orElse(null);
-        if (owner == null || claimedToken != owner.fencingToken()
+        var owner = currentOwner.apply(intent.queryId()).orElse(null);
+        if (owner == null || !owner.executionId().equals(intent.queryId())
+                || claimedToken != owner.fencingToken()
                 || owner.fencingToken() < intent.executionFencingToken()
                 || owner.fencingToken() == intent.executionFencingToken() && !sameOwner(owner, intent)) {
             return WriteRecoveryOutcome.DEFERRED;
@@ -406,8 +407,9 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         if (intent.cdcSource() != null && !supportsCdcRecovery(descriptor, handle, intent)) {
             return WriteRecoveryOutcome.QUARANTINED;
         }
-        var owner = owners.current(intent.queryId()).orElse(null);
-        if (owner == null || claimedToken != owner.fencingToken()
+        var owner = currentOwner.apply(intent.queryId()).orElse(null);
+        if (owner == null || !owner.executionId().equals(intent.queryId())
+                || claimedToken != owner.fencingToken()
                 || owner.fencingToken() < intent.executionFencingToken()
                 || owner.fencingToken() == intent.executionFencingToken() && !sameOwner(owner, intent)) {
             return WriteRecoveryOutcome.DEFERRED;

@@ -501,7 +501,8 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Original SDK writes require their durable original host");
             }
             originalPaimonRuntime = originalSdkWriteDeployment.openRuntime(
-                    paimonCatalogFactory.orElseThrow(), metadataDataSource);
+                    paimonCatalogFactory.orElseThrow(), metadataDataSource,
+                    ha.haService()::currentDurableExecutionAnchor);
             originalRoles.add(originalPaimonRuntime);
         }
         if (originalIcebergWriteDeployment != null) {
@@ -512,7 +513,8 @@ public final class CoordinatorBootstrap {
             }
             originalIcebergRuntime = originalIcebergWriteDeployment.openRuntime(
                     connectorHandleFactory, secretResolver, modelAuthority, metadataDataSource,
-                    metadataBootstrap.catalogRegistry()::getCatalogDescriptor);
+                    metadataBootstrap.catalogRegistry()::getCatalogDescriptor,
+                    ha.haService()::currentDurableExecutionAnchor);
             originalRoles.add(originalIcebergRuntime);
         }
         if (!originalRoles.isEmpty()) {

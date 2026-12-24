@@ -7,12 +7,14 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import javax.sql.DataSource;
 
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.BiPredicate;
 
 /** Explicit trusted deployment role; ordinary startup neither installs nor discovers this qualification. */
@@ -32,13 +34,15 @@ public record PaimonOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBindi
                         "Original SDK writes require the installed Paimon format"));
     }
 
-    /** Install against the existing durable original query host, never against a caller-selected storage owner. */
-    public OriginalSdkWriteRuntime open(PaimonAuthoritativeCatalogFactory catalogs, DataSource data) {
-        return openRuntime(catalogs, data);
+    /** Install against the original durable host with its explicit authoritative current-owner reader. */
+    public OriginalSdkWriteRuntime open(PaimonAuthoritativeCatalogFactory catalogs, DataSource data,
+            Function<String, Optional<ExecutionAnchor>> currentOwner) {
+        return openRuntime(catalogs, data, currentOwner);
     }
 
-    PaimonOriginalSdkWriteRuntime openRuntime(PaimonAuthoritativeCatalogFactory catalogs, DataSource data) {
-        return new PaimonOriginalSdkWriteRuntime(this, catalogs, new JdbcExecutionAnchorStore(data),
+    PaimonOriginalSdkWriteRuntime openRuntime(PaimonAuthoritativeCatalogFactory catalogs, DataSource data,
+            Function<String, Optional<ExecutionAnchor>> currentOwner) {
+        return new PaimonOriginalSdkWriteRuntime(this, catalogs, currentOwner,
                 new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications(data));
     }
 
