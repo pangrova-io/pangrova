@@ -95,6 +95,21 @@ class GenerationStageGraphTest {
         assertThatThrownBy(() -> graph.requireStage(99)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void terminalSourceReservationIsDurableButExchangeOnlyTerminalRemainsUnqualified() {
+        var terminal = stage(0, 1, GenerationPageKind.RELATIONAL_PARTITION, true);
+        assertThatThrownBy(() -> terminal.withExactSourceReadBytesPerTask(100))
+                .isInstanceOf(IllegalArgumentException.class);
+        var local = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                terminal.planBytes(), terminal.template(), List.of("lake.raw.events"), List.of("id"), true)
+                .withExactSourceReadBytesPerTask(1024);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(local), List.of(), List.of());
+        assertThat(GenerationStageGraphCodec.decode(GenerationStageGraphCodec.encode(graph),
+                GenerationStageGraphCodec.sha256(graph)).requireStage(0).exactSourceReadBytesPerTask())
+                .isEqualTo(1024);
+    }
+
     @Test void rejectsPartialBarriersPurposeMismatchAndDetachedCompute() {
         assertThatThrownBy(() -> new GenerationStageGraph.Exchange("exchange", 1, 0,
                 GenerationExchangeDistribution.SINGLETON, List.of(), 1,

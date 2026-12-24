@@ -3,6 +3,7 @@
 #include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
+#include "command/task/RetainedTerminalExportContract.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/OrdinaryFileAllocation.h"
@@ -723,17 +724,17 @@ void parseSchemaEvolution(
 // ordinary READ contract. The existing artifact binding validation still
 // verifies the terminal sink, original dependency vector and task authority.
 bool retainedTerminalExport(const proto::TaskRequest& request) {
-  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT || request.operator_bindings_size() != 1 ||
+  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT ||
       request.execution_options().direct_result_output() || request.deadline_epoch_ms() == 0 ||
       request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().native_memory_bytes() == 0 ||
       request.attempt().control_epoch() == 0 ||
       request.attempt().fencing_token() == 0 || !request.attempt().has_execution_owner()) return false;
   const auto& owner = request.attempt().execution_owner();
-  const auto& binding = request.operator_bindings(0);
-  const auto& output = binding.output_artifact();
+  const auto* binding = retained::retainedTerminalSink(request);
+  if (binding == nullptr) return false;
+  const auto& output = binding->output_artifact();
   return !owner.owner_id().empty() && !owner.owner_incarnation().empty() && owner.fencing_token() != 0 &&
-      binding.has_output_artifact() && output.has_tabular_output_schema() &&
-      output.execution_kind() == proto::ARTIFACT_EXECUTION_KIND_EXPORT &&
+      output.has_tabular_output_schema() && output.execution_kind() == proto::ARTIFACT_EXECUTION_KIND_EXPORT &&
       output.work_kind() == proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
 }
 
@@ -762,7 +763,7 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
   uint64_t bytes = 0;
   bool retained = false;
   bool ordinary = false;
-  const uint64_t grant = request.resource_grant().object_store_read_bytes();
+  const uint64_t grant = retained::exactSourceReadGrant(request);
   auto charge = [&](const proto::ExactObjectRevisionRef& revision) {
     if (!retainedExportStage(request) || !revision.has_size_bytes() ||
         revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 || revision.size_bytes() > grant - bytes) {

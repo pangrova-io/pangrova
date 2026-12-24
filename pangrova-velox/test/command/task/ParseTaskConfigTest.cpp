@@ -26,6 +26,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/EmbeddingVectorContract.h"
 #include "command/task/TaskRequestParser.h"
+#include "command/task/RetainedTerminalExportContract.h"
 #include "engine/split/CopyFileCache.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
@@ -3206,6 +3207,41 @@ TEST(ParseTaskConfigTest, AcceptsFencedBudgetedDiskAnnBackgroundBuild) {
   export_request.clear_worker_local_storage_bindings();
   export_request.mutable_operator_bindings(0)->mutable_output_artifact()->clear_storage_authority();
   EXPECT_THROW(taskConfigFromRequest(export_request, kIndexAdmissionDigest), std::runtime_error);
+}
+
+TEST(ParseTaskConfigTest, TypedRetainedSinkAllowsOnlyOriginalGeneratedOverlaysAndSeparateSourceGrant) {
+  auto request = validRequest();
+  request.set_task_kind(proto::TASK_KIND_BACKGROUND_EXPORT);
+  auto* sink = request.add_operator_bindings();
+  sink->set_plan_node_id("typed-sink");
+  *sink->mutable_capability() = pangrova::capability::typedTabularExportDescriptor().ref();
+  sink->mutable_output_artifact()->mutable_tabular_output_schema();
+  sink->mutable_output_artifact()->add_tabular_output_logical_types();
+  sink->mutable_resources()->set_object_store_read_bytes(100);
+  auto* overlay = request.add_operator_bindings();
+  overlay->set_plan_node_id("generated");
+  *overlay->mutable_capability() = pangrova::capability::generatedValuesBackgroundOverlayDescriptor().ref();
+  overlay->mutable_resources()->set_object_store_read_bytes(70);
+  auto* artifact = overlay->add_artifacts();
+  artifact->set_artifact_type("GENERATED_COLUMN_VALUES");
+  *artifact->mutable_format() = pangrova::capability::generatedValuesArtifactFormat();
+  *artifact->mutable_row_locator() = pangrova::capability::physicalRowLocatorContract();
+  request.mutable_resource_grant()->set_object_store_read_bytes(370);
+  ASSERT_EQ(pangrova::jni::retained::retainedTerminalSink(request), sink);
+  EXPECT_EQ(pangrova::jni::retained::exactSourceReadGrant(request), 200);
+  auto insufficient = request;
+  insufficient.mutable_resource_grant()->set_object_store_read_bytes(169);
+  EXPECT_THROW(pangrova::jni::retained::exactSourceReadGrant(insufficient), std::runtime_error);
+  auto unrelated = request;
+  *unrelated.mutable_operator_bindings(1)->mutable_capability() =
+      pangrova::capability::generatedValuesOverlayDescriptor().ref();
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(unrelated), nullptr);
+  auto duplicate = request;
+  duplicate.mutable_operator_bindings(1)->set_plan_node_id("typed-sink");
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(duplicate), nullptr);
+  auto extra_output = request;
+  extra_output.mutable_operator_bindings(1)->mutable_output_artifact();
+  EXPECT_EQ(pangrova::jni::retained::retainedTerminalSink(extra_output), nullptr);
 }
 
 TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {

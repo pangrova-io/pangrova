@@ -768,6 +768,44 @@ class ExactSourceReadContractTest {
                 .hasMessageContaining("original retained source");
     }
 
+    @Test
+    void typedTerminalExactSourceCannotBorrowGeneratedOverlayOrSinkReadGrants() {
+        var exact = ExactSourceReadContract.attachIceberg(split(URI), revision(StorageType.S3, "version"),
+                "s3://bucket/warehouse");
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("id")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED))));
+        var read = io.substrait.proto.ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "db", "records")));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(io.substrait.proto.Rel.newBuilder().setRead(read)).addNames("id"))).build();
+        var projection = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalProjection(plan);
+        var task = org.pangrova.protocol.v2.TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .addSplits(exact).addOperatorBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                                .setObjectStoreReadBytes(100))
+                        .setOutputArtifact(org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                                .addTabularOutputLogicalTypes(org.pangrova.protocol.v2.ResultColumnLogicalType
+                                        .getDefaultInstance())))
+                .addOperatorBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                                .setObjectStoreReadBytes(70)));
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE + 170);
+        assertThatCode(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).doesNotThrowAnyException();
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE + 169);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).hasMessageContaining("bounded exact-read grant");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(SIZE);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requireRetainedReadBudget(
+                task.build(), projection)).hasMessageContaining("bounded exact-read grant");
+    }
+
     private static DataSplit split(String location) {
         var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
                 "iceberg", "lake.db.records", "1", location, location, 0, SIZE, Map.of(),

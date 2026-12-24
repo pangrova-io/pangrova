@@ -376,7 +376,15 @@ public final class NativeDatasetReadPlanCodec {
                 bytes = Math.addExact(bytes, object.revision().sizeBytes());
             }
         }
-        if (bytes <= 0 || bytes > request.getResourceGrant().getObjectStoreReadBytes()) {
+        long available = request.getResourceGrant().getObjectStoreReadBytes();
+        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                && request.getOperatorBindingsList().stream().anyMatch(binding ->
+                        binding.getOutputArtifact().getTabularOutputLogicalTypesCount() != 0)) {
+            for (var binding : request.getOperatorBindingsList()) {
+                available = Math.subtractExact(available, binding.getResources().getObjectStoreReadBytes());
+            }
+        }
+        if (bytes <= 0 || bytes > available) {
             throw new IllegalArgumentException("Retained export exceeds its original bounded exact-read grant");
         }
     }

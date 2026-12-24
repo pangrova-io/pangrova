@@ -140,6 +140,16 @@ final class FeatureExportStageGraph {
         });
     }
 
+    private static boolean exactSource(GenerationSplit split) {
+        try {
+            var data = DataSplit.parseFrom(split.canonicalSplitBytes());
+            return org.pangrova.protocol.source.ExactSourceReadContract.requiresExactFileReader(data)
+                    || org.pangrova.protocol.source.ExactSourceReadContract.requiresRetainedPartitionReader(data);
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Typed source allocation lacks exact canonical split bytes", failure);
+        }
+    }
+
     private static long scanWork(GenerationSplit split) {
         try {
             var data = DataSplit.parseFrom(split.canonicalSplitBytes());
@@ -246,6 +256,16 @@ final class FeatureExportStageGraph {
                     stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs());
             if (!terminal && !stage.sources().isEmpty()) {
                 frozenStage = frozenStage.withExactSourceReadBytesPerTask(retainedComputeSourceReadBytesPerTask);
+            } else if (terminal && !stage.sources().isEmpty()
+                    && sink.getOutputArtifact().getTabularOutputLogicalTypesCount() != 0
+                    && stageSplits(stage, sources).stream().anyMatch(FeatureExportStageGraph::exactSource)) {
+                // The original terminal read allowance is also the maximum independently reserved
+                // physical-source bytes. It cannot be borrowed from generated overlays or sink verification.
+                long sourceBudget = sink.getResources().getObjectStoreReadBytes();
+                if (sourceBudget <= 0) {
+                    throw new IllegalArgumentException("Typed terminal requires its explicit source read allowance");
+                }
+                frozenStage = frozenStage.withExactSourceReadBytesPerTask(sourceBudget);
             }
             stages.add(frozenStage);
             var allocations = independentAllocation.map(TrainingExportPartitionPlanner.Allocation::pages)

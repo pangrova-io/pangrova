@@ -372,6 +372,13 @@ final class DurableTabularExportPlanner {
         if (logicalTypes.isEmpty() != typedInventory.isEmpty()) {
             throw validation("Typed Dataset requires its independently accepted Native inventory");
         }
+        if (!logicalTypes.isEmpty()) {
+            // Different lease accounting must not silently reuse an old durable job and its immutable graph.
+            var digest = Sha256Digests.sha256();
+            Sha256Digests.updateUtf8Frame(digest, "typed-terminal-exact-source-reservation-v1");
+            Sha256Digests.updateUtf8Frame(digest, allocationDigest);
+            allocationDigest = HexFormat.of().formatHex(digest.digest());
+        }
         var logicalDigest = physicalSchema == null ? "" : HexFormat.of().formatHex(
                 org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(physicalSchema, logicalTypes)
                         .toByteArray());
