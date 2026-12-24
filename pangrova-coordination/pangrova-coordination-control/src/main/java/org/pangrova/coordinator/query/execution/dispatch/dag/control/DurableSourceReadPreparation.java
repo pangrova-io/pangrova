@@ -180,8 +180,9 @@ public final class DurableSourceReadPreparation {
             var output = binding.getOutputArtifact();
             return output.hasStorageAuthority() && output.getArtifactType().equals("TABULAR_EXPORT")
                     && output.getTabularOutputLogicalTypesCount() != 0
-                    && org.pangrova.protocol.storage.ArtifactStorageAuthorityContract
-                            .isOssCandidate(output.getStorageAuthority());
+                    && (org.pangrova.protocol.storage.ArtifactStorageAuthorityContract
+                            .isOssCandidate(output.getStorageAuthority()) || request.getSplitsList().stream().anyMatch(
+                                    org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead));
         });
         if (!oss) return worker -> true;
         var ids = java.util.Set.copyOf(typedOssWorkers.apply(job));

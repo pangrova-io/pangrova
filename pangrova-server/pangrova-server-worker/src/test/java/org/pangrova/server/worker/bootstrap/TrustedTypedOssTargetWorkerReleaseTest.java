@@ -35,7 +35,8 @@ class TrustedTypedOssTargetWorkerReleaseTest {
         var key = Files.write(root.resolve("key.der"), keys.getPublic().getEncoded());
         var role = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED,
                 release, artifacts, "typed-worker", digest(report),
-                Set.of("ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2:worker-1", "LANCE:S3:OSS:INDEPENDENT_TARGET_V2:worker-2"));
+                Set.of("ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2:worker-1", "LANCE:S3:OSS:INDEPENDENT_TARGET_V2:worker-2",
+                        "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:worker-source"));
         var signer = Signature.getInstance("Ed25519");
         signer.initSign(keys.getPrivate());
         signer.update(role.canonicalPayload());
@@ -51,6 +52,10 @@ class TrustedTypedOssTargetWorkerReleaseTest {
         assertThat(verified.typedOssTargetEnrollment("worker-2").orElseThrow().sourceProviders())
                 .containsExactly("lance");
         assertThat(verified.typedOssTargetEnrollment("worker-3")).isEmpty();
+        var source = verified.typedOssTargetEnrollment("worker-source").orElseThrow();
+        assertThat(source.icebergOssSource()).isTrue();
+        assertThat(source.sourceProviders()).isEmpty();
+        assertThat(verified.typedOssTargetEnrollment("worker-1").orElseThrow().icebergOssSource()).isFalse();
         Files.writeString(worker, "different actual packaged Worker bytes");
         assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.verify(key, path, coordinator, worker))
                 .isInstanceOf(java.security.GeneralSecurityException.class);

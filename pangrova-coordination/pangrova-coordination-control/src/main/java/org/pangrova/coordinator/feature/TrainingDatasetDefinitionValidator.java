@@ -233,6 +233,10 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     Definition enrollIndependentTypedTarget(Definition base, String binding, boolean oss) {
+        return enrollIndependentTypedTarget(base, binding, oss, false);
+    }
+
+    Definition enrollIndependentTypedTarget(Definition base, String binding, boolean oss, boolean ossSource) {
         if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
                 || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(binding)
                 || DatasetTypedMaterializedQualification.inventory(base.canonicalJson()).isPresent()
@@ -241,7 +245,8 @@ final class TrainingDatasetDefinitionValidator {
         }
         try {
             var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
-            tree.put(oss ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+            tree.put(ossSource ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_SOURCE
+                    : oss ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
                     : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET, binding);
             String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
             return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
@@ -261,10 +266,11 @@ final class TrainingDatasetDefinitionValidator {
         var target = DatasetTypedMaterializedQualification.independentTarget(logical).orElseThrow();
         try {
             var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
-            tree.remove(target.oss() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+            tree.remove(target.ossSource() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_SOURCE
+                    : target.oss() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
                     : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET);
-            var base = validatePublic(CanonicalJsonMapper.writeValueAsString(tree), false, true);
-            var restored = enrollIndependentTypedTarget(base, target.binding(), target.oss());
+            var base = validatePublic(CanonicalJsonMapper.writeValueAsString(tree), false, true, target.ossSource());
+            var restored = enrollIndependentTypedTarget(base, target.binding(), target.oss(), target.ossSource());
             if (!restored.sha256().equals(logical.definitionSha256())
                     || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
                 throw invalid("Independent typed target differs from its original immutable Dataset");
@@ -290,7 +296,13 @@ final class TrainingDatasetDefinitionValidator {
 
     /** A separate trusted deployment role is required even when ordinary materialized is qualified. */
     Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified) {
-        return validate(raw, materializedQualified, typedQualified && generatedExportConfigured);
+        return validatePublic(raw, materializedQualified, typedQualified, false);
+    }
+
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified,
+            boolean physicalTypedQualified) {
+        return validate(raw, materializedQualified, typedQualified
+                && (generatedExportConfigured || physicalTypedQualified));
     }
 
     /** New CREATE admission only; the historical definition reader retains its original canonical extent. */

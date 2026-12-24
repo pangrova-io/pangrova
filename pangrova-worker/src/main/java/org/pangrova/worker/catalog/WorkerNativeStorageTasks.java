@@ -39,12 +39,24 @@ public final class WorkerNativeStorageTasks {
     public static TaskRequest prepareManagedOssRead(TaskRequest request, WorkerCatalogRuntime catalogs,
             org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
         if (catalogs == null || owner == null) throw new IllegalStateException("No managed OSS read owner");
+        boolean typed = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
+        if (typed) {
+            if (catalogs.typedOssTarget().filter(TypedOssTargetRole::icebergOssSource).isEmpty()) {
+                throw new SecurityException("Typed Iceberg OSS export lacks its signed provider-pair Worker");
+            }
+            CanonicalTaskRequests.requireTypedManagedOssExport(request);
+        }
         ManagedOssParquetRead.requireCurrent(request, owner);
         try (var lease = catalogs.leaseManagedOssRead(request)) {
             var storage = lease.storageBinding();
             ManagedOssParquetRead.requireExclusiveRole(storage);
             requireSplitLocations(request, storage.getCatalog(), lease, null);
             ManagedOssParquetRead.requireCurrent(request, owner);
+            if (typed) {
+                var composed = prepare(request, catalogs, Optional.empty(), Optional.of(storage));
+                ManagedOssParquetRead.requireCurrent(request, owner);
+                return composed;
+            }
             return request.toBuilder().addWorkerLocalStorageBindings(storage).build();
         }
     }
@@ -52,7 +64,13 @@ public final class WorkerNativeStorageTasks {
     /** The authenticated index writer supplies its one already validated private output binding. */
     static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs,
             Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalArtifactOutput) {
-        requireOrdinaryReaders(request);
+        return prepare(request, catalogs, originalArtifactOutput, Optional.empty());
+    }
+
+    private static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs,
+            Optional<ObjectStoreExecutionBinding> originalArtifactOutput,
+            Optional<ObjectStoreExecutionBinding> managedOssSource) {
+        requireOrdinaryReaders(request, managedOssSource.isPresent());
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
                 || request.hasWorkerLocalRetainedFile()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
@@ -73,6 +91,11 @@ public final class WorkerNativeStorageTasks {
                 .isPresent();
         var candidates = qualifiedArtifactBindings(request, trainingRead, qualification, originalArtifactOutput);
         var bindings = connectorBindings(request);
+        managedOssSource.ifPresent(source -> {
+            if (bindings.remove(source.getCatalog()) == null) {
+                throw new SecurityException("Original OSS source differs from its composed task");
+            }
+        });
         var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());
         var localArtifacts = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
         for (var operator : request.getOperatorBindingsList()) {
@@ -88,9 +111,10 @@ public final class WorkerNativeStorageTasks {
         trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read ->
                 addArtifactBinding(read.getStorageAuthority(), qualification, bindings, localArtifacts));
         localArtifacts.keySet().removeAll(connectorCatalogs);
-        if (bindings.isEmpty() && originalArtifactOutput.isEmpty()) return request;
+        if (bindings.isEmpty() && originalArtifactOutput.isEmpty() && managedOssSource.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
+        managedOssSource.ifPresent(local::addWorkerLocalStorageBindings);
         boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                 || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
         PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split -> {
@@ -136,8 +160,8 @@ public final class WorkerNativeStorageTasks {
                 && value.getCatalog().equals(artifact.getStorageAuthority().getCatalog())).isPresent();
     }
 
-    private static void requireOrdinaryReaders(TaskRequest request) {
-        if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)
+    private static void requireOrdinaryReaders(TaskRequest request, boolean managedOss) {
+        if ((!managedOss && request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead))
                 || NativeScalarReadTaskQualification.containsScalar(request)
                 || NativeOfficialReadTaskQualification.containsOfficial(request)
                 || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)

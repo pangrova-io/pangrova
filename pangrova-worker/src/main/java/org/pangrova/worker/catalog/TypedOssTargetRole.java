@@ -13,11 +13,16 @@ import java.util.Optional;
 import java.util.Set;
 
 /** One independently signed provider-pair role; configuration alone is not a native storage grant. */
-public record TypedOssTargetRole(String workerId, String inventorySha256, Set<String> sourceProviders) {
+public record TypedOssTargetRole(String workerId, String inventorySha256, Set<String> sourceProviders,
+                                 boolean icebergOssSource) {
+    public TypedOssTargetRole(String workerId, String inventorySha256, Set<String> sourceProviders) {
+        this(workerId, inventorySha256, sourceProviders, false);
+    }
     public TypedOssTargetRole {
         sourceProviders = Set.copyOf(sourceProviders);
         if (!workerId.matches("[A-Za-z0-9._-]{1,128}") || !Sha256Digests.isSha256Hex(inventorySha256)
-                || sourceProviders.isEmpty() || !Set.of("iceberg", "paimon", "lance").containsAll(sourceProviders)) {
+                || (sourceProviders.isEmpty() && !icebergOssSource)
+                || !Set.of("iceberg", "paimon", "lance").containsAll(sourceProviders)) {
             throw new IllegalArgumentException("Invalid independently signed typed OSS target Worker");
         }
     }
@@ -36,6 +41,7 @@ public record TypedOssTargetRole(String workerId, String inventorySha256, Set<St
 
     /** Only the original scoped, ordered typed export/read. Never ordinary OSS scan, mutation or private fallback. */
     boolean permits(TaskRequest request, Optional<TrainingReadDetail> trainingRead) {
+        if (sourceProviders.isEmpty()) return false;
         var outputs = request.getOperatorBindingsList().stream().map(binding -> binding.getOutputArtifact())
                 .filter(output -> output.hasStorageAuthority()
                         && ArtifactStorageAuthorityContract.isOssCandidate(output.getStorageAuthority())).toList();

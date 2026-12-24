@@ -227,7 +227,8 @@ public final class TrustedReleaseEvidence {
             }
             if (role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("(?:ICEBERG|PAIMON|LANCE)(?::S3:S3:INDEPENDENT_TARGET_V2"
-                            + "|:S3:OSS:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128})?"))) {
+                            + "|:S3:OSS:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128})?"
+                            + "|ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128}"))) {
                 throw new IllegalArgumentException(
                         "Expected independent canonical S3 singleton or storage-pair cohort");
             }

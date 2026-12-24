@@ -288,7 +288,10 @@ final class DurableTabularExportPlanner {
             java.util.Set<String> typedOssWorkers) {
         boolean typedOss = targetBinding.filter(
                 IndependentTarget::oss).isPresent();
-        if (typedOss != !typedOssWorkers.isEmpty()) throw validation("Typed OSS target lacks its signed Workers");
+        boolean ossSource = targetBinding.filter(IndependentTarget::ossSource).isPresent();
+        if ((typedOss || ossSource) != !typedOssWorkers.isEmpty()) {
+            throw validation("Typed OSS storage pair lacks its signed Workers");
+        }
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -319,6 +322,12 @@ final class DurableTabularExportPlanner {
         var sourcePlan = members.isEmpty() ? planFeatureSource(
                 source, sourceSnapshot, connectorSession, featureSource.orElseThrow())
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
+        if (ossSource) {
+            if (FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) {
+                throw validation("Iceberg OSS typed source currently requires original stored physical VECTOR");
+            }
+            requireOriginalOssIceberg(sourcePlan.splits().get(source.toString()));
+        }
         if (materializedVector && !privateMaterialized) {
             validatePublicMaterializedCompilation(compiled);
             RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
@@ -368,7 +377,8 @@ final class DurableTabularExportPlanner {
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
         var logicalTypes = physicalSchema == null ? List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of()
-                : typedOutputColumns(compiled, physicalSchema, singleton && generatedRelational.isPresent());
+                : typedOutputColumns(compiled, physicalSchema,
+                        singleton && (generatedRelational.isPresent() || ossSource));
         if (logicalTypes.isEmpty() != typedInventory.isEmpty()) {
             throw validation("Typed Dataset requires its independently accepted Native inventory");
         }
@@ -502,6 +512,29 @@ final class DurableTabularExportPlanner {
         return Optional.of(new GeneratedPreparation(prepared, budget.finish(prepared.operatorBindings())));
     }
 
+    /** No current-key path or unrelated format may stand in for its exact OSS source receipt. */
+    static void requireOriginalOssIceberg(List<GenerationSplit> splits) {
+        if (splits == null) throw validation("Iceberg OSS retained source allocation is absent");
+        var exact = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+        for (var split : splits) {
+            try {
+                var data = org.pangrova.protocol.v2.DataSplit.parseFrom(split.canonicalSplitBytes());
+                if (!org.pangrova.protocol.source.ExactSourceReadContract.isManagedOssParquetRead(data)
+                        || !data.hasIcebergExactTableRoot() || data.hasExternalIcebergRead()
+                        || !data.getFileDetail().getIceberg().getDeleteFilesList().isEmpty()
+                        || data.getFileDetail().getIndexEvalHintsCount() != 0) {
+                    throw validation("Typed OSS source requires original exact managed Iceberg Parquet");
+                }
+                exact.add(data);
+            } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+                throw validation("Typed OSS source split is malformed");
+            }
+        }
+        if (!exact.isEmpty()) {
+            org.pangrova.protocol.source.ExactSourceReadContract.requireManagedOssReadCohort(exact);
+        }
+    }
+
     private void requireGeneratedWorker(String tenant, GeneratedPreparation generated, OperatorBinding sink,
             Optional<String> typedInventory, java.util.Set<String> typedOssWorkers) {
         var bindings = new java.util.ArrayList<>(generated.relational().operatorBindings());
@@ -562,7 +595,7 @@ final class DurableTabularExportPlanner {
         }
     }
 
-    /** Existing singleton generated publication is the only currently prepared ordered typed export. */
+    /** Exact original singleton typed compiler output, generated overlay or qualified stored physical source. */
     static List<org.pangrova.protocol.v2.ResultColumnLogicalType> typedOutputColumns(AuthorizedRelation compiled,
             NamedStruct physical, boolean qualifiedGeneratedSingleton) {
         boolean declared = compiled.outputTypeNames().stream().anyMatch(TrainingDatasetVectorProjection::declared);

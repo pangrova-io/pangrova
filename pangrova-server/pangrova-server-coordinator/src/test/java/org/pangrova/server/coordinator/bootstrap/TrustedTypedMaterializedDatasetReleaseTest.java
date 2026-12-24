@@ -101,6 +101,21 @@ class TrustedTypedMaterializedDatasetReleaseTest {
                                 "signature", Base64.getEncoder().encodeToString(ossSignature.sign()),
                                 "report", pairedReport.toString())))));
         assertThat(DatasetReleaseDeployment.verify(key, pairedPath, coordinator).policy(Optional.empty())).isPresent();
+        var sourceRole = new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed-oss-source",
+                digest(pairedReport), Set.of("ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:worker-1"));
+        var sourceSignature = Signature.getInstance("Ed25519");
+        sourceSignature.initSign(keys.getPrivate());
+        sourceSignature.update(sourceRole.canonicalPayload());
+        Files.write(pairedPath, JsonMapperFactory.create().writeValueAsBytes(
+                Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                        "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                        "proofs", List.of(Map.of("acceptance", sourceRole,
+                                "signature", Base64.getEncoder().encodeToString(sourceSignature.sign()),
+                                "report", pairedReport.toString())))));
+        assertThat(DatasetReleaseDeployment.verify(key, pairedPath, coordinator).policy(Optional.empty())).isPresent();
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed",
+                "a".repeat(64), Set.of("PAIMON:OSS:S3:INDEPENDENT_TARGET_V2:worker-1")))
+                .hasMessageContaining("storage-pair");
         Files.writeString(inventory, "changed registered Worker bytes");
         final Path signed = manifest;
         assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, signed, coordinator))

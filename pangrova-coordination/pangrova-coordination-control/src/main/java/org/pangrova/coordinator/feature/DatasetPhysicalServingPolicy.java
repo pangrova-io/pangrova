@@ -21,7 +21,14 @@ public final class DatasetPhysicalServingPolicy {
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
             String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
             Set<ConnectorFormat> independentS3Targets,
-            java.util.Map<ConnectorFormat, Set<String>> independentOssTargets) {
+            java.util.Map<ConnectorFormat, Set<String>> independentOssTargets, Set<String> icebergOssSources) {
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+                Set<ConnectorFormat> independentS3Targets,
+                java.util.Map<ConnectorFormat, Set<String>> independentOssTargets) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts,
+                    independentS3Targets, independentOssTargets, Set.of());
+        }
         public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
                 String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
                 Set<ConnectorFormat> independentS3Targets) {
@@ -49,7 +56,12 @@ public final class DatasetPhysicalServingPolicy {
                     || workers.stream().anyMatch(worker -> !worker.matches("[A-Za-z0-9._-]{1,128}")))) {
                 throw new IllegalArgumentException("Typed OSS target requires an exact independently enrolled Worker");
             }
-            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty() && independentOssTargets.isEmpty())
+            icebergOssSources = Set.copyOf(icebergOssSources);
+            if (icebergOssSources.stream().anyMatch(worker -> !worker.matches("[A-Za-z0-9._-]{1,128}"))) {
+                throw new IllegalArgumentException("Invalid signed Iceberg OSS source Worker cohort");
+            }
+            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty() && independentOssTargets.isEmpty()
+                    && icebergOssSources.isEmpty())
                     || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
                 throw new IllegalArgumentException("Qualified physical release requires explicit source cohorts");
             }
@@ -59,6 +71,9 @@ public final class DatasetPhysicalServingPolicy {
         public Set<ConnectorFormat> independentS3Targets() {
             return Set.copyOf(independentS3Targets);
         }
+
+        @Override
+        public Set<String> icebergOssSources() { return Set.copyOf(icebergOssSources); }
 
         @Override
         public java.util.Map<ConnectorFormat, Set<String>> independentOssTargets() {
@@ -100,7 +115,8 @@ public final class DatasetPhysicalServingPolicy {
         if (List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
                 publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
                 .anyMatch(role -> role.filter(proof -> !proof.independentS3Targets().isEmpty()
-                        || !proof.independentOssTargets().isEmpty()).isPresent())) {
+                        || !proof.independentOssTargets().isEmpty()
+                        || !proof.icebergOssSources().isEmpty()).isPresent())) {
             throw new IllegalArgumentException("Independent typed storage evidence cannot authorize another role");
         }
         this.observedTypedCandidate = observedTypedCandidate;
@@ -325,6 +341,22 @@ public final class DatasetPhysicalServingPolicy {
         } catch (IllegalArgumentException unsupported) {
             return Set.of();
         }
+    }
+
+    boolean typedIcebergOssSourceEnabled() {
+        return typedMaterializedRelease.filter(proof -> !proof.icebergOssSources().isEmpty()).isPresent();
+    }
+
+    Set<String> typedIcebergOssWorkers(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1 || !ConnectorFormat.ICEBERG.formatName().equals(sources.get(0).format())) {
+            return Set.of();
+        }
+        return typedMaterializedRelease.map(Qualification::icebergOssSources).orElseGet(Set::of);
+    }
+
+    Optional<String> typedIcebergOssInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        return typedIcebergOssWorkers(sources).isEmpty() ? Optional.empty()
+                : typedMaterializedRelease.map(Qualification::nativeInventorySha256);
     }
 
     boolean publicS3BlobReadEnabled() { return publicS3BlobReadRelease.isPresent(); }

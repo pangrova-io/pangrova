@@ -16,13 +16,30 @@ public final class DatasetTypedMaterializedQualification {
 
     private DatasetTypedMaterializedQualification() {}
 
-    public record IndependentTarget(String binding, boolean oss) {}
+    public static final String INDEPENDENT_OSS_SOURCE = "typed_materialized_oss_source_s3_target_v2";
+
+    public record IndependentTarget(String binding, boolean oss, boolean ossSource) {
+        public IndependentTarget(String binding, boolean oss) { this(binding, oss, false); }
+
+        public IndependentTarget {
+            if (oss && ossSource) throw new IllegalArgumentException("OSS to OSS requires separate qualification");
+        }
+    }
 
     /** One versioned target, never both provider markers. */
     public static Optional<IndependentTarget> independentTarget(String canonicalDefinition) {
         JsonNode root = CanonicalJsonMapper.readValueUnchecked(canonicalDefinition, JsonNode.class);
         var s3 = independentS3Target(canonicalDefinition);
         var oss = root.get(INDEPENDENT_OSS_TARGET);
+        var ossSource = root.get(INDEPENDENT_OSS_SOURCE);
+        if (ossSource != null) {
+            if (oss != null || s3.isPresent() || root.has(FIELD) || !ossSource.isTextual()
+                    || !Sha256Digests.isSha256Hex(ossSource.textValue())
+                    || !ossSource.textValue().equals(ossSource.textValue().toLowerCase(java.util.Locale.ROOT))) {
+                throw new IllegalArgumentException("Invalid independent Iceberg OSS source target binding");
+            }
+            return Optional.of(new IndependentTarget(ossSource.textValue(), false, true));
+        }
         if (oss == null) return s3.map(binding -> new IndependentTarget(binding, false));
         if (root.has(FIELD) || s3.isPresent() || !oss.isTextual() || !Sha256Digests.isSha256Hex(oss.textValue())
                 || !oss.textValue().equals(oss.textValue().toLowerCase(java.util.Locale.ROOT))) {

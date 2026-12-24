@@ -704,10 +704,49 @@ public final class CanonicalTaskRequests {
         }
     }
 
+    /** Structural only; the installed signed provider-pair Worker remains the execution authority. */
+    public static void requireTypedManagedOssExport(TaskRequest request) {
+        if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT || request.getSplitsCount() == 0
+                || request.getOperatorBindingsCount() != 1 || request.getExchangeInputsCount() != 0
+                || request.getExecutionOptions().hasWrite() || request.getExecutionOptions().getDirectResultOutput()
+                || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
+                || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()
+                || request.hasCdcIngest() || request.hasCompactionStage()
+                || request.getSecurity().getTenantId().isBlank() || request.getSecurity().getPrincipal().isBlank()
+                || request.getResourceGrant().getObjectStoreWriteBytes() <= 0) {
+            throw new IllegalArgumentException("Managed Iceberg OSS typed export requires its original ordered task");
+        }
+        var binding = request.getOperatorBindings(0);
+        var output = binding.getOutputArtifact();
+        var authority = output.getStorageAuthority();
+        var first = request.getSplits(0);
+        if (!binding.getCapability().equals(
+                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef())
+                || !output.getArtifactType().equals("TABULAR_EXPORT")
+                || output.getTabularOutputLogicalTypesCount() == 0
+                || !output.hasStorageAuthority() || !authority.getRequireS3Version()
+                || authority.getExactRevisionScopeSha256().size() != 32
+                || authority.getCatalog().getCatalogName().equals(first.getCatalog().getCatalogName())
+                || request.getSplitsList().stream().anyMatch(split -> !split.hasIcebergExactTableRoot()
+                        || split.hasExternalIcebergRead() || split.getFileDetail().getIndexEvalHintsCount() != 0
+                        || !split.getFileDetail().getIceberg().getDeleteFilesList().isEmpty())) {
+            throw new IllegalArgumentException(
+                    "Typed OSS physical source requires one exact Iceberg input and S3 target");
+        }
+        org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.validate(authority);
+        ExactSourceReadContract.requireManagedOssReadCohort(request.getSplitsList());
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
+    }
+
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
         if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT) {
+                requireTypedManagedOssExport(request);
+                return;
+            }
             if (request.getTaskKind() != TaskKind.TASK_KIND_READ || request.getExecutionOptions().hasWrite()
                     || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
                     || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()

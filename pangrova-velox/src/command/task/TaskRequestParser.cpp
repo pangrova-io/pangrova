@@ -757,7 +757,7 @@ bool retainedExportStage(const proto::TaskRequest& request) {
   return retainedTerminalExport(request) || retainedComputeExport(request);
 }
 
-void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
+void requireRetainedExportReadBudget(const proto::TaskRequest& request, bool managedOssParquetRead) {
   if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT &&
       request.task_kind() != proto::TASK_KIND_SHUFFLE_WRITE) return;
   uint64_t bytes = 0;
@@ -766,7 +766,9 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
   const uint64_t grant = retained::exactSourceReadGrant(request);
   auto charge = [&](const proto::ExactObjectRevisionRef& revision) {
     if (!retainedExportStage(request) || !revision.has_size_bytes() ||
-        revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 || revision.size_bytes() > grant - bytes) {
+        (revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
+         !(managedOssParquetRead && request.task_kind() == proto::TASK_KIND_BACKGROUND_EXPORT &&
+           revision.provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS)) || revision.size_bytes() > grant - bytes) {
       throw std::runtime_error("Retained export read requires its original bounded exact object grant");
     }
     bytes += revision.size_bytes();
@@ -810,16 +812,54 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
     return false;
   }
   const auto& grant = request.resource_grant();
-  if (bindings.size() != 1 || request.splits().empty() || admission.size() != 32 ||
-      request.task_kind() != proto::TASK_KIND_READ || request.execution_options().has_write() ||
+  const bool typedExport = request.task_kind() == proto::TASK_KIND_BACKGROUND_EXPORT;
+  if (bindings.size() != (typedExport ? 2 : 1) || request.splits().empty() || admission.size() != 32 ||
+      (!typedExport && request.task_kind() != proto::TASK_KIND_READ) || request.execution_options().has_write() ||
       request.has_copy_source_staging_command_sha256() || request.has_worker_local_copy_input() ||
       request.has_cdc_ingest() || request.has_compaction_stage() || request.has_worker_local_retained_file() ||
-      !request.source_manifest_sha256().empty() || !request.operator_bindings().empty() ||
+      !request.source_manifest_sha256().empty() || (!typedExport && !request.operator_bindings().empty()) ||
       grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
-    throw std::invalid_argument("Managed OSS Parquet requires a sealed ordinary READ and its task grant");
+    throw std::invalid_argument("Managed OSS Parquet requires its original sealed task and grant");
   }
   const auto& first = request.splits(0);
-  const auto& local = bindings.Get(0);
+  const auto source = std::find_if(bindings.begin(), bindings.end(),
+      [](const auto& value) { return value.has_qualified_managed_oss_parquet_read(); });
+  if (source == bindings.end() || source->catalog().SerializeAsString() != first.catalog().SerializeAsString()) {
+    throw std::invalid_argument("Managed OSS Parquet source role differs from its original catalog");
+  }
+  const auto& local = *source;
+  if (typedExport) {
+    auto* sink = retained::retainedTerminalSink(request);
+    if (!retainedTerminalExport(request) || sink == nullptr || request.operator_bindings_size() != 1 ||
+        !pangrova::capability::isTypedTabularExport(sink->capability()) ||
+        !request.exchange_inputs().empty() || grant.object_store_write_bytes() == 0) {
+      throw std::invalid_argument("Managed Iceberg OSS source requires the original typed terminal export");
+    }
+    const auto& output = sink->output_artifact();
+    const auto& authority = output.storage_authority();
+    const auto target = std::find_if(bindings.begin(), bindings.end(),
+        [&](const auto& value) { return &value != &local; });
+    if (!output.has_storage_authority() || output.artifact_type() != "TABULAR_EXPORT" ||
+        output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+        output.tabular_output_logical_types().empty() || !authority.require_s3_version() ||
+        authority.exact_revision_scope_sha256().size() != 32 ||
+        authority.catalog().catalog_name() == first.catalog().catalog_name() ||
+        target == bindings.end() || !target->has_s3() || target->has_oss() ||
+        target->catalog().SerializeAsString() != authority.catalog().SerializeAsString() ||
+        target->tenant_id() != request.security().tenant_id() ||
+        !target->GetReflection()->GetUnknownFields(*target).empty()) {
+      throw std::invalid_argument("Typed OSS source requires its independently bound exact S3 target");
+    }
+    std::vector<const google::protobuf::FieldDescriptor*> fields;
+    target->GetReflection()->ListFields(*target, &fields);
+    for (const auto* field : fields) {
+      using Storage = proto::ObjectStoreExecutionBinding;
+      if (field->number() != Storage::kCatalogFieldNumber && field->number() != Storage::kTenantIdFieldNumber &&
+          field->number() != Storage::kWarehouseUriFieldNumber && field->number() != Storage::kS3FieldNumber) {
+        throw std::invalid_argument("Typed OSS source cannot add another output or read role");
+      }
+    }
+  }
   const auto& marker = local.qualified_managed_oss_parquet_read();
   if (!local.has_oss() || local.has_s3() || !constantTimeEqual(marker.task_sha256(), std::string(admission))) {
     throw std::invalid_argument("Managed OSS Parquet role differs from its admitted task");
@@ -834,7 +874,8 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
     const bool append = split.has_paimon_exact_table_root() && detail.has_paimon() &&
         detail.paimon().read_mode() == proto::PAIMON_READ_MODE_APPEND && !detail.paimon().needs_merge() &&
         !detail.paimon().deletion_vectors_enabled() && detail.paimon().primary_keys().empty();
-    if (iceberg == append || detail.file_format() != proto::FILE_FORMAT_PARQUET || detail.has_system_table() ||
+    if (iceberg == append || (typedExport && (!iceberg || !detail.index_eval_hints().empty())) ||
+        detail.file_format() != proto::FILE_FORMAT_PARQUET || detail.has_system_table() ||
         split.has_external_iceberg_read() || split.has_external_paimon_read() || split.has_lance_exact_table_root() ||
         split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_OSS ||
         split.exact_source_revision().scope_sha256() != marker.scope_sha256() ||
@@ -3416,14 +3457,14 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
   config.substrait_plan.assign(
       request.substrait_plan().begin(), request.substrait_plan().end());
 
-  requireRetainedExportReadBudget(request);
+  const bool managedOssParquetRead = qualifiedManagedOssParquetRead(request, originalAdmissionDigest);
+  requireRetainedExportReadBudget(request, managedOssParquetRead);
   for (const auto& local : request.worker_local_storage_bindings()) {
     if (local.has_oss() && local.has_qualified_lance_scalar_read() &&
         (request.splits_size() != 1 || !request.splits(0).file_detail().has_lance_scalar_index())) {
       throw std::invalid_argument("OSS BTree role is exclusive to its original scalar selection");
     }
   }
-  const bool managedOssParquetRead = qualifiedManagedOssParquetRead(request, originalAdmissionDigest);
   requireExternalLanceRead(request, originalAdmissionDigest);
   requireExternalPaimonRead(request, originalAdmissionDigest);
   const bool paimonOssLogicalRead = qualifiedPaimonOssLogicalRead(request, originalAdmissionDigest);

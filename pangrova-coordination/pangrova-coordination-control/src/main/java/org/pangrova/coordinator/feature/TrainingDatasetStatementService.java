@@ -637,7 +637,8 @@ public final class TrainingDatasetStatementService {
                     statement.definitionJson(), servingPolicy.observedTypedInventory().orElseThrow(() ->
                             invalid("Private typed qualification requires its observed process inventory")));
             case PUBLIC -> validator.validatePublic(statement.definitionJson(),
-                    servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
+                    servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled(),
+                    servingPolicy.typedIcebergOssSourceEnabled());
             case QUALIFICATION -> validator.validate(statement.definitionJson());
         };
         if (mode == DatasetCreationMode.PUBLIC) {
@@ -705,8 +706,14 @@ public final class TrainingDatasetStatementService {
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
+        boolean physicalTypedOss = mode == DatasetCreationMode.PUBLIC && contexts.size() == 1
+                && servingPolicy.typedIcebergOssSourceEnabled()
+                && ConnectorFormat.ICEBERG.connectorId().equals(contexts.get(0).deployment().descriptor().provider())
+                && contexts.get(0).deployment().descriptor().properties().getOrDefault("warehouse", "")
+                        .startsWith("oss://")
+                && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
-            requireTypedCompilation(compiled, contexts.size());
+            requireTypedCompilation(compiled, contexts.size(), physicalTypedOss);
         }
         requireMultiMediaPermissions(definition, compiled);
         if (!TrainingDatasetDefinitionValidator.externalMediaAssociation(definition).isEmpty()) {
@@ -728,8 +735,14 @@ public final class TrainingDatasetStatementService {
         var persistedDefinition = definition;
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             var cohort = members.stream().map(DatasetSourceHold::source).toList();
-            if (mode == DatasetCreationMode.PUBLIC && cohort.size() == 1
-                    && !TrainingDatasetSourceRetention.name(primary.source()).catalog().equals(id.catalogName())
+            boolean independent = mode == DatasetCreationMode.PUBLIC && cohort.size() == 1
+                    && !TrainingDatasetSourceRetention.name(primary.source()).catalog().equals(id.catalogName());
+            if (physicalTypedOss && independent && !planner.independentOssDestination()
+                    && servingPolicy.typedIcebergOssInventory(cohort.stream().map(SourceVersion::from).toList())
+                            .isPresent()) {
+                persistedDefinition = validator.enrollIndependentTypedTarget(definition,
+                        planner.exactTypedTarget(id.catalogName(), id.tenantId(), false), false, true);
+            } else if (independent
                     && (planner.independentOssDestination()
                             ? servingPolicy.typedIndependentOssInventory(cohort.stream().map(SourceVersion::from)
                                     .toList()).isPresent()
@@ -2458,7 +2471,8 @@ public final class TrainingDatasetStatementService {
                     ? validator.restoreIndependentTypedTarget(candidate)
                     : validator.validatePublic(candidate.definitionJson(),
                     version.definition().publicMaterializedVector(stored.size())
-                            && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
+                            && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled(),
+                    servingPolicy.typedIcebergOssSourceEnabled());
         };
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
@@ -2495,7 +2509,10 @@ public final class TrainingDatasetStatementService {
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
-            requireTypedCompilation(compiled, contexts.size());
+            boolean physicalTyped = DatasetTypedMaterializedQualification.independentTarget(candidate)
+                    .filter(DatasetTypedMaterializedQualification.IndependentTarget::ossSource).isPresent()
+                    && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
+            requireTypedCompilation(compiled, contexts.size(), physicalTyped);
             requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
                         version.definition().key());
         }
@@ -3598,8 +3615,9 @@ public final class TrainingDatasetStatementService {
         return job.dependencySet().tabularInputs().flatMap(inputs -> inputs.logicalTypesSha256()).isPresent();
     }
 
-    private static void requireTypedCompilation(AuthorizedRelation compiled, int sourceCount) {
-        if (sourceCount != 1 || !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) {
+    private static void requireTypedCompilation(AuthorizedRelation compiled, int sourceCount, boolean physicalTyped) {
+        if (sourceCount != 1 || (!physicalTyped
+                && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph()))) {
             throw invalid("Typed Dataset requires its original singleton generated input");
         }
         DurableTabularExportPlanner.typedOutputColumns(compiled,
@@ -3622,14 +3640,16 @@ public final class TrainingDatasetStatementService {
     private String requireTypedDefinitionInventory(String canonical, List<Source> sources, Key key) {
         var independent = DatasetTypedMaterializedQualification.independentTarget(canonical);
         if (independent.isPresent()) {
-            if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())
+            String sourceScheme = independent.orElseThrow().ossSource() ? "oss" : "s3";
+            if (sources.size() != 1 || !sourceScheme.equals(java.net.URI.create(sources.get(0).location()).getScheme())
                     || TrainingDatasetSourceRetention.name(sources.get(0)).catalog().equals(key.id().catalogName())
                     || !independent.orElseThrow().binding().equals(planner.exactTypedTarget(
                             key.id().catalogName(), key.id().tenantId(), independent.orElseThrow().oss()))) {
                 throw invalid("Independent typed Dataset requires its exact enrolled target deployment");
             }
             var cohort = sources.stream().map(SourceVersion::from).toList();
-            return (independent.orElseThrow().oss() ? servingPolicy.typedIndependentOssInventory(cohort)
+            return (independent.orElseThrow().ossSource() ? servingPolicy.typedIcebergOssInventory(cohort)
+                    : independent.orElseThrow().oss() ? servingPolicy.typedIndependentOssInventory(cohort)
                     : servingPolicy.typedIndependentS3Inventory(cohort))
                     .orElseThrow(() -> invalid("Independent typed Dataset requires its signed storage-pair release"));
         }
@@ -3643,9 +3663,11 @@ public final class TrainingDatasetStatementService {
     }
 
     private java.util.Set<String> typedOssWorkers(Version version, List<Source> sources) {
-        if (independentTarget(version).filter(
-                DatasetTypedMaterializedQualification.IndependentTarget::oss).isEmpty()) return java.util.Set.of();
-        var workers = servingPolicy.typedIndependentOssWorkers(sources.stream().map(SourceVersion::from).toList());
+        var target = independentTarget(version);
+        if (target.filter(value -> value.oss() || value.ossSource()).isEmpty()) return java.util.Set.of();
+        var cohort = sources.stream().map(SourceVersion::from).toList();
+        var workers = target.orElseThrow().ossSource() ? servingPolicy.typedIcebergOssWorkers(cohort)
+                : servingPolicy.typedIndependentOssWorkers(cohort);
         if (workers.isEmpty()) throw invalid("Typed OSS target lacks its signed Worker cohort");
         return workers;
     }

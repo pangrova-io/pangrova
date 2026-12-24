@@ -93,9 +93,11 @@ final class WorkerDatasetReleaseDeployment {
                 var providers = role.acceptance().cohorts().stream().filter(cohort -> cohort.endsWith(suffix))
                         .map(cohort -> cohort.substring(0, cohort.length() - suffix.length())
                                 .toLowerCase(java.util.Locale.ROOT)).collect(java.util.stream.Collectors.toSet());
-                return providers.isEmpty() ? Optional.empty() : Optional.of(
+                boolean ossSource = role.acceptance().cohorts().contains(
+                        "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:" + workerId);
+                return providers.isEmpty() && !ossSource ? Optional.empty() : Optional.of(
                         new org.pangrova.worker.catalog.TypedOssTargetRole(workerId,
-                                role.observedArtifacts().inventorySha256(), providers));
+                                role.observedArtifacts().inventorySha256(), providers, ossSource));
             });
         }
 

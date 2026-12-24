@@ -418,6 +418,23 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void signedPhysicalIcebergOssSourceDoesNotQualifyAnyOtherProviderPair() {
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        String artifact = "1".repeat(64);
+        var proof = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64),
+                Set.of(), Set.of(), java.util.Map.of(), Set.of("source-worker"));
+        var policy = DatasetPhysicalServingPolicy.unavailable().withQualifiedTypedMaterialized(artifact, proof);
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", format.formatName(), "7"));
+        assertThat(policy.typedIcebergOssInventory(one)).contains("3".repeat(64));
+        assertThat(policy.typedIcebergOssWorkers(one)).containsExactly("source-worker");
+        assertThat(policy.typedIndependentOssInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIcebergOssInventory(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "PAIMON", "7")))).isEmpty();
+    }
+
+    @Test
     void observedTypedCandidateIsNotSignedPublicMaterialization() {
         String artifact = "1".repeat(64);
         String inventory = "3".repeat(64);

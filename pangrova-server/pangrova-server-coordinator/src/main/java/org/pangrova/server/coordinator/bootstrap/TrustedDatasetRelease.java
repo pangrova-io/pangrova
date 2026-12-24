@@ -294,13 +294,20 @@ public record TrustedDatasetRelease(
                         .add(cohort.substring(delimiter + ossDelimiter.length()));
             });
         }
+        String ossSourcePrefix = "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:";
+        var ossSources = expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                ? acceptance.cohorts().stream().filter(cohort -> cohort.startsWith(ossSourcePrefix))
+                        .map(cohort -> cohort.substring(ossSourcePrefix.length()))
+                        .collect(Collectors.toUnmodifiableSet())
+                : Set.<String>of();
         return new DatasetPhysicalServingPolicy.Qualification(acceptance.artifacts().coordinatorSha256(),
                 acceptance.acceptanceSha256(), acceptance.artifacts().inventorySha256(),
                 acceptance.cohorts().stream().filter(cohort ->
                         expected != TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
-                        || (!cohort.endsWith(suffix) && !cohort.contains(ossDelimiter)))
+                        || (!cohort.endsWith(suffix) && !cohort.contains(ossDelimiter)
+                                && !cohort.startsWith(ossSourcePrefix)))
                         .map(TrustedDatasetRelease::sourceCohort).collect(Collectors.toUnmodifiableSet()),
-                independent, ossTargets);
+                independent, ossTargets, ossSources);
     }
 
     // A cohort is one exact sorted set of existing canonical format names, joined by colons.

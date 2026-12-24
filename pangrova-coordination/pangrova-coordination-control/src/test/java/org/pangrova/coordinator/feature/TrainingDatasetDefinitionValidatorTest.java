@@ -1013,6 +1013,25 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("original singleton");
     }
 
+    @Test
+    void physicalOssSourceTypedDeclarationNeedsItsIndependentRoleNotModelConfiguration() {
+        String fixture = DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var physical = new TrainingDatasetDefinitionValidator(false);
+        assertThatThrownBy(() -> physical.validatePublic(fixture, false, true))
+                .hasMessageContaining("singleton SNAPSHOT");
+        var definition = physical.validatePublic(fixture, false, true, true);
+        var enrolled = physical.enrollIndependentTypedTarget(definition, "a".repeat(64), false, true);
+        var marker = org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.independentTarget(
+                enrolled.canonicalJson()).orElseThrow();
+        assertThat(marker.ossSource()).isTrue();
+        assertThat(marker.oss()).isFalse();
+        assertThat(physical.restoreIndependentTypedTarget(stored(enrolled, enrolled.canonicalJson())))
+                .isEqualTo(enrolled);
+        assertThatThrownBy(() -> physical.validatePublic(enrolled.canonicalJson(), false, true, true))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()
