@@ -84,14 +84,56 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch the exact macOS Native fixture JDK
+        if: fromJSON(inputs.platform).os == 'osx'
+        shell: bash
+        env:
+          NATIVE_PLATFORM: ${{ fromJSON(inputs.platform).name }}
+        run: |
+          set -euo pipefail
+          case "$NATIVE_PLATFORM:$(uname -m)" in
+            osx-aarch_64:arm64)
+              arch=aarch64
+              digest=2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109 ;;
+            osx-x86_64:x86_64)
+              arch=x64
+              digest=63a1469b52a8063a9f70e539f815093f3a33ef71e6f901b5f43545dbe4e72858 ;;
+            *) echo 'Unexpected macOS Native fixture platform' >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/native-fixture-jdk.tar.gz"
+          url="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_${arch}_mac_hotspot_17.0.21.1_2.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 "$url" -o "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
+
       - name: Set up Native fixture JDK
         uses: actions/setup-java@v6
         with:
           # Dedicated ARM fixture JDK: the hosted arm64 image cannot resolve Temurin
           # while Adoptium's metadata API is unavailable. Use the exact Corretto
           # Java 17 release with setup-java's authoritative SHA-256 verification.
-          java-version: ${{ fromJSON(inputs.platform).name == 'linux-aarch_64' && '17.0.21.1.2' || '17' }}
-          distribution: ${{ fromJSON(inputs.platform).name == 'linux-aarch_64' && 'corretto' || 'temurin' }}
+          # macOS also observed the metadata outage. Install the exact verified
+          # official archive rather than falling back to an unverified cached JDK.
+          java-version: ${{ fromJSON(inputs.platform).os == 'osx' && '17.0.21.1+2' || fromJSON(inputs.platform).name == 'linux-aarch_64' && '17.0.21.1.2' || '17' }}
+          distribution: ${{ fromJSON(inputs.platform).os == 'osx' && 'jdkfile' || fromJSON(inputs.platform).name == 'linux-aarch_64' && 'corretto' || 'temurin' }}
+          jdk-file: ${{ fromJSON(inputs.platform).os == 'osx' && format('{0}/native-fixture-jdk.tar.gz', runner.temp) || '' }}
+          force-download: ${{ fromJSON(inputs.platform).os == 'osx' }}
+
+      - name: Verify the installed macOS fixture JDK
+        if: fromJSON(inputs.platform).os == 'osx'
+        shell: bash
+        env:
+          NATIVE_PLATFORM: ${{ fromJSON(inputs.platform).name }}
+        run: |
+          set -euo pipefail
+          case "$NATIVE_PLATFORM" in
+            osx-aarch_64) arch='(aarch64|arm64)' ;;
+            osx-x86_64) arch='(x86_64|amd64)' ;;
+            *) exit 1 ;;
+          esac
+          settings=$("$JAVA_HOME/bin/java" -XshowSettings:properties -version 2>&1)
+          printf '%s\n' "$settings" | grep -Fx '    java.runtime.version = 17.0.21.1+2'
+          printf '%s\n' "$settings" | grep -Fx '    java.vendor = Eclipse Adoptium'
+          printf '%s\n' "$settings" | grep -Ex "    os.arch = $arch"
 
       - name: Set up function-contract Python
         uses: actions/setup-python@v7
