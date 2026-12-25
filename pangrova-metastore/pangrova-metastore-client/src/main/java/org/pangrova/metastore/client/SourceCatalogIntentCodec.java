@@ -323,7 +323,9 @@ public final class SourceCatalogIntentCodec {
     }
 
     @FunctionalInterface
-    interface Writer { void write(DataOutputStream out) throws IOException; }
+    interface Writer {
+        void write(DataOutputStream out) throws IOException;
+    }
 
     private static IllegalArgumentException invalid() {
         return new IllegalArgumentException("Invalid canonical original catalog DDL intent");
