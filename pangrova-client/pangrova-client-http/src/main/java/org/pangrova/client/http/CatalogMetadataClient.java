@@ -67,6 +67,14 @@ public final class CatalogMetadataClient {
             textField("index_id"), new CatalogMetadataPlan.Field("generation", Types.INTEGER),
             textField("build_snapshot_id"), textField("last_indexed_snapshot_id"), textField("updated_at"));
 
+    private static final List<CatalogMetadataPlan.Field> INDEX_STATUS = java.util.stream.Stream.concat(
+            INDEX.stream(), java.util.stream.Stream.of(textField("current_snapshot_id"),
+                    new CatalogMetadataPlan.Field("publication_generation", Types.INTEGER),
+                    textField("publication_snapshot_id"), textField("published_at"), textField("freshness_status"),
+                    textField("coverage_status"), bigintField("published_source_objects"), bigintField("current_files"),
+                    bigintField("covered_files"), new CatalogMetadataPlan.Field("coverage_ratio", Types.DOUBLE)))
+            .toList();
+
     private static final List<CatalogMetadataPlan.Field> STAGE_DESCRIPTION = withTimestamps(STAGE);
     private static final List<CatalogMetadataPlan.Field> VOLUME_DESCRIPTION = withTimestamps(VOLUME);
 
@@ -276,6 +284,13 @@ public final class CatalogMetadataClient {
     /** Native index descriptors; the generation remains an INTEGER, even for an empty result. */
     public CatalogMetadataCursor<CatalogMetadataRow> listIndexes(MetadataTableIdentifier table, Duration timeout) {
         return fixedMetadata("SHOW INDEXES FROM " + tableName(table), INDEX, ignored -> true, timeout);
+    }
+
+    /** Read-only index publication and coverage status; unknown or restricted measurements remain SQL null. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listIndexesWithStatus(MetadataTableIdentifier table,
+            Duration timeout) {
+        return fixedMetadata("SHOW INDEXES FROM " + tableName(table) + " WITH STATUS", INDEX_STATUS,
+                ignored -> true, timeout);
     }
 
     public CatalogMetadataCursor<CatalogMetadataRow> listBranches(MetadataTableIdentifier table, Duration timeout) {
