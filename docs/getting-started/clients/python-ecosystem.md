@@ -78,6 +78,15 @@ of a selected execution worker, and does not authorize access.
   Discover bounded pages of exact locator members. Metadata cursor does not
   acknowledge consumption and physical positions are not dense ordinal IDs.
 
+The framework-neutral `open_complete_physical_shard_batches(factory, shard, schema)`
+context manager from `pangrova.integrations` streams one original physical member
+as a replayable read task. Its output uses the same `(None, None, RecordBatch)`
+tuple shape as an unordered snapshot; it does not invent global ordinals.
+Normal EOF requires the complete original member, even across several pages.
+Early close releases the read without acknowledging application progress. Use
+`open_physical_shard_pages` when the external application needs explicit page
+boundaries and its own durable consumption checkpoint.
+
 A reader revalidates the complete published manifest under current credentials
 before opening the original stream. Per-task page/row/Arrow backing-buffer
 budgets and one overall deadline bound delivery. These do not replace server
