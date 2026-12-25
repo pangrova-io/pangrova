@@ -171,6 +171,24 @@ class DurableGenerationPublisherTest {
     }
 
     @Test
+    void oldCompletionCannotReleaseReplacementTokenOfSameProcess() {
+        var key = new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, "release-exact");
+        var ownership = executions.ownership("maintenance-a");
+        var old = ownership.acquire(key).orElseThrow();
+        ownership.yield(old);
+        var replacement = ownership.acquire(key).orElseThrow();
+        assertThat(replacement.ownerId()).isEqualTo(old.ownerId());
+        assertThat(replacement.ownerIncarnation()).isEqualTo(old.ownerIncarnation());
+        assertThat(replacement.fencingToken()).isGreaterThan(old.fencingToken());
+        ownership.release(old);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        assertThat(anchors.current(key.executionId())).hasValueSatisfying(current ->
+                assertThat(current.fencingToken()).isEqualTo(replacement.fencingToken()));
+        ownership.release(replacement);
+        assertThat(anchors.current(key.executionId())).isEmpty();
+    }
+
+    @Test
     void revocationBeforeClaimCancelsTheReadyJob() throws Exception {
         createReadyJob();
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {

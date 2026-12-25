@@ -318,7 +318,7 @@ public final class GeneratedExportTemplateFixture {
             assertThat(references(db, anchor.executionId())).isOne();
             assertThat(jobs.cancelJob(tenant, prepared.job().jobId(), "fixture no Worker dispatched", Instant.now()))
                     .isTrue();
-            owners.ownership("dataset-generated-export").release(jobKey);
+            owners.ownership("dataset-generated-export").release(anchor);
             assertThat(references(db, anchor.executionId())).isZero();
         }
     }
@@ -381,7 +381,7 @@ public final class GeneratedExportTemplateFixture {
             assertThat(references(db, anchor.executionId())).isZero();
             assertThat(ModelAuthorityFixtures.artifacts().builds(db).cancelJob(
                     tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
-            owners.ownership("ordinary-export-coordinator").release(key);
+            owners.ownership("ordinary-export-coordinator").release(anchor);
         }
     }
 
@@ -434,7 +434,7 @@ public final class GeneratedExportTemplateFixture {
                     .publications()).isEqualTo(issued.publications());
             assertThat(references(db, anchor.executionId())).isOne();
             assertThat(jobs.cancelJob(tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
-            owners.ownership("generated-export-coordinator").release(key);
+            owners.ownership("generated-export-coordinator").release(anchor);
             assertThat(anchors.current(anchor.executionId())).isEmpty();
             assertThat(references(db, anchor.executionId())).isZero();
 
@@ -464,7 +464,7 @@ public final class GeneratedExportTemplateFixture {
                 .isEqualTo(GenerationJobState.QUEUED);
         assertThat(ModelAuthorityFixtures.artifacts().builds(db).cancelJob(
                 tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
-        owners.ownership("generated-export-coordinator").release(key);
+        owners.ownership("generated-export-coordinator").release(anchor);
     }
 
     private static GenerationJobKey createConsumer(DataSource db, QualifiedTableName table, String tenant,

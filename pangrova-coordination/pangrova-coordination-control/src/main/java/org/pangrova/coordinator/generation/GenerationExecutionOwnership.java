@@ -12,8 +12,6 @@ public final class GenerationExecutionOwnership {
     private final HighAvailabilityCoordinationService coordination;
     private final String coordinatorId;
     private final org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority processAuthority;
-    private final java.util.concurrent.ConcurrentHashMap<String, ExecutionAnchor> publicationAnchors =
-            new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Binds the actual started Coordinator process, not a generated maintenance principal. */
     public GenerationExecutionOwnership(HighAvailabilityCoordinationService coordination, String coordinatorId) {
@@ -35,9 +33,7 @@ public final class GenerationExecutionOwnership {
     /** Acquires or recovers the job's backend-issued anchor; another live owner is never overridden. */
     public Optional<ExecutionAnchor> acquire(GenerationJobKey job) {
         if (processAuthority != null) {
-            var acquired = processAuthority.acquire(job.executionId());
-            acquired.ifPresent(anchor -> publicationAnchors.put(job.executionId(), anchor));
-            return acquired;
+            return processAuthority.acquire(job.executionId());
         }
         if (!coordination.acquireQueryOwnership(job.executionId(), coordinatorId)) {
             return Optional.empty();
@@ -49,23 +45,24 @@ public final class GenerationExecutionOwnership {
     public void yield(ExecutionAnchor anchor) {
         if (processAuthority != null) {
             processAuthority.yield(anchor);
-            publicationAnchors.remove(anchor.executionId(), anchor);
             return;
         }
         coordination.yieldExecution(anchor);
     }
 
-    /** Releases only this process's exact durable execution identity. */
-    public void release(GenerationJobKey job) {
+    /** Releases only the exact captured backend grant, never a re-acquired job key. */
+    public void release(ExecutionAnchor expected) {
+        Objects.requireNonNull(expected, "expected");
+        if (!coordinatorId.equals(expected.ownerId())) {
+            throw new IllegalArgumentException("artifact release belongs to another owner");
+        }
         if (processAuthority != null) {
-            var anchor = publicationAnchors.get(job.executionId());
-            if (anchor != null) {
-                processAuthority.release(anchor);
-                publicationAnchors.remove(job.executionId(), anchor);
-            }
+            processAuthority.release(expected);
             return;
         }
-        coordination.releaseQueryOwnership(job.executionId(), coordinatorId);
+        // The original service also exposes exact-token release; no job-key
+        // lookup or current owner string can replace the captured grant.
+        coordination.releaseRecoveryClaim(expected);
     }
 
     /** Returns the actual owning Coordinator identifier. */
