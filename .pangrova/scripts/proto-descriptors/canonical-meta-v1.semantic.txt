@@ -971,6 +971,7 @@ file {
     field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupOwner" json_name: "owner" }
     field { name: "absolute_deadline" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
     field { name: "required_through" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "requiredThrough" }
+    field { name: "archive_operation_id" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "archiveOperationId" }
     oneof_decl { name: "_sequence" }
   }
   message_type {
@@ -1054,6 +1055,29 @@ file {
     field { name: "usage" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedReadUse" json_name: "usage" }
   }
   message_type {
+    name: "MetaReceiptIndexPathWitness"
+    field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
+    field { name: "transfer_sequence" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "transferSequence" proto3_optional: true }
+    field { name: "archive_operation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "archiveOperationId" }
+    field { name: "current_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupOwner" json_name: "currentOwner" }
+    field { name: "root_commitment_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootCommitmentSha256" }
+    field { name: "expected_applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "expectedApplied" }
+    oneof_decl { name: "_transfer_sequence" }
+  }
+  message_type {
+    name: "MetaReceiptAdmissionWitness"
+    field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
+    field { name: "purpose" number: 2 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaReceiptAdmissionPurpose" json_name: "purpose" }
+    field { name: "receipt_kind" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaReceiptAdmissionKind" json_name: "receiptKind" }
+    field { name: "archive_operation_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "archiveOperationId" }
+    field { name: "stable_intent_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stableIntentSha256" }
+    field { name: "original_user_certificate_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalUserCertificateSha256" }
+    field { name: "original_user_authority_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalUserAuthoritySha256" }
+    field { name: "original_absolute_deadline" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalAbsoluteDeadline" }
+    field { name: "root_commitment_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootCommitmentSha256" }
+    field { name: "expected_applied" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "expectedApplied" }
+  }
+  message_type {
     name: "MetaBackupKnownCustody"
     field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
     field { name: "transfer_sequence" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "transferSequence" proto3_optional: true }
@@ -1066,14 +1090,20 @@ file {
     field { name: "claim" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupReadClaim" json_name: "claim" }
     field { name: "witness_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "witnessBytes" proto3_optional: true }
     field { name: "witness_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "witnessSha256" }
+    field { name: "original_intent_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalIntentBytes" proto3_optional: true }
+    field { name: "original_intent_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalIntentSha256" }
     oneof_decl { name: "_witness_bytes" }
+    oneof_decl { name: "_original_intent_bytes" }
   }
   message_type {
     name: "MetaBackupCapturedAuthorityHeader"
     field { name: "request" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupAuthorityRequest" json_name: "request" }
     field { name: "witness_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "witnessBytes" proto3_optional: true }
     field { name: "witness_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "witnessSha256" }
+    field { name: "original_intent_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalIntentBytes" proto3_optional: true }
+    field { name: "original_intent_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalIntentSha256" }
     oneof_decl { name: "_witness_bytes" }
+    oneof_decl { name: "_original_intent_bytes" }
   }
   message_type {
     name: "MetaBackupWitnessChunk"
@@ -1085,12 +1115,14 @@ file {
     name: "MetaBackupCapturedReadFrame"
     field { name: "header" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader" oneof_index: 0 json_name: "header" }
     field { name: "chunk" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupWitnessChunk" oneof_index: 0 json_name: "chunk" }
+    field { name: "original_intent_chunk" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupWitnessChunk" oneof_index: 0 json_name: "originalIntentChunk" }
     oneof_decl { name: "value" }
   }
   message_type {
     name: "MetaBackupCapturedAuthorityFrame"
     field { name: "header" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader" oneof_index: 0 json_name: "header" }
     field { name: "chunk" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupWitnessChunk" oneof_index: 0 json_name: "chunk" }
+    field { name: "original_intent_chunk" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupWitnessChunk" oneof_index: 0 json_name: "originalIntentChunk" }
     oneof_decl { name: "value" }
   }
   message_type {
@@ -1098,7 +1130,10 @@ file {
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupAuthorityObservation" json_name: "observation" }
     field { name: "witness_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "witnessBytes" proto3_optional: true }
     field { name: "witness_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "witnessSha256" }
+    field { name: "original_intent_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalIntentBytes" proto3_optional: true }
+    field { name: "original_intent_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalIntentSha256" }
     oneof_decl { name: "_witness_bytes" }
+    oneof_decl { name: "_original_intent_bytes" }
   }
   message_type {
     name: "MetaBackupReadClaim"
@@ -1112,6 +1147,8 @@ file {
     field { name: "captured_witness" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedWitness" oneof_index: 0 json_name: "capturedWitness" }
     field { name: "captured_custody" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupKnownCustody" oneof_index: 0 json_name: "capturedCustody" }
     field { name: "coverage_current_witness" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageCurrentWitness" oneof_index: 0 json_name: "coverageCurrentWitness" }
+    field { name: "receipt_index_path_witness" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaReceiptIndexPathWitness" oneof_index: 0 json_name: "receiptIndexPathWitness" }
+    field { name: "receipt_admission_witness" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness" oneof_index: 0 json_name: "receiptAdmissionWitness" }
     oneof_decl { name: "captured_archive_member" }
     oneof_decl { name: "_offset" }
     oneof_decl { name: "_length" }
@@ -2313,6 +2350,10 @@ file {
     field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
   }
   message_type {
+    name: "ManagedFormatOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
     name: "SourceAuthorityMutationRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
@@ -2328,6 +2369,7 @@ file {
     field { name: "stage" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStageOperationIntent" oneof_index: 0 json_name: "stage" }
     field { name: "task" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTaskOperationIntent" oneof_index: 0 json_name: "task" }
     field { name: "qualify" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualificationOperationIntent" oneof_index: 0 json_name: "qualify" }
+    field { name: "managed_format" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedFormatOperationIntent" oneof_index: 0 json_name: "managedFormat" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -2423,6 +2465,28 @@ file {
     oneof_decl { name: "_phase" }
   }
   message_type {
+    name: "ManagedFormatOutcome"
+    field { name: "format" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.ManagedFormatOutcome.Format" json_name: "format" }
+    field { name: "action" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "action" proto3_optional: true }
+    field { name: "journal_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "journalSha256" }
+    field { name: "head_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "headSha256" }
+    field { name: "effect_state_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "effectStateSha256" proto3_optional: true }
+    enum_type {
+      name: "Format"
+      value { name: "FORMAT_UNSPECIFIED" number: 0 }
+      value { name: "ICEBERG" number: 1 }
+      value { name: "PAIMON" number: 2 }
+    }
+    oneof_decl { name: "_action" }
+    oneof_decl { name: "_effect_state_sha256" }
+  }
+  message_type {
+    name: "NativeProofPolicyQualifiedOutcome"
+    field { name: "policy_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "policySha256" }
+    field { name: "exclusive_namespace_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exclusiveNamespaceSha256" }
+    field { name: "custody_root_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "custodyRootSha256" }
+  }
+  message_type {
     name: "SourceAuthorityMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -2440,6 +2504,8 @@ file {
     field { name: "task_progress" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTaskProgressOutcome" oneof_index: 0 json_name: "taskProgress" }
     field { name: "qualified" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualifiedOutcome" oneof_index: 0 json_name: "qualified" }
     field { name: "catalog_config_progress" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogConfigProgressOutcome" oneof_index: 0 json_name: "catalogConfigProgress" }
+    field { name: "managed_format" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedFormatOutcome" oneof_index: 0 json_name: "managedFormat" }
+    field { name: "native_proof_policy_qualified" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.NativeProofPolicyQualifiedOutcome" oneof_index: 0 json_name: "nativeProofPolicyQualified" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
   }
@@ -2453,6 +2519,7 @@ file {
       value { name: "STAGE" number: 1 }
       value { name: "TASK" number: 2 }
       value { name: "CATALOG_CONFIG" number: 3 }
+      value { name: "NATIVE_PROVIDER" number: 4 }
     }
   }
   message_type {
@@ -2972,6 +3039,8 @@ file {
     value { name: "META_BACKUP_SLOT_UNSPECIFIED" number: 0 }
     value { name: "META_BACKUP_SLOT_MANIFEST" number: 1 }
     value { name: "META_BACKUP_SLOT_CONTENT" number: 2 }
+    value { name: "META_BACKUP_SLOT_RECEIPT" number: 3 }
+    value { name: "META_BACKUP_SLOT_INDEX" number: 4 }
   }
   enum_type {
     name: "MetaBackupCapturedReadUse"
@@ -2984,6 +3053,23 @@ file {
     value { name: "META_BACKUP_ARCHIVE_SLOT_KIND_UNSPECIFIED" number: 0 }
     value { name: "META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT" number: 1 }
     value { name: "META_BACKUP_ARCHIVE_SLOT_KIND_INDEX" number: 2 }
+  }
+  enum_type {
+    name: "MetaReceiptAdmissionPurpose"
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_UNSPECIFIED" number: 0 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_WORKER_MUTATION" number: 1 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE" number: 2 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_MUTATION" number: 3 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE" number: 4 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION" number: 5 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE" number: 6 }
+  }
+  enum_type {
+    name: "MetaReceiptAdmissionKind"
+    value { name: "META_RECEIPT_ADMISSION_KIND_UNSPECIFIED" number: 0 }
+    value { name: "META_RECEIPT_ADMISSION_KIND_WORKER" number: 2 }
+    value { name: "META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER" number: 10 }
+    value { name: "META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL" number: 13 }
   }
   enum_type {
     name: "MetaCoverageExtensionSlot"
