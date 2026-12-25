@@ -42,11 +42,13 @@ pub struct SourceIdentity{
     pub table:TableIdentity,pub table_id:String,pub dataset_uri:String,pub generation:u64,
     pub deployment_incarnation:String,pub deployment_revision:u64,pub exact_storage_scope_sha256:Hash,
 }
+mod lance_dataset_root;
+
 impl SourceIdentity{
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         self.table.append(p)?;string(p,&self.table_id)?;string(p,&self.dataset_uri)?;string(p,&self.deployment_incarnation)?;
-        if self.generation==0||self.generation>i64::MAX as u64||self.deployment_revision==0||self.deployment_revision>i64::MAX as u64
-            ||!(self.dataset_uri.starts_with("s3://")||self.dataset_uri.starts_with("oss://")){return Err(CodecError::Bounds);}
+        if self.generation==0||self.generation>i64::MAX as u64||self.deployment_revision==0||self.deployment_revision>i64::MAX as u64{return Err(CodecError::Bounds);}
+        self.remote_dataset_prefix()?;
         nonzero(&self.exact_storage_scope_sha256)?;p.extend(self.generation.to_be_bytes());p.extend(self.deployment_revision.to_be_bytes());p.extend(self.exact_storage_scope_sha256);Ok(())
     }
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
@@ -64,21 +66,7 @@ impl SourceIdentity{
         put(&mut p,&self.table.tenant)?;put(&mut p,&self.table_id)?;p.extend(self.generation.to_be_bytes());put(&mut p,&self.dataset_uri)?;
         p.extend(schema);p.extend(self.exact_storage_scope_sha256);Ok(Sha256::digest(p).into())
     }
-    /// First exact remote source tranche uses the literal canonical object
-    /// namespace already validated by the original catalog storage owner.
-    /// Ambiguous URI aliases/escaped paths are not another provider grant.
-    pub fn source_object_key(&self,relative:&str)->Result<String,CodecError>{
-        if relative.is_empty()||relative.len()>1024||relative.split('/').any(|v|v.is_empty()||v=="."||v=="..")
-          ||!relative.bytes().all(|v|v.is_ascii_alphanumeric()||matches!(v,b'/'|b'-'|b'_'|b'.'|b'=')){return Err(CodecError::Inconsistent)}
-        let rest=self.dataset_uri.strip_prefix("s3://").or_else(||self.dataset_uri.strip_prefix("oss://")).ok_or(CodecError::Inconsistent)?;
-        let (bucket,prefix)=rest.split_once('/').unwrap_or((rest,""));
-        if bucket.is_empty()||!bucket.bytes().all(|v|v.is_ascii_alphanumeric()||matches!(v,b'.'|b'-'))
-          ||prefix.split('/').any(|v|v=="."||v=="..")||prefix.contains("//")
-          ||prefix.starts_with('/')||prefix.ends_with('/')||!prefix.bytes().all(|v|v.is_ascii_alphanumeric()||matches!(v,b'/'|b'-'|b'_'|b'.'|b'=')){
-            return Err(CodecError::Inconsistent)
-        }
-        Ok(if prefix.is_empty(){relative.into()}else{format!("{prefix}/{relative}")})
-    }
+
 }
 /// Native Lance remains the original owner of manifest + extent pack bytes.
 /// Meta retains only the exact accepted immutable reference, scalar version,
@@ -1057,6 +1045,21 @@ mod tests{
         CurrentSubjectIssuer{route,root_route:root,enrollment,enrollment_revision:s.issuer_enrollment_revision,current_at:at(10),
             original_admission:crate::source_subject_model::OriginalSqlAdmissionEvidence{query_operation_id:&s.query_operation_id,tenant:&s.tenant,principal:&s.principal,
                 session_id:s.session_id,session_revision:s.session_revision,admitted_at:s.admitted_at,expires_at:s.expires_at,original_query_admission_sha256:s.original_query_admission_sha256}}
+    }
+    #[test]
+    fn a_lance_dataset_is_a_concrete_physical_child_not_the_bucket() {
+        let owner=OriginalSource::new().head.source;
+        for provider in ["s3","oss"] {
+            let mut valid=owner.clone();
+            valid.dataset_uri=format!("{provider}://fixture-bucket/warehouse/table.lance");
+            assert!(valid.stable_scope(&[7;32]).is_ok());
+            assert_eq!(valid.source_object_key("data/one.lance").unwrap(),"warehouse/table.lance/data/one.lance");
+            for invalid in ["fixture-bucket","fixture-bucket/","fixture-bucket//","fixture-bucket/a/../b","fixture-bucket/a//b"] {
+                let mut broken=valid.clone();broken.dataset_uri=format!("{provider}://{invalid}");
+                assert!(broken.source_object_key("data/one.lance").is_err(),"not a table root: {invalid}");
+                assert!(broken.stable_scope(&[7;32]).is_err(),"cannot certify a nonexistent table root: {invalid}");
+            }
+        }
     }
     #[test]
     fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry(){
