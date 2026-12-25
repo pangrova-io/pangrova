@@ -83,7 +83,7 @@ pub use execution_owner_read::{ExecutionOperationStatus,ExecutionOwnership};
 pub(crate) mod root_scope_read;
 pub(crate) mod root_snapshot_slot_read;
 pub(crate) mod root_group_read;
-pub use root_group_read::{RootGroupStatus,RootGroupObservation};
+pub use root_group_read::{RootGroupStatus,RootGroupObservation,PendingRootGroupActivation};
 pub(crate) mod source_bootstrap_read;
 pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualificationOriginal};
 pub mod query_journal_read;

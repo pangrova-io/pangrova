@@ -1,10 +1,13 @@
 //! Actual existing local-group host supervisor. Missing groups are never
 //! created on ordinary serve/reopen; explicit signed bootstrap is a separate
 //! command owned by the same original committed directory authorization.
-use crate::config::{PeerTlsMaterial,ValidatedHost};
-use meta_protocol::{state_model::GroupPlacementIdentity,storage_model::PersistedStoredMembership};
-use meta_raft::node::{PreparedGroup,RunningGroup};
-use meta_service::{peer_network::{PeerEndpointResolver,PeerNetworkFactory},peer_service::{CommittedPeerResolver,PeerService}};
+use crate::bootstrap_input::PendingTargetBootstrapInput;
+use crate::config::{PeerTlsMaterial,ValidatedGroup,ValidatedHost};
+use crate::remote_root_authority::{RemoteHostAuthority,RemotePendingRootAuthority,RemoteRootAuthority};
+use meta_protocol::{command_model::{InstantValue,TypedResponse},group_provision_model::{GroupActivationProof,RootGroupAction,RootGroupIntent,RootGroupOutcome},root_directory_model::GroupDescriptor,state_model::GroupPlacementIdentity,storage_model::{PersistedLogId,PersistedMembership,PersistedStoredMembership}};
+use meta_raft::node::{GroupRecoveryRuntime,PreparedGroup,RunningGroup};
+use meta_raft::state_machine::{LocalRootRecoveryIdentity,read_deadline::ReadDeadline};
+use meta_service::{peer_network::{GroupBootstrapClient,PeerEndpointResolver,PeerNetworkFactory},peer_service::{CommittedPeerResolver,PeerService},remote_directory_client::RemoteDirectoryClient};
 use rustls::{RootCertStore,crypto::CryptoProvider,pki_types::{CertificateDer,pem::PemObject}};
 use sha2::{Digest,Sha256};
 use std::{collections::BTreeMap,future::Future,io,sync::Arc,time::Duration};
@@ -64,6 +67,8 @@ pub struct RunningHost{
     shutdown:Duration,
     recovery:Option<(Arc<meta_service::root_backup_supervisor::RootBackupSupervisor<meta_service::backup_provider_client::RootProviderResolver>>,[u8;32])>,
     witness_spool:Option<Arc<meta_service::witness_spool::WitnessSpoolPool>>,recovery_operation:Duration,
+    activation_config:Option<GroupActivationConfig>,
+    activation_task:Option<(oneshot::Sender<()>,JoinHandle<()>)>,
 }
 impl RunningHost{
     pub fn group(&self,group_id:&[u8])->Option<Arc<RunningGroup>>{self.groups.get(group_id).cloned()}
@@ -83,6 +88,11 @@ impl RunningHost{
     }
     async fn shutdown_at(mut self,end:Instant)->io::Result<()>{
         let mut problem=None;
+        if let Some((stop,mut task))=self.activation_task.take(){
+            let _=stop.send(());
+            if !matches!(timeout_at(end,&mut task).await,Ok(Ok(()))){task.abort();problem=Some(fail("pending group activation task shutdown not confirmed"));}
+        }
+        self.activation_config=None;
         let tracked:Vec<std::sync::Weak<RunningGroup>>=self.groups.values().map(Arc::downgrade).collect();
         let mut tasks=tokio::task::JoinSet::new();
         for group in self.groups.values().cloned(){tasks.spawn(async move{group.shutdown().await});}
@@ -215,7 +225,7 @@ impl<R:meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHos
     /// Consumed commitment is necessary but not alone sufficient for client
     /// readiness. Verify the actual local committed directory descriptor and
     /// apply-time membership before exposing the same host to service assembly.
-    pub async fn into_committed(self)->io::Result<RunningHost>{
+    pub async fn into_committed(mut self)->io::Result<RunningHost>{
         let result=async{
             use meta_raft::node::RootBootstrapStatus;
             if !self.running.peer_running()||!matches!(self.status().await?,RootBootstrapStatus::Committed(_))||!self.root.root_genesis_ready(&self.verified).await?{
@@ -231,6 +241,7 @@ impl<R:meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHos
             let _=running.shutdown().await;
             return Err(error)
         }
+        if let Err(error)=self.running.start_group_activation(){let _=self.running.shutdown().await;return Err(error)}
         Ok(self.running)
     }
     pub async fn shutdown(self)->io::Result<()>{
@@ -271,7 +282,7 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     let network={
         let capture=collector.clone();
         let local=spec.placement.clone();let resolver=resolver.clone();let roots=tls.roots.clone();
-        let crypto=provider;let identity=tls.identity.clone();let io_permits=permits.clone();let connect=validated.connect;
+        let crypto=provider.clone();let identity=tls.identity.clone();let io_permits=permits.clone();let connect=validated.connect;
         move|guard,limits|{
             let factory=PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits)?;
             capture.set(factory.clone()).map_err(|_|fail("actual root peer factory already constructed"))?;Ok(factory)
@@ -286,7 +297,11 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     let collector=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
     let RunningRootBootstrap{group,initializer,genesis,ready}=prepared.run();
     let map=BTreeMap::from([(group.placement().group_id.clone(),group.clone())]);
-    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation};
+    let activation_config=GroupActivationConfig{
+        root_group_id:group.placement().group_id.clone(),identity:tls.identity.clone(),roots:tls.roots.clone(),crypto:provider.clone(),clock:clock.clone(),
+        connect:validated.connect,operation:validated.peer_rpc,leaf:tls.leaf,process:actual_process_incarnation.to_vec(),
+    };
+    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation,activation_config:Some(activation_config),activation_task:None};
     let startup=async{
         resolver.bind(group.clone()).await?;
         running.recovery=Some((Arc::new(assembly.bind(group.clone(),Arc::new(collector.clone()))?),assembly.admin_certificate()));
@@ -353,7 +368,11 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
     let authorized=timeout_at(end,prepared.authorize_existing_root(tls.leaf,actual_process_incarnation))
         .await.map_err(|_|fail("actual local root enrolled process authorization deadline"))??;
     let group=authorized.run();
-    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation};
+    let activation_config=GroupActivationConfig{
+        root_group_id:group.placement().group_id.clone(),identity:tls.identity.clone(),roots:tls.roots.clone(),crypto:provider.clone(),clock:clock.clone(),
+        connect:validated.connect,operation:validated.peer_rpc,leaf:tls.leaf,process:actual_process_incarnation.to_vec(),
+    };
+    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation,activation_config:Some(activation_config),activation_task:None};
     let startup=async{
         current.bind_local_root(group.clone())?;
         let factory=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
@@ -402,6 +421,7 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
     };
     let result=timeout_at(end,startup).await.map_err(|_|fail("actual existing root listener/recovery deadline")).and_then(|v|v);
     if let Err(error)=result{let _=running.shutdown().await;return Err(error)}
+    if let Err(error)=running.start_group_activation(){let _=running.shutdown().await;return Err(error)}
     Ok(running)
 }
 
@@ -534,4 +554,329 @@ impl RunningHost{
             Err(e)=>{let _=self.shutdown().await;Err(e)}
         }
     }
+}
+
+#[derive(Clone)]
+struct GroupActivationConfig{
+    root_group_id:Vec<u8>,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    connect:Duration,operation:Duration,leaf:[u8;32],process:Vec<u8>,
+}
+fn absolute_after(now:InstantValue,cap:Duration)->io::Result<InstantValue>{
+    let n=u64::from(now.nano)+u64::from(cap.subsec_nanos());
+    let seconds=cap.as_secs().checked_add(n/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(||fail("absolute deadline overflow"))?;
+    Ok(InstantValue{epoch_second:now.epoch_second.checked_add(seconds).ok_or_else(||fail("absolute deadline overflow"))?,nano:(n%1_000_000_000) as u32})
+}
+fn read_failure(error:meta_raft::state_machine::ReadFailure)->io::Error{io::Error::other(format!("root group authority unavailable: {error:?}"))}
+impl RunningHost{
+    fn start_group_activation(&mut self)->io::Result<()>{
+        if self.activation_task.is_some(){return Err(fail("pending group activation task already started"))}
+        let Some(config)=self.activation_config.clone() else{return Ok(())};
+        let root=self.groups.get(&config.root_group_id).cloned().ok_or_else(||fail("actual root activation owner absent"))?;
+        let bootstrap=GroupBootstrapClient::new(config.identity.clone(),config.roots.clone(),config.crypto.clone(),config.connect,config.clock.clone())?;
+        let(stop,mut stopped)=oneshot::channel();
+        let task=tokio::spawn(async move{
+            let mut previous=None;
+            loop{
+                tokio::select!{biased;_=&mut stopped=>break,_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+                match collect_pending_group_activations(&root,&bootstrap,&config).await{
+                    Ok(())=>{previous=None;}
+                    Err(error)=>{let message=error.to_string();if previous.as_ref()!=Some(&message){eprintln!("pending group activation held: {message}");previous=Some(message);}}
+                }
+            }
+        });
+        self.activation_task=Some((stop,task));Ok(())
+    }
+}
+async fn collect_pending_group_activations(root:&Arc<RunningGroup>,bootstrap:&GroupBootstrapClient,config:&GroupActivationConfig)->io::Result<()>{
+    if !root.is_local_leader().await{return Ok(())}
+    let now=config.clock.now()?;let cap=config.operation;let absolute=absolute_after(now,cap)?;
+    let deadline=ReadDeadline::start_recovery(now,absolute,cap).map_err(|_|fail("pending group activation read deadline"))?;
+    let pending=root.pending_group_activations(deadline,config.clock.clone()).await.map_err(read_failure)?;
+    for candidate in pending{
+        let root_node=candidate.root_descriptor.replica_nodes.iter().find(|node|node.placement==*root.placement())
+            .ok_or_else(||fail("current root descriptor omits activation collector"))?;
+        if !root_node.voter||root_node.peer_certificate_sha256!=config.leaf||root_node.process_incarnation!=config.process{
+            return Err(fail("current root activation collector enrollment differs"))
+        }
+        let descriptor=&candidate.pending.original.manifest.descriptor;
+        if descriptor.cluster_incarnation!=root.placement().cluster_incarnation||descriptor.group_id==root.placement().group_id{
+            return Err(fail("pending target descriptor differs from current root"))
+        }
+        let authorization_sha256=candidate.pending.authorization_sha256().map_err(|_|fail("pending target authorization digest invalid"))?;
+        let manifest_sha256=candidate.pending.original.manifest.digest().map_err(|_|fail("pending target manifest digest invalid"))?;
+        let mut acks=Vec::with_capacity(descriptor.replica_nodes.len());
+        for node in &descriptor.replica_nodes{
+            if !node.voter{return Err(fail("pending target descriptor contains non-voter"))}
+            let now=config.clock.now()?;
+            let expires=candidate.pending.expires_at();
+            if now>=expires{return Err(fail("pending target authorization expired"))}
+            let absolute=absolute_after(now,cap)?.min(expires);
+            let target_deadline=ReadDeadline::start_recovery(now,absolute,cap).map_err(|_|fail("pending target witness deadline"))?;
+            acks.push(bootstrap.collect(root.placement(),&config.process,candidate.root_membership,&candidate.pending,node,target_deadline).await?);
+        }
+        acks.sort_by_key(|ack|ack.placement.node_id);
+        let committed_at=acks.first().ok_or_else(||fail("pending target returned no voter acks"))?.committed_at;
+        if acks.iter().any(|ack|ack.committed_at!=committed_at){return Err(fail("pending target voter bootstrap witnesses differ"))}
+        let proof=GroupActivationProof{root_created:candidate.pending.created,authorization_sha256,committed_at,acks};
+        let proof_digest=proof.digest().map_err(|_|fail("pending target activation proof invalid"))?;
+        proof.canonical_bytes().map_err(|_|fail("pending target activation proof noncanonical"))?;
+        let mut operation_id=b"PANGROVA-GROUP-ACTIVATE-V1\0".to_vec();operation_id.extend(manifest_sha256);
+        let now=config.clock.now()?;let absolute=absolute_after(now,cap)?;
+        let intent=RootGroupIntent{operation_id,administrator_certificate:candidate.administrator_certificate,administrator_revision:candidate.administrator_revision,
+            absolute_deadline:absolute,action:RootGroupAction::Activate{group_id:descriptor.group_id.clone(),proof}};
+        intent.digest().map_err(|_|fail("pending target activation intent invalid"))?;
+        let deadline=ReadDeadline::start_recovery(now,absolute,cap).map_err(|_|fail("pending target activation deadline"))?;
+        match root.submit_original_root_group(candidate.route.clone(),intent,candidate.administrator_certificate,deadline,config.clock.clone()).await{
+            Ok(TypedResponse::RootGroup(receipt)) if receipt.outcome==RootGroupOutcome::Activated&&receipt.group_id==descriptor.group_id&&
+                receipt.created==candidate.pending.created&&receipt.commitment_sha256==proof_digest=>{},
+            Ok(_)=>return Err(fail("pending target activation returned unexpected response")),
+            Err(error)=>return Err(io::Error::other(format!("pending target activation denied: {error:?}"))),
+        }
+    }
+    Ok(())
+}
+
+struct RemoteNoArchiveAuthority{permits:Arc<Semaphore>}
+fn remote_no_archive()->io::Error{fail("remote-only host has no configured original snapshot archive authority")}
+impl meta_raft::state_machine::SnapshotArchiveAuthority for RemoteNoArchiveAuthority{
+    fn provider_io_permits(&self)->Arc<Semaphore>{self.permits.clone()}
+    fn open_receipt_admission(&self,_: &GroupPlacementIdentity,_: meta_raft::state_machine::ReceiptAdmissionSelection,_: ReadDeadline,_: Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)
+        ->io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(remote_no_archive())}
+    fn open(&self,_: &GroupPlacementIdentity,_: &meta_raft::peer::VerifiedPeer,_: &meta_protocol::snapshot_model::SnapshotManifest,_: ReadDeadline)
+        ->io::Result<Box<dyn meta_raft::state_machine::SnapshotArchiveSession>>{Err(remote_no_archive())}
+    fn open_root_recovery(&self,_: &GroupPlacementIdentity,_: &meta_raft::peer::VerifiedPeer,_: &meta_protocol::snapshot_model::SnapshotManifest,_: ReadDeadline)
+        ->io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>>{Err(remote_no_archive())}
+    fn open_floor_recovery(&self,_: &GroupPlacementIdentity,_: &meta_raft::state_machine::LocalRootRecoveryIdentity,_: &meta_protocol::group_recovery_floor::GroupRecoveryFloor,_: ReadDeadline)
+        ->io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>>{Err(remote_no_archive())}
+}
+fn remote_directory_client(remote:&crate::config::ValidatedRemoteAuthority,tls:&Tls,process:&[u8],clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    crypto:Arc<CryptoProvider>,connect:Duration,seed_timeout:Duration,requests:usize)->io::Result<Arc<RemoteDirectoryClient>>{
+    let admission=Arc::new(Semaphore::new(requests));
+    Ok(Arc::new(RemoteDirectoryClient::new(remote.seeds.clone(),tls.identity.clone(),tls.leaf,process.to_vec(),tls.roots.clone(),
+        crypto,clock,connect,seed_timeout,admission)?))
+}
+fn remote_recovery(placement:&GroupPlacementIdentity,process:&[u8],leaf:[u8;32],clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    crypto:Arc<CryptoProvider>,authority:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>,timeout:Duration)->GroupRecoveryRuntime{
+    GroupRecoveryRuntime{placement:placement.clone(),clock,crypto,authority,local:LocalRootRecoveryIdentity{process_incarnation:process.to_vec(),certificate_sha256:leaf},recovery_timeout:timeout}
+}
+fn remote_membership(descriptor:&GroupDescriptor)->PersistedStoredMembership{
+    PersistedStoredMembership{log_id:Some(descriptor.membership_log_id),membership:PersistedMembership{
+        configs:descriptor.voter_configs.clone(),nodes:descriptor.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}}
+}
+
+pub struct RemoteRunningHost{host:RunningHost}
+impl RemoteRunningHost{
+    pub fn group(&self,group_id:&[u8])->Option<Arc<RunningGroup>>{self.host.group(group_id)}
+    pub fn group_count(&self)->usize{self.host.group_count()}
+    pub fn peer_running(&self)->bool{self.host.peer_running()}
+    pub async fn shutdown(self)->io::Result<()>{self.host.shutdown().await}
+}
+/// Actual remote-only nonroot placement host on an already active qualified
+/// directory cut. Missing or denied placements fail; no local fallback creates
+/// a group or decodes a static roster.
+pub async fn start_remote_host(mut validated:ValidatedHost,actual_process_incarnation:&[u8],
+    clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,provider:Arc<CryptoProvider>)->io::Result<RemoteRunningHost>{
+    let end=end_after(validated.startup)?;
+    let remote=validated.take_remote_authority()?;
+    let shutdown=validated.shutdown;let connect=validated.connect;let peer_rpc=validated.peer_rpc;
+    let recovery_operation=validated.recovery_operation;let blocking_workers=validated.blocking_workers;
+    let max_groups=validated.max_groups;let peer_requests=validated.peer_requests;let max_per_connection=validated.max_per_connection;
+    let peer_recovery_requests=validated.peer_recovery_requests;let peer_role_requests=validated.peer_role_requests;
+    let root_directory_requests=validated.root_directory_requests;let provider_io_workers=validated.provider_io_workers;
+    let peer_bind=validated.peer_bind;
+    let groups=std::mem::take(&mut validated.groups);
+    let tls=trust(validated.tls)?;
+    let client=remote_directory_client(&remote,&tls,actual_process_incarnation,clock.clone(),provider.clone(),connect,peer_rpc,root_directory_requests)?;
+    let placements=groups.iter().map(|spec|spec.placement.clone()).collect();
+    let active=Arc::new(RemoteRootAuthority::new(client,placements,max_groups)?);
+    let authority=Arc::new(RemoteHostAuthority::new(active.clone(),Vec::new())?);
+    let permits=Arc::new(Semaphore::new(blocking_workers));
+    let archive:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>=Arc::new(RemoteNoArchiveAuthority{permits:Arc::new(Semaphore::new(provider_io_workers))});
+    let mut running_groups=Vec::with_capacity(groups.len());
+    for spec in groups{
+        let ValidatedGroup{placement,directory,storage,raft}=spec;
+        let grant=timeout_at(end,active.authorize_local(&placement,tls.leaf)).await.map_err(|_|fail("remote placement authorization deadline"))??;
+        if grant.placement!=placement||grant.peer_leaf_sha256!=tls.leaf||grant.process_incarnation!=actual_process_incarnation{
+            return Err(fail("current remote placement enrollment differs"))
+        }
+        let local=placement.clone();let resolver=authority.clone();let roots=tls.roots.clone();let crypto=provider.clone();let identity=tls.identity.clone();
+        let connect_timeout=connect;let io_permits=permits.clone();
+        let network=move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect_timeout,io_permits);
+        let recovery=remote_recovery(&placement,actual_process_incarnation,tls.leaf,clock.clone(),provider.clone(),archive.clone(),recovery_operation);
+        let prepared=timeout_at(end,PreparedGroup::open_existing(&directory,&placement,storage,raft,network,permits.clone(),recovery))
+            .await.map_err(|_|fail("remote existing group recovery deadline"))??;
+        let fresh=timeout_at(end,active.authorize_local(&placement,tls.leaf)).await.map_err(|_|fail("remote placement reauthorization deadline"))??;
+        if !grant.same_enrollment(&fresh)||fresh.placement!=placement||fresh.peer_leaf_sha256!=tls.leaf||fresh.process_incarnation!=actual_process_incarnation{
+            return Err(fail("remote group enrollment changed during durable open"))
+        }
+        let node=prepared.authorize_existing_target(&fresh.descriptor,&fresh.qualified,fresh.root_applied,tls.leaf,actual_process_incarnation)?.run();
+        running_groups.push(node);
+    }
+    let local_recovery=LocalRootRecoveryIdentity{process_incarnation:actual_process_incarnation.to_vec(),certificate_sha256:tls.leaf};
+    let listener=timeout_at(end,TcpListener::bind(peer_bind)).await.map_err(|_|fail("remote peer listener bind deadline"))??;
+    let (service,_registration)=PeerService::new(running_groups.clone(),authority.clone(),archive.clone(),max_groups,peer_rpc,
+        Arc::new(Semaphore::new(peer_requests)),max_per_connection,local_recovery,clock.clone(),recovery_operation,
+        Arc::new(Semaphore::new(peer_recovery_requests)),Arc::new(Semaphore::new(peer_role_requests)),Arc::new(Semaphore::new(root_directory_requests)),None)?;
+    let map=running_groups.iter().map(|group|(group.placement().group_id.clone(),group.clone())).collect();
+    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown,recovery:None,witness_spool:None,recovery_operation,activation_config:None,activation_task:None};
+    let startup_result=async{
+        let(stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
+        let(ready_tx,ready_rx)=oneshot::channel();
+        running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity.clone(),tls.ca.clone(),ready_tx,async move{let _=stop_rx.await;})));
+        ready_rx.await.map_err(|_|fail("actual remote peer TLS listener not confirmed"))?;
+        for node in running_groups{
+            node.wait_for_recovery(remaining(end)?).await?;
+            let now=active.authorize_local(node.placement(),tls.leaf).await?;
+            if now.placement!=*node.placement()||now.peer_leaf_sha256!=tls.leaf||now.process_incarnation!=actual_process_incarnation{
+                return Err(fail("remote group enrollment changed during recovery"))
+            }
+            node.require_current_membership(&now.membership).await?;
+            node.require_qualified_target(&now.qualified).await?;
+        }
+        if !running.peer_running(){return Err(fail("actual remote peer listener exited"))}
+        Ok::<_,io::Error>(())
+    };
+    let result=timeout_at(end,startup_result).await.map_err(|_|fail("actual remote host startup deadline")).and_then(|value|value);
+    if let Err(error)=result{let _=running.shutdown().await;return Err(error)}
+    Ok(RemoteRunningHost{host:running})
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum TargetStart{Fresh,ResumePending}
+pub struct PendingTargetHost{
+    running:RunningHost,active:Arc<RemoteRootAuthority>,placement:GroupPlacementIdentity,leaf:[u8;32],process:Vec<u8>,
+    shutdown:Duration,
+}
+impl PendingTargetHost{
+    pub fn group(&self)->Option<Arc<RunningGroup>>{self.running.group(&self.placement.group_id)}
+    pub fn peer_running(&self)->bool{self.running.peer_running()}
+    #[cfg(test)] pub(crate) fn weak_owner_for_test(&self)->Option<std::sync::Weak<RunningGroup>>{self.group().map(|group|Arc::downgrade(&group))}
+    /// Wait for the actual root directory to atomically replace the pending
+    /// witness with a qualified descriptor, then verify the local committed
+    /// membership and immutable target bootstrap marker match that cut.
+    pub async fn await_activated(&self,timeout:Duration)->io::Result<meta_service::remote_directory_client::VerifiedActivePlacement>{
+        let end=end_after(timeout)?;
+        loop{
+            if !self.running.peer_running(){return Err(fail("actual pending target peer listener exited before activation"))}
+            let error=match self.active.current_qualified(&self.placement).await{
+                Ok(placement)=>{
+                    if placement.descriptor.cluster_incarnation!=self.placement.cluster_incarnation||placement.descriptor.group_id!=self.placement.group_id{
+                        return Err(fail("qualified target descriptor differs from local placement"))
+                    }
+                    placement.qualified.require_descriptor(&placement.descriptor,placement.root_applied).map_err(|_|fail("qualified target descriptor witness differs"))?;
+                    let own=placement.descriptor.require_peer(self.placement.node_id,self.placement.storage_generation,self.leaf).map_err(|_|fail("qualified target local certificate differs"))?;
+                    if own.placement!=self.placement||own.process_incarnation!=self.process{return Err(fail("qualified target local process differs"))}
+                    let group=self.group().ok_or_else(||fail("exact local target owner absent"))?;
+                    group.require_current_membership(&remote_membership(&placement.descriptor)).await?;
+                    group.require_qualified_target(&placement.qualified).await?;
+                    return Ok(placement)
+                },
+                Err(error)=>error,
+            };
+            if Instant::now()>=end{
+                return Err(io::Error::other(format!("pending target activation deadline: {error}")))
+            }
+            let delay=remaining(end)?.min(Duration::from_millis(50));tokio::time::sleep(delay).await;
+        }
+    }
+    pub async fn shutdown(self)->io::Result<()>{
+        let end=end_after(self.shutdown)?;
+        self.running.shutdown_at(end).await
+    }
+}
+/// Explicit signed fresh/resume bootstrap of one nonroot target group. The
+/// target owns a real Raft/physical group and peer listener, commits only its
+/// original signed TargetBootstrap command, then remains serving while the
+/// root host's authenticated collector verifies all voter markers.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_pending_target(mut validated:ValidatedHost,group_id:&[u8],actual_process_incarnation:&[u8],manifest_path:&std::path::Path,
+    root_created:PersistedLogId,mode:TargetStart,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,provider:Arc<CryptoProvider>)->io::Result<PendingTargetHost>{
+    let end=end_after(validated.startup)?;
+    let remote=validated.take_remote_authority()?;
+    let shutdown=validated.shutdown;let connect=validated.connect;let peer_rpc=validated.peer_rpc;let recovery_operation=validated.recovery_operation;
+    let blocking_workers=validated.blocking_workers;let max_groups=validated.max_groups;let peer_requests=validated.peer_requests;
+    let max_per_connection=validated.max_per_connection;let peer_recovery_requests=validated.peer_recovery_requests;
+    let peer_role_requests=validated.peer_role_requests;let root_directory_requests=validated.root_directory_requests;
+    let provider_io_workers=validated.provider_io_workers;let peer_bind=validated.peer_bind;
+    let mut groups=std::mem::take(&mut validated.groups);
+    if groups.len()!=1{return Err(fail("explicit pending target host requires exactly one local group"))}
+    let spec=groups.pop().ok_or_else(||fail("missing local target group"))?;
+    if spec.placement.group_id!=group_id{return Err(io::Error::new(io::ErrorKind::InvalidInput,"payload group differs from configured target group"))}
+    let tls=trust(validated.tls)?;
+    let input=PendingTargetBootstrapInput::load(manifest_path,group_id,remote.operator_signer_sha256,root_created,provider.as_ref())?;
+    if input.signed.manifest.descriptor.cluster_incarnation!=spec.placement.cluster_incarnation||
+        input.signed.manifest.descriptor.group_id!=spec.placement.group_id{return Err(fail("signed target manifest differs from configured placement"))}
+    let client=remote_directory_client(&remote,&tls,actual_process_incarnation,clock.clone(),provider.clone(),connect,peer_rpc,root_directory_requests)?;
+    let active=Arc::new(RemoteRootAuthority::new(client.clone(),vec![spec.placement.clone()],max_groups)?);
+    let pending=Arc::new(RemotePendingRootAuthority::new(client.clone(),spec.placement.clone(),remote.operator_signer_sha256,
+        spec.storage.entry.membership,root_created,input.manifest_sha256)?);
+    let authority=Arc::new(RemoteHostAuthority::new(active.clone(),vec![pending.clone()])?);
+    let initial=pending.current_pending(client.deadline()?).await?;
+    let verified=Arc::new(initial.verified);
+    let permits=Arc::new(Semaphore::new(blocking_workers));
+    let archive:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>=Arc::new(RemoteNoArchiveAuthority{permits:Arc::new(Semaphore::new(provider_io_workers))});
+    let recovery=remote_recovery(&spec.placement,actual_process_incarnation,tls.leaf,clock.clone(),provider.clone(),archive.clone(),recovery_operation);
+    let listener=timeout_at(end,TcpListener::bind(peer_bind)).await.map_err(|_|fail("target peer listener bind deadline"))??;
+    let ValidatedGroup{placement,directory,storage,raft}=spec;
+    let local=placement.clone();let resolver=authority.clone();let roots=tls.roots.clone();let crypto=provider.clone();let identity=tls.identity.clone();
+    let connect_timeout=connect;let io_permits=permits.clone();
+    let network=move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect_timeout,io_permits);
+    let now=clock.now()?;
+    let prepared=timeout_at(end,async{
+        match mode{
+            TargetStart::Fresh=>PreparedGroup::prepare_new_target(&directory,&placement,storage,raft,network,permits.clone(),verified.clone(),tls.leaf,actual_process_incarnation,now,recovery).await,
+            TargetStart::ResumePending=>PreparedGroup::resume_pending_target(&directory,&placement,storage,raft,network,permits.clone(),verified.clone(),tls.leaf,actual_process_incarnation,now,recovery).await,
+        }
+    }).await.map_err(|_|fail("actual signed target preparation deadline"))??;
+    let meta_raft::node::RunningTargetBootstrap{group,initializer,bootstrap}=prepared.run(&verified,clock.now()?)?;
+    let local_recovery=LocalRootRecoveryIdentity{process_incarnation:actual_process_incarnation.to_vec(),certificate_sha256:tls.leaf};
+    let bootstrap_authority:Option<Arc<dyn meta_service::peer_service::PendingGroupBootstrapAuthority>>=Some(authority.clone());
+    let(service,_registration)=PeerService::new(vec![group.clone()],authority.clone(),archive.clone(),max_groups,peer_rpc,
+        Arc::new(Semaphore::new(peer_requests)),max_per_connection,local_recovery,clock.clone(),recovery_operation,
+        Arc::new(Semaphore::new(peer_recovery_requests)),Arc::new(Semaphore::new(peer_role_requests)),Arc::new(Semaphore::new(root_directory_requests)),bootstrap_authority)?;
+    let map=BTreeMap::from([(group.placement().group_id.clone(),group.clone())]);
+    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown,recovery:None,witness_spool:None,recovery_operation,activation_config:None,activation_task:None};
+    let mut bootstrap=Some(bootstrap);
+    let startup=async{
+        let(stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
+        let(ready_tx,ready_rx)=oneshot::channel();
+        running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity.clone(),tls.ca.clone(),ready_tx,async move{let _=stop_rx.await;})));
+        ready_rx.await.map_err(|_|fail("actual target peer TLS listener not confirmed"))?;
+        if let Some(initializer)=initializer{
+            timeout_at(end,initializer.initialize(&verified,clock.now()?)).await.map_err(|_|fail("target initializer deadline"))??;
+        }
+        loop{
+            if !running.peer_running(){return Err(fail("target peer listener exited before initial membership"))}
+            if group.initial_target_membership_applied().await?{break}
+            let delay=remaining(end)?.min(Duration::from_millis(10));tokio::time::sleep(delay).await;
+        }
+        loop{
+            let current=clock.now()?;
+            let status=group.target_bootstrap_status(&verified,tls.leaf,actual_process_incarnation,current).await?;
+            if status.is_some(){break}
+            if group.is_local_leader().await{
+                let proposer=bootstrap.take().ok_or_else(||fail("target bootstrap proposal already consumed without durable marker"))?;
+                let now=clock.now()?;let absolute=absolute_after(now,peer_rpc)?.min(verified.pending().expires_at());
+                if absolute<=now{return Err(fail("target bootstrap authorization expired before proposal"))}
+                let deadline=ReadDeadline::start_recovery(now,absolute,peer_rpc).map_err(|_|fail("target bootstrap proposal deadline"))?;
+                match proposer.commit(&verified,now,deadline,clock.clone()).await{
+                    Ok(TypedResponse::ControlApplied{..})=>{},
+                    Ok(_)=>return Err(fail("target bootstrap proposal returned unexpected response")),
+                    Err(error)=>{
+                        let after=clock.now()?;
+                        if group.target_bootstrap_status(&verified,tls.leaf,actual_process_incarnation,after).await?.is_none(){
+                            return Err(io::Error::other(format!("original target bootstrap proposal failed: {error}")))
+                        }
+                    }
+                }
+            }
+            if !running.peer_running(){return Err(fail("target peer listener exited before bootstrap commit"))}
+            let delay=remaining(end)?.min(Duration::from_millis(20));tokio::time::sleep(delay).await;
+        }
+        if !running.peer_running(){return Err(fail("target peer listener exited after bootstrap commit"))}
+        Ok::<_,io::Error>(())
+    };
+    let result=timeout_at(end,startup).await.map_err(|_|fail("actual signed target bootstrap deadline")).and_then(|value|value);
+    if let Err(error)=result{let _=running.shutdown().await;return Err(error)}
+    Ok(PendingTargetHost{running,active,placement,leaf:tls.leaf,process:actual_process_incarnation.to_vec(),shutdown})
 }

@@ -3,11 +3,76 @@
 //! directory route or general peer authorization.
 use std::{io,sync::Arc};
 use sha2::Digest;
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,RootGroupOutcome,GroupProvisionWitness,group_provision_key},root_directory_model::{self,RootActorRole,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt_archive_model::retention::ArchiveAdmissionEvidence};
-use meta_storage::{ReadView,Family};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,RootGroupOutcome,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt_archive_model::retention::ArchiveAdmissionEvidence};
+use meta_storage::{ReadView,Family,ScanStart,StateFamily};
 use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_root_actor,archive_cut,CurrentRootActor},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+fn selected_administrator(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],applied:PersistedLogId,route:&MetaScopeRoute)->io::Result<Result<([u8;32],u64),ReadFailure>>{
+ let(lo,hi)=root_directory_model::actor_enrollment_range(selected.generation).map_err(err)?;
+ let max=root_directory_model::max_encoded_actor_bytes().map_err(err)?.checked_add(state_model::max_state_key_bytes()).ok_or_else(||err("actor enrollment scan bound overflow"))?;
+ let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ let mut seen=0usize;
+ loop{
+  let page=cursor.next_page(1,max).map_err(err)?;
+  if page.records.is_empty()&&page.has_more{return Err(err("actor enrollment scan made no progress"))}
+  for row in page.records{
+   seen=seen.checked_add(1).ok_or_else(||err("actor enrollment scan count overflow"))?;
+   if seen>inner.apply_limits.scan_records{return Err(err("actor enrollment scan exceeds configured bound"))}
+   let(rev,actor)=RootActorEnrollment::decode(&row.value).map_err(|e|{inner.db.quarantine();err(e)})?;
+   if actor.certificate_sha256==[0;32]{return inner.corrupt("actor enrollment scan zero certificate")}
+   if root_directory_model::actor_enrollment_key(selected.generation,actor.certificate_sha256).map_err(err)?!=row.key||rev>applied.index{return inner.corrupt("actor enrollment scan key/revision mismatch")}
+   if !actor.active||actor.role!=RootActorRole::Administrator||actor.cluster_incarnation!=cluster||actor.root_authority_epoch!=route.authority_epoch||actor.registry_authority_epoch!=route.authority_epoch||actor.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]{continue}
+   let process=RootActorProcess::for_actor(&actor).map_err(err)?;
+   let Some(raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{continue};
+   let(pr,index)=RootActorProcess::decode(&raw).map_err(err)?;
+   if pr>applied.index||index!=process{return inner.corrupt("actor enrollment scan process index mismatch")}
+   return Ok(Ok((actor.certificate_sha256,rev)))
+  }
+  if !page.has_more{break}
+ }
+ Ok(Err(ReadFailure::PermissionDenied))
+}
+#[derive(Clone,Debug)]
+pub struct PendingRootGroupActivation{pub route:MetaScopeRoute,pub root_descriptor:GroupDescriptor,pub root_membership:PersistedLogId,pub root_applied:PersistedLogId,pub observed:InstantValue,pub pending:PendingGroupProvision,pub administrator_certificate:[u8;32],pub administrator_revision:u64}
+pub(crate) async fn pending_activations(root:&ActualRaft,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Vec<PendingRootGroupActivation>,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if let Err(e)=super::authority_read::require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  let Some(root_scope)=super::authority_read::decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let root_route=root_scope.binding().map_err(err)?;
+  if root_scope.state!=meta_protocol::root_directory_model::RouteState::Active||root_scope.transfer_id.is_some(){return Ok(Err(ReadFailure::Unavailable))}
+  if let Err(e)=super::current_anchor_read::exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
+  let Some(raw)=view.read(Family::State,&root_directory_model::group_key(selected.generation,group).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let(revision,root_descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;
+  if revision>applied.index||root_descriptor.cluster_incarnation!=cluster||root_descriptor.group_id!=group{return inner.corrupt("root group current descriptor identity mismatch")}
+  if let Err(e)=super::authority_read::exact_membership(selected,&root_descriptor,cluster,group,applied){return Ok(Err(e))}
+  let Some(marker_raw)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("root group current genesis marker missing")};
+  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
+  let(lo,hi)=group_provision_range(selected.generation).map_err(err)?;
+  let max=GroupProvisionWitness::max_encoded_bytes().map_err(err)?.checked_add(state_model::max_state_key_bytes()).ok_or_else(||err("group witness scan bound overflow"))?;
+  let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+  let mut pending=Vec::new();let mut seen=0usize;
+  loop{
+   let page=cursor.next_page(1,max).map_err(err)?;
+   if page.records.is_empty()&&page.has_more{return Err(err("group witness scan made no progress"))}
+   for row in page.records{
+    seen=seen.checked_add(1).ok_or_else(||err("group witness scan count overflow"))?;
+    if seen>inner.apply_limits.scan_records{return Err(err("group witness scan exceeds configured bound"))}
+    let witness=GroupProvisionWitness::decode(&row.value).map_err(err)?;
+    if group_provision_key(selected.generation,witness.group_id()).map_err(err)?!=row.key||!witness.revision().at_or_before(applied){return Err(err("group witness scan provenance differs"))}
+    if let GroupProvisionWitness::Pending(p)=witness{pending.push(p)}
+   }
+   if !page.has_more{break}
+  }
+  if pending.is_empty(){return Ok(Ok(Vec::new()))}
+  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
+  let(archive,_)=archive_cut(inner,view,selected,applied)?;
+  if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
+  let(administrator_certificate,administrator_revision)=match selected_administrator(inner,view,selected,cluster,applied,&root_route)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let root_membership=root_descriptor.membership_log_id;
+  Ok(Ok(pending.into_iter().map(|pending|PendingRootGroupActivation{route:root_route.clone(),root_descriptor:root_descriptor.clone(),root_membership,root_applied:applied,observed,pending,administrator_certificate,administrator_revision}).collect()))
+ }).await?;Ok(cut.value)
+}
 fn selected_root(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32])->io::Result<Result<(CurrentRootActor,meta_protocol::root_genesis::RootGenesisCommitment,GroupDescriptor,Vec<u8>),ReadFailure>>{
  let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let Some(raw)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("root group current genesis marker missing")};

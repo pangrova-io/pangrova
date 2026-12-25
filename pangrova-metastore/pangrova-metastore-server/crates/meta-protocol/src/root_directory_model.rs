@@ -381,6 +381,8 @@ impl RootActorEnrollment{
  }
 }
 pub fn actor_enrollment_key(generation:u64,certificate:[u8;32])->Result<Vec<u8>,CodecError>{nonzero(&certificate)?;directory_key(generation,28,&certificate)}
+pub fn actor_enrollment_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let start=actor_enrollment_prefix(generation)?;let mut end=start.clone();let i=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;end[i]=end[i].checked_add(1).ok_or(CodecError::Bounds)?;end.truncate(i+1);Ok((start,end))}
+fn actor_enrollment_prefix(generation:u64)->Result<Vec<u8>,CodecError>{let mut k=crate::state_model::generation_prefix(generation)?;k.extend([28,1]);let len=u16::try_from(ROOT_DIRECTORY_SCOPE.len()).map_err(|_|CodecError::Bounds)?;k.extend(len.to_be_bytes());k.extend(ROOT_DIRECTORY_SCOPE);Ok(k)}
 
 /// Permanent root process index. A process cannot enroll a second leaf, even
 /// after revocation; replacement requires a fresh admitted incarnation.

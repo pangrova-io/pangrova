@@ -37,6 +37,7 @@ pub struct ValidatedRemoteAuthority{
     pub operator_signer_sha256:[u8;32],
 }
 impl ValidatedHost{
+    pub fn is_remote_only(&self)->bool{matches!(self.authority,ValidatedAuthority::Remote{..})}
     pub fn startup_timeout(&self)->Duration{self.startup}
     pub fn shutdown_timeout(&self)->Duration{self.shutdown}
     pub fn recovery_timeout(&self)->Duration{self.recovery_operation}

@@ -3,18 +3,22 @@
 mod shutdown_signal;
 use std::{io,path::Path,sync::Arc,time::Duration};
 use meta_server::{config::OperatorConfig,bootstrap_input::VerifiedBootstrapInput,current_root_authority::CurrentRootAuthority,
- runtime::{self,RootStart},system_clock::SystemReadClock};
+ runtime::{self,RootStart,TargetStart},system_clock::SystemReadClock};
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
-use meta_protocol::command_model::InstantValue;
+use meta_protocol::{command_model::InstantValue,storage_model::PersistedLogId};
 use tokio::time::Instant;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
- "usage: meta-server <serve|root-recover|fresh-root|resume-root|prepare-genesis|probe-ready|submit-root-emergency|resolve-root-emergency> ...")}
+ "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|submit-root-emergency|resolve-root-emergency> ...")}
 fn end(cap:Duration)->io::Result<Instant>{Instant::now().checked_add(cap).ok_or_else(invalid)}
 fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
  let t=clock.now()?;let n=u64::from(t.nano)+u64::from(cap.subsec_nanos());
  let sec=cap.as_secs().checked_add(n/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(invalid)?;
  let absolute=InstantValue{epoch_second:t.epoch_second.checked_add(sec).ok_or_else(invalid)?,nano:(n%1_000_000_000) as u32};
  ReadDeadline::start_recovery(t,absolute,cap).map_err(|_|invalid())
+}
+fn decimal_u64(text:&str)->io::Result<u64>{
+ if text.is_empty()||text.len()>20||!text.bytes().all(|b|b.is_ascii_digit()){return Err(invalid())}
+ text.parse().map_err(|_|invalid())
 }
 /// Fixed worker stack for the sole product runtime. The mounted mTLS peer,
 /// user and provider services plus Raft replication produce deep poll frames
@@ -47,8 +51,8 @@ async fn serve()->io::Result<()>{
  }
  if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
  let mode=args[0].as_str();
- if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root")||
-  (matches!(mode,"fresh-root"|"resume-root")!=(args.len()==8)){return Err(invalid())}
+ if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root"|"fresh-target"|"resume-target")||
+  (matches!(mode,"fresh-root"|"resume-root"|"fresh-target"|"resume-target")!=(args.len()==8)){return Err(invalid())}
  meta_server::observability::emit("startup_begin",mode,&args[2],"starting",None,None);
  let mut signals=shutdown_signal::ShutdownSignals::install()?;
  // Exactly the qualified one product provider; no alternative crypto
@@ -61,7 +65,49 @@ async fn serve()->io::Result<()>{
  let mut config=OperatorConfig::load(Path::new(&args[1]))?.validate()?;
  let root_id=OperatorConfig::decode_identity_hex(&args[2])?;
  let process=OperatorConfig::decode_identity_hex(&args[3])?;
- let startup=config.startup_timeout();let shutdown=config.shutdown_timeout();let recovery=config.recovery_timeout();let user=config.take_user_listener()?;
+ let startup=config.startup_timeout();let shutdown=config.shutdown_timeout();let recovery=config.recovery_timeout();
+ if config.is_remote_only(){
+  if !matches!(mode,"serve"|"fresh-target"|"resume-target"){return Err(invalid())}
+  let result=if mode=="serve"{
+   let host=runtime::start_remote_host(config,&process,clock.clone(),provider).await?;
+   meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,None);
+   signals.wait().await?;
+   meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
+   let stop=end(shutdown)?;
+   let outcome=signals.drain(host.shutdown(),stop).await;
+   match &outcome{
+    Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
+    Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
+   }
+   outcome
+  }else{
+   let root_created=PersistedLogId{term:decimal_u64(&args[5])?,node_id:decimal_u64(&args[6])?,index:decimal_u64(&args[7])?};
+   if root_created.index==0{return Err(invalid())}
+   let target=runtime::start_pending_target(config,&root_id,&process,Path::new(&args[4]),root_created,
+    if mode=="fresh-target"{TargetStart::Fresh}else{TargetStart::ResumePending},clock.clone(),provider).await?;
+   let applied=target.await_activated(startup).await.map(|placement|Some(placement.root_applied.index));
+   let applied=match applied{
+    Ok(value)=>value,
+    Err(error)=>{
+     let stop=end(shutdown)?;let _=signals.drain(target.shutdown(),stop).await;
+     meta_server::observability::emit("startup_failed",mode,&args[2],"error",Some(meta_server::observability::error_class(&error)),None);
+     return Err(error)
+    }
+   };
+   meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,applied);
+   signals.wait().await?;
+   meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
+   let stop=end(shutdown)?;
+   let outcome=signals.drain(target.shutdown(),stop).await;
+   match &outcome{
+    Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
+    Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
+   }
+   outcome
+  };
+  return result;
+  }
+ let user=config.take_user_listener()?;
  let (host,genesis_index)=if matches!(mode,"fresh-root"|"resume-root"){
   let pin:[u8;32]=OperatorConfig::decode_identity_hex(&args[7])?.try_into().map_err(|_|invalid())?;
   let input=VerifiedBootstrapInput::load(Path::new(&args[4]),Path::new(&args[5]),Path::new(&args[6]),pin,provider.as_ref(),

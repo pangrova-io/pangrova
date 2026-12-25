@@ -351,7 +351,9 @@ impl<R:CommittedPeerResolver> PeerService<R>{
            ack.authorization_sha256!=claim.authorization_sha256||rechecked.pending().authorization_sha256().map_err(|_|invalid("current pending authorization digest"))?!=ack.authorization_sha256||
            ack.placement!=target||ack.process_incarnation!=self.local_recovery.process_incarnation||ack.certificate_sha256!=self.local_recovery.certificate_sha256{
            return Err(Status::permission_denied("current bootstrap applied witness differs"))}
-        deadline.check(self.clock.now().map_err(peer_error)?,Some(rechecked.pending().expires_at())).map_err(|_|Status::deadline_exceeded("bootstrap witness authority expired"))?;
+        let witness_now=self.clock.now().map_err(peer_error)?;
+        if witness_now>=rechecked.pending().expires_at(){return Err(Status::deadline_exceeded("bootstrap witness authority expired"))}
+        deadline.check(witness_now,None).map_err(|_|Status::deadline_exceeded("bootstrap witness authority expired"))?;
         let lid=|v|Some(encode_id(meta_raft::codec::log_to_library(v)));
         Ok(wire::PeerGroupBootstrapAppliedResponse{original:Some(raw),responder_process_incarnation:ack.process_incarnation,
             responder_certificate_sha256:ack.certificate_sha256.to_vec(),initial_membership:lid(ack.initial_membership),bootstrap_committed:lid(ack.committed_at),

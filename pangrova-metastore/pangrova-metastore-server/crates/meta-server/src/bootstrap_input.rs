@@ -1,7 +1,7 @@
 //! Local operator-only signed root bootstrap input. No network fallback,
 //! no JSON genesis body and no inferred signing key from peer certificates.
 use crate::config_model::read_local;
-use meta_protocol::{bootstrap_model::{VerifiedRootBootstrap,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES},command_model::InstantValue,root_genesis::{RootGenesisBody,RootGenesisCommand}};
+use meta_protocol::{bootstrap_model::{VerifiedRootBootstrap,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES},command_model::InstantValue,group_provision_model::{SignedGroupBootstrap,MAX_ROOT_GROUP_RPC_BYTES},root_genesis::{RootGenesisBody,RootGenesisCommand},storage_model::PersistedLogId};
 use rustls::crypto::CryptoProvider;
 use std::{io,path::Path,sync::Arc};
 
@@ -28,5 +28,31 @@ impl VerifiedBootstrapInput{
         if command.canonical_body!=bytes||command.digest().map_err(err)?!=verified.manifest().root_genesis_sha256||
             body.group!=verified.manifest().descriptor||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes{return Err(io::Error::other("root genesis differs from operator signed manifest"))}
         Ok(Self{verified:Arc::new(verified),command})
+    }
+}
+
+
+/// Local operator-only signed nonroot group bootstrap input. The signed
+/// manifest is decoded and verified against the configured public operator
+/// pin before any target storage is opened. The exact root creation LogId is
+/// an operator-supplied identity, never guessed from local configuration.
+pub struct PendingTargetBootstrapInput{
+    pub signed:SignedGroupBootstrap,
+    pub manifest_sha256:[u8;32],
+    pub root_created:PersistedLogId,
+}
+impl PendingTargetBootstrapInput{
+    pub fn load(path:&Path,group_id:&[u8],operator_pin:[u8;32],root_created:PersistedLogId,provider:&CryptoProvider)->io::Result<Self>{
+        if root_created.index==0||group_id.is_empty()||operator_pin==[0;32]{
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"target bootstrap explicit input required"))
+        }
+        let raw=read_local(path,MAX_ROOT_GROUP_RPC_BYTES,false)?;
+        let signed=SignedGroupBootstrap::decode(&raw).map_err(err)?;
+        if signed.manifest.descriptor.group_id!=group_id{
+            return Err(io::Error::other("signed target group differs from local placement"))
+        }
+        signed.verify(operator_pin,provider).map_err(err)?;
+        let manifest_sha256=signed.manifest.digest().map_err(err)?;
+        Ok(Self{signed,manifest_sha256,root_created})
     }
 }

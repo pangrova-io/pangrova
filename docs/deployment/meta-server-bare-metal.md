@@ -74,6 +74,27 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    scope route to be provisioned and recovery-qualified first. Keep the original
    operation ID and deadline when retrying an operator mutation so MetaServer
    returns the exact committed receipt.
+6. **Non-root group placement hosts.** A non-root group voter uses
+   `authority.kind=remote` with pinned `root_seeds` and the original
+   `operator_signer_sha256_hex`. That host owns no root directory group, user
+   listener, or backup provider configuration; it resolves only its own
+   placement through the production typed mTLS peer service and never uses
+   plaintext or HTTP discovery. Ordinary `serve` requires an already qualified
+   active placement in the current root directory and fails closed for pending,
+   denied, unavailable, or foreign placements. To create a newly provisioned
+   target group, the root Administrator first commits the operator-signed
+   group manifest through `RootGroupProvisionService`, then each target voter
+   starts explicitly with
+   `meta-server fresh-target <config.json> <group-id-hex> <process-incarnation-hex> <signed-group-bootstrap-file> <root-created-term> <root-created-node> <root-created-index>`
+   (or `resume-target` after an interrupted initialization). The target opens
+   the real Raft owner with the exact original signed marker, commits only the
+   original `TargetBootstrap` command, and stays on its peer listener while the
+   root host's authenticated all-voter collector reads every target voter's
+   durable bootstrap witness. The root directory then atomically replaces the
+   pending witness with the qualified descriptor and activates the group; both
+   target startup and later ordinary `serve` fail closed unless that qualified
+   authority matches the local certificate, process incarnation, membership,
+   and immutable target marker.
 
 The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
 defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)

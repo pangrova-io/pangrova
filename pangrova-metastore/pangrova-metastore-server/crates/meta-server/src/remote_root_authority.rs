@@ -1,7 +1,7 @@
 //! Exact remote-only root placement authority. Every real use obtains one
 //! current root quorum observation over the authenticated peer role; no
 //! cached directory or locally minted membership/placement grant.
-use std::{future::Future,io,sync::Arc};
+use std::{collections::BTreeMap,future::Future,io,sync::Arc};
 use meta_protocol::{state_model::GroupPlacementIdentity,root_directory_model::{GroupDescriptor,ReplicaNode},storage_model::{PersistedMembership,PersistedStoredMembership}};
 use meta_raft::peer::{VerifiedPeer,PeerRole};
 use meta_service::{remote_directory_client::RemoteDirectoryClient,peer_network::{PeerEndpointResolver,PeerEndpoint,descriptor_endpoint},
@@ -65,6 +65,7 @@ impl RemotePendingRootAuthority{
   local.encode().map_err(|_|denied())?;if operator_pin==[0;32]||manifest_sha256==[0;32]||root_created.index==0{return Err(denied())}
   Ok(Self{client,local,operator_pin,membership_limits,root_created,manifest_sha256})
  }
+ pub fn placement(&self)->&GroupPlacementIdentity{&self.local}
  pub async fn current_pending(&self,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
      ->io::Result<meta_service::remote_directory_client::VerifiedPendingPlacement>{
   self.client.pending(&self.local,self.root_created,self.manifest_sha256,self.operator_pin,self.membership_limits,deadline).await
@@ -97,6 +98,76 @@ impl meta_service::peer_service::PendingGroupBootstrapAuthority for RemotePendin
        current.current_root.membership_log_id!=claim.root_membership||current.current_root.cluster_incarnation!=claim.root.cluster_incarnation||current.current_root.group_id!=claim.root.group_id||
        !current.current_root.replica_nodes.iter().any(|n|n.voter&&n.placement==claim.root&&n.process_incarnation==claim.root_process&&n.peer_certificate_sha256==claim.root_certificate){return Err(denied())}
    Ok(current.verified)
+  })
+ }
+}
+
+
+/// Production remote-only host resolver: active placements are resolved from
+/// current qualified root cuts; explicitly pending placements resolve through
+/// the same current pending root witness until the root directory atomically
+/// replaces it with a Qualified descriptor. No static roster or fallback.
+pub struct RemoteHostAuthority{
+ active:Arc<RemoteRootAuthority>,
+ pending:BTreeMap<Vec<u8>,Arc<RemotePendingRootAuthority>>,
+}
+impl RemoteHostAuthority{
+ pub fn new(active:Arc<RemoteRootAuthority>,pending:Vec<Arc<RemotePendingRootAuthority>>)->io::Result<Self>{
+  let mut map=BTreeMap::new();
+  for authority in pending{
+   let group=authority.placement().group_id.clone();
+   if map.insert(group,authority).is_some(){return Err(denied())}
+  }
+  Ok(Self{active,pending:map})
+ }
+ fn pending_for(&self,placement:&GroupPlacementIdentity)->Option<&Arc<RemotePendingRootAuthority>>{
+  self.pending.get(&placement.group_id).filter(|v|v.placement()==placement)
+ }
+}
+impl PeerEndpointResolver for RemoteHostAuthority{
+ fn resolve<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
+  async move{
+   match self.pending_for(local){
+    None=>PeerEndpointResolver::resolve(self.active.as_ref(),local,target).await,
+    Some(pending)=>{
+     match PeerEndpointResolver::resolve(self.active.as_ref(),local,target).await{
+      Ok(endpoint)=>Ok(endpoint),
+      Err(error) if error.kind()==io::ErrorKind::PermissionDenied=>PeerEndpointResolver::resolve(pending.as_ref(),local,target).await,
+      Err(error)=>Err(error),
+     }
+    }
+   }
+  }
+ }
+}
+impl CommittedPeerResolver for RemoteHostAuthority{
+ fn resolve<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{
+  async move{
+   match self.pending_for(target){
+    None=>CommittedPeerResolver::resolve(self.active.as_ref(),leaf,target).await,
+    Some(pending)=>{
+     match CommittedPeerResolver::resolve(self.active.as_ref(),leaf,target).await{
+      Ok(assignment)=>Ok(assignment),
+      Err(error) if error.kind()==io::ErrorKind::PermissionDenied=>CommittedPeerResolver::resolve(pending.as_ref(),leaf,target).await,
+      Err(error)=>Err(error),
+     }
+    }
+   }
+  }
+ }
+}
+impl HostAuthority for RemoteHostAuthority{
+ fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a{
+  self.active.authorize_local(placement,actual_peer_leaf_sha256)
+ }
+}
+impl meta_service::peer_service::PendingGroupBootstrapAuthority for RemoteHostAuthority{
+ fn authorize<'a>(&'a self,claim:&'a meta_service::peer_service::GroupBootstrapCollectorClaim,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
+  ->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap>>+Send+'a>>{
+  let pending=self.pending_for(&claim.target).cloned();
+  Box::pin(async move{
+   let pending=pending.ok_or_else(denied)?;
+   meta_service::peer_service::PendingGroupBootstrapAuthority::authorize(pending.as_ref(),claim,deadline).await
   })
  }
 }

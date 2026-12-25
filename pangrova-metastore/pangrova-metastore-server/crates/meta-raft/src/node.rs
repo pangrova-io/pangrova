@@ -22,7 +22,7 @@ pub struct GroupStorageConfig{
     pub log:StoreLimits,pub horizon:LiveHorizon,
 }
 pub struct PreparedGroup{target_marker:Option<meta_protocol::group_provision_model::GroupBootstrapMarker>,log_read:ActualLogReader,root_readiness_pending:bool,startup:StartupRelation,raft:ActualRaft,placement:GroupPlacementIdentity,guard:PeerFrameGuard,receiver:SnapshotReceiver,limits:PeerTransportLimits,membership:meta_protocol::storage_model::PersistedStoredMembership,state:crate::state_machine::StartupStateReader}
-pub struct RunningGroup{log_read:ActualLogReader,proposal_gate:Arc<tokio::sync::Mutex<()>>,initial_root:Option<PersistedStoredMembership>,raft:ActualRaft,placement:GroupPlacementIdentity,guard:PeerFrameGuard,receiver:SnapshotReceiver,limits:PeerTransportLimits,state:crate::state_machine::StartupStateReader}
+pub struct RunningGroup{log_read:ActualLogReader,proposal_gate:Arc<tokio::sync::Mutex<()>>,initial_root:Option<PersistedStoredMembership>,initial_target:Option<PersistedStoredMembership>,raft:ActualRaft,placement:GroupPlacementIdentity,guard:PeerFrameGuard,receiver:SnapshotReceiver,limits:PeerTransportLimits,state:crate::state_machine::StartupStateReader}
 /// Only exact authorized existing membership can produce a running owner.
 pub struct AuthorizedExistingGroup(PreparedGroup);
 pub struct PreparedRootBootstrap{prepared:PreparedGroup,verified:Arc<VerifiedRootBootstrap>,expected:PersistedStoredMembership,local_leaf:[u8;32],allow_initialize:bool}
@@ -125,9 +125,9 @@ impl PreparedGroup{
         self.authorize_existing(&expected)
     }
     // Only sealed existing or explicit signed root bootstrap owners can run.
-    fn run_owned(self,initial_root:Option<PersistedStoredMembership>)->Arc<RunningGroup>{
+    fn run_owned(self,initial_root:Option<PersistedStoredMembership>,initial_target:Option<PersistedStoredMembership>)->Arc<RunningGroup>{
         self.raft.run();
-        Arc::new(RunningGroup{log_read:self.log_read,proposal_gate:Arc::new(tokio::sync::Mutex::new(())),initial_root,raft:self.raft,placement:self.placement,guard:self.guard,receiver:self.receiver,limits:self.limits,state:self.state})
+        Arc::new(RunningGroup{log_read:self.log_read,proposal_gate:Arc::new(tokio::sync::Mutex::new(())),initial_root,initial_target,raft:self.raft,placement:self.placement,guard:self.guard,receiver:self.receiver,limits:self.limits,state:self.state})
     }
 
     /// Explicit fresh root only. No existing directory is recreated; no
@@ -228,14 +228,15 @@ impl PreparedGroup{
 
 }
 impl AuthorizedExistingGroup{
-    pub fn run(self)->Arc<RunningGroup>{self.0.run_owned(None)}
+    pub fn run(self)->Arc<RunningGroup>{self.0.run_owned(None,None)}
 }
 impl PreparedRootBootstrap{
     /// Starts the same exact peer-only group. Only the designated initializer
     /// receives the one-use command handle; other voters wait for replication.
     pub fn run(self)->RunningRootBootstrap{
         let designated=self.allow_initialize&&self.prepared.placement.node_id==self.verified.manifest().initializer_node_id;
-        let group=self.prepared.run_owned(Some(self.expected));
+        let expected=self.expected.clone();
+        let group=self.prepared.run_owned(Some(expected),None);
         let initializer=designated.then(||RootInitializer{group:group.clone(),verified:self.verified.clone(),local_leaf:self.local_leaf});
         let genesis=RootGenesisProposer{group:group.clone(),verified:self.verified.clone(),local_leaf:self.local_leaf};
         let ready=RootReadyProposer{group:group.clone(),verified:self.verified};
@@ -455,12 +456,13 @@ impl RunningGroup{
     }
     fn require_initial_append(&self,request:&openraft::raft::AppendEntriesRequest<MetaConfig>)->io::Result<()>{
         use openraft::entry::{RaftEntry,EntryPayload};
-        let Some(expected)=&self.initial_root else{return Ok(())};
+        if self.initial_root.is_none()&&self.initial_target.is_none(){return Ok(())}
         if request.prev_log_id.is_some(){return Ok(())}
         let Some(first)=request.entries.first() else{return Ok(())};
-        let EntryPayload::Membership(membership)=&first.payload else{return Err(io::Error::other("signed root first entry must be exact initial membership"))};
+        let EntryPayload::Membership(membership)=&first.payload else{return Err(io::Error::other("signed initial first entry must be exact initial membership"))};
         let actual=crate::codec::stored_from_library(&openraft::type_config::alias::StoredMembershipOf::<MetaConfig>::new(Some(first.log_id()),membership.clone()));
-        if &actual!=expected{return Err(io::Error::other("signed root initial membership differs"))}
+        if let Some(expected)=&self.initial_root{if &actual!=expected{return Err(io::Error::other("signed root initial membership differs"))}}
+        if let Some(expected)=&self.initial_target{if &actual!=expected{return Err(io::Error::other("signed target initial membership differs"))}}
         Ok(())
     }
     /// Pending initial membership is observed from the actual selected state,
@@ -481,6 +483,13 @@ impl RunningGroup{
         let current=self.state.membership_for(self.receiver.db_for_startup()).await?;
         if current.log_id.is_none(){return Ok(false)}
         if &current!=expected{return Err(io::Error::other("actual initial root membership differs from signature"))}
+        Ok(true)
+    }
+    pub async fn initial_target_membership_applied(&self)->io::Result<bool>{
+        let expected=self.initial_target.as_ref().ok_or_else(||io::Error::other("not signed initial target owner"))?;
+        let current=self.state.membership_for(self.receiver.db_for_startup()).await?;
+        if current.log_id.is_none(){return Ok(false)}
+        if &current!=expected{return Err(io::Error::other("actual initial target membership differs from signature"))}
         Ok(true)
     }
     /// Exact actual applied committed membership at the same local state

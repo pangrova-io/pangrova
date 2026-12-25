@@ -77,7 +77,8 @@ impl PreparedTargetBootstrap{
         require_current(fresh,&self.prepared.placement,self.local_leaf,&self.process,now)?;
         if fresh.marker()!=self.verified.marker(){return Err(err("current target authorization changed original marker during preparation"))}
         let designated=self.initialize&&self.prepared.placement.node_id==self.verified.pending().original.manifest.initializer;
-        let group=self.prepared.run_owned(None);
+        let expected=self.expected.clone();
+        let group=self.prepared.run_owned(None,Some(expected));
         let original=self.verified.marker().clone();
         let initializer=designated.then(||TargetInitializer{group:group.clone(),original:original.clone(),leaf:self.local_leaf,process:self.process.clone()});
         let bootstrap=TargetBootstrapProposer{group:group.clone(),original,leaf:self.local_leaf,process:self.process,expected:self.expected};
@@ -114,5 +115,12 @@ impl RunningGroup{
         let actual=self.state.target_bootstrap_marker(self.receiver.db_for_startup()).await?.ok_or_else(||err("original target marker absent"))?;
         if !same_origin(&actual,fresh.marker()){return Err(err("current original target marker differs"))}
         Ok(actual.committed_at)
+    }
+    /// Cross-check the durable immutable target marker against the current
+    /// qualified root directory witness, without a resettable pending proof.
+    pub async fn require_qualified_target(&self,qualified:&QualifiedGroupProvision)->io::Result<()>{
+        let actual=self.state.target_bootstrap_marker(self.receiver.db_for_startup()).await?.ok_or_else(||err("original target marker absent"))?;
+        if actual.committed_at.is_none(){return Err(err("actual target bootstrap not committed"))}
+        qualified.require_local_marker(&actual).map_err(err)
     }
 }

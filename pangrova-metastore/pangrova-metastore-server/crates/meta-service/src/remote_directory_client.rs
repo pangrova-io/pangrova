@@ -184,7 +184,8 @@ impl RemoteDirectoryClient{
   let now=self.clock.now()?;deadline.check(now,None).map_err(|_|unavailable())?;
   let verified=VerifiedPendingGroupBootstrap::qualify(pending,&scope.binding().map_err(|_|denied())?,root.membership_log_id,&out.canonical_root_descriptor,applied,
       operator_pin,self.crypto.as_ref(),now,requester,self.certificate,&self.process,membership).map_err(|_|denied())?;
-  deadline.check(self.clock.now()?,Some(verified.pending().expires_at())).map_err(|_|unavailable())?;
+  let after=self.clock.now()?;if after>=verified.pending().expires_at(){return Err(unavailable())}
+  deadline.check(after,Some(now)).map_err(|_|unavailable())?;
   Ok(VerifiedPendingPlacement{verified,current_root:root,root_applied:applied})
  }
 

@@ -17,6 +17,7 @@ mod user_admission;
 
 #[cfg(test)] mod signed_cluster_qualification;
 #[cfg(test)] mod registry_membership_qualification;
+#[cfg(test)] mod remote_host_qualification;
 
 pub mod root_emergency_operator;
 pub mod observability;
