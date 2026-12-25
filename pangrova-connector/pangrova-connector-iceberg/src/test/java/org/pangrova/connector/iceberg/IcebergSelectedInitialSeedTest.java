@@ -47,6 +47,46 @@ final class IcebergSelectedInitialSeedTest {
             assertThat(metadata.uuid()).isEqualTo(seed.tableUuid().toString());
             assertThat(metadata.location()).isEqualTo(selected.tableRoot());
             assertThat(metadata.currentSnapshot()).isNull();
+            var recovered = sdk.reopenInitialSeed(declaration, selected, definition, seed.identity(), seed.metadataUri(),
+                    seed.sha256(), seed.wire());
+            assertThat(recovered).isEqualTo(seed);
+            byte[] changed = seed.wire();
+            changed[changed.length - 1] ^= 1;
+            assertThatThrownBy(() -> sdk.reopenInitialSeed(declaration, selected, definition, seed.identity(), seed.metadataUri(),
+                    seed.sha256(), changed)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> sdk.reopenInitialSeed(declaration, selected, definition, seed.identity(),
+                    selected.tableRoot() + "/metadata/foreign.metadata.json", seed.sha256(), seed.wire()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> sdk.reopenInitialSeed(declaration,
+                    new IcebergInitialSeed.RootAllocation(UUID.fromString("50414e47-5452-8000-8000-000000000003"),
+                            warehouse), definition, seed.identity(), seed.metadataUri(), seed.sha256(), seed.wire()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            // Generate a valid alternate official metadata object and rebind its UUID
+            // to the exact original one. Even a recomputed matching SHA/identity cannot
+            // replace the independently authorized original schema or properties.
+            for (var alternate : List.of(
+                    new ConnectorTableMetadata(new SchemaTableName("db", "events"), List.of("id"),
+                            List.of(new ConnectorTableMetadata.Column("id", PangrovaType.VARCHAR)),
+                            Map.of("format-version", "2")),
+                    new ConnectorTableMetadata(new SchemaTableName("db", "events"), List.of("id"),
+                            List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
+                            Map.of("format-version", "2", "write.parquet.compression-codec", "gzip")))) {
+                var other = sdk.initialSeed(declaration, alternate, selected);
+                var changedMetadata = TableMetadataParser.read(new InMemoryInputFile(other.metadataUri(), other.wire()));
+                String substituted = TableMetadataParser.toJson(changedMetadata)
+                        .replace(other.tableUuid().toString(), seed.tableUuid().toString());
+                byte[] alternateBytes = substituted.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                var parsed = TableMetadataParser.read(new InMemoryInputFile(seed.metadataUri(), alternateBytes));
+                var alternateIdentity = org.pangrova.connector.iceberg.handle.IcebergTableIdentity.of(parsed);
+                String alternateSha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(alternateBytes);
+                assertThat(parsed.uuid()).isEqualTo(seed.tableUuid().toString());
+                assertThat(parsed.location()).isEqualTo(seed.scope().tableRoot());
+                assertThat(parsed.schema().sameSchema(metadata.schema())
+                        && parsed.properties().equals(metadata.properties())).isFalse();
+                assertThatThrownBy(() -> sdk.reopenInitialSeed(declaration, selected, definition, alternateIdentity,
+                        seed.metadataUri(), alternateSha, alternateBytes)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("Original Iceberg seed differs from authorized schema/properties");
+            }
             sdk.requireInitialSeed(declaration, seed);
             assertThatThrownBy(() -> sdk.initialSeed(declaration, definition,
                     new IcebergInitialSeed.RootAllocation(rootId, scheme + "://fixture-bucket/foreign")))

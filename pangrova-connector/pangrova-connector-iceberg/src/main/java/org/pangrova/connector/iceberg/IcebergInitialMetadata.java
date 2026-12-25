@@ -79,6 +79,56 @@ final class IcebergInitialMetadata {
         return seed;
     }
 
+    /** Exact immutable private draft readback; no SDK table UUID or bytes may be regenerated. */
+    static IcebergInitialSeed reopen(SourceCatalogDeclaration declaration, IcebergInitialSeed.RootAllocation selected,
+            ConnectorTableMetadata authorizedDefinition,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, String metadataUri, String sha256,
+            byte[] exactDraft) {
+        String warehouse = declaration.properties().get("warehouse").replaceAll("/+$", "");
+        if (!warehouse.equals(selected.qualifiedWarehouse()) || !selected.tableRoot().equals(identity.location())
+                || UUID.fromString(identity.formatTableUuid()).version() != 4) {
+            throw new IllegalArgumentException("Original selected Iceberg seed recovery identity differs");
+        }
+        var location = IcebergReservedWritePlan.location(declaration, selected.tableRoot());
+        var original = new IcebergInitialSeed(identity, location.profile().type(),
+                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), selected.tableRoot()),
+                metadataUri, exactDraft, sha256);
+        require(declaration, original);
+        var metadata = IcebergPublicationMetadata.read(new InMemoryInputFile(metadataUri, exactDraft));
+        requireDeclaration(authorizedDefinition, metadata);
+        String expectedUri = selected.tableRoot() + "/metadata/00000-" + metadata.uuid()
+                + IcebergPublicationMetadata.extension(metadata);
+        if (!expectedUri.equals(metadataUri)) {
+            throw new IllegalArgumentException("Original selected Iceberg seed metadata name differs");
+        }
+        return original;
+    }
+
+    /** Match only the original immutable ordinary CREATE declaration, including
+     * the pinned SDK's persisted property projection, without minting a new UUID or seed. */
+    private static void requireDeclaration(ConnectorTableMetadata definition, TableMetadata metadata) {
+        if (!supports(definition)) {
+            throw new IllegalArgumentException("Original Iceberg CREATE declaration is not qualified");
+        }
+        var declared = IcebergSchemaBuilder.declaredTableProperties(definition.typedColumns(), definition.properties());
+        var schema = TypeUtil.assignIncreasingFreshIds(
+                IcebergSchemaBuilder.buildIcebergSchema(definition.typedColumns(), declared));
+        var expected = new java.util.LinkedHashMap<String, String>();
+        // Exact pinned official Iceberg new-table persistedProperties default.
+        expected.put(org.apache.iceberg.TableProperties.PARQUET_COMPRESSION,
+                org.apache.iceberg.TableProperties.PARQUET_COMPRESSION_DEFAULT_SINCE_1_4_0);
+        IcebergFormatVersions.creationProperties(schema, declared).forEach((key, value) -> {
+            if (!org.apache.iceberg.TableProperties.RESERVED_PROPERTIES.contains(key)) {
+                expected.put(key, value);
+            }
+        });
+        if (!schema.sameSchema(metadata.schema()) || !expected.equals(metadata.properties())
+                || metadata.schemas().size() != 1 || metadata.specs().size() != 1
+                || metadata.sortOrders().size() != 1 || !metadata.previousFiles().isEmpty()) {
+            throw new IllegalArgumentException("Original Iceberg seed differs from authorized schema/properties");
+        }
+    }
+
     static void require(SourceCatalogDeclaration declaration, IcebergInitialSeed seed) {
         var location = IcebergReservedWritePlan.location(declaration, seed.scope().tableRoot());
         if (location.profile().type() != seed.provider()
