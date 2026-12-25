@@ -53,3 +53,6 @@ pub(super) fn cursor(v:WatchCursor,activation_version:u64)->wire::WorkerWatchCur
 pub(super) fn parse_cursor(v:&wire::WorkerWatchCursor)->Result<(WatchCursor,u64),Status>{let after=match v.after.clone(){None=>None,Some(p)=>Some(WatchPosition{sequence:required(p.sequence,"watch sequence")?,log:log(required(p.producing_log,"watch full event log")?)?})};Ok((WatchCursor{route:route(required(v.route.clone(),"watch route")?)?,generation:required(v.generation,"watch generation")?,applied:log(required(v.applied.clone(),"watch full applied log")?)?,after},required(v.activation_version,"watch activation")?))}
 pub(super) fn peer_identity_cut(v:&meta_raft::state_machine::WorkerPeerIdentityObservation)->wire::WorkerReadCut{cut(WorkerReadRevision{route:v.route.clone(),generation:v.generation,activation_version:v.activation_version,applied:v.applied,observed_at:v.observed_at,expires_at:v.expires_at})}
 pub(super) fn applied(v:PersistedLogId)->wire::RaftLogId{wl(v)}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,130 @@
+use super::*;
+use meta_protocol::command_model::InstantValue;
+use prost::Message;
+use tonic::Code;
+
+fn worker() -> WorkerIdentity {
+    WorkerIdentity {
+        worker_id: "worker-A".into(),
+        admission_domain_id: "00000000-0000-0000-0000-000000000001".into(),
+        incarnation_id: "00000000-0000-0000-0000-000000000002".into(),
+    }
+}
+
+fn capabilities() -> WorkerRegistration {
+    WorkerRegistration {
+        identity: worker(),
+        host: "worker.example".into(),
+        http_port: 8090,
+        transport_port: 8091,
+        result_port: 0,
+        copy_tls_port: 8092,
+        protocol_version: 2,
+        rack_id: None,
+        data_locality: vec!["zone-A".into()],
+        capability_inventory: vec![8, 2],
+        shuffle: Some(WorkerShuffle::Remote("shuffle-a".into())),
+        cdc_ingest_supported: false,
+        stage: Some(StagePreparation {
+            mode: StageMode::ExactVersioned,
+            backend_scope: [3; 32],
+            max_source_bytes: 4096,
+            allowed_mime_types: vec!["image/jpeg".into()],
+        }),
+    }
+}
+
+fn assert_invalid<T>(r: Result<T, Status>) {
+    assert_eq!(r.err().expect("invalid wire value was accepted").code(), Code::InvalidArgument);
+}
+
+#[test]
+fn registration_wire_roundtrip_preserves_disabled_endpoints_and_capabilities() {
+    let mut original = capabilities();
+    original.stage = None;
+    original.copy_tls_port = 0;
+    let encoded = wr(original.clone()).encode_to_vec();
+    let decoded = wire::WorkerRegistration::decode(encoded.as_slice()).unwrap();
+    assert_eq!((decoded.result_port, decoded.copy_tls_port), (Some(0), Some(0)));
+    assert_eq!(decoded.cdc_ingest_supported, Some(false));
+    assert!(registration(decoded).unwrap() == original);
+}
+
+#[test]
+fn explicit_zero_is_not_a_substitute_for_a_missing_field_or_an_overflow() {
+    let mut original = capabilities();
+    original.stage = None;
+    original.copy_tls_port = 0;
+    let valid = wr(original);
+    let mut missing_result = valid.clone();
+    missing_result.result_port = None;
+    assert_invalid(registration(missing_result));
+    let mut missing_copy = valid.clone();
+    missing_copy.copy_tls_port = None;
+    assert_invalid(registration(missing_copy));
+    let mut missing_cdc = valid.clone();
+    missing_cdc.cdc_ingest_supported = None;
+    assert_invalid(registration(missing_cdc));
+    let mut highest = valid;
+    highest.result_port = Some(u32::from(u16::MAX));
+    assert_eq!(registration(highest.clone()).unwrap().result_port, u16::MAX);
+    highest.result_port = Some(u32::from(u16::MAX) + 1);
+    assert_invalid(registration(highest));
+}
+
+#[test]
+fn unknown_modes_and_mismatched_shuffle_fields_are_not_defaulted() {
+    let original = wr(capabilities());
+    let mut unknown_stage = original.clone();
+    unknown_stage.stage.as_mut().unwrap().mode = i32::MAX;
+    assert_invalid(registration(unknown_stage));
+    let mut unknown_shuffle = original.clone();
+    unknown_shuffle.shuffle.as_mut().unwrap().mode = i32::MAX;
+    assert_invalid(registration(unknown_shuffle));
+    let mut missing_remote_provider = original.clone();
+    missing_remote_provider.shuffle.as_mut().unwrap().provider = None;
+    assert_invalid(registration(missing_remote_provider));
+    let mut unexpected_provider = original;
+    unexpected_provider.shuffle.as_mut().unwrap().mode = wire::worker_shuffle_deployment::Mode::Local as i32;
+    assert_invalid(registration(unexpected_provider));
+}
+
+#[test]
+fn original_register_bytes_decode_to_the_same_intent_and_digest() {
+    let route = MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(), group_id: b"group".to_vec(),
+        scope_id: WORKER_REGISTRY_SCOPE.to_vec(), owner_epoch: 1,
+        directory_revision: 2, authority_epoch: 3,
+    };
+    let original = capabilities();
+    let intent = WorkerIntent {
+        scope_id: route.scope_id.clone(), operation_id: b"register-op".to_vec(),
+        identity: original.identity.clone(),
+        action: WorkerAction::Register {
+            mode: RegisterMode::Initial, expected: None, registration: original.clone(), lease_millis: 10_000,
+        },
+        absolute_deadline: InstantValue { epoch_second: 1000, nano: 5 },
+    };
+    let digest = intent.digest().unwrap();
+    let request = wire::WorkerMutationRequest {
+        route: Some(wire_route(route.clone())), operation_id: intent.operation_id.clone(),
+        intent_sha256: digest.to_vec(), absolute_deadline: Some(wire_time(intent.absolute_deadline)),
+        action: Some(wire::worker_mutation_request::Action::Register(wire::RegisterWorker {
+            registration: Some(wr(original)), lease_millis: Some(10_000),
+        })),
+    };
+    let bytes = request.encode_to_vec();
+    let mut decoded = wire::WorkerMutationRequest::decode(bytes.as_slice()).unwrap();
+    let (actual_route, actual_intent, actual_digest) = mutation(decoded.clone()).unwrap();
+    assert_eq!(actual_route, route);
+    assert_eq!(actual_intent, intent);
+    assert_eq!(actual_digest, digest);
+    let mut missing_stage_copy = decoded.clone();
+    let Some(wire::worker_mutation_request::Action::Register(register)) = &mut missing_stage_copy.action else {
+        panic!("expected the initial register action");
+    };
+    register.registration.as_mut().unwrap().copy_tls_port = Some(0);
+    assert_eq!(mutation(missing_stage_copy).unwrap_err().message(), "invalid canonical worker intent");
+    decoded.operation_id.push(1);
+    assert_invalid(mutation(decoded));
+}
