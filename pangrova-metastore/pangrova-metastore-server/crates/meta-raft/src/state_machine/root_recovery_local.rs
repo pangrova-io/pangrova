@@ -1153,7 +1153,11 @@ pub(crate) mod tests{
   assert_eq!(prior.meta.last_log_id,Some(super::super::snapshot_admin_qualification::id(2)));
   let prior_manifest=prior.snapshot.manifest().to_vec();assert_ne!(prior_manifest,root.original_provider.manifest);
   assert_eq!(db.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap(),prior_manifest);
-  drop(prior);drop(store);drop(sm);
+  drop(prior);drop(store);drop(sm);drop(db);
+  // Reopen the identical physical group before claiming its sole artifact
+  // owner. A dropped artifact owner does not reset a live GroupDb latch.
+  let db=GroupDb::open_existing(&dir,&super::super::physical_identity(&place).unwrap(),batch).unwrap();
+  assert_eq!(db.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap(),prior_manifest);
   // Exact local artifact loss: keep the selected Ready artifact protected,
   // collect only the unselected later floor artifact, never its selector.
   let artifacts=meta_storage::ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes).unwrap();
