@@ -37,6 +37,12 @@ from .models import (BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatu
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
 
+# PangrovaTypeConverter FILE display, guarded by the exact signature in
+# connector-api FileColumnDeclaration.selectedStorage before publication.
+_FILE_ROW_DECLARATION = (
+    "ROW(uri VARCHAR,mime_type VARCHAR,size BIGINT,checksum VARCHAR,created_at TIMESTAMP)"
+)
+
 
 def _positive(value: float, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -681,8 +687,8 @@ class Client:
             if row["file_storage"] not in (None, "MANAGED", "EXTERNAL"):
                 raise ProtocolError("Invalid FILE storage declaration")
             storage = row["file_storage"]
-            if storage is not None and data_type != "STRUCT":
-                raise ProtocolError("FILE storage declaration requires a STRUCT column")
+            if storage is not None and data_type not in ("STRUCT", _FILE_ROW_DECLARATION):
+                raise ProtocolError("FILE storage declaration requires the canonical FILE ROW or STRUCT column")
             write_default = row["write_default"]
             if write_default is not None and not isinstance(write_default, str):
                 raise ProtocolError("Expected write default text")
