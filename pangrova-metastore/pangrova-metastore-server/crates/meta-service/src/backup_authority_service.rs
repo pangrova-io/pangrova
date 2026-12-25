@@ -2,7 +2,7 @@
 //! provider. Strict canonical generated codec, authenticated actual TLS leaf,
 //! exact typed current root read/one-use durable admission; no generic KV.
 use meta_protocol::{rpc as wire,command_model::InstantValue,immutable_root_ref::{ObjectProvider,ImmutableObjectTarget,ImmutableObjectRef},
- storage_model::PersistedLogId,receipt_archive_model::{root_backup::{BackupSlotKind,ProviderAdmission,ProviderIdentity},transfer::{ArchiveActor,ArchiveAuthority}}};
+ storage_model::PersistedLogId,receipt_archive_model::{transfer::{OriginalProviderSlotKind,ProviderAdmission,ProviderIdentity},transfer::{ArchiveActor,ArchiveAuthority}}};
 use meta_raft::{node::{RunningGroup,BackupAuthorityClaim,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection},
  state_machine::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
@@ -26,6 +26,13 @@ fn range_selection(v:&wire::MetaBackupReadClaim,witness:Option<Arc<dyn WitnessPr
  Some(M::CapturedWitness(w))=>BackupRangeSelection::CapturedWitness{scope_route:route(required(w.scope_route.clone(),"captured scope route")?)?,witness:required(witness,"sealed captured witness")?,usage:read_use(w.usage,offset,length)?},
  Some(M::CapturedCustody(w)) if witness.is_none()=>BackupRangeSelection::CapturedCustody{scope_route:route(required(w.scope_route.clone(),"captured scope route")?)?,sequence:required(w.transfer_sequence,"transfer sequence")?,kind:match w.slot{1=>SlotKind::Receipt,2=>SlotKind::Index,_=>return Err(invalid())},usage:read_use(w.usage,offset,length)?},
  _=>return Err(invalid())})
+}
+fn receipt_index_claim(v:&wire::MetaBackupReadClaim,witness_length:u64,witness_sha256:[u8;32])->Result<meta_raft::node::ReceiptIndexPathClaim,Status>{
+ use wire::meta_backup_read_claim::CapturedArchiveMember as M;
+ let Some(M::ReceiptIndexPathWitness(w))=&v.captured_archive_member else{return Err(invalid())};
+ if !v.canonical_snapshot_manifest_sha256.is_empty()||w.archive_operation_id.is_empty()||w.archive_operation_id.len()>128{return Err(invalid())}
+ Ok(meta_raft::node::ReceiptIndexPathClaim{root_route:route(required(v.route.clone(),"root route")?)?,scope_route:route(required(w.scope_route.clone(),"current receipt scope route")?)?,sequence:required(w.transfer_sequence,"exact transfer sequence")?,operation:w.archive_operation_id.clone(),owner:owner(w.current_owner.clone())?,
+  root_commitment:hash(w.root_commitment_sha256.clone())?,expected_applied:log(w.expected_applied.clone())?,original:reference(v.original.clone())?,absolute_deadline:time(required(v.absolute_deadline,"deadline")?)?,required_through:time(required(v.required_through,"retention horizon")?)?,offset:required(v.offset,"index page offset")?,length:required(v.length,"index page length")?,witness_length,witness_sha256})
 }
 fn invalid()->Status{Status::invalid_argument("incomplete or noncanonical original backup authority request")}
 fn hash(bytes:Vec<u8>)->Result<[u8;32],Status>{
@@ -54,8 +61,10 @@ fn owner(v:Option<wire::MetaBackupOwner>)->Result<ArchiveAuthority,Status>{
 }
 fn slot(v:Option<wire::MetaBackupSlotClaim>)->Result<BackupSlotClaim,Status>{
  let v=required(v,"slot claim")?;
+ let kind=match v.slot{1=>OriginalProviderSlotKind::BackupManifest,2=>OriginalProviderSlotKind::BackupContent,3=>OriginalProviderSlotKind::Receipt,4=>OriginalProviderSlotKind::Index,_=>return Err(invalid())};
+ let archive_operation_id=if kind.archive_kind().is_some(){if v.archive_operation_id.is_empty()||v.archive_operation_id.len()>128{return Err(invalid())}Some(v.archive_operation_id)}else{if !v.archive_operation_id.is_empty(){return Err(invalid())}None};
  Ok(BackupSlotClaim{route:route(required(v.route,"route")?)?,sequence:required(v.sequence,"sequence")?,
-  kind:match v.slot{1=>BackupSlotKind::Manifest,2=>BackupSlotKind::Content,_=>return Err(invalid())},target:target(v.target)?,owner:owner(v.owner)?,
+  kind,archive_operation_id,target:target(v.target)?,owner:owner(v.owner)?,
   absolute_deadline:time(required(v.absolute_deadline,"deadline")?)?,required_through:time(required(v.required_through,"requested fixed protection horizon")?)?})
 }
 fn started(v:Option<wire::MetaBackupStartedClaim>)->Result<BackupStartedClaim,Status>{
@@ -126,7 +135,7 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
   let mut deadline=ReadDeadline::start_recovery(now,absolute,end.saturating_duration_since(tokio::time::Instant::now())).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
   let length=required(header.witness_bytes,"exact canonical witness bytes")?;let digest=hash(header.witness_sha256)?;
   let (witness,expected_provider):(Option<Arc<dyn WitnessProofSource>>,Option<ProviderIdentity>)=match &read.captured_archive_member{
-   Some(M::CapturedWitness(_)|M::CoverageCurrentWitness(_))=>{
+   Some(M::CapturedWitness(_)|M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_))=>{
     if length<34||length>MAX_CANONICAL_WITNESS_BYTES||length>self.spool.max_per_witness(){return Err(invalid())}
     // Header preflight uses an explicit distinct authority selection. Both
     // routes share the original bounded sealed witness spool, never a grant.
@@ -141,6 +150,10 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
      Some(M::CoverageCurrentWitness(_))=>{
       let claim=coverage_extension::coverage_witness_claim(read,length,digest)?;let scope=claim.scope_route.clone();
       let q=self.root.read_current_coverage_witness_preflight(claim,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;(scope,q)
+     },
+     Some(M::ReceiptIndexPathWitness(_))=>{
+      let claim=receipt_index_claim(read,length,digest)?;let scope=claim.scope_route.clone();
+      let q=self.root.read_receipt_index_witness_preflight(claim,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;(scope,q)
      },
      _=>return Err(invalid()),
     };
@@ -164,9 +177,12 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
    },
    _=>return Err(invalid()),
   };
-  let observation=if matches!(&read.captured_archive_member,Some(M::CoverageCurrentWitness(_))){
-   let claim=coverage_extension::coverage_witness_claim(read,length,digest)?;
-   let observed=self.root.read_current_coverage_witness(claim,required(witness,"sealed exact current coverage witness")?,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;
+  let observation=if matches!(&read.captured_archive_member,Some(M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_))){
+   let observed=match &read.captured_archive_member{
+    Some(M::CoverageCurrentWitness(_))=>{let claim=coverage_extension::coverage_witness_claim(read,length,digest)?;self.root.read_current_coverage_witness(claim,required(witness,"sealed exact current coverage witness")?,cert,caller,deadline,self.clock.clone()).await.map_err(status)?},
+    Some(M::ReceiptIndexPathWitness(_))=>{let claim=receipt_index_claim(read,length,digest)?;self.root.read_receipt_index_witness(claim,required(witness,"sealed exact current receipt index witness")?,cert,caller,deadline,self.clock.clone()).await.map_err(status)?},
+    _=>return Err(invalid()),
+   };
    if expected_provider.as_ref()!=Some(&observed.provider)||observed.preview_claim_id.is_some(){return Err(status(ReadFailure::PermissionDenied))}
    wire::MetaBackupAuthorityObservation{request:Some(raw),observed_applied:Some(wire_log(observed.applied)),expires_at:Some(wire_time(observed.expires_at)),preview:None,
     provider_logical_id:observed.provider_logical_id,provider_process_incarnation:observed.provider_process_incarnation}

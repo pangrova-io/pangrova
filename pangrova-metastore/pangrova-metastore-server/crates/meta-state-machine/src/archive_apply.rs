@@ -76,7 +76,7 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  let (anchor_rev,anchor)=AnchorState::decode(&anchor_raw).map_err(ioerr)?;prior(anchor_rev,previous)?;
  if anchor.anchor.execution_id!=command.actor.actor.execution_id{return Err(err("archive actor anchor key mismatch"))}
  let transfer_key=state_model::archive_transfer_key(generation,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;
- let (transfer_rev,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(transfer_rev,previous)?;
+ let (transfer_rev,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(transfer_rev,previous)?;transfer.require_applied(transfer_rev,previous_id).map_err(ioerr)?;transfer.require_current_route(&route).map_err(ioerr)?;
  if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("archive transfer current scope/cluster mismatch"))}
  if transfer.active.receipt().is_none_or(|a|a.sequence!=command.transfer_sequence){return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let mut admin_preimages=super::AdminPreimages::default();

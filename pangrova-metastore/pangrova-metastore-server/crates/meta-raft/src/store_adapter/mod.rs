@@ -5,6 +5,7 @@ mod order;
 pub(crate) mod retention;
 mod source_reservation;
 mod coverage_reservation;
+mod receipt_reservation;
 mod store;
 mod startup;
 pub use startup::StartupRelation;

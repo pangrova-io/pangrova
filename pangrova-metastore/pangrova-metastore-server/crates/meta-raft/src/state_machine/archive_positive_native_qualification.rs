@@ -6,7 +6,7 @@ use super::{StateMachine,ApplyLimits,SnapshotRuntimeLimits,physical_identity};
 use super::execution_domain_native::{QualifiedExecutionFixture,qualify_execution_domain,fixture_sign};
 use super::root_recovery_local::tests as root;
 use meta_storage::{GroupDb,GroupDirectory,BatchLimits,Family};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedCommand,TypedResponse},storage_model::{MembershipLimits,PersistedLogId},snapshot_model::SnapshotLimits,entry_model::EntryLimits,state_model::{self,GroupPlacementIdentity,ReceiptBudget,AnchorState,OwnerIndex},root_directory_model::{self,EXECUTION_OWNER_SCOPE,ROOT_DIRECTORY_SCOPE,RootActorEnrollment,RootActorProcess,RootActorRole},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_emergency::{RootEmergencyCommand,RootEmergencyIntent,PreviousRootAnchor},execution_owner_model::{ExecutionAction,ExecutionOwnerIntent,ExecutionOwnerCommand,ExecutionOwnerOutcome},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ReceiptKind,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence,ArchiveAdmissionProof},transfer::{ArchiveAuthority,ArchiveActor,ArchiveTransferState,SlotKind,SlotPhase},safety::{FixedRetentionEvidence,ArchiveSafetyBarrier},backup_proof::VerifiedBackupCoverage,index_pages::{read_path,prepare_page}},immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES},storage_model::CodecError};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedCommand,TypedResponse},storage_model::{MembershipLimits,PersistedLogId},snapshot_model::SnapshotLimits,entry_model::EntryLimits,state_model::{self,GroupPlacementIdentity,ReceiptBudget,AnchorState,OwnerIndex},root_directory_model::{self,EXECUTION_OWNER_SCOPE,ROOT_DIRECTORY_SCOPE,RootActorEnrollment,RootActorProcess,RootActorRole},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_emergency::{RootEmergencyCommand,RootEmergencyIntent,PreviousRootAnchor},execution_owner_model::{ExecutionAction,ExecutionOwnerIntent,ExecutionOwnerCommand,ExecutionOwnerOutcome},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ReceiptKind,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence,ArchiveAdmissionProof},transfer::{ArchiveAuthority,ArchiveActor,ArchiveTransferState,SlotKind,SlotPhase,ProviderIdentity,ProviderAdmission,ProviderDispatch},safety::{FixedRetentionEvidence,ArchiveSafetyBarrier},backup_proof::VerifiedBackupCoverage,index_pages::{read_path,prepare_page}},immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES},storage_model::CodecError};
 use openraft::storage::RaftStateMachine;
 use sha2::{Digest,Sha256};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicU64,Ordering}},fs};
@@ -35,6 +35,37 @@ impl Fixture{
 impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.path).unwrap();}}
 async fn apply(sm:&StateMachine,e:&mut QualifiedExecutionFixture,c:TypedCommand)->TypedResponse{let r=root::apply_replicated(&[sm],&mut Vec::new(),e.root.next_index,c).await;e.root.next_index+=1;r}
 fn budget(db:&GroupDb)->ReceiptBudget{ReceiptBudget::decode(&value(db,Family::State,&state_model::receipt_budget_key(generation(db),scope()).unwrap())).unwrap().1}
+// The actual signed QueryJournal provider qualification now produces one
+// original shared execution-scope receipt before the archive workload.
+// Verify its selected origin independently, not an unexplained count offset.
+struct OriginalJournalQualifier{key:Vec<u8>,raw:Vec<u8>}
+impl OriginalJournalQualifier{
+ fn selected(db:&GroupDb,e:&QualifiedExecutionFixture,crypto:&rustls::crypto::CryptoProvider)->Self{
+  use meta_protocol::{query_journal_provider::{QueryJournalProviderAuthority,query_journal_provider_key},query_journal_command::{QueryJournalIntent,QueryJournalCommand,QueryJournalOutcome}};
+  let g=generation(db);let q=ScopeRecoveryQualified::decode(&value(db,Family::State,&scope_recovery_qualified_key(g,scope()).unwrap())).unwrap();assert_eq!(q.route,e.route);
+  let(pr,policy)=QueryJournalProviderAuthority::decode(&value(db,Family::State,&query_journal_provider_key(g).unwrap())).unwrap();let acceptance=policy.verify_selected(crypto).unwrap();
+  let(ar,admin)=RootActorEnrollment::decode(&value(db,Family::State,&root_directory_model::actor_enrollment_key(g,[7;32]).unwrap())).unwrap();assert_eq!(ar,1);assert_eq!(admin.role,RootActorRole::Administrator);assert!(admin.active);assert_eq!(admin.certificate_sha256,[7;32]);
+  let expected_process=RootActorProcess::for_actor(&admin).unwrap();let(process_revision,process)=RootActorProcess::decode(&value(db,Family::State,&expected_process.key(g).unwrap())).unwrap();assert_eq!(process_revision,ar);assert_eq!(process,expected_process);
+  let intent=QueryJournalIntent::QualifyProvider{scope_policy_sha256:policy.scope_policy_sha256,created:q.created,administrator_certificate:admin.certificate_sha256,administrator_revision:ar,evidence:policy.evidence.unwrap()};
+  let operation=intent.operation_id().unwrap();let key=state_model::receipt_key(g,scope(),&operation).unwrap();
+  assert_eq!(db.read(Family::State,&key).unwrap(),None);let raw=value(db,Family::Auxiliary,&key);
+  let b=budget(db);let receipt=state_model::decode_operation_receipt(&raw,b.max_receipt_payload as usize,b.max_roster_anchors as usize).unwrap();
+  let state_model::OperationReceipt::QueryJournal(ref r)=receipt else{panic!("actual original qualifier receipt has wrong kind")};
+  assert_eq!(r.operation_id,operation);assert_eq!(r.absolute_deadline,t(200));assert_eq!(r.intent_sha256,QueryJournalCommand::intent_digest(&intent,r.absolute_deadline).unwrap());
+  assert_eq!(r.outcome,QueryJournalOutcome::Qualified{policy_sha256:policy.scope_policy_sha256,acceptance_sha256:acceptance});assert_eq!(r.applied_revision,pr);assert!(q.created.index<pr&&pr<q.activated.index&&ar<pr);
+  assert_eq!(receipt.encode(b.max_receipt_payload as usize).unwrap(),raw);
+  let out=Self{key,raw};out.require_budget(db,&[]);out
+ }
+ fn require_budget(&self,db:&GroupDb,operations:&[&[u8]]){
+  let g=generation(db);let b=budget(db);let max=b.max_receipt_payload as usize;let roster=b.max_roster_anchors as usize;
+  assert_eq!(value(db,Family::Auxiliary,&self.key),self.raw);
+  let qualifier=state_model::decode_operation_receipt(&self.raw,max,roster).unwrap();
+  let charge=|key:&[u8],raw:&[u8],receipt:&state_model::OperationReceipt|{let encoded=state_model::operation_receipt_storage_bytes(scope(),receipt,max).unwrap();assert_eq!(encoded,(key.len()+raw.len())as u64);encoded};
+  let mut bytes=charge(&self.key,&self.raw,&qualifier);
+  for op in operations{let key=state_model::receipt_key(g,scope(),op).unwrap();let raw=value(db,Family::Auxiliary,&key);let receipt=state_model::decode_operation_receipt(&raw,max,roster).unwrap();assert!(matches!(&receipt,state_model::OperationReceipt::ExecutionOwner(_)));assert_eq!(receipt.operation_id().unwrap(),*op);bytes=bytes.checked_add(charge(&key,&raw,&receipt)).unwrap();}
+  assert_eq!(b.used_count,1+operations.len() as u64);assert_eq!(b.used_bytes,bytes);assert_eq!((b.reserved_count,b.reserved_bytes),(0,0));
+ }
+}
 fn archive_policy(db:&GroupDb)->(ArchiveRetentionPolicy,Vec<u8>){let b=value(db,Family::State,&state_model::archive_retention_key(generation(db),scope()).unwrap());(ArchiveRetentionPolicy::decode(&b).unwrap().1,b)}
 fn archive_root(db:&GroupDb)->(ArchiveRoot,ArchiveLimits){let limits=archive_policy(db).0.limits(&budget(db)).unwrap();let root=ArchiveRoot::decode(&value(db,Family::State,&state_model::archive_root_key(generation(db),scope()).unwrap()),limits).unwrap().1;(root,limits)}
 fn transfer(db:&GroupDb)->ArchiveTransferState{let (_,l)=archive_root(db);ArchiveTransferState::decode(&value(db,Family::State,&state_model::archive_transfer_key(generation(db),scope()).unwrap()),l.max_object_bytes).unwrap().1}
@@ -65,53 +96,94 @@ fn target(db:&GroupDb,kind:SlotKind,bytes:&[u8])->ImmutableObjectTarget{let s=tr
 fn object(t:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:t.provider,scope_sha256:t.scope_sha256,object_key:t.object_key.clone(),version_id:version.into(),size_bytes:t.size_bytes,content_sha256:t.content_sha256}}
 fn fixed(o:&ImmutableObjectRef,at:i64,l:ArchiveLimits)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(o,t(at),t(200),t(300),l.max_object_bytes).unwrap()}
 #[inline(never)]
-fn prepare(f:&Fixture)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=(GroupDb,StateMachine,QualifiedExecutionFixture,ArchiveAuthority,Vec<u8>,Vec<u8>,ArchiveAdmissionEvidence)>+Send+'_>>{Box::pin(async move{
- let(db,mut sm,mut e)=f.qualified().await;let who=e.root.actor.actor.clone();let credential=e.root.actor.credential_sha256;
+fn prepare(f:&Fixture)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=(GroupDb,StateMachine,QualifiedExecutionFixture,ArchiveAuthority,Vec<u8>,Vec<u8>,ArchiveAdmissionEvidence,OriginalJournalQualifier)>+Send+'_>>{Box::pin(async move{
+ let(db,mut sm,mut e)=f.qualified().await;let qualifier=OriginalJournalQualifier::selected(&db,&e,&f.crypto);let who=e.root.actor.actor.clone();let credential=e.root.actor.credential_sha256;
  let actor=scoped_role(&db,&mut sm,&mut e,who,credential,None,5).await;
  let TypedResponse::ExecutionOwner(acquired)=e.operation(&db,&sm,b"acquire", "parent",ExecutionAction::AcquireFresh{lease_millis:60_000},6,20).await else{panic!("actual nonempty acquire")};assert!(matches!(acquired.outcome,ExecutionOwnerOutcome::Anchor{..}));
  let evidence=super::execution_domain_native::empty_evidence(&db,scope());let c=renew(&e,b"old",10,20,Some(evidence.clone()));let TypedResponse::ExecutionOwner(r)=apply(&sm,&mut e,c).await else{panic!("actual bulk renew")};assert!(matches!(&r.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.len()==1));let original=state_model::receipt_key(generation(&db),scope(),b"old").unwrap();let raw=value(&db,Family::Auxiliary,&original);let acquired=value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap());
  let c=renew(&e,b"never",11,50,None);assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveUnavailable{..}));
- let c=renew(&e,b"later",30,80,Some(evidence.clone()));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));assert_eq!(budget(&db).used_count,3);
+ let c=renew(&e,b"later",30,80,Some(evidence.clone()));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));qualifier.require_budget(&db,&[b"acquire",b"old",b"later"]);assert!(db.read(Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"never").unwrap()).unwrap().is_none());
  let c=control(&db,&e.route,&actor,ArchiveAction::AdvanceWatermark,30);denied(apply(&sm,&mut e,c).await);
- (db,sm,e,actor,raw,acquired,evidence)
+ (db,sm,e,actor,raw,acquired,evidence,qualifier)
 })}
-async fn issue_and_start(f:&Fixture,db:&GroupDb,sm:&mut StateMachine,e:&mut QualifiedExecutionFixture,actor:&ArchiveAuthority,raw:&[u8])->(u64,ImmutableObjectRef){
+/// The genuine selected provider enrollment and immutable START define
+/// the only first durable admission. No fixture can skip ProviderAdmit.
+async fn admit_original_slot(db:&GroupDb,sm:&StateMachine,e:&mut QualifiedExecutionFixture,actor:&ArchiveAuthority,sequence:u64,kind:SlotKind,at:i64,original:&ImmutableObjectRef)->ProviderAdmission{
+ let g=generation(db);let raw=value(db,Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap());let(r,record)=RootActorEnrollment::decode(&raw).unwrap();
+ let process=RootActorProcess::for_actor(&record).unwrap();let process_raw=value(db,Family::State,&process.key(g).unwrap());
+ let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:r,enrollment_sha256:sha(&raw),process_sha256:sha(&process_raw)};
+ let current=transfer(db);let active=current.active.receipt().unwrap();let slot=match kind{SlotKind::Receipt=>&active.receipt,SlotKind::Index=>active.index.as_ref().unwrap()};
+ let start=slot.start_log().unwrap();let claim_id=current.receipt_provider_claim_id(sequence,kind,start,&provider,archive_root(db).1.max_object_bytes).unwrap();
+ // An invented admitted cut (even a structurally valid next ID) never
+ // substitutes for the actual first selected CAS.
+ let fake=ProviderAdmission{start_log:start,admitted_log:PersistedLogId{term:start.term,node_id:start.node_id,index:e.root.next_index},provider:provider.clone(),claim_id};
+ let c=control(db,&e.route,actor,ArchiveAction::Acknowledge{sequence,kind,claim:fake,original:original.clone()},at);denied(apply(sm,e,c).await);
+ let action=ArchiveAction::ProviderAdmit{sequence,kind,start_log:start,provider:provider.clone(),claim_id};let c=control(db,&e.route,actor,action.clone(),at);updated(apply(sm,e,c).await);
+ let admitted=PersistedLogId::decode(&value(db,Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let claim=ProviderAdmission{start_log:start,admitted_log:admitted,provider,claim_id};
+ let current=transfer(db);let active=current.active.receipt().unwrap();let slot=match kind{SlotKind::Receipt=>&active.receipt,SlotKind::Index=>active.index.as_ref().unwrap()};assert_eq!(slot.dispatch,ProviderDispatch::ProviderAdmitted(claim.clone()));
+ let before=value(db,Family::State,&state_model::archive_transfer_key(g,scope()).unwrap());let c=control(db,&e.route,actor,action,at);denied(apply(sm,e,c).await);assert_eq!(value(db,Family::State,&state_model::archive_transfer_key(g,scope()).unwrap()),before);claim
+}
+async fn issue_and_start(f:&Fixture,db:&GroupDb,sm:&mut StateMachine,e:&mut QualifiedExecutionFixture,actor:&ArchiveAuthority,raw:&[u8])->(u64,ImmutableObjectRef,ProviderAdmission){
  let minimum=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let backup=current_backup(f,db,sm,e,minimum,30,190,&[]).await;let c=control(db,&e.route,actor,ArchiveAction::IssueSafetyBarrier{backup},30);updated(apply(sm,e,c).await);
  let c=control(db,&e.route,actor,ArchiveAction::AdvanceWatermark,30);updated(apply(sm,e,c).await);
  let (policy,_)=archive_policy(db);assert_eq!(policy.safe_before,t(29));assert!(policy.safe_through_revision>=state_model::decode_operation_receipt(raw,32768,8).unwrap().applied_revision().unwrap());
- let t=target(db,SlotKind::Receipt,raw);let chunk=object(&t,"original-chunk-fixture-version");let sequence=transfer(db).highwater+1;
- let c=control(db,&e.route,actor,ArchiveAction::Begin{operation_id:b"old".to_vec(),target:t},30);updated(apply(sm,e,c).await);
- let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt},30);updated(apply(sm,e,c).await);
- let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt},30);denied(apply(sm,e,c).await);
+ let reserved_target=target(db,SlotKind::Receipt,raw);let chunk=object(&reserved_target,"original-chunk-fixture-version");let sequence=transfer(db).highwater+1;
+ let c=control(db,&e.route,actor,ArchiveAction::Begin{operation_id:b"old".to_vec(),target:reserved_target},30);updated(apply(sm,e,c).await);
+ let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt,absolute_deadline:t(85)},30);updated(apply(sm,e,c).await);
+ let c=control(db,&e.route,actor,ArchiveAction::Start{sequence,kind:SlotKind::Receipt,absolute_deadline:t(85)},30);denied(apply(sm,e,c).await);
  assert_eq!(value(db,Family::Auxiliary,&state_model::receipt_key(generation(db),scope(),b"old").unwrap()),raw);
- (sequence,chunk)
+ let claim=admit_original_slot(db,sm,e,actor,sequence,SlotKind::Receipt,30,&chunk).await;
+ (sequence,chunk,claim)
 }
 #[inline(never)]
 pub(super) fn actual_archive_control_root_cas_and_hot_miss_fail_closed()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
- let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,evidence)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let (root,l)=archive_root(&db);
- let c=control(&db,&e.route,&actor,ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,original:chunk.clone()},30);updated(apply(&sm,&mut e,c).await);
- let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,30,l)},30);updated(apply(&sm,&mut e,c).await);
+ let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,evidence,qualifier)=prepare(&f).await;let(sequence,chunk,claim)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let (root,l)=archive_root(&db);
+ let c=control(&db,&e.route,&actor,ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,claim:claim.clone(),original:chunk.clone()},30);updated(apply(&sm,&mut e,c).await);
+ let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,30,l)},30);
+ // Same real selected applied cut, canonical self-consistent but too
+ // short retention cannot consume the exact next phase reservation.
+ // The genuine next fixture log is predicted only for this dry-run,
+ // never written by the planner; actual Apply is independently checked.
+ {
+  let wrong=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:FixedRetentionEvidence::from_provider_observation(&chunk,t(30),t(40),t(50),l.max_object_bytes).unwrap()},30);
+  let before=value(&db,Family::State,&state_model::archive_transfer_key(generation(&db),scope()).unwrap());
+  let applied=PersistedLogId::decode(&value(&db,Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();
+  let next=crate::codec::log_from_library(&super::snapshot_admin_qualification::id(e.root.next_index));
+  let view=db.read_view().unwrap();
+  let check=||Ok(());
+  for (command,expected) in [(&wrong,false),(&c,true)]{
+   let TypedCommand::ArchiveControl(command)=command else{panic!("actual receipt control")};
+   let mut batch=meta_storage::AtomicBatch::new(f.batch);
+   assert_eq!(meta_state_machine::preview_receipt_archive_control(&view,generation(&db),applied,next,command,&mut batch,f.apply,f.snapshot,f.entry.max_command_bytes,&check).unwrap(),expected);
+  }
+  drop(view);
+  assert_eq!(value(&db,Family::State,&state_model::archive_transfer_key(generation(&db),scope()).unwrap()),before);
+  assert_eq!(PersistedLogId::decode(&value(&db,Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap(),applied);
+ }
+ updated(apply(&sm,&mut e,c).await);
  let receipt=state_model::decode_operation_receipt(&raw,32768,8).unwrap();let leaf=ArchiveLeaf{scope_id:scope().to_vec(),operation_id:b"old".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap(),absolute_deadline:t(20),applied_revision:receipt.applied_revision().unwrap(),object:chunk,offset:0,length:raw.len()as u64,receipt_sha256:sha(&raw)};
  let path=read_path(&root,&transfer(&db),scope(),b"old",&mut Empty,l,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,l).unwrap();let it=target(&db,SlotKind::Index,&page);let index=object(&it,"original-index-fixture-version");
  let retire=||ArchiveAction::Retire{sequence,leaf:leaf.clone(),path:path.clone(),index:index.clone()};
- for action in [ArchiveAction::ReserveIndex{sequence,leaf:leaf.clone(),path:path.clone(),target:it},ArchiveAction::Start{sequence,kind:SlotKind::Index},ArchiveAction::Acknowledge{sequence,kind:SlotKind::Index,original:index.clone()}]{let c=control(&db,&e.route,&actor,action,30);updated(apply(&sm,&mut e,c).await);}
+ for action in [ArchiveAction::ReserveIndex{sequence,leaf:leaf.clone(),path:path.clone(),target:it},ArchiveAction::Start{sequence,kind:SlotKind::Index,absolute_deadline:t(85)}]{let c=control(&db,&e.route,&actor,action,30);updated(apply(&sm,&mut e,c).await);}
+ let index_claim=admit_original_slot(&db,&sm,&mut e,&actor,sequence,SlotKind::Index,30,&index).await;
+ let c=control(&db,&e.route,&actor,ArchiveAction::Acknowledge{sequence,kind:SlotKind::Index,claim:index_claim,original:index.clone()},30);updated(apply(&sm,&mut e,c).await);
  let c=control(&db,&e.route,&actor,retire(),30);denied(apply(&sm,&mut e,c).await);let hot=state_model::receipt_key(generation(&db),scope(),b"old").unwrap();assert_eq!(value(&db,Family::Auxiliary,&hot),raw);
  let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Index,original:index.clone(),observed_sha256:sha(&page),retention:fixed(&index,30,l)},30);updated(apply(&sm,&mut e,c).await);
- let before=budget(&db);let c=control(&db,&e.route,&actor,retire(),30);assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));assert_eq!(db.read(Family::Auxiliary,&hot).unwrap(),None);let after=budget(&db);assert_eq!(after.used_count,before.used_count-1);assert_eq!(after.used_count,2);assert_eq!(after.used_bytes,before.used_bytes-(hot.len()+raw.len())as u64);
+ let before=budget(&db);let c=control(&db,&e.route,&actor,retire(),30);assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));assert_eq!(db.read(Family::Auxiliary,&hot).unwrap(),None);let after=budget(&db);assert_eq!(after.used_count,before.used_count-1);qualifier.require_budget(&db,&[b"acquire",b"later"]);assert_eq!(after.used_bytes,before.used_bytes-(hot.len()+raw.len())as u64);
  assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap()),acquired);let(root,l)=archive_root(&db);assert_eq!(root.count,1);let transferred=transfer(&db);assert!(transferred.active.is_idle());assert_eq!(transferred.highwater,sequence);
  let c=renew(&e,b"next",31,40,Some(evidence));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ArchiveUnavailable{..}));
  let mut reader=Page(index,page);let path=read_path(&root,&transferred,scope(),b"old",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let archived=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:Some(raw.clone())},l).unwrap();
  let view=db.read_view().unwrap();let recovered=meta_state_machine::decide_selected(&view,generation(&db),e.root.next_index-1,meta_state_machine::OperationIdentity{scope:scope(),operation:b"old",kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap()},Some(&archived),None).unwrap();assert_eq!(recovered,meta_protocol::receipt_archive_model::retention::AdmissionDecision::ExactReplay(receipt));drop(view);
- let path=read_path(&root,&transferred,scope(),b"next",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let absent=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:None},l).unwrap();let c=renew(&e,b"next",31,40,Some(absent));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));
+ let path=read_path(&root,&transferred,scope(),b"next",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let absent=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:None},l).unwrap();let c=renew(&e,b"next",31,40,Some(absent));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));qualifier.require_budget(&db,&[b"acquire",b"later",b"next"]);
  // Controlled original immutable provider observations only: actual state,
  // exact current provider identity, one admitted dispatch claim, and distinct
  // read-only reconciliation are independently checked by production Apply.
  let coverage=qualify_coverage_extension(&f,&db,&mut sm,&mut e,&reader.0,&reader.1,&leaf.object,&raw);assert!(::std::mem::size_of_val(&coverage)<=64);coverage.await;
- let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
+ qualifier.require_budget(&db,&[b"acquire",b"later",b"next"]);let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(value(&db,Family::Auxiliary,&qualifier.key),qualifier.raw);drop(sm);drop(db);
 })}
 #[inline(never)]
 fn qualify_coverage_extension<'a>(f:&'a Fixture,db:&'a GroupDb,sm:&'a mut StateMachine,e:&'a mut QualifiedExecutionFixture,index:&'a ImmutableObjectRef,page:&'a[u8],chunk:&'a ImmutableObjectRef,receipt:&'a[u8])->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send+'a>>{Box::pin(async move{
- use meta_protocol::receipt_archive_model::{root_backup::ProviderIdentity,index_pages::coverage::{CoveragePageEvidence,extension::{CoverageExtensionKind,ExtensionObservation,ExtensionPhase}},transfer::RecoveryVerifiedEvidence};
+ use meta_protocol::receipt_archive_model::{index_pages::coverage::{CoveragePageEvidence,extension::{CoverageExtensionKind,ExtensionObservation,ExtensionPhase}},transfer::RecoveryVerifiedEvidence};
  let g=generation(db);let p=value(db,Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap());let(revision,actor)=RootActorEnrollment::decode(&p).unwrap();let process=RootActorProcess::for_actor(&actor).unwrap();let process_raw=value(db,Family::State,&process.key(g).unwrap());
  let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:revision,enrollment_sha256:sha(&p),process_sha256:sha(&process_raw)};
  let maintenance=e.root.actor.clone();let route=e.route.clone();let (_,limits)=archive_root(db);let key=state_model::archive_safety_key(g,scope()).unwrap();
@@ -161,12 +233,12 @@ async fn higher_fence(f:&Fixture,db:&GroupDb,sm:&StateMachine,e:&mut QualifiedEx
 }
 #[inline(never)]
 pub(super) fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
- let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,_)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let old_transfer=transfer(&db);
+ let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,_,qualifier)=prepare(&f).await;let(sequence,chunk,claim)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let old_transfer=transfer(&db);
  let holder=higher_fence(&f,&db,&sm,&mut e).await;let maintenance=e.root.actor.clone();
  let c=control(&db,&e.route,&maintenance,ArchiveAction::ClaimRecovery{sequence},31);updated(apply(&sm,&mut e,c).await);
  let tk=state_model::archive_transfer_key(generation(&db),scope()).unwrap();let bk=state_model::archive_safety_key(generation(&db),scope()).unwrap();let before=value(&db,Family::State,&tk);let barrier=value(&db,Family::State,&bk);
  let backup=e.root.floor.backup.clone();let c=control(&db,&e.route,&maintenance,ArchiveAction::RebindRecoveryBarrier{sequence,prior_barrier_sha256:sha(&barrier),backup,receipt:None,index:None},31);denied(apply(&sm,&mut e,c).await);assert_eq!(value(&db,Family::State,&tk),before);assert_eq!(value(&db,Family::State,&bk),barrier);
- let mut foreign=actor.clone();foreign.credential_sha256=[33;32];let ack=||ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,original:chunk.clone()};let c=control(&db,&e.route,&foreign,ack(),31);denied(apply(&sm,&mut e,c).await);
+ let mut foreign=actor.clone();foreign.credential_sha256=[33;32];let ack=||ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,claim:claim.clone(),original:chunk.clone()};let c=control(&db,&e.route,&foreign,ack(),31);denied(apply(&sm,&mut e,c).await);
  let c=control(&db,&e.route,&actor,ack(),31);updated(apply(&sm,&mut e,c).await);
  let minimum=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let(_,limits)=archive_root(&db);let original_retention=fixed(&chunk,31,limits);let known=[(chunk.clone(),raw.clone(),original_retention)];
  let backup=current_backup(&f,&db,&mut sm,&mut e,minimum,31,89,&known).await;
@@ -176,7 +248,7 @@ pub(super) fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack()
  let(_,new)=ArchiveSafetyBarrier::decode(&value(&db,Family::State,&bk),l.max_object_bytes).unwrap();let verified=new.verified.unwrap();assert_eq!(verified.actor,authority);let proof=verified.recovery.unwrap();assert_eq!(proof.sequence,sequence);assert_eq!(proof.prior_actor,actor);
  assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"old").unwrap()),raw);assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap()),acquired);
  let c=control(&db,&e.route,&authority,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,31,l)},31);updated(apply(&sm,&mut e,c).await);
- let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
+ qualifier.require_budget(&db,&[b"acquire",b"old",b"later"]);let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(value(&db,Family::Auxiliary,&qualifier.key),qualifier.raw);drop(sm);drop(db);
 })}
 
 /// Independent physical replicas may have different local snapshot selectors;

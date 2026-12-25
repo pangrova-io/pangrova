@@ -67,7 +67,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
    // verifies the exact immutable provider stream and local apply.
    if *purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,anchor,role,facts,ready.ready_at,capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}
    let Some(captured_archive)=selected_archive_roster(view,generation,previous,route,&facts.group,directory.scopes,purpose,admin_preimages)?else{return denied(RetentionNotSafe)};
-   match current.begin(transfer,actor.clone(),anchor,clock,capture,manifest.clone(),captured_archive,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}
+   match current.begin(transfer,actor.clone(),anchor,clock,capture,manifest.clone(),captured_archive,applied,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}
   },
   RootBackupAction::Claim{sequence}=>match anchor{Some(a)=>current.claim(transfer,actor.clone(),a,clock,*sequence),None=>return denied(ActorOrTransferUnavailable)},
   RootBackupAction::Start{sequence,kind,absolute_deadline}=>{let (Some(a),Some((role,facts)))=(anchor,admin)else{return denied(ActorOrTransferUnavailable)};if *absolute_deadline>role.expires_at{return denied(ActorOrTransferUnavailable)}let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};if attempt.capture.purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,a,role,facts,ready.ready_at,attempt.capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}current.start(transfer,actor,a,clock,*sequence,*kind,*absolute_deadline,applied)},
@@ -75,23 +75,21 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
    let Some(a)=anchor else{return denied(ActorOrTransferUnavailable)};
    let Some((role,facts))=admin else{return denied(ActorOrTransferUnavailable)};
    let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};
+   let slot=match kind{meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>&attempt.manifest,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>&attempt.content};
+   if slot.started_deadline.is_none_or(|d|d>role.expires_at)||slot.started_required_through!=Some(attempt.capture.required_through){return denied(ActorOrTransferUnavailable)}
    if attempt.capture.purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,a,role,facts,ready.ready_at,attempt.capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}
-   let provider_key=root_directory_model::actor_enrollment_key(generation,*provider_certificate_sha256).map_err(err)?;
-   let Some(provider_raw)=view.read(Family::State,&provider_key).map_err(err)?else{return denied(ActorOrTransferUnavailable)};
-   let(pr,provider)=root_directory_model::RootActorEnrollment::decode(&provider_raw).map_err(err)?;prior(pr,previous)?;
-   if provider.certificate_sha256!=*provider_certificate_sha256{return Err(err("root backup provider credential key mismatch"))}
-   if !provider.active||provider.role!=root_directory_model::RootActorRole::BackupProvider||provider.cluster_incarnation!=route.cluster_incarnation||provider.root_authority_epoch!=route.authority_epoch||provider.registry_authority_epoch!=route.authority_epoch||pr!=*provider_enrollment_revision||provider.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]{return denied(ActorOrTransferUnavailable)}
-   let process=root_directory_model::RootActorProcess::for_actor(&provider).map_err(err)?;let process_key=process.key(generation).map_err(err)?;
-   let process_raw=need(view,Family::State,&process_key)?;let(rev,actual)=root_directory_model::RootActorProcess::decode(&process_raw).map_err(err)?;prior(rev,previous)?;
-   if actual!=process{return Err(err("root backup provider current permanent process index mismatch"))}
-   let provider=meta_protocol::receipt_archive_model::root_backup::ProviderIdentity{certificate_sha256:*provider_certificate_sha256,enrollment_revision:pr,enrollment_sha256:sha(&provider_raw),process_sha256:sha(&process_raw)};
-   // Actual fixed host verifies the real mTLS BackupProvider identity and
-   // permits physical PUT only for the same first-known CAS request. The
-   // durable stage itself never returns replay success for an admission.
-   selected_grants.push((provider_key,provider_raw));selected_grants.push((process_key,process_raw));
+   let Some(provider)=super::archive_control_apply::read_current_archive_provider(view,generation,previous,route,*provider_certificate_sha256,*provider_enrollment_revision,admin_preimages)?else{return denied(ActorOrTransferUnavailable)};
+   // Actual mTLS provider receives permission only from the first known
+   // durable admission response. Shared slot checks the exact original
+   // START owner, never a later higher fence.
    current.admit_provider(transfer,actor,a,clock,*sequence,*kind,*start_log,provider,*claim_id,applied)
   },
-  RootBackupAction::Acknowledge{sequence,kind,claim,original}=>current.acknowledge(transfer,actor,*sequence,*kind,claim,original.clone(),applied),
+  RootBackupAction::Acknowledge{sequence,kind,claim,original}=>{
+   let Some(a)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};
+   let slot=match kind{meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>&a.manifest,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>&a.content};
+   super::archive_control_apply::require_original_provider_slot_custody(view,generation,previous,route,slot,admin_preimages)?;
+   current.acknowledge(transfer,actor,*sequence,*kind,claim,original.clone(),applied)
+  },
   RootBackupAction::Confirm{sequence,kind,original,observed_sha256,retention}=>match anchor{Some(a)=>current.confirm(transfer,actor,a,clock,*sequence,*kind,original,*observed_sha256,retention.clone(),applied),None=>return denied(ActorOrTransferUnavailable)},
   RootBackupAction::Finish{sequence,manifest,proof}=>{let (Some(a),Some((role,facts)))=(anchor,admin)else{return denied(ActorOrTransferUnavailable)};let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};if attempt.capture.purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,a,role,facts,ready.ready_at,attempt.capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}match current.finish(transfer,actor,a,clock,*sequence,manifest,proof.clone(),applied,snapshot,&route.group_id,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}},
  };
@@ -147,7 +145,7 @@ fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_
   let bk=state_model::receipt_budget_key(g,&route.scope_id).map_err(err)?;let br=need(view,Family::State,&bk)?;let(r,budget)=state_model::ReceiptBudget::decode(&br).map_err(err)?;if r>applied.index{return Ok(None)}
   let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(r,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(err)?;if r>applied.index||policy.scope_id!=route.scope_id{return Ok(None)}let limits=policy.limits(&budget).map_err(err)?;
   let root_key=state_model::archive_root_key(g,&route.scope_id).map_err(err)?;let root_raw=need(view,Family::State,&root_key)?;let(r,root)=ArchiveRoot::decode(&root_raw,limits).map_err(err)?;if r>applied.index||root.scope_id!=route.scope_id{return Ok(None)}
-  let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(r,transfer)=ArchiveTransferState::decode(&tr,limits.max_object_bytes).map_err(err)?;if r>applied.index||transfer.scope_id!=route.scope_id||transfer.cluster_incarnation!=route.cluster_incarnation{return Ok(None)}
+  let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(r,transfer)=ArchiveTransferState::decode(&tr,limits.max_object_bytes).map_err(err)?;if transfer.require_applied(r,applied).is_err()||transfer.require_current_route(&route).is_err(){return Ok(None)}
   let mode=if transfer.active.is_idle(){meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::Idle}else if matches!(purpose,BackupPurpose::FloorAdvance(_))&&!is_root{meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody}else{return Ok(None)};
   let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(err)?;let sr=need(view,Family::State,&sk)?;let(rv,safety)=meta_protocol::receipt_archive_model::safety::ArchiveSafetyBarrier::decode(&sr,limits.max_object_bytes).map_err(err)?;if rv>applied.index||safety.scope_id!=route.scope_id{return Ok(None)}
   safety.coverage.require_applied(applied).map_err(err)?;let coverage=safety.coverage.completed;

@@ -347,23 +347,50 @@ impl RunningGroup{
         };
         let ordinary=meta_state_machine::requires_live_ordinary_floor(&command,self.limits.entry.max_command_bytes).map_err(err)?;
         let state=self.state.clone();let expected=self.receiver.db_for_startup();
-        let reader=self.log_read.clone();let raft=self.raft.clone();let max=self.limits.entry.max_encoded_entry_bytes().map_err(err)?;
+        let reader=self.log_read.clone();let raft=self.raft.clone();let maximum_command=self.limits.entry.max_command_bytes;let max=self.limits.entry.max_encoded_entry_bytes().map_err(err)?;
         let until=deadline.as_ref().map(|(d,_)|d.end);
         // A canceled RPC cannot drop the reservation once actual submission
         // is in flight. A lost/late reply remains unknown, never permission.
         let task=tokio::spawn(async move{
             let _gate=gate;
             reader.require_no_unresolved_root_control(&command).await?;
-            if let Some(used)=reader.root_control_capacity(&command).await?{
-                used.require(max,reserved)?;
+            let receipt_work=match &command{TypedCommand::ArchiveControl(c)=>c.is_receipt_work_control(maximum_command).map_err(err)?,_=>false};
+            let receipt_credit=if receipt_work{
+                let Some((timing,_))=&deadline else{return Err(err("receipt capacity preview requires bounded actual deadline"))};
+                state.receipt_capacity_credit(expected.clone(),command.clone(),*timing).await?
+            }else{None};
+            let mut receipt_fence=None;
+            if let Some(used)=reader.root_control_capacity(&command,receipt_credit).await?{
+                receipt_fence=used.receipt_fence();used.require(max,reserved)?;
             }
+            if receipt_work&&receipt_fence.is_none(){return Err(io::Error::new(io::ErrorKind::PermissionDenied,"original receipt capacity transition not proven; nothing appended"))}
             require_deadline(&deadline)?;
             if ordinary{state.require_current_ordinary_floor(expected).await?;}
             require_deadline(&deadline)?;
-            let reply=raft.client_write(command).await.map_err(err)?;
+            let(id,response)=if let Some((vote,tail))=receipt_fence{
+                use futures_util::TryStreamExt;
+                use openraft::{errors::ClientWriteError,raft::WriteOption,impls::leader_id_adv::LeaderId};
+                // Pinned 0.10.2 enforces both preconditions in the actual
+                // Raft core immediately before append, in one message.
+                // No locally minted token or follower-side dependency.
+                let option=WriteOption::<MetaConfig>::expect_leader(LeaderId{term:vote.term,node_id:vote.node_id}).with_last_log_id(crate::codec::log_to_library(tail));
+                let mut result=raft.client_write_many([command],option).await.map_err(|e|err(format!("original conditional receipt submission was not accepted: {e}")))?;
+                let written=result.try_next().await.map_err(|e|err(format!("original conditional receipt result unknown: {e}")))?.ok_or_else(||err("original conditional receipt result unknown: no result"))?;
+                let written=match written{
+                    Ok(v)=>v,
+                    Err(e@ClientWriteError::PreconditionFailed(_))|Err(e@ClientWriteError::ForwardToLeader(_))=>return Err(io::Error::new(io::ErrorKind::WouldBlock,format!("original receipt precondition rejected before append: {e}"))),
+                    Err(e)=>return Err(err(format!("original conditional receipt result unknown: {e}"))),
+                };
+                let id=crate::codec::log_from_library(&written.log_id);
+                if id.term!=vote.term||id.node_id!=vote.node_id||tail.index.checked_add(1)!=Some(id.index){return Err(err("original conditional receipt committed identity differs"))}
+                // Exactly one original command was submitted; no implicit
+                // retry or second result can be interpreted as permission.
+                if result.try_next().await.map_err(|e|err(format!("original conditional receipt stream outcome unknown: {e}")))?.is_some(){return Err(err("unexpected second original conditional receipt result"))}
+                (id,written.response)
+            }else{let reply=raft.client_write(command).await.map_err(err)?;(crate::codec::log_from_library(&reply.log_id),reply.data)};
             // After submission, deadline or lost response is UNCERTAIN.
             require_deadline(&deadline).map_err(|_|err("root control reply outcome unknown after deadline"))?;
-            Ok((crate::codec::log_from_library(&reply.log_id),reply.data))
+            Ok((id,response))
         });
         match until{
             Some(end)=>tokio::time::timeout_at(end,task).await.map_err(|_|err("root control submitted outcome unknown"))?.map_err(err)?,
@@ -478,12 +505,12 @@ impl RunningGroup{
     /// below (local or authenticated remote) establishes provider authority.
     pub async fn observed_leader(&self)->Option<u64>{self.raft.current_leader().await}
     pub async fn current_backup_provider(&self,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::root_backup::ProviderIdentity)>{
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::transfer::ProviderIdentity)>{
         let scope=self.read_directory_scope(meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec(),deadline,clock.clone()).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
         let actor=crate::state_machine::root_control_read::read_current_root_actor(&self.raft,scope.binding().map_err(err)?,certificate,
           meta_protocol::root_directory_model::RootActorRole::BackupProvider,deadline,clock).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
         if actor.enrollment.allowed_scopes.as_slice()!=[meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec()]{return Err(io::Error::other("provider original root role scope differs"))}
-        Ok((actor.applied,meta_protocol::receipt_archive_model::root_backup::ProviderIdentity{certificate_sha256:actor.enrollment.certificate_sha256,
+        Ok((actor.applied,meta_protocol::receipt_archive_model::transfer::ProviderIdentity{certificate_sha256:actor.enrollment.certificate_sha256,
             enrollment_revision:actor.enrollment_revision,enrollment_sha256:actor.enrollment_sha256,process_sha256:actor.permanent_process_sha256}))
     }
 
@@ -597,7 +624,7 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
 
     /// Current authenticated root peer only, actual fresh root ReadIndex.
     pub async fn backup_provider_role(&self,context:&A::Context,cert:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::root_backup::ProviderIdentity)>{
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::transfer::ProviderIdentity)>{
         let peer=tokio::time::timeout_at(deadline.end,self.authority.authorize(context,&self.group.placement)).await.map_err(err)??;
         if peer.role!=crate::peer::PeerRole::Voter{return Err(io::Error::other("original root voter role required"))}
         let result=self.group.current_backup_provider(cert,deadline,clock.clone()).await?;
@@ -690,6 +717,14 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     pub async fn wait_for_recovery(&self,timeout:Duration)->io::Result<()>{self.group.wait_for_recovery(timeout).await}
     pub async fn shutdown(&self)->io::Result<()>{self.group.shutdown().await}
     #[cfg(test)] pub(crate) fn qualification_raft(&self)->ActualRaft{self.group.qualification_raft()}
+    #[cfg(test)] pub(crate) fn qualification_group(&self)->Arc<RunningGroup>{self.group.clone()}
+    #[cfg(test)] pub(crate) async fn qualification_capacity(&self)->io::Result<(u64,u64,u64,u64)>{self.group.log_read.observed_retention_capacity().await?.ok_or_else(||err("actual signed capacity absent"))}
+    #[cfg(test)] pub(crate) async fn qualification_receipt_capacity(&self,command:meta_protocol::command_model::TypedCommand,deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<()>{
+        let credit=self.group.state.receipt_capacity_credit(self.group.receiver.db_for_startup(),command.clone(),deadline).await?;
+        let capacity=self.group.log_read.root_control_capacity(&command,credit).await?.ok_or_else(||err("actual signed receipt capacity absent"))?;
+        if capacity.receipt_fence().is_none(){return Err(err("actual receipt transition lacks exact conditional fence"))}
+        capacity.require(self.group.limits.entry.max_encoded_entry_bytes().map_err(err)?,false)
+    }
     #[cfg(test)] pub(crate) fn qualification_peer_queue<B:PeerAuthorizer>(&self,authority:B)->PeerIngress<B>{
         self.group.bind_peer_authority(authority,self.archive_authority.clone())
     }
@@ -699,6 +734,7 @@ mod root_backup_provider;
 mod root_emergency;
 pub use root_emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
 pub use root_backup_provider::BackupPutAdmission;
+pub use crate::state_machine::receipt_archive_provider_read::ReceiptIndexPathClaim;
 pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
 
 mod root_recovery_collector;

@@ -236,6 +236,14 @@ impl SnapshotOwner {
         let (_,clock)=state_model::decode_clock(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
         let applied=manifest.last_applied.ok_or_else(||err("archive scope without explicit applied boundary"))?;
         barrier.coverage.require_applied(applied).map_err(ioerr)?;
+        transfer.require_applied(transfer_revision,applied).map_err(ioerr)?;
+        let (_,archive_route,_)=state_model::decode_route(&Self::get(view,Family::State,&state_model::route_key(generation,scope).map_err(ioerr)?)?).map_err(ioerr)?;
+        transfer.require_current_route(&archive_route).map_err(ioerr)?;
+        if let Some(active)=transfer.active.receipt(){
+            let mut evidence=meta_state_machine::AdminPreimages::default();
+            meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,&active.receipt,&mut evidence)?;
+            if let Some(index)=&active.index{meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,index,&mut evidence)?;}
+        }
         if (!meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY==0)
             &&(barrier.coverage.progress.is_some()||barrier.coverage.completed.is_some()||barrier.coverage.last_cancelled.is_some()){return Err(err("snapshot coverage unsupported for original scope capability"))}
 
@@ -251,6 +259,8 @@ impl SnapshotOwner {
             backup.require_owner(&transfer).map_err(ioerr)?;backup.require_applied(r,applied).map_err(ioerr)?;
             let history=meta_protocol::root_genesis::RootGenesisHistory::decode(&Self::get(view,Family::State,&meta_protocol::root_genesis::root_genesis_history_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
             if let Some(a)=&backup.attempt{
+                let mut evidence=meta_state_machine::AdminPreimages::default();
+                for slot in [&a.manifest,&a.content]{meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,slot,&mut evidence)?;}
                 use meta_protocol::{receipt_archive_model::root_backup::BackupPurpose,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt}};
                 match &a.capture.purpose{
                   BackupPurpose::InitialRoot=>if history.marker.retention_released.is_some(){return Err(err("initial root backup remains unresolved after root release"))},
@@ -1329,7 +1339,7 @@ impl RootBackupPlan{
     meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>a.content.target().clone()})}
   else{self.capture.preview_target(&self.facts.transfer,kind,self.facts.archive_limits().max_object_bytes).map_err(ioerr)?};
   if sequence!=self.sequence{return Err(err("root backup canonical sequence differs"))}
-  Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline(),required_through:self.capture.required_through})
+  Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind:kind.into(),archive_operation_id:None,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline(),required_through:self.capture.required_through})
  }
  pub fn owner(&self)->meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.facts.actor.clone(),credential_sha256:self.facts.credential,scoped_role_sha256:self.facts.role_sha256}}
  pub fn manifest(&self)->&[u8]{&self.manifest}
@@ -1609,6 +1619,42 @@ impl SnapshotReceive{
 #[derive(Clone)]
 pub(crate) struct StartupStateReader(ApplyCore);
 impl StartupStateReader{
+    /// Same actual state owner, no commit and no external effects. The
+    /// projected log is derived exclusively from the committed local
+    /// leader vote and exact already-applied physical tail. The subsequent
+    /// log-capacity cut independently compares every observed identity.
+    pub(crate) async fn receipt_capacity_credit(&self,expected:GroupDb,command:meta_protocol::command_model::TypedCommand,deadline:ReadDeadline)->io::Result<Option<super::receipt_archive_provider_read::ReceiptCapacityCredit>>{
+        self.0.run(move|inner|{
+            use meta_protocol::{command_model::TypedCommand,storage_model::{PersistedLogId,PersistedVote,VOTE_KEY,LAST_KEY}};
+            let TypedCommand::ArchiveControl(c)=&command else{return Ok(None)};
+            if !c.is_receipt_work_control(inner.entry_limits.max_command_bytes).map_err(ioerr)?{return Ok(None)}
+            if !inner.db.same_instance(&expected){return Err(err("receipt capacity state and log owners differ"))}
+            let runtime=inner.live_recovery.get().ok_or_else(||err("receipt capacity lacks current actual recovery clock"))?;
+            let sample=runtime.clock.now()?;
+            let check=||deadline.check(runtime.clock.now()?,Some(sample)).map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"receipt capacity preview deadline"));
+            check()?;
+            let view=inner.db.read_view().map_err(ioerr)?;let selected=inner.selected(&view)?;
+            let Some(applied)=selected.applied.0.as_ref().map(log_from_library)else{return Ok(None)};
+            let Some(vote_raw)=view.read(Family::HardState,VOTE_KEY).map_err(ioerr)?else{return Ok(None)};
+            let vote=PersistedVote::decode(&vote_raw).map_err(ioerr)?;
+            let Some(tail_raw)=view.read(Family::HardState,LAST_KEY).map_err(ioerr)?else{return Ok(None)};
+            let tail=PersistedLogId::decode(&tail_raw).map_err(ioerr)?;
+            if !vote.committed||vote.node_id!=inner.placement.node_id||tail!=applied{return Ok(None)}
+            let next=PersistedLogId{term:vote.term,node_id:vote.node_id,index:tail.index.checked_add(1).ok_or_else(||err("receipt capacity prospective index overflow"))?};
+            if !applied.at_or_before(next){return Ok(None)}
+            let mut batch=AtomicBatch::new(inner.limits);
+            batch.compare(Family::HardState,ACTIVE_GENERATION_KEY,Some(&selected.selector_raw)).map_err(ioerr)?;
+            batch.compare(Family::HardState,LAST_APPLIED_KEY,selected.applied_raw.as_deref()).map_err(ioerr)?;
+            batch.compare(Family::HardState,APPLIED_MEMBERSHIP_KEY,Some(&selected.membership_raw)).map_err(ioerr)?;
+            if !meta_state_machine::preview_receipt_archive_control(&view,selected.generation,applied,next,c,&mut batch,inner.apply_limits,inner.snapshot_limits,inner.entry_limits.max_command_bytes,&check)?{return Ok(None)}
+            // Include the actual normal-entry bookkeeping in the same
+            // bounded in-memory batch. The batch is dropped, never committed.
+            batch.put(Family::HardState,LAST_APPLIED_KEY,&next.encode().map_err(ioerr)?).map_err(ioerr)?;
+            batch.put(Family::HardState,APPLIED_MEMBERSHIP_KEY,&selected.membership_raw).map_err(ioerr)?;
+            check()?;
+            Ok(Some(super::receipt_archive_provider_read::ReceiptCapacityCredit{command_sha256:sha2::Sha256::digest(command.encode_payload(inner.entry_limits.max_command_bytes).map_err(ioerr)?).into(),selector_raw:selected.selector_raw,membership_raw:selected.membership_raw,applied,vote}))
+        }).await
+    }
     /// Last local ordinary-effect admission under the existing proposal gate.
     /// No provider, network lookup, ReadIndex or new authority is reachable.
     pub(crate) async fn require_current_ordinary_floor(&self,expected:GroupDb)->io::Result<()>{

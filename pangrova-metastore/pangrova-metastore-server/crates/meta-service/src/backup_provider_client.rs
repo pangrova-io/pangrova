@@ -13,7 +13,7 @@ const CONTROL:usize=16*1024;
 const CHUNK:usize=1024*1024;
 const WIRE:usize=CHUNK+CONTROL;
 type Client=wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient<Channel>;
-use meta_protocol::receipt_archive_model::root_backup::ProviderIdentity;
+use meta_protocol::receipt_archive_model::transfer::ProviderIdentity;
 /// The actual root reader must resolve the current committed role/process.
 /// A configured address by itself is never a current role grant.
 pub trait CurrentProviderResolver:Send+Sync+'static{
@@ -118,6 +118,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    use wire::meta_backup_put_frame::Value;use std::io::Read;
    let permit=Arc::new(permit);let producer_permit=permit.clone();
    let claim=required(started.claim.as_ref())?;
+   if !matches!((&source,claim.slot),(SealedBackupSource::Manifest(_),1)|(SealedBackupSource::Capture(_),2)){return Err(invalid())}
    let target=required(claim.target.as_ref())?;
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
    let expected:[u8;32]=target.content_sha256.as_slice().try_into().map_err(|_|invalid())?;
@@ -194,7 +195,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
    use wire::meta_backup_read_claim::CapturedArchiveMember as M;
    let captured=input.captured_archive_member.is_some();
-   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,Some(M::CoverageCurrentWitness(w))=>w.usage==2,None=>false};
+   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,Some(M::CoverageCurrentWitness(w))=>w.usage==2,Some(M::ReceiptIndexPathWitness(_))=>false,None=>false};
    if (fixed&&(length!=0||offset!=0))||(!fixed&&length==0)||(!captured&&length>CHUNK as u64)||size>self.0.max_object||offset.checked_add(length).is_none_or(|v|v>size){return Err(invalid())}
    if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;

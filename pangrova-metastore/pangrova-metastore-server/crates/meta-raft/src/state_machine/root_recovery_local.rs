@@ -428,7 +428,7 @@ fn finish_root_recovery_ack(facts:&RootCaptureFacts,final_facts:&RootCaptureFact
 pub(crate) mod tests{
  use super::*;
  use meta_protocol::snapshot_install_grant;
- use meta_protocol::{command_model::{TypedCommand,TypedResponse},root_directory_model::{RootActorEnrollment,RootActorRole,ReplicaNode,FEATURE_ROOT_DIRECTORY},root_genesis::{RootGenesisBody,RootGenesisAppliedAck,RootGenesisReadyMark,RootGenesisReadyProof},receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},root_backup::{RootBackupTransfer,RootBackupAction,BackupSlotKind,ProviderIdentity,ProviderAdmission,provider_claim_id},safety::FixedRetentionEvidence},state_model::ReceiptBudget,storage_model::{PersistedStoredMembership,PersistedMembership}};
+ use meta_protocol::{command_model::{TypedCommand,TypedResponse},root_directory_model::{RootActorEnrollment,RootActorRole,ReplicaNode,FEATURE_ROOT_DIRECTORY},root_genesis::{RootGenesisBody,RootGenesisAppliedAck,RootGenesisReadyMark,RootGenesisReadyProof},receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},root_backup::{RootBackupTransfer,RootBackupAction,BackupSlotKind,provider_claim_id},transfer::{ProviderIdentity,ProviderAdmission},safety::FixedRetentionEvidence},state_model::ReceiptBudget,storage_model::{PersistedStoredMembership,PersistedMembership}};
  use meta_storage::{BatchLimits,GroupDirectory,GroupDb};
  use openraft::{storage::RaftStateMachine,impls::{Membership,BasicNode},type_config::alias::StoredMembershipOf};
  use std::{collections::{BTreeMap,BTreeSet},fs,path::PathBuf,sync::{atomic::{AtomicU64,Ordering},Arc}};
@@ -717,7 +717,7 @@ pub(crate) mod tests{
   let process_raw=db.read(Family::State,&process.key(g).unwrap()).unwrap().unwrap();
   let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:pr,enrollment_sha256:sha(&provider_raw),process_sha256:sha(&process_raw)};
   let log=|index|PersistedLogId{term:1,node_id:1,index};
-  let claim=|kind,start,admit|ProviderAdmission{start_log:log(start),admitted_log:log(admit),provider:provider.clone(),claim_id:provider_claim_id(&active,1,kind,log(start),&provider).unwrap()};
+  let claim=|kind,start,admit|{let(_,current)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();ProviderAdmission{start_log:log(start),admitted_log:log(admit),provider:provider.clone(),claim_id:provider_claim_id(&active,current.attempt.as_ref().unwrap(),1,kind,log(start),&provider).unwrap()}};
   let admission=|kind,c:&ProviderAdmission|RootBackupAction::ProviderAdmit{sequence:1,kind,start_log:c.start_log,provider_certificate_sha256:c.provider.certificate_sha256,provider_enrollment_revision:c.provider.enrollment_revision,claim_id:c.claim_id};
   let mc=claim(BackupSlotKind::Manifest,i(8),i(12));
   let ack=|kind,c:&ProviderAdmission,original|RootBackupAction::Acknowledge{sequence:1,kind,claim:c.clone(),original};
@@ -920,7 +920,7 @@ pub(crate) mod tests{
    updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Start{sequence,kind,absolute_deadline:deadline_at})).await);let start=PersistedLogId{term:1,node_id:1,index:next};next+=1;
    let(_,transfer)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),1024*1024).unwrap();
    let provider_key=root_directory_model::actor_enrollment_key(g,[5;32]).unwrap();let raw=db.read(Family::State,&provider_key).unwrap().unwrap();let(pr,enrollment)=RootActorEnrollment::decode(&raw).unwrap();let process=root_directory_model::RootActorProcess::for_actor(&enrollment).unwrap();let process_raw=db.read(Family::State,&process.key(g).unwrap()).unwrap().unwrap();
-   let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:pr,enrollment_sha256:sha(&raw),process_sha256:sha(&process_raw)};let claim_id=provider_claim_id(&transfer,sequence,kind,start,&provider).unwrap();let admission=ProviderAdmission{start_log:start,admitted_log:PersistedLogId{term:1,node_id:1,index:next},provider:provider.clone(),claim_id};
+   let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:pr,enrollment_sha256:sha(&raw),process_sha256:sha(&process_raw)};let(_,current)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();let claim_id=provider_claim_id(&transfer,current.attempt.as_ref().unwrap(),sequence,kind,start,&provider).unwrap();let admission=ProviderAdmission{start_log:start,admitted_log:PersistedLogId{term:1,node_id:1,index:next},provider:provider.clone(),claim_id};
    updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::ProviderAdmit{sequence,kind,start_log:start,provider_certificate_sha256:[5;32],provider_enrollment_revision:pr,claim_id})).await);next+=1;
    updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Acknowledge{sequence,kind,claim:admission,original:original.clone()})).await);next+=1;
    updated(apply_command(&states,entries,next,control(&original_actor,RootBackupAction::Confirm{sequence,kind,original:original.clone(),observed_sha256:original.content_sha256,retention:retention(original)})).await);next+=1;
@@ -1116,23 +1116,23 @@ pub(crate) mod tests{
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context()).await.unwrap();
   let command=|op:&[u8]|TypedCommand::RootRecoveryAnchor(RootRecoveryAnchorCommand::from_intent(&RootRecoveryAnchorIntent{operation_id:op.to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(30),lease_millis:300_000,action:RootRecoveryAnchorAction::Renew{expected_token:root.actor.actor.fencing_token}},root.route.clone(),t(5),1,Some(root.evidence.clone())).unwrap());
   let original=command(b"source-renew");let other=command(b"other-renew");let reader=store.get_log_reader().await;
-  let capacity=reader.root_control_capacity(&original).await.unwrap().unwrap();
+  let capacity=reader.root_control_capacity(&original,None).await.unwrap().unwrap();
   assert_eq!(capacity.fixture_source_import(),Some((min_remaining,true,Some("renew"))));capacity.require(entry.max_encoded_entry_bytes().unwrap(),true).unwrap();
   let index=root.next_index;let log=super::super::snapshot_admin_qualification::id(index);
   let actual=EntryOf::<MetaConfig>{log_id:log,payload:openraft::entry::EntryPayload::Normal(original.clone())};
   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(vec![actual],IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
-  let denied=reader.root_control_capacity(&other).await.err().unwrap();assert!(denied.to_string().contains("unresolved retained outcome"),"{denied}");
+  let denied=reader.root_control_capacity(&other,None).await.err().unwrap();assert!(denied.to_string().contains("unresolved retained outcome"),"{denied}");
   let response=apply_replicated(&[&sm],&mut Vec::new(),index,original.clone()).await;
   assert!(matches!(response,TypedResponse::RootRecoveryAnchor(_)));store.save_committed(Some(log)).await.unwrap();
-  assert!(reader.root_control_capacity(&original).await.is_err());
-  let denied=reader.root_control_capacity(&other).await.err().unwrap();assert!(denied.to_string().contains("already consumed"),"{denied}");
+  assert!(reader.root_control_capacity(&original,None).await.is_err());
+  let denied=reader.root_control_capacity(&other,None).await.err().unwrap();assert!(denied.to_string().contains("already consumed"),"{denied}");
   assert_eq!(sm.applied_state().await.unwrap().0,Some(log));drop(reader);drop(store);drop(sm);drop(db);
   let db=GroupDb::open_existing(&dir,&super::super::physical_identity(&place).unwrap(),batch).unwrap();
   let mut sm=StateMachine::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits.clone(),&place,crypto.clone()).await.unwrap();
   let mut store=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),limits,permits).await.unwrap();
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context()).await.unwrap();
-  let reader=store.get_log_reader().await;assert!(reader.root_control_capacity(&original).await.is_err());
-  let denied=reader.root_control_capacity(&other).await.err().unwrap();assert!(denied.to_string().contains("already consumed"),"{denied}");
+  let reader=store.get_log_reader().await;assert!(reader.root_control_capacity(&original,None).await.is_err());
+  let denied=reader.root_control_capacity(&other,None).await.err().unwrap();assert!(denied.to_string().contains("already consumed"),"{denied}");
   assert_eq!(sm.applied_state().await.unwrap().0,Some(log));
   assert!(pending.created.index<index);
  }

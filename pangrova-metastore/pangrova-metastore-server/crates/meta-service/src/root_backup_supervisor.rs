@@ -6,7 +6,7 @@ use std::{io::{self,Read,Cursor},sync::Arc,time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
  snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
  receipt_archive_model::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
- root_backup::{BackupSlotKind,RootBackupAction,ProviderAdmission,BackupDispatch,RootBackupSlot,BackupPurpose},safety::FixedRetentionEvidence,transfer::{ArchiveAuthority,SlotPhase}},
+ root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission,ProviderDispatch,TransferSlot,OriginalProviderSlotKind},safety::FixedRetentionEvidence,transfer::{ArchiveAuthority,SlotPhase}},
  root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,floor_advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
 use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,SnapshotArchiveAuthority,
  TrustedReadClock,RootBackupRecoveryStatus,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
@@ -20,7 +20,7 @@ fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(||err("incomplete origin
 fn wire_owner(v:&ArchiveAuthority)->wire::MetaBackupOwner{wire::MetaBackupOwner{execution_id:v.actor.execution_id.clone(),owner_id:v.actor.owner_id.clone(),
  owner_incarnation:v.actor.owner_incarnation.clone(),fencing_token:Some(v.actor.fencing_token),certificate_sha256:v.credential_sha256.to_vec(),scoped_role_sha256:v.scoped_role_sha256.to_vec()}}
 fn wire_slot(v:&BackupSlotClaim)->wire::MetaBackupSlotClaim{wire::MetaBackupSlotClaim{route:Some(wire_route(&v.route)),sequence:Some(v.sequence),
- slot:match v.kind{BackupSlotKind::Manifest=>1,BackupSlotKind::Content=>2},target:Some(wire::MetaBackupObjectTarget{
+ slot:match v.kind{OriginalProviderSlotKind::BackupManifest=>1,OriginalProviderSlotKind::BackupContent=>2,OriginalProviderSlotKind::Receipt=>3,OriginalProviderSlotKind::Index=>4},archive_operation_id:v.archive_operation_id.clone().unwrap_or_default(),target:Some(wire::MetaBackupObjectTarget{
  provider:match v.target.provider{ObjectProvider::S3=>1,ObjectProvider::Oss=>2},provider_scope_sha256:v.target.scope_sha256.to_vec(),object_key:v.target.object_key.clone(),
  size_bytes:Some(v.target.size_bytes),content_sha256:v.target.content_sha256.to_vec()}),owner:Some(wire_owner(&v.owner)),absolute_deadline:Some(wire_time(v.absolute_deadline)),required_through:Some(wire_time(v.required_through))}}
 pub struct RootBackupSupervisor<R>{root:Arc<RunningGroup>,upload:BackupProviderClient<R>,read:BackupProviderClient<R>,network:Arc<dyn RootRecoveryPeerClient>,
@@ -152,8 +152,8 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
  }
  async fn resume_slot(&self,plan:&RootBackupPlan,kind:BackupSlotKind,operation_deadline:ReadDeadline,deadline:ReadDeadline)->io::Result<KnownSlot>{
   let a=plan.active().ok_or_else(||err("actual active root backup absent"))?;
-  let slot:&RootBackupSlot=match kind{BackupSlotKind::Manifest=>&a.manifest,BackupSlotKind::Content=>&a.content};
-  match &slot.slot.phase{
+  let slot:&TransferSlot=match kind{BackupSlotKind::Manifest=>&a.manifest,BackupSlotKind::Content=>&a.content};
+  match &slot.phase{
    SlotPhase::Reserved=>{
     if !plan.release_qualified(){return Err(err("old capture no longer eligible to START; explicit safe abandon/reseed required"))}
     plan.require_new_dispatch_deadline(self.window,operation_deadline)?;
@@ -166,7 +166,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
    }
    SlotPhase::Started(_)=>Err(err("original START has unknown immutable ACK; held, never replay PUT")),
    SlotPhase::Acknowledged(starter,original)=>{
-    let BackupDispatch::ProviderAdmitted(admitted)=&slot.dispatch else{return Err(err("durable original ACK lacks exact provider admission"))};
+    let ProviderDispatch::ProviderAdmitted(admitted)=&slot.dispatch else{return Err(err("durable original ACK lacks exact provider admission"))};
     let mut claim=plan.slot(kind,deadline)?;claim.owner=starter.clone();claim.absolute_deadline=required(slot.started_deadline)?;
     let started=wire::MetaBackupStartedClaim{claim:Some(wire_slot(&claim)),started_at:Some(wire_log(admitted.start_log))};
     self.verify_slot(plan,kind,started,required(slot.acknowledged_at)?,original.clone(),admitted.clone(),deadline).await

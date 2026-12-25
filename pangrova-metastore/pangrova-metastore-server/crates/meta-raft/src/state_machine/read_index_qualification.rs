@@ -250,10 +250,37 @@ async fn readindex_case(){
  // subsequent fresh ReadIndex must observe the exact durable receipt.
  let accepted=now().unwrap();let intent=ExecutionOwnerIntent{operation_id:b"actual-readindex-renew".to_vec(),execution_id:String::new(),owner,action:ExecutionAction::RenewOwned{lease_millis:60_000},absolute_deadline:shift(accepted,5)};
  let command=TypedCommand::ExecutionOwner(ExecutionOwnerCommand::from_intent(&intent,route.clone(),current_cert,enrollment_revision,accepted,1,Some(renewal_evidence)).unwrap());
- let written=tokio::time::timeout(Duration::from_secs(5),leader.client_write(command)).await.unwrap().unwrap();
+ let written=tokio::time::timeout(Duration::from_secs(5),leader.client_write(command.clone())).await.unwrap().unwrap();
  assert!(written.log_id().leader_id.term>entries.last().unwrap().log_id.leader_id.term,"actual election must advance the replayed prior leader term");
  let renewed=match written.response(){TypedResponse::ExecutionOwner(r)=>match &r.outcome{ExecutionOwnerOutcome::RenewedOwned{anchors}=>{assert_eq!(anchors.len(),1);anchors[0].clone()},v=>panic!("actual renewal outcome: {v:?}")},v=>panic!("actual renewal did not commit: {v:?}")};
  assert_eq!(renewed.expires_at,shift(accepted,60));
+ // Real three-voter conditional admission race: the exact prior committed
+ // leader+tail is captured, a genuine intervening Raft blank commits, then
+ // one conditional write at the stale tail must fail before append. The
+ // exact current tail admits only one actual original replay. No fixture
+ // fabricated log, no alternate Raft path or retry after uncertainty.
+ {
+  use futures_util::TryStreamExt;
+  use openraft::{raft::WriteOption,errors::ClientWriteError};
+  let old=written.log_id().clone();
+  let blank=leader.write_blank().await.unwrap();
+  assert_eq!(blank.log_id().index,old.index+1);
+  let current=blank.log_id().clone();
+  let option=WriteOption::<MetaConfig>::expect_leader(current.leader_id.clone()).with_last_log_id(old.clone());
+  let mut rejected=leader.client_write_many([command.clone()],option).await.unwrap();
+  assert!(matches!(rejected.try_next().await.unwrap().unwrap(),Err(ClientWriteError::PreconditionFailed(_))));
+  assert!(rejected.try_next().await.unwrap().is_none());
+  let option=WriteOption::<MetaConfig>::expect_leader(entries.last().unwrap().log_id.leader_id.clone()).with_last_log_id(current.clone());
+  let mut rejected=leader.client_write_many([command.clone()],option).await.unwrap();
+  assert!(matches!(rejected.try_next().await.unwrap().unwrap(),Err(ClientWriteError::ForwardToLeader(_))));
+  assert!(rejected.try_next().await.unwrap().is_none());
+  let option=WriteOption::<MetaConfig>::expect_leader(current.leader_id.clone()).with_last_log_id(current.clone());
+  let mut accepted=leader.client_write_many([command],option).await.unwrap();
+  let replay=accepted.try_next().await.unwrap().unwrap().unwrap();
+  assert_eq!(replay.log_id.index,current.index+1,"both rejected conditional proposals appended nothing");
+  assert_eq!(&replay.response,written.response());
+  assert!(accepted.try_next().await.unwrap().is_none());
+ }
  let mut after=req("live");after.minimum_applied_revision=Some(written.log_id().index);
  assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,ReadOutcome::Observation{live:Some(ref a),applied_revision,..} if a==&renewed&&applied_revision>=written.log_id().index));
  let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::StaleRoute));
@@ -262,4 +289,105 @@ async fn readindex_case(){
  blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
  assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
  for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
+}
+
+/// Actual three physical voters, signed existing cap, genuine original
+/// receipt START after leader replacement, then exhaustion after the
+/// finite designated election allowance. No external provider write.
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn actual_three_voter_original_receipt_reserve_survives_bounded_election_then_denies_extra_churn(){
+ let future=boxed_receipt_reserve_case();assert!(std::mem::size_of_val(&future)<=64);future.await
+}
+#[inline(never)]
+fn boxed_receipt_reserve_case()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(receipt_reserve_case())}
+#[inline(never)]
+async fn receipt_reserve_case(){
+ use meta_protocol::{storage_model::PersistedLogId,state_model::{self,ReceiptBudget},receipt_archive_model::{ArchiveRoot,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,OriginalProviderSlotKind}},immutable_root_ref::ImmutableObjectTarget,
+ snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key}};
+ use meta_storage::Family;
+ use sha2::{Digest,Sha256};
+ let sha=|b:&[u8]|<[u8;32]>::from(Sha256::digest(b));
+ let wall=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-receipt-reserve-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
+ let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:b"receipt-reserve-fixture-cluster".to_vec(),group_id:b"receipt-reserve-fixture-group".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
+ let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db1,mut sm1,p1)=make_physical(&root,&places[0],crypto.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],crypto.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],crypto.clone()).await;
+ let(_,entry,apply,snapshot,_)=fixture_limits();let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
+ let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db1,&mut sm1,&places[0],&mut replicas,entry.membership,apply,snapshot,shift(wall,-10)).await;
+ let mut f=domain::qualify_execution_domain_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,initial,entry.membership,snapshot,apply,&crypto).await;
+ let base=f.root.base;let scope=EXECUTION_OWNER_SCOPE;let route=f.route.clone();let g=state_model::decode_active_generation(&db1.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+ let get=|family,key:&[u8]|db1.read(family,key).unwrap().unwrap();
+ let budget=ReceiptBudget::decode(&get(Family::State,&state_model::receipt_budget_key(g,scope).unwrap())).unwrap().1;
+ let policy_key=state_model::archive_retention_key(g,scope).unwrap();let root_key=state_model::archive_root_key(g,scope).unwrap();let transfer_key=state_model::archive_transfer_key(g,scope).unwrap();
+ let p_raw=get(Family::State,&policy_key);let policy=ArchiveRetentionPolicy::decode(&p_raw).unwrap().1;
+ let q=ScopeRecoveryQualified::decode(&get(Family::State,&scope_recovery_qualified_key(g,scope).unwrap())).unwrap();
+ let directory=meta_protocol::root_directory_model::ScopeRoute::decode(&get(Family::State,&root_directory_model::scope_key(g,scope).unwrap())).unwrap();
+ let applied=PersistedLogId::decode(&get(Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();
+ let witness=ScopedArchiveAuthority::from_selected(&q,&directory,&policy,&budget,applied).unwrap();
+ let root_actor=f.root.actor.clone();let issue=ScopedAdminRoleCommand::new(RoleIntent{route:route.clone(),issuer_credential:root_actor.credential_sha256,expected_role:None,deadline:shift(base,200),action:RoleAction::IssueScopedArchive{actor:root_actor.actor.clone(),capabilities:INSTALL|RETENTION,expires_at:shift(base,200),witness,expected_policy_sha256:sha(&p_raw)}},shift(base,4),1).unwrap();
+ let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=apply_fixture(&sm1,&replicas,&mut entries,&mut f,TypedCommand::SnapshotArchiveAdminRole(issue)).await else{panic!("actual scoped archive role")};
+ let actor=ArchiveAuthority{actor:root_actor.actor,credential_sha256:root_actor.credential_sha256,scoped_role_sha256:record_sha256};
+ assert!(matches!(f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"receipt-reserve-acquire","receipt-reserve-anchor",ExecutionAction::AcquireFresh{lease_millis:60_000},4,100).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
+ assert!(matches!(f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"receipt-reserve-original","",ExecutionAction::RenewOwned{lease_millis:60_000},4,6).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::RenewedOwned{..})));
+ let receipt=get(Family::Auxiliary,&state_model::receipt_key(g,scope,b"receipt-reserve-original").unwrap());
+ let backup=root_fixture::qualify_floor_advance_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,entry.membership,snapshot,&mut f.root,shift(base,8),shift(base,200),shift(base,300),shift(base,200),&[]).await;
+ let control=|action,at|{
+  let raw=get(Family::State,&policy_key);let policy=ArchiveRetentionPolicy::decode(&raw).unwrap().1;let limits=policy.limits(&budget).unwrap();let root=ArchiveRoot::decode(&get(Family::State,&root_key),limits).unwrap().1;
+  TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,at,root.commitment(limits).unwrap(),sha(&raw),&actor,&action,limits).unwrap())
+ };
+ for action in [ArchiveAction::IssueSafetyBarrier{backup:backup.clone()},ArchiveAction::AdvanceWatermark]{
+  let cmd=control(action,shift(base,8));assert!(matches!(apply_fixture(&sm1,&replicas,&mut entries,&mut f,cmd).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}));
+ }
+ let policy_raw=get(Family::State,&policy_key);let policy_sha=sha(&policy_raw);let policy=ArchiveRetentionPolicy::decode(&policy_raw).unwrap().1;let limits=policy.limits(&budget).unwrap();let root_sha=ArchiveRoot::decode(&get(Family::State,&root_key),limits).unwrap().1.commitment(limits).unwrap();
+ let transfer=ArchiveTransferState::decode(&get(Family::State,&transfer_key),limits.max_object_bytes).unwrap().1;
+ let sequence=transfer.highwater+1;let target=ImmutableObjectTarget{provider:transfer.namespace.provider,scope_sha256:transfer.namespace.scope_sha256,object_key:transfer.next_key(SlotKind::Receipt).unwrap(),size_bytes:receipt.len()as i64,content_sha256:sha(&receipt)};
+ let command=|action,at|TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,at,root_sha,policy_sha,&actor,&action,limits).unwrap());
+ drop(replicas);
+ let authority=FixturePeerAuthority{voters:Arc::new(places.iter().map(|p|(p.node_id,crate::peer::VerifiedPeer{placement:p.clone(),process_incarnation:if p.node_id==1{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:0,node_id:1,index:0}})).collect())};
+ let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let mut running=Vec::new();
+ for(placement,db,state,permits)in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{let id=placement.node_id;let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,crypto.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);}
+ for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
+ let choose=|excluded:Option<usize>|{let nodes=running.clone();async move{tokio::time::timeout(Duration::from_secs(15),async{loop{for (i,node) in nodes.iter().enumerate(){if excluded==Some(i){continue}let raft=node.qualification_raft();if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),raft.ensure_linearizable(ReadPolicy::ReadIndex)).await{return (i,raft)}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.unwrap()}};
+ let (first,leader)=choose(None).await;let group=running[first].qualification_group();
+ let cap=running[first].qualification_capacity().await.unwrap();
+ for node in &running{let actual=node.qualification_capacity().await.unwrap();assert_eq!((actual.2,actual.3),(cap.2,cap.3),"all three physical voters share the original signed hard cap");}
+ let lower=cap.2/2;let target_used=lower.checked_sub(11).unwrap();assert!(cap.0<target_used,"actual initial physical log count already exceeds receipt reserve");
+ // Actual committed blanks fill the non-reserved original log capacity,
+ // no fabricated retained count or modified signed cap. Each is durable.
+ for _ in cap.0..target_used{leader.write_blank().await.unwrap();}
+ assert_eq!(running[first].qualification_capacity().await.unwrap().0,target_used);
+ let deadline=||{let t=now().unwrap();ReadDeadline::start_recovery(t,shift(t,20),Duration::from_secs(20)).unwrap()};
+ let(start_begin,reply)=group.submit_root_control_with_id(command(ArchiveAction::Begin{operation_id:b"receipt-reserve-original".to_vec(),target:target.clone()},now().unwrap()),deadline(),Arc::new(FixtureClock)).await.unwrap();
+ assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}));
+ let old=crate::codec::log_to_library(start_begin).leader_id;
+ let old_id=places[first].node_id;nodes.lock().unwrap().remove(&old_id);running[first].shutdown().await.unwrap();drop(group);drop(leader);
+ let (second,leader)=choose(Some(first)).await;let group=running[second].qualification_group();
+ // Actual election produces a new committed leader and original blank.
+ let before=running[second].qualification_capacity().await.unwrap();assert_eq!(before.0,target_used+2);
+ let operation_deadline=deadline();
+ let(start,reply)=group.submit_root_control_with_id(command(ArchiveAction::Start{sequence,kind:SlotKind::Receipt,absolute_deadline:operation_deadline.absolute_deadline()},now().unwrap()),operation_deadline,Arc::new(FixtureClock)).await.unwrap();
+ assert!(crate::codec::log_to_library(start).leader_id>old);
+ assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}));
+ leader.write_blank().await.unwrap(); // second designated original allowance
+ let slot=crate::node::BackupSlotClaim{route:route.clone(),sequence,kind:OriginalProviderSlotKind::Receipt,archive_operation_id:Some(b"receipt-reserve-original".to_vec()),target,owner:actor.clone(),absolute_deadline:operation_deadline.absolute_deadline(),required_through:backup.required_horizon()};
+ let started=crate::node::BackupStartedClaim{slot,started_at:start};
+ let preview=group.read_backup_authority(crate::node::BackupAuthorityClaim::Preview(started.clone()),[5;32],[7;32],operation_deadline,Arc::new(FixtureClock)).await.unwrap();
+ let claim=preview.preview_claim_id.unwrap();
+ let valid=command(ArchiveAction::ProviderAdmit{sequence,kind:SlotKind::Receipt,start_log:start,provider:preview.provider.clone(),claim_id:claim},now().unwrap());
+ // Exact selected next phase genuinely fits after both designated blanks.
+ running[second].qualification_receipt_capacity(valid,operation_deadline).await.unwrap();
+ let before=running[second].qualification_capacity().await.unwrap();
+ let wrong=command(ArchiveAction::ProviderAdmit{sequence,kind:SlotKind::Receipt,start_log:start,provider:preview.provider.clone(),claim_id:[99;32]},now().unwrap());
+ assert!(running[second].qualification_receipt_capacity(wrong,operation_deadline).await.is_err(),"same original phase with wrong claim cannot obtain reserved credit");
+ assert!(group.admit_backup_put(started.clone(),[5;32],[7;32],[99;32],preview.provider.enrollment_revision,operation_deadline,Arc::new(FixtureClock)).await.is_err());
+ assert_eq!(running[second].qualification_capacity().await.unwrap(),before);
+ let extra=leader.write_blank().await.unwrap(); // third, extra churn not reserved
+ let exhausted=running[second].qualification_capacity().await.unwrap();
+ assert!(group.admit_backup_put(started.clone(),[5;32],[7;32],claim,preview.provider.enrollment_revision,operation_deadline,Arc::new(FixtureClock)).await.is_err());
+ assert_eq!(running[second].qualification_capacity().await.unwrap(),exhausted,"capacity denial must append nothing");
+ let unchanged=group.read_backup_authority(crate::node::BackupAuthorityClaim::Preview(started),[5;32],[7;32],operation_deadline,Arc::new(FixtureClock)).await.unwrap();
+ assert_eq!(unchanged.preview_claim_id,Some(claim),"original START still unadmitted; no provider permission or retry");
+ for(i,node) in running.iter().enumerate(){if i!=first{
+  node.qualification_raft().wait(Some(Duration::from_secs(10))).applied_index_at_least(Some(extra.log_id().index),"exact last original blank committed on surviving voter").await.unwrap();
+  assert_eq!(node.qualification_capacity().await.unwrap(),exhausted,"surviving physical voters retain the same exact signed capacity and real log charge");
+ }}
+ for(i,node) in running.iter().enumerate(){if i!=first{node.shutdown().await.unwrap();}}nodes.lock().unwrap().clear();
 }

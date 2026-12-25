@@ -55,7 +55,7 @@ impl<R:PeerEndpointResolver> PeerEndpointResolver for Arc<R>{
 pub trait RootRecoveryPeerClient:Send+Sync{
  fn recover_scope<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,completed:PersistedLogId,backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>>+Send+'a>>;
  fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
- deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>;
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::transfer::ProviderIdentity>>+Send+'a>>;
  fn recover<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
  backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],
  deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>>+Send+'a>>;
@@ -63,7 +63,7 @@ pub trait RootRecoveryPeerClient:Send+Sync{
 impl<R:PeerEndpointResolver> RootRecoveryPeerClient for PeerNetworkFactory<R>{
  fn recover_scope<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,completed:PersistedLogId,backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>>+Send+'a>>{Box::pin(self.collect_scope_recovery(peer,membership,completed,backup,manifest,deadline))}
  fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
- deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>{
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::transfer::ProviderIdentity>>+Send+'a>>{
   Box::pin(self.read_backup_provider_role(peer,membership,certificate,deadline))
  }
  fn recover<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
@@ -147,7 +147,7 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
     /// names one authenticated peer endpoint. A stale leader returns failure.
     pub async fn read_backup_provider_role(&self,remote:&meta_protocol::root_directory_model::ReplicaNode,
         membership:PersistedLogId,certificate:[u8;32],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
-        ->io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>{
+        ->io::Result<meta_protocol::receipt_archive_model::transfer::ProviderIdentity>{
         if !remote.voter||remote.placement.node_id==self.settings.local.node_id||certificate==[0;32]{return Err(unavailable())}
         let mut connection=PeerConnection{settings:self.settings.clone(),target:remote.placement.node_id,membership_address:remote.peer_endpoint.clone(),channel:None};
         let end=deadline.monotonic_end();
@@ -171,7 +171,7 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
             let hash=|v:Vec<u8>|->io::Result<[u8;32]>{let v:[u8;32]=v.try_into().map_err(|_|unavailable())?;if v==[0;32]{return Err(unavailable())}Ok(v)};
             let rev=required(ack.provider_enrollment_revision)?;
             if rev==0||rev>applied.index{return Err(unavailable())}
-            Ok(meta_protocol::receipt_archive_model::root_backup::ProviderIdentity{certificate_sha256:certificate,enrollment_revision:rev,
+            Ok(meta_protocol::receipt_archive_model::transfer::ProviderIdentity{certificate_sha256:certificate,enrollment_revision:rev,
                 enrollment_sha256:hash(ack.provider_enrollment_sha256)?,process_sha256:hash(ack.permanent_process_sha256)?})
         }).await.map_err(|_|unavailable())?
     }

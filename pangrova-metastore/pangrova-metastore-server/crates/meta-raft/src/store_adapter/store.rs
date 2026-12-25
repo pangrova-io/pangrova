@@ -598,7 +598,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
             Ok(unqualified>=max_entries/4||unqualified_bytes>=max_bytes/4)
         }).await
     }
-    pub(crate) async fn root_control_capacity(&self,command:&meta_protocol::command_model::TypedCommand)->io::Result<Option<super::source_reservation::RootProposalCapacity>>{
+    pub(crate) async fn root_control_capacity(&self,command:&meta_protocol::command_model::TypedCommand,receipt_credit:Option<crate::state_machine::receipt_archive_provider_read::ReceiptCapacityCredit>)->io::Result<Option<super::source_reservation::RootProposalCapacity>>{
         let command=command.clone();
         let provision=matches!(command,meta_protocol::command_model::TypedCommand::RootScope(_));
         self.0.run(move|s,_|{
@@ -696,7 +696,65 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                 }
             }
 
-            Ok(Some(super::source_reservation::RootProposalCapacity{used,source,repair,coverage}))
+            let mut receipt=super::receipt_reservation::selected(&view,&command)?;
+            if receipt.as_ref().is_some_and(|v|v.consumes){
+                use openraft::entry::EntryPayload;
+                use meta_protocol::command_model::TypedCommand;
+                let applied=meta_protocol::storage_model::PersistedLogId::decode(&view.read(Family::HardState,meta_protocol::state_model::LAST_APPLIED_KEY).map_err(ioerr)?.ok_or_else(||err("receipt original applied boundary absent"))?).map_err(ioerr)?;
+                if let Some(tail)=&meta.last{
+                    let start=applied.index.checked_add(1).ok_or_else(||err("receipt retained index overflow"))?;let began=Instant::now();
+                    for index in start..=tail.index(){
+                        if began.elapsed()>=s.limits.recovery_timeout{return Err(err("original unresolved receipt scan deadline"))}
+                        let entry=s.read_entry(&view,index)?;
+                        if matches!(&entry.payload,EntryPayload::Normal(TypedCommand::ArchiveControl(_))){
+                            return Err(err("original archive proposal retained with unresolved outcome"))
+                        }
+                    }
+                }
+            }
+            let mut receipt_fence=None;
+            if let Some(r)=receipt.as_mut(){if r.consumes{
+                r.consumes=match &receipt_credit{Some(credit)=>super::receipt_reservation::current_credit(&view,&command,s.codec.entry_limits().max_command_bytes,credit)?,None=>false};
+                if r.consumes{if let Some(credit)=receipt_credit.as_ref(){
+                    receipt_fence=Some((credit.vote,credit.applied));
+                    // The existing signed repair roster contains exactly
+                    // two election blanks and two membership transitions.
+                    // Derive their actual retained charge since the original
+                    // active receipt creation, never a second durable ledger.
+                    // Any additional churn is ordinary consumed slack.
+                    if let Some(origin)=r.origin.as_ref(){
+                        use openraft::entry::EntryPayload;
+                        use meta_protocol::{command_model::TypedCommand,receipt_archive_model::control::ArchiveAction};
+                        let first=meta.first.as_ref().map(|id|id.index());
+                        let after=origin.created.index.checked_add(1).ok_or_else(||err("receipt original creation index overflow"))?;
+                        if first.is_some_and(|i|i<=origin.created.index){
+                            let entry=s.read_entry(&view,origin.created.index)?;
+                            if crate::codec::log_from_library(&entry.log_id)!=origin.created||!matches!(&entry.payload,EntryPayload::Normal(TypedCommand::ArchiveControl(c)) if c.route==origin.route&&c.decode_for_policy(origin.limits).is_ok_and(|(_,a)|matches!(a,ArchiveAction::Begin{operation_id,target} if operation_id==origin.operation&&target==origin.target))){return Err(err("receipt original retained Begin identity differs"))}
+                        }else if !meta.purged.as_ref().is_some_and(|id|origin.created.at_or_before(crate::codec::log_from_library(id))){
+                            return Err(err("receipt original Begin missing without genuine purged boundary"))
+                        }
+                        if let (Some(first),Some(tail))=(first,meta.last.as_ref()){
+                            let start=after.max(first);let began=Instant::now();let mut blanks=0u64;let mut memberships=0u64;
+                            for index in start..=tail.index(){
+                                if began.elapsed()>=s.limits.recovery_timeout{return Err(err("receipt original consensus overhead scan deadline"))}
+                                let entry=s.read_entry(&view,index)?;
+                                let designated=match entry.payload{
+                                    EntryPayload::Blank if blanks<2=>{blanks+=1;true},
+                                    EntryPayload::Membership(_) if memberships<2=>{memberships+=1;true},
+                                    _=>false,
+                                };
+                                if designated{
+                                    let raw=view.read(Family::RaftLog,&s.key(index)).map_err(ioerr)?.ok_or_else(||err("receipt retained consensus entry absent"))?;
+                                    let charge=u64::try_from(raw.len().checked_add(8).ok_or_else(||err("receipt consensus log byte overflow"))?).map_err(ioerr)?;
+                                    r.consensus_overhead.0=r.consensus_overhead.0.checked_add(1).ok_or_else(||err("receipt consensus count overflow"))?;
+                                    r.consensus_overhead.1=r.consensus_overhead.1.checked_add(charge).ok_or_else(||err("receipt consensus charge overflow"))?;
+                                }
+                            }
+                        }
+                    }
+                }}
+            }}
+            Ok(Some(super::source_reservation::RootProposalCapacity{used,source,repair,coverage,receipt,receipt_fence}))
         }).await
     }
     #[cfg(test)]

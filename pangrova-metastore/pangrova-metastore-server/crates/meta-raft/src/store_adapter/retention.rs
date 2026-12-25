@@ -88,6 +88,28 @@ pub(crate) fn require_source_pending(
         .ok_or_else(||io::Error::other("source retained log bytes overflow"))?;
     require_hard(next,next_bytes,max_count/2,max_bytes/2)
 }
+/// The existing upper repair roster has four designated consensus
+/// entries (two blanks and two membership changes). Only their actual
+/// retained charge after a genuine original Begin can be attributed to
+/// that upper roster for the next exact receipt phase. No other ordinary
+/// command or hypothetical future entry receives this adjustment.
+pub(super) fn receipt_ordinary_cut(used:(u64,u64,u64,u64),overhead:(u64,u64))->io::Result<(u64,u64,u64,u64)>{
+ if overhead.0>4{return Err(io::Error::other("receipt consensus overhead exceeds existing repair roster"))}
+ let(count,bytes,maximum_count,maximum_bytes)=used;
+ require_hard(count,bytes,maximum_count,maximum_bytes)?;
+ Ok((count.checked_sub(overhead.0).ok_or_else(||io::Error::other("receipt consensus count exceeds physical charge"))?,bytes.checked_sub(overhead.1).ok_or_else(||io::Error::other("receipt consensus bytes exceed physical charge"))?,maximum_count,maximum_bytes))
+}
+/// Preserve every remaining original receipt effect while allowing only an
+/// already-classified repair to use upper capacity. A FloorBegin also leaves
+/// its entire checked recovery roster, not just the first command.
+pub(super) fn require_receipt_window(used:(u64,u64,u64,u64),max:usize,remaining:u64,repair:bool,repair_controls:u64)->io::Result<()>{
+ let (count,bytes,max_count,max_bytes)=used;
+ let slots=remaining.checked_add(repair_controls.max(1)).ok_or_else(||io::Error::other("receipt reserved count overflow"))?;
+ let n=count.checked_add(slots).ok_or_else(||io::Error::other("receipt retained count overflow"))?;
+ let b=bytes.checked_add(slots.checked_mul(entry_charge(max)?).ok_or_else(||io::Error::other("receipt reserved bytes overflow"))?).ok_or_else(||io::Error::other("receipt retained bytes overflow"))?;
+ let (nmax,bmax)=if repair{(max_count,max_bytes)}else{(max_count/2,max_bytes/2)};
+ require_hard(n,b,nmax,bmax)
+}
 /// Exact bounded complete coverage work. A full traversal is preferred
 /// when it fits; otherwise only the next complete original leaf window can
 /// fit. No coverage control uses the upper emergency half.
@@ -136,6 +158,31 @@ mod tests{
   assert!(require_floor_advance_begin((37,3996,74,7992),100,3,3,2).is_ok());
   assert!(require_floor_advance_begin((38,3996,74,7992),100,3,3,2).is_err());
   assert!(require_floor_advance_begin((37,3997,74,7992),100,3,3,2).is_err());
+ }
+ #[test]fn original_receipt_window_exact_count_bytes_and_no_stolen_phase(){
+  // Begin plus ten original effects, with at most two prior controls.
+  assert!(require_receipt_window((20,2160,66,7128),100,12,false,0).is_ok());
+  assert!(require_receipt_window((21,2160,66,7128),100,12,false,0).is_err());
+  assert!(require_receipt_window((20,2161,66,7128),100,12,false,0).is_err());
+  // A phase consumes its own slot, unrelated command cannot consume it.
+  assert!(require_receipt_window((23,2484,66,7128),100,9,false,0).is_ok());
+  assert!(require_receipt_window((23,2484,66,7128),100,10,false,0).is_err());
+  // Exact repair leaves remaining receipt controls plus its full roster.
+  assert!(require_receipt_window((33,3564,66,7128),100,8,true,25).is_ok());
+  assert!(require_receipt_window((33,3564,66,7128),100,8,true,26).is_err());
+  assert!(require_receipt_window((0,0,u64::MAX,u64::MAX),100,u64::MAX,true,1).is_err());
+ }
+ #[test]fn receipt_window_after_exact_bounded_consensus_overhead(){
+  let used=(27,27*108,66,7128);
+  // Two actual designated blank/membership entries use existing upper
+  // repair capacity; the original selected receipt may use the lower slot.
+  let ordinary=receipt_ordinary_cut(used,(2,2*108)).unwrap();
+  assert!(require_receipt_window(ordinary,100,7,false,0).is_ok());
+  assert!(require_receipt_window(used,100,7,false,0).is_err());
+  assert!(require_receipt_window(used,100,7,true,0).is_ok());
+  assert!(receipt_ordinary_cut(used,(5,5*108)).is_err());
+  assert!(receipt_ordinary_cut(used,(1,used.1+1)).is_err());
+  assert!(require_receipt_window((65,65*108,66,7128),100,7,true,0).is_err());
  }
  #[test]fn coverage_complete_window_and_exact_intermediate_gate(){
   // 2 + eight per remaining leaf; each physical entry charges 108.

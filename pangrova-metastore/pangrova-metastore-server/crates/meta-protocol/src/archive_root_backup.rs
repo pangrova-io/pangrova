@@ -2,7 +2,7 @@
 //! archive owner/highwater, two immutable provider slots, one current
 //! verified compact backup pointer. UNKNOWN never retries or guesses ACK.
 use super::*;
-use super::{transfer::{ArchiveAuthority,ArchiveTransferState,TransferSlot,SlotPhase},safety::FixedRetentionEvidence,backup_proof::VerifiedBackupCoverage};
+use super::{transfer::{ArchiveAuthority,ArchiveTransferState,TransferSlot,SlotPhase,ProviderIdentity,ProviderAdmission,ProviderDispatch,OriginalProviderSlotKind,derive_provider_claim},safety::FixedRetentionEvidence,backup_proof::VerifiedBackupCoverage};
 use crate::{command_model::InstantValue,immutable_root_ref::ImmutableObjectTarget,root_directory_model::ROOT_DIRECTORY_SCOPE,snapshot_model::{SnapshotManifest,SnapshotLimits},state_model::{AnchorState,generation_prefix},storage_model::PersistedLogId,snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT};
 use crate::scope_recovery_roster::RecoveryPurpose;
 use super::captured_roster::{CapturedArchiveRoster,MAX_CAPTURED_ROSTER_BYTES};
@@ -48,99 +48,87 @@ impl BackupCapture{
   let t=ImmutableObjectTarget{provider:transfer.namespace.provider,scope_sha256:transfer.namespace.scope_sha256,object_key:transfer.namespace.backup_key(&transfer.cluster_incarnation,&transfer.scope_id,sequence,kind==BackupSlotKind::Manifest)?,size_bytes:i64::try_from(bytes).map_err(|_|CodecError::Bounds)?,content_sha256:digest};t.validate(MAX_OBJECT)?;Ok(t)
  }
 }
-/// Original provider process identity is independently authenticated by the
-/// fixed host and checked against current exact root enrollment + process
-/// index in the same mutation. No authority from these digests alone.
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub struct ProviderIdentity{pub certificate_sha256:Hash,pub enrollment_revision:u64,pub enrollment_sha256:Hash,pub process_sha256:Hash}
-impl ProviderIdentity{
- pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.enrollment_revision==0||[self.certificate_sha256,self.enrollment_sha256,self.process_sha256].contains(&[0;32]){return Err(CodecError::Inconsistent)}p.extend(self.certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());p.extend(self.enrollment_sha256);p.extend(self.process_sha256);Ok(())}
- pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{certificate_sha256:hash(r)?,enrollment_revision:r.u64()?,enrollment_sha256:hash(r)?,process_sha256:hash(r)?};v.append(&mut Vec::new())?;Ok(v)}
-}
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub struct ProviderAdmission{pub start_log:PersistedLogId,pub admitted_log:PersistedLogId,pub provider:ProviderIdentity,pub claim_id:Hash}
-impl ProviderAdmission{
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.start_log.index==0||self.start_log.index>=self.admitted_log.index||!self.start_log.at_or_before(self.admitted_log)||self.claim_id==[0;32]||self.provider.enrollment_revision>self.admitted_log.index{return Err(CodecError::Inconsistent)}self.start_log.append_payload(p);self.admitted_log.append_payload(p);self.provider.append(p)?;p.extend(self.claim_id);Ok(())}
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{start_log:PersistedLogId::read_payload(r)?,admitted_log:PersistedLogId::read_payload(r)?,provider:ProviderIdentity::read(r)?,claim_id:hash(r)?};v.append(&mut Vec::new())?;Ok(v)}
-}
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub enum BackupDispatch{Unstarted,Started{start_log:PersistedLogId},ProviderAdmitted(ProviderAdmission)}
-/// Shared original TransferSlot still owns immutable target/START starter,
-/// original ACK and COMPLIANCE VERIFY. The explicit one-use dispatch phase
-/// additionally proves a physical provider claim; neither can conflict.
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub struct RootBackupSlot{pub slot:TransferSlot,pub dispatch:BackupDispatch,pub started_deadline:Option<InstantValue>,pub acknowledged_at:Option<PersistedLogId>,pub verified_at:Option<PersistedLogId>}
-impl RootBackupSlot{
- fn reserved(target:ImmutableObjectTarget)->Self{Self{slot:TransferSlot{target,phase:SlotPhase::Reserved},dispatch:BackupDispatch::Unstarted,started_deadline:None,acknowledged_at:None,verified_at:None}}
- pub fn target(&self)->&ImmutableObjectTarget{&self.slot.target}
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  self.slot.append(p,MAX_OBJECT)?;
-  match (&self.slot.phase,&self.dispatch){
-   (SlotPhase::Reserved,BackupDispatch::Unstarted)=>p.push(0),
-   (SlotPhase::Started(_),BackupDispatch::Started{start_log})=>{if start_log.index==0{return Err(CodecError::Inconsistent)}p.push(1);start_log.append_payload(p)},
-   (SlotPhase::Started(_)|SlotPhase::Acknowledged(..)|SlotPhase::Verified(..),BackupDispatch::ProviderAdmitted(v))=>{p.push(2);v.append(p)?;},
-   _=>return Err(CodecError::Inconsistent),
-  }
-  match (&self.slot.phase,self.started_deadline){(SlotPhase::Reserved,None)=>(),(SlotPhase::Started(_)|SlotPhase::Acknowledged(..)|SlotPhase::Verified(..),Some(deadline))=>{deadline.validate()?;if deadline.nano%1000!=0{return Err(CodecError::Bounds)}deadline.append(p)},_=>return Err(CodecError::Inconsistent)}
-  let after=|prior:PersistedLogId,next:PersistedLogId| prior.index<next.index&&prior.at_or_before(next);
-  match (&self.slot.phase,&self.dispatch,self.acknowledged_at,self.verified_at){
-   (SlotPhase::Reserved|SlotPhase::Started(_),_,None,None)=>(),
-   (SlotPhase::Acknowledged(..),BackupDispatch::ProviderAdmitted(v),Some(ack),None) if after(v.admitted_log,ack)=>ack.append_payload(p),
-   (SlotPhase::Verified(..),BackupDispatch::ProviderAdmitted(v),Some(ack),Some(verified)) if after(v.admitted_log,ack)&&after(ack,verified)=>{ack.append_payload(p);verified.append_payload(p)},
-   _=>return Err(CodecError::Inconsistent),
-  }Ok(())
- }
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-  let slot=TransferSlot::read(r,MAX_OBJECT)?;let dispatch=match r.u8()?{0=>BackupDispatch::Unstarted,1=>BackupDispatch::Started{start_log:PersistedLogId::read_payload(r)?},2=>BackupDispatch::ProviderAdmitted(ProviderAdmission::read(r)?),_=>return Err(CodecError::Kind)};
-  let started_deadline=if matches!(&slot.phase,SlotPhase::Reserved){None}else{Some(InstantValue::read(r)?)};let(acknowledged_at,verified_at)=match &slot.phase{SlotPhase::Reserved|SlotPhase::Started(_)=>(None,None),SlotPhase::Acknowledged(..)=>(Some(PersistedLogId::read_payload(r)?),None),SlotPhase::Verified(..)=>(Some(PersistedLogId::read_payload(r)?),Some(PersistedLogId::read_payload(r)?))};
-  let v=Self{slot,dispatch,started_deadline,acknowledged_at,verified_at};v.append(&mut Vec::new())?;Ok(v)
- }
-}
 /// Never reused: exact original cluster/scope/sequence/slot/START and actual
 /// provider enrollment/process derive the only admitted claim identifier.
-pub fn provider_claim_id(transfer:&ArchiveTransferState,sequence:u64,kind:BackupSlotKind,start_log:PersistedLogId,provider:&ProviderIdentity)->Result<Hash,CodecError>{
- if transfer.active.backup_sequence()!=Some(sequence)||start_log.index==0{return Err(CodecError::Inconsistent)}
- let mut p=b"PANGROVA-META-ROOT-BACKUP-PROVIDER-CLAIM-V1\0".to_vec();framed(&mut p,&transfer.cluster_incarnation)?;framed(&mut p,&transfer.scope_id)?;p.extend(sequence.to_be_bytes());p.push(match kind{BackupSlotKind::Manifest=>1,BackupSlotKind::Content=>2});start_log.append_payload(&mut p);provider.append(&mut p)?;Ok(sha(&p))
+pub fn provider_claim_id(transfer:&ArchiveTransferState,attempt:&RootBackupAttempt,sequence:u64,kind:BackupSlotKind,start_log:PersistedLogId,provider:&ProviderIdentity)->Result<Hash,CodecError>{
+ if transfer.active.backup_sequence()!=Some(sequence)||attempt.sequence!=sequence{return Err(CodecError::Inconsistent)}
+ let route=&attempt.captured_archive.scope(ROOT_DIRECTORY_SCOPE)?.route;if route.cluster_incarnation!=transfer.cluster_incarnation||route.scope_id!=transfer.scope_id{return Err(CodecError::Inconsistent)}
+ let(slot,purpose)=match kind{BackupSlotKind::Manifest=>(&attempt.manifest,OriginalProviderSlotKind::BackupManifest),BackupSlotKind::Content=>(&attempt.content,OriginalProviderSlotKind::BackupContent)};
+ derive_provider_claim(route,sequence,purpose,None,slot,attempt.reserved_at,start_log,provider,MAX_OBJECT)
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct RootBackupAttempt{
- pub sequence:u64,pub holder:ArchiveAuthority,pub capture:BackupCapture,pub canonical_manifest:Vec<u8>,pub captured_archive:CapturedArchiveRoster,pub manifest:RootBackupSlot,pub content:RootBackupSlot,
+ pub sequence:u64,pub reserved_at:PersistedLogId,pub holder:ArchiveAuthority,pub capture:BackupCapture,pub canonical_manifest:Vec<u8>,pub captured_archive:CapturedArchiveRoster,pub manifest:TransferSlot,pub content:TransferSlot,
 }
 impl RootBackupAttempt{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  if self.sequence==0||(!matches!(&self.content.slot.phase,SlotPhase::Reserved)&&!matches!(&self.manifest.slot.phase,SlotPhase::Verified(..))){return Err(CodecError::Inconsistent)}
-  self.manifest.slot.require_starter(&self.holder)?;self.content.slot.require_starter(&self.holder)?;
-  if !matches!(&self.content.slot.phase,SlotPhase::Reserved){let verified=self.manifest.verified_at.ok_or(CodecError::Inconsistent)?;let start=match &self.content.dispatch{BackupDispatch::Started{start_log}=>*start_log,BackupDispatch::ProviderAdmitted(v)=>v.start_log,_=>return Err(CodecError::Inconsistent)};if verified.index>=start.index||!verified.at_or_before(start){return Err(CodecError::Inconsistent)}}
-  p.extend(self.sequence.to_be_bytes());self.holder.append(p)?;self.capture.append(p)?;if self.canonical_manifest.len() as u64!=self.capture.manifest_bytes||sha(&self.canonical_manifest)!=self.capture.manifest_sha256{return Err(CodecError::Checksum)}manifest_bytes(p,&self.canonical_manifest)?;if self.captured_archive.captured!=self.capture.applied{return Err(CodecError::Inconsistent)}self.captured_archive.require_backup_purpose(&self.capture.purpose)?;self.captured_archive.append(p)?;self.manifest.append(p)?;self.content.append(p)?;Ok(())
+  if self.sequence==0||self.capture.applied.index>=self.reserved_at.index||!self.capture.applied.at_or_before(self.reserved_at)||(!matches!(&self.content.phase,SlotPhase::Reserved)&&!matches!(&self.manifest.phase,SlotPhase::Verified(..))){return Err(CodecError::Inconsistent)}
+  self.manifest.require_starter(&self.holder)?;self.content.require_starter(&self.holder)?;
+  for slot in [&self.manifest,&self.content]{slot.require_reserved_at(self.reserved_at,slot.verified_at.or(slot.acknowledged_at).or(slot.start_log()).unwrap_or(self.reserved_at))?;if slot.start_log().is_some()&&slot.started_required_through!=Some(self.capture.required_through){return Err(CodecError::Inconsistent)}}
+  if !matches!(&self.content.phase,SlotPhase::Reserved){let verified=self.manifest.verified_at.ok_or(CodecError::Inconsistent)?;let start=match &self.content.dispatch{ProviderDispatch::Started{start_log}=>*start_log,ProviderDispatch::ProviderAdmitted(v)=>v.start_log,_=>return Err(CodecError::Inconsistent)};if verified.index>=start.index||!verified.at_or_before(start){return Err(CodecError::Inconsistent)}}
+  p.extend(self.sequence.to_be_bytes());self.reserved_at.append_payload(p);self.holder.append(p)?;self.capture.append(p)?;if self.canonical_manifest.len() as u64!=self.capture.manifest_bytes||sha(&self.canonical_manifest)!=self.capture.manifest_sha256{return Err(CodecError::Checksum)}manifest_bytes(p,&self.canonical_manifest)?;if self.captured_archive.captured!=self.capture.applied{return Err(CodecError::Inconsistent)}self.captured_archive.require_backup_purpose(&self.capture.purpose)?;self.captured_archive.append(p)?;self.manifest.append(p,MAX_OBJECT)?;self.content.append(p,MAX_OBJECT)?;Ok(())
  }
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{sequence:r.u64()?,holder:ArchiveAuthority::read(r)?,capture:BackupCapture::read(r)?,canonical_manifest:read_manifest(r)?,captured_archive:CapturedArchiveRoster::read(r)?,manifest:RootBackupSlot::read(r)?,content:RootBackupSlot::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
- fn slot_mut(&mut self,kind:BackupSlotKind)->&mut RootBackupSlot{match kind{BackupSlotKind::Manifest=>&mut self.manifest,BackupSlotKind::Content=>&mut self.content}}
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{sequence:r.u64()?,reserved_at:PersistedLogId::read_payload(r)?,holder:ArchiveAuthority::read(r)?,capture:BackupCapture::read(r)?,canonical_manifest:read_manifest(r)?,captured_archive:CapturedArchiveRoster::read(r)?,manifest:TransferSlot::read(r,MAX_OBJECT)?,content:TransferSlot::read(r,MAX_OBJECT)?};v.append(&mut Vec::new())?;Ok(v)}
+ fn slot_mut(&mut self,kind:BackupSlotKind)->&mut TransferSlot{match kind{BackupSlotKind::Manifest=>&mut self.manifest,BackupSlotKind::Content=>&mut self.content}}
 }
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct CompletedRootBackup{pub purpose:BackupPurpose,pub sequence:u64,pub completed_at:PersistedLogId,pub captured_archive:CapturedArchiveRoster,pub proof:VerifiedBackupCoverage}
+/// Compact historical chronology of two actually verified original slots.
+/// No repeated refs, owner, phase tag, or authority. A completed pointer
+/// cannot exist before both genuine terminal transitions.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct CompletedBackupTransferCuts{
+ pub reserved_at:PersistedLogId,
+ manifest:crate::original_transfer_cuts::OriginalTransferCuts,manifest_admitted_at:PersistedLogId,
+ content:crate::original_transfer_cuts::OriginalTransferCuts,content_admitted_at:PersistedLogId,
+}
+impl CompletedBackupTransferCuts{
+ fn from_attempt(a:&RootBackupAttempt,finished:PersistedLogId)->Result<Self,CodecError>{
+  let admitted=|slot:&TransferSlot|match &slot.dispatch{ProviderDispatch::ProviderAdmitted(v)=>Ok(v.admitted_log),_=>Err(CodecError::Inconsistent)};
+  let v=Self{reserved_at:a.reserved_at,manifest:a.manifest.original_cuts()?,manifest_admitted_at:admitted(&a.manifest)?,content:a.content.original_cuts()?,content_admitted_at:admitted(&a.content)?};
+  v.require(a.capture.applied,finished)?;Ok(v)
+ }
+ fn require(&self,captured:PersistedLogId,finished:PersistedLogId)->Result<(),CodecError>{
+  use crate::original_transfer_cuts::OriginalTransferPhase::Verified;
+  if captured.index>=self.reserved_at.index||!captured.at_or_before(self.reserved_at){return Err(CodecError::Inconsistent)}
+  for (cuts,admitted) in [(self.manifest,self.manifest_admitted_at),(self.content,self.content_admitted_at)]{
+   cuts.append(Verified,&mut Vec::new())?;cuts.require_reservation(self.reserved_at,finished)?;cuts.require_admission(admitted,finished)?;
+  }
+  let manifest_verified=self.manifest.verified_cut().ok_or(CodecError::Inconsistent)?;let content_start=self.content.start_cut().ok_or(CodecError::Inconsistent)?;let content_verified=self.content.verified_cut().ok_or(CodecError::Inconsistent)?;
+  if manifest_verified.index>=content_start.index||!manifest_verified.at_or_before(content_start)||content_verified.index>=finished.index||!content_verified.at_or_before(finished){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  use crate::original_transfer_cuts::OriginalTransferPhase::Verified;
+  self.reserved_at.append_payload(p);self.manifest.append(Verified,p)?;self.manifest_admitted_at.append_payload(p);self.content.append(Verified,p)?;self.content_admitted_at.append_payload(p);Ok(())
+ }
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+  use crate::original_transfer_cuts::{OriginalTransferCuts,OriginalTransferPhase::Verified};
+  Ok(Self{reserved_at:PersistedLogId::read_payload(r)?,manifest:OriginalTransferCuts::read(Verified,r)?,manifest_admitted_at:PersistedLogId::read_payload(r)?,content:OriginalTransferCuts::read(Verified,r)?,content_admitted_at:PersistedLogId::read_payload(r)?})
+ }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]pub struct CompletedRootBackup{pub purpose:BackupPurpose,pub sequence:u64,pub completed_at:PersistedLogId,pub cuts:CompletedBackupTransferCuts,pub captured_archive:CapturedArchiveRoster,pub proof:VerifiedBackupCoverage}
 impl CompletedRootBackup{
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.sequence==0||self.completed_at.index==0||!self.proof.applied().at_or_before(self.completed_at)||self.proof.applied().index>=self.completed_at.index{return Err(CodecError::Inconsistent)}self.purpose.require_applied(self.proof.applied())?;self.purpose.append(p)?;p.extend(self.sequence.to_be_bytes());self.completed_at.append_payload(p);self.captured_archive.require_capture(self.proof.applied(),&self.captured_archive.scopes.first().ok_or(CodecError::Inconsistent)?.route.cluster_incarnation,&self.captured_archive.scopes.first().ok_or(CodecError::Inconsistent)?.route.group_id)?;self.captured_archive.require_backup_purpose(&self.purpose)?;self.captured_archive.append(p)?;self.proof.append(p)?;Ok(())}
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{purpose:BackupPurpose::read(r)?,sequence:r.u64()?,completed_at:PersistedLogId::read_payload(r)?,captured_archive:CapturedArchiveRoster::read(r)?,proof:VerifiedBackupCoverage::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.sequence==0||self.completed_at.index==0||!self.proof.applied().at_or_before(self.completed_at)||self.proof.applied().index>=self.completed_at.index{return Err(CodecError::Inconsistent)}self.purpose.require_applied(self.proof.applied())?;self.cuts.require(self.proof.applied(),self.completed_at)?;self.purpose.append(p)?;p.extend(self.sequence.to_be_bytes());self.completed_at.append_payload(p);self.cuts.append(p)?;self.captured_archive.require_capture(self.proof.applied(),&self.captured_archive.scopes.first().ok_or(CodecError::Inconsistent)?.route.cluster_incarnation,&self.captured_archive.scopes.first().ok_or(CodecError::Inconsistent)?.route.group_id)?;self.captured_archive.require_backup_purpose(&self.purpose)?;self.captured_archive.append(p)?;self.proof.append(p)?;Ok(())}
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{purpose:BackupPurpose::read(r)?,sequence:r.u64()?,completed_at:PersistedLogId::read_payload(r)?,cuts:CompletedBackupTransferCuts::read(r)?,captured_archive:CapturedArchiveRoster::read(r)?,proof:VerifiedBackupCoverage::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
 }
  /// One compact exact known immutable canceled completed backup. This is
  /// custody only, not a current floor, no new install/purge/read authorization.
  /// A second such cancel must wait for original durable custody export.
- #[derive(Clone,Debug,Eq,PartialEq)]pub struct AbandonedBackupCustody{pub purpose:crate::floor_advance::FloorAdvancePurpose,pub sequence:u64,pub completed_at:PersistedLogId,pub abandoned_at:PersistedLogId,pub proof:VerifiedBackupCoverage}
+ #[derive(Clone,Debug,Eq,PartialEq)]pub struct AbandonedBackupCustody{pub purpose:crate::floor_advance::FloorAdvancePurpose,pub sequence:u64,pub completed_at:PersistedLogId,pub abandoned_at:PersistedLogId,pub cuts:CompletedBackupTransferCuts,pub proof:VerifiedBackupCoverage}
  impl AbandonedBackupCustody{
-  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.purpose.require_capture(self.proof.applied())?;if self.sequence==0||!self.proof.applied().at_or_before(self.completed_at)||self.proof.applied().index>=self.completed_at.index||!self.completed_at.at_or_before(self.abandoned_at)||self.completed_at.index>=self.abandoned_at.index{return Err(CodecError::Inconsistent)}self.purpose.append(p)?;p.extend(self.sequence.to_be_bytes());self.completed_at.append_payload(p);self.abandoned_at.append_payload(p);self.proof.append(p)}
-  fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{purpose:crate::floor_advance::FloorAdvancePurpose::read(r)?,sequence:r.u64()?,completed_at:PersistedLogId::read_payload(r)?,abandoned_at:PersistedLogId::read_payload(r)?,proof:VerifiedBackupCoverage::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
+  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.purpose.require_capture(self.proof.applied())?;self.cuts.require(self.proof.applied(),self.completed_at)?;if self.sequence==0||!self.proof.applied().at_or_before(self.completed_at)||self.proof.applied().index>=self.completed_at.index||!self.completed_at.at_or_before(self.abandoned_at)||self.completed_at.index>=self.abandoned_at.index{return Err(CodecError::Inconsistent)}self.purpose.append(p)?;p.extend(self.sequence.to_be_bytes());self.completed_at.append_payload(p);self.abandoned_at.append_payload(p);self.cuts.append(p)?;self.proof.append(p)}
+  fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{purpose:crate::floor_advance::FloorAdvancePurpose::read(r)?,sequence:r.u64()?,completed_at:PersistedLogId::read_payload(r)?,abandoned_at:PersistedLogId::read_payload(r)?,cuts:CompletedBackupTransferCuts::read(r)?,proof:VerifiedBackupCoverage::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
  }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct RootBackupTransfer{pub attempt:Option<RootBackupAttempt>,pub completed:Option<CompletedRootBackup>,pub abandoned:Option<AbandonedBackupCustody>}
 impl RootBackupTransfer{
  pub fn empty()->Self{Self{attempt:None,completed:None,abandoned:None}}
- fn payload(&self)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match &self.attempt{None=>p.push(0),Some(v)=>{p.push(1);v.append(&mut p)?;}}match &self.completed{None=>p.push(0),Some(v)=>{if self.attempt.as_ref().is_some_and(|a|a.sequence<=v.sequence){return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p)?;}}match &self.abandoned{None=>p.push(0),Some(v)=>{if self.attempt.as_ref().is_some_and(|a|a.sequence<=v.sequence)||self.completed.as_ref().is_some_and(|c|c.sequence<=v.sequence){return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p)?;}}Ok(p)}
+ fn payload(&self)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match &self.attempt{None=>p.push(0),Some(v)=>{p.push(1);v.append(&mut p)?;}}match &self.completed{None=>p.push(0),Some(v)=>{if self.attempt.as_ref().is_some_and(|a|a.sequence<=v.sequence||v.completed_at.index>=a.reserved_at.index||!v.completed_at.at_or_before(a.reserved_at)){return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p)?;}}match &self.abandoned{None=>p.push(0),Some(v)=>{if self.attempt.as_ref().is_some_and(|a|a.sequence<=v.sequence||v.abandoned_at.index>=a.reserved_at.index||!v.abandoned_at.at_or_before(a.reserved_at))||self.completed.as_ref().is_some_and(|c|c.sequence<=v.sequence||v.abandoned_at.index>=c.cuts.reserved_at.index||!v.abandoned_at.at_or_before(c.cuts.reserved_at)){return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p)?;}}Ok(p)}
  pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{storage_model::encode(Kind::RootBackupTransfer,revision,FEATURE_SNAPSHOT_INSTALL_GRANT,&self.payload()?,MAX_BACKUP_STATE)}
  pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(revision,features,p)=storage_model::decode(Kind::RootBackupTransfer,raw,FEATURE_SNAPSHOT_INSTALL_GRANT,MAX_BACKUP_STATE)?;if features!=FEATURE_SNAPSHOT_INSTALL_GRANT{return Err(CodecError::Feature)}let mut r=Cursor::new(p);let v=Self{attempt:match r.u8()?{0=>None,1=>Some(RootBackupAttempt::read(&mut r)?),_=>return Err(CodecError::Kind)},completed:match r.u8()?{0=>None,1=>Some(CompletedRootBackup::read(&mut r)?),_=>return Err(CodecError::Kind)},abandoned:match r.u8()?{0=>None,1=>Some(AbandonedBackupCustody::read(&mut r)?),_=>return Err(CodecError::Kind)}};r.finish()?;if v.payload()?!=p{return Err(CodecError::NonCanonical)}Ok((revision,v))}
  pub fn require_owner(&self,transfer:&ArchiveTransferState)->Result<(),CodecError>{
   if transfer.scope_id!=ROOT_DIRECTORY_SCOPE||transfer.active.backup_sequence()!=self.attempt.as_ref().map(|v|v.sequence){return Err(CodecError::Inconsistent)}
   if let Some(a)=&self.attempt{
    let root_scope=a.captured_archive.scope(ROOT_DIRECTORY_SCOPE)?;a.captured_archive.require_capture(a.capture.applied,&transfer.cluster_incarnation,&root_scope.route.group_id)?;if root_scope.transfer.namespace!=transfer.namespace||root_scope.transfer.highwater.checked_add(1)!=Some(a.sequence){return Err(CodecError::Inconsistent)}
-   if a.sequence!=transfer.highwater||a.manifest.slot.target!=a.capture.target(transfer,a.sequence,BackupSlotKind::Manifest)?||a.content.slot.target!=a.capture.target(transfer,a.sequence,BackupSlotKind::Content)?{return Err(CodecError::Inconsistent)}
+   if a.sequence!=transfer.highwater||a.manifest.target!=a.capture.target(transfer,a.sequence,BackupSlotKind::Manifest)?||a.content.target!=a.capture.target(transfer,a.sequence,BackupSlotKind::Content)?{return Err(CodecError::Inconsistent)}
    for(kind,slot)in[(BackupSlotKind::Manifest,&a.manifest),(BackupSlotKind::Content,&a.content)]{
-    match &slot.dispatch{BackupDispatch::Unstarted=>(),BackupDispatch::Started{start_log}=>if !a.capture.applied.at_or_before(*start_log)||a.capture.applied.index>=start_log.index{return Err(CodecError::Inconsistent)},BackupDispatch::ProviderAdmitted(v)=>if !a.capture.applied.at_or_before(v.start_log)||a.capture.applied.index>=v.start_log.index||v.claim_id!=provider_claim_id(transfer,a.sequence,kind,v.start_log,&v.provider)?{return Err(CodecError::Inconsistent)}}
+    match &slot.dispatch{ProviderDispatch::Unstarted=>(),ProviderDispatch::Started{start_log}=>if !a.capture.applied.at_or_before(*start_log)||a.capture.applied.index>=start_log.index{return Err(CodecError::Inconsistent)},ProviderDispatch::ProviderAdmitted(v)=>if !a.capture.applied.at_or_before(v.start_log)||a.capture.applied.index>=v.start_log.index||v.claim_id!=provider_claim_id(transfer,a,a.sequence,kind,v.start_log,&v.provider)?{return Err(CodecError::Inconsistent)}}
    }
 
   }
@@ -151,8 +139,8 @@ impl RootBackupTransfer{
  pub fn require_applied(&self,revision:u64,applied:PersistedLogId)->Result<(),CodecError>{
   if revision>applied.index{return Err(CodecError::Inconsistent)}
   let check=|log:PersistedLogId|if log.index>revision||!log.at_or_before(applied){Err(CodecError::Inconsistent)}else{Ok(())};
-  if let Some(a)=&self.attempt{check(a.capture.applied)?;for slot in [&a.manifest,&a.content]{match &slot.dispatch{BackupDispatch::Unstarted=>(),BackupDispatch::Started{start_log}=>check(*start_log)?,BackupDispatch::ProviderAdmitted(v)=>{check(v.start_log)?;check(v.admitted_log)?;}}if let Some(log)=slot.acknowledged_at{check(log)?}if let Some(log)=slot.verified_at{check(log)?}}}
-  if let Some(c)=&self.completed{check(c.completed_at)?;}if let Some(c)=&self.abandoned{check(c.completed_at)?;check(c.abandoned_at)?;}Ok(())
+  if let Some(a)=&self.attempt{check(a.capture.applied)?;check(a.reserved_at)?;for slot in [&a.manifest,&a.content]{slot.require_reserved_at(a.reserved_at,applied)?;slot.require_applied(revision,applied)?;}}
+  if let Some(c)=&self.completed{check(c.completed_at)?;c.cuts.require(c.proof.applied(),c.completed_at)?;}if let Some(c)=&self.abandoned{check(c.completed_at)?;check(c.abandoned_at)?;c.cuts.require(c.proof.applied(),c.completed_at)?;}Ok(())
  }
  /// Explicit completed but never-promoted known custody. No object is
  /// deleted or forgotten, and no original sequence is reused.
@@ -160,21 +148,21 @@ impl RootBackupTransfer{
   self.require_owner(transfer)?;if self.attempt.is_some()||self.abandoned.is_some()||!transfer.active.is_idle(){return Err(CodecError::Inconsistent)}
   let c=self.completed.as_ref().ok_or(CodecError::Inconsistent)?;let BackupPurpose::FloorAdvance(p)=&c.purpose else{return Err(CodecError::Inconsistent)};
   if p.created!=attempt.created||p.pending_sha256!=attempt.pending_sha256{return Err(CodecError::Inconsistent)}
-  let next=Self{attempt:None,completed:None,abandoned:Some(AbandonedBackupCustody{purpose:p.clone(),sequence:c.sequence,completed_at:c.completed_at,abandoned_at:at,proof:c.proof.clone()})};next.require_owner(transfer)?;Ok(next)
+  let next=Self{attempt:None,completed:None,abandoned:Some(AbandonedBackupCustody{purpose:p.clone(),sequence:c.sequence,completed_at:c.completed_at,abandoned_at:at,cuts:c.cuts,proof:c.proof.clone()})};next.require_owner(transfer)?;Ok(next)
  }
  /// Never-submitted attempt only; the original sequence remains consumed
  /// forever and prior completed immutable coverage is preserved unchanged.
  pub fn cancel_unsubmitted(&self,transfer:&ArchiveTransferState,attempt:&crate::floor_advance::FloorAdvanceAttempt,max:u64)->Result<(Self,ArchiveTransferState),CodecError>{
   self.require_owner(transfer)?;let a=self.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
   let BackupPurpose::FloorAdvance(p)=&a.capture.purpose else{return Err(CodecError::Inconsistent)};
-  if p.created!=attempt.created||p.pending_sha256!=attempt.pending_sha256||[&a.manifest,&a.content].iter().any(|s|s.dispatch!=BackupDispatch::Unstarted||!matches!(s.slot.phase,SlotPhase::Reserved)){return Err(CodecError::Inconsistent)}
+  if p.created!=attempt.created||p.pending_sha256!=attempt.pending_sha256||[&a.manifest,&a.content].iter().any(|s|s.dispatch!=ProviderDispatch::Unstarted||!matches!(s.phase,SlotPhase::Reserved)){return Err(CodecError::Inconsistent)}
   let next_transfer=transfer.complete_root_backup(a.sequence,max)?;let next=Self{attempt:None,completed:self.completed.clone(),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;Ok((next,next_transfer))
  }
- pub fn begin(&self,transfer:&ArchiveTransferState,holder:ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,capture:BackupCapture,canonical_manifest:Vec<u8>,captured_archive:CapturedArchiveRoster,max_archive_object:u64)->Result<(Self,ArchiveTransferState),CodecError>{
+ pub fn begin(&self,transfer:&ArchiveTransferState,holder:ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,capture:BackupCapture,canonical_manifest:Vec<u8>,captured_archive:CapturedArchiveRoster,reserved_at:PersistedLogId,max_archive_object:u64)->Result<(Self,ArchiveTransferState),CodecError>{
   self.require_owner(transfer)?;holder.require_current(anchor,clock)?;
   if self.attempt.is_some()||!transfer.active.is_idle()||capture.required_through<=clock{return Err(CodecError::Inconsistent)}
   let next_transfer=transfer.reserve_root_backup(max_archive_object)?;let sequence=next_transfer.highwater;
-  let a=RootBackupAttempt{sequence,holder,canonical_manifest,captured_archive,manifest:RootBackupSlot::reserved(capture.target(&next_transfer,sequence,BackupSlotKind::Manifest)?),content:RootBackupSlot::reserved(capture.target(&next_transfer,sequence,BackupSlotKind::Content)?),capture};
+  let a=RootBackupAttempt{sequence,reserved_at,holder,canonical_manifest,captured_archive,manifest:TransferSlot::reserved(capture.target(&next_transfer,sequence,BackupSlotKind::Manifest)?),content:TransferSlot::reserved(capture.target(&next_transfer,sequence,BackupSlotKind::Content)?),capture};
   let next=Self{attempt:Some(a),completed:self.completed.clone(),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;Ok((next,next_transfer))
  }
  fn current(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64)->Result<(),CodecError>{
@@ -188,18 +176,18 @@ impl RootBackupTransfer{
  pub fn start(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64,kind:BackupSlotKind,absolute_deadline:InstantValue,applied:PersistedLogId)->Result<Self,CodecError>{
   absolute_deadline.validate()?;if absolute_deadline.nano%1000!=0||absolute_deadline<=clock||absolute_deadline>anchor.anchor.expires_at{return Err(CodecError::Inconsistent)}self.current(transfer,holder,anchor,clock,sequence)?;let mut next=self.clone();let a=next.attempt.as_mut().ok_or(CodecError::Inconsistent)?;
   if !a.capture.applied.at_or_before(applied)||a.capture.applied.index>=applied.index{return Err(CodecError::Inconsistent)}
-  if kind==BackupSlotKind::Content{a.manifest.slot.verified()?;}
-  let slot=a.slot_mut(kind);if slot.dispatch!=BackupDispatch::Unstarted{return Err(CodecError::Inconsistent)}slot.slot.start_exact(holder)?;slot.dispatch=BackupDispatch::Started{start_log:applied};slot.started_deadline=Some(absolute_deadline);next.require_owner(transfer)?;Ok(next)
+  if kind==BackupSlotKind::Content{a.manifest.verified()?;}
+  let required=a.capture.required_through;a.slot_mut(kind).start_exact(holder,clock,absolute_deadline,required,applied)?;next.require_owner(transfer)?;Ok(next)
  }
  /// Exactly one first known CAS response may authorize the same physical
  /// provider request. Repeated identical claims are deliberately denied,
  /// including after response loss. No later status read creates permission.
  pub fn admit_provider(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64,kind:BackupSlotKind,start_log:PersistedLogId,provider:ProviderIdentity,claim_id:Hash,applied:PersistedLogId)->Result<Self,CodecError>{
   self.current(transfer,holder,anchor,clock,sequence)?;
-  if !start_log.at_or_before(applied)||start_log.index>=applied.index||claim_id!=provider_claim_id(transfer,sequence,kind,start_log,&provider)?{return Err(CodecError::Inconsistent)}
+  if !start_log.at_or_before(applied)||start_log.index>=applied.index||claim_id!=provider_claim_id(transfer,self.attempt.as_ref().ok_or(CodecError::Inconsistent)?,sequence,kind,start_log,&provider)?{return Err(CodecError::Inconsistent)}
   let mut next=self.clone();let a=next.attempt.as_mut().ok_or(CodecError::Inconsistent)?;let slot=a.slot_mut(kind);
-  if slot.started_deadline.is_none_or(|d|clock>=d)||slot.dispatch!=(BackupDispatch::Started{start_log})||!matches!(&slot.slot.phase,SlotPhase::Started(starter) if starter.actor.execution_id==holder.actor.execution_id&&starter.actor.fencing_token<=holder.actor.fencing_token){return Err(CodecError::Inconsistent)}
-  slot.dispatch=BackupDispatch::ProviderAdmitted(ProviderAdmission{start_log,admitted_log:applied,provider,claim_id});
+  if slot.started_deadline.is_none_or(|d|d>anchor.anchor.expires_at){return Err(CodecError::Inconsistent)}
+  slot.admit_exact(holder,clock,start_log,provider,claim_id,applied)?;
   next.require_owner(transfer)?;Ok(next)
  }
  /// Frozen original starter even if role revoked or higher fence now owns
@@ -207,25 +195,22 @@ impl RootBackupTransfer{
  pub fn acknowledge(&self,transfer:&ArchiveTransferState,starter:&ArchiveAuthority,sequence:u64,kind:BackupSlotKind,claim:&ProviderAdmission,original:ImmutableObjectRef,applied:PersistedLogId)->Result<Self,CodecError>{
   self.require_owner(transfer)?;let mut next=self.clone();let a=next.attempt.as_mut().ok_or(CodecError::Inconsistent)?;
   if a.sequence!=sequence{return Err(CodecError::Inconsistent)}
-  let slot=a.slot_mut(kind);if !matches!(&slot.dispatch,BackupDispatch::ProviderAdmitted(v) if v==claim){return Err(CodecError::Inconsistent)}if slot.acknowledged_at.is_none(){if claim.admitted_log.index>=applied.index||!claim.admitted_log.at_or_before(applied){return Err(CodecError::Inconsistent)}slot.acknowledged_at=Some(applied)}else if !slot.acknowledged_at.unwrap().at_or_before(applied){return Err(CodecError::Inconsistent)}
-  slot.slot.acknowledge_exact(starter,original,MAX_OBJECT)?;next.require_owner(transfer)?;Ok(next)
+  a.slot_mut(kind).acknowledge_exact(starter,claim,original,applied,MAX_OBJECT)?;next.require_owner(transfer)?;Ok(next)
  }
  pub fn confirm(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64,kind:BackupSlotKind,original:&ImmutableObjectRef,observed_sha256:Hash,retention:FixedRetentionEvidence,applied:PersistedLogId)->Result<Self,CodecError>{
   self.current(transfer,holder,anchor,clock,sequence)?;let mut next=self.clone();let a=next.attempt.as_mut().ok_or(CodecError::Inconsistent)?;
   let horizon=a.capture.required_through;
-  let slot=a.slot_mut(kind);if !matches!(slot.dispatch,BackupDispatch::ProviderAdmitted(_)){return Err(CodecError::Inconsistent)}let ack=slot.acknowledged_at.ok_or(CodecError::Inconsistent)?;
-  if slot.verified_at.is_none(){if ack.index>=applied.index||!ack.at_or_before(applied){return Err(CodecError::Inconsistent)}slot.verified_at=Some(applied)}else if !slot.verified_at.unwrap().at_or_before(applied){return Err(CodecError::Inconsistent)}
-  slot.slot.confirm_exact(original,observed_sha256,retention,horizon,clock,MAX_OBJECT)?;next.require_owner(transfer)?;Ok(next)
+  a.slot_mut(kind).confirm_exact(original,observed_sha256,retention,horizon,clock,applied,MAX_OBJECT)?;next.require_owner(transfer)?;Ok(next)
  }
  pub fn finish(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64,manifest:&[u8],proof:VerifiedBackupCoverage,applied:PersistedLogId,limits:SnapshotLimits,group:&[u8],max_archive_object:u64)->Result<(Self,ArchiveTransferState),CodecError>{
   self.current(transfer,holder,anchor,clock,sequence)?;self.require_applied(applied.index,applied)?;let a=self.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
   a.capture.require_manifest(manifest,limits,&transfer.cluster_incarnation,group)?;if a.canonical_manifest!=manifest{return Err(CodecError::Checksum)}
   proof.require_selected_manifest(manifest,limits)?;
   let(m,d)=proof.original_refs();let(mr,cr)=proof.original_retention();
-  if m!=a.manifest.slot.verified()?||d!=a.content.slot.verified()?||mr!=a.manifest.slot.retention()?||cr!=a.content.slot.retention()?||d.content_sha256!=a.capture.content_sha256||proof.applied()!=a.capture.applied||!a.capture.applied.at_or_before(applied)||a.capture.applied.index>=applied.index{return Err(CodecError::Inconsistent)}
+  if m!=a.manifest.verified()?||d!=a.content.verified()?||mr!=a.manifest.retention()?||cr!=a.content.retention()?||d.content_sha256!=a.capture.content_sha256||proof.applied()!=a.capture.applied||!a.capture.applied.at_or_before(applied)||a.capture.applied.index>=applied.index{return Err(CodecError::Inconsistent)}
   proof.require(&transfer.cluster_incarnation,group,a.capture.applied.index,a.capture.required_through,clock)?;
   let next_transfer=transfer.complete_root_backup(sequence,max_archive_object)?;
-  let next=Self{attempt:None,completed:Some(CompletedRootBackup{purpose:a.capture.purpose.clone(),sequence,completed_at:applied,captured_archive:a.captured_archive.clone(),proof}),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;Ok((next,next_transfer))
+  let next=Self{attempt:None,completed:Some(CompletedRootBackup{purpose:a.capture.purpose.clone(),sequence,completed_at:applied,cuts:CompletedBackupTransferCuts::from_attempt(a,applied)?,captured_archive:a.captured_archive.clone(),proof}),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;Ok((next,next_transfer))
  }
 }
 /// Existing outer ArchiveControl command3, explicit root-backup actions
@@ -300,26 +285,29 @@ mod tests{
  #[test]fn floor_cancel_only_never_submitted_exact_pending_and_never_reuses_sequence(){
   use crate::floor_advance::{FloorAdvancePurpose,FloorAdvanceAttempt,PriorRecoveryFloor};
   let(mut capture,manifest,_)=capture();let attempt=FloorAdvanceAttempt{created:id(3),pending_sha256:[7;32]};capture.purpose=BackupPurpose::FloorAdvance(FloorAdvancePurpose{created:attempt.created,prior:PriorRecoveryFloor{floor:id(1),recorded_at:id(2),proof_sha256:[8;32],state_sha256:[9;32]},pending_sha256:attempt.pending_sha256,group_sha256:[10;32],roster_sha256:[11;32]});
-  let a=actor(1);let aa=anchor(&a);let o=owner();let max=1024*1024;let(state,owner)=RootBackupTransfer::empty().begin(&o,a.clone(),&aa,t(6),capture.clone(),manifest.clone(),captured(&capture,&o),max).unwrap();
+  let a=actor(1);let aa=anchor(&a);let o=owner();let max=1024*1024;let(state,owner)=RootBackupTransfer::empty().begin(&o,a.clone(),&aa,t(6),capture.clone(),manifest.clone(),captured(&capture,&o),id(6),max).unwrap();
   let mut foreign=attempt.clone();foreign.pending_sha256=[99;32];assert!(state.cancel_unsubmitted(&owner,&foreign,max).is_err());
   let started=state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(50),id(7)).unwrap();assert!(started.cancel_unsubmitted(&owner,&attempt,max).is_err());
   let (empty,idle)=state.cancel_unsubmitted(&owner,&attempt,max).unwrap();assert!(empty.attempt.is_none());assert!(idle.active.is_idle());assert_eq!(idle.highwater,1);
-  let(next,owner2)=empty.begin(&idle,a,&aa,t(8),capture.clone(),manifest,captured(&capture,&idle),max).unwrap();assert_eq!(owner2.highwater,2);assert_ne!(state.attempt.unwrap().manifest.slot.target.object_key,next.attempt.unwrap().manifest.slot.target.object_key);
+  let(next,owner2)=empty.begin(&idle,a,&aa,t(8),capture.clone(),manifest,captured(&capture,&idle),id(8),max).unwrap();assert_eq!(owner2.highwater,2);assert_ne!(state.attempt.unwrap().manifest.target.object_key,next.attempt.unwrap().manifest.target.object_key);
  }
  #[test]fn actual_canonical_original_two_slot_backup_unknown_ack_recovery_and_no_sequence_reuse(){
   let(capture,manifest,content)=capture();let a=actor(1);let aa=anchor(&a);let b=actor(2);let bb=anchor(&b);let max=1024*1024;
-  let owner=owner();let empty=RootBackupTransfer::empty();let(state,owner)=empty.begin(&owner,a.clone(),&aa,t(6),capture.clone(),manifest.clone(),captured(&capture,&owner),max).unwrap();
-  assert_eq!(owner.active.backup_sequence(),Some(1));assert_eq!(owner.highwater,1);assert!(owner.next_key(SlotKind::Receipt).is_err());assert!(empty.require_owner(&owner).is_err());
+  let owner=owner();let empty=RootBackupTransfer::empty();let(state,owner)=empty.begin(&owner,a.clone(),&aa,t(6),capture.clone(),manifest.clone(),captured(&capture,&owner),id(6),max).unwrap();
+  assert!(state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(50),id(6)).is_err());assert!(state.require_applied(6,PersistedLogId{node_id:2,..id(6)}).is_err());assert_eq!(owner.active.backup_sequence(),Some(1));assert_eq!(owner.highwater,1);assert!(owner.next_key(SlotKind::Receipt).is_err());assert!(empty.require_owner(&owner).is_err());
   let attempt=state.attempt.as_ref().unwrap();assert_eq!(attempt.canonical_manifest,manifest);let m=object(attempt.manifest.target(),"exact-v1");let d=object(attempt.content.target(),"exact-v2");
-  assert!(state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Content,t(50),id(7)).is_err());assert!(state.begin(&owner,a.clone(),&aa,t(7),capture.clone(),manifest.clone(),captured(&capture,&owner),max).is_err());
+  assert!(state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Content,t(50),id(7)).is_err());assert!(state.begin(&owner,a.clone(),&aa,t(7),capture.clone(),manifest.clone(),captured(&capture,&owner),id(6),max).is_err());
   assert!(state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(7),id(7)).is_err());let state=state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(50),id(7)).unwrap();assert_eq!(state.attempt.as_ref().unwrap().manifest.started_deadline,Some(t(50)));
   assert!(state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(50),id(7)).is_err());assert!(state.confirm(&owner,&a,&aa,t(12),1,BackupSlotKind::Manifest,&m,sha(&manifest),retained(&m),id(8)).is_err());
-  let state=state.claim(&owner,b.clone(),&bb,t(11),1).unwrap();assert!(state.start(&owner,&b,&bb,t(11),1,BackupSlotKind::Manifest,t(50),id(11)).is_err());
+  let held=state.claim(&owner,b.clone(),&bb,t(11),1).unwrap();assert!(held.start(&owner,&b,&bb,t(11),1,BackupSlotKind::Manifest,t(50),id(11)).is_err());
   let provider=ProviderIdentity{certificate_sha256:[11;32],enrollment_revision:3,enrollment_sha256:[12;32],process_sha256:[13;32]};
-  let claim_id=provider_claim_id(&owner,1,BackupSlotKind::Manifest,id(7),&provider).unwrap();
+  let claim_id=provider_claim_id(&owner,state.attempt.as_ref().unwrap(),1,BackupSlotKind::Manifest,id(7),&provider).unwrap();
   let claim=ProviderAdmission{start_log:id(7),admitted_log:id(11),provider:provider.clone(),claim_id};
   assert!(state.acknowledge(&owner,&a,1,BackupSlotKind::Manifest,&claim,m.clone(),id(12)).is_err());
-  assert!(state.admit_provider(&owner,&b,&bb,t(50),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(11)).is_err());let state=state.admit_provider(&owner,&b,&bb,t(11),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(11)).unwrap();
+  assert!(held.admit_provider(&owner,&b,&bb,t(11),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(11)).is_err());
+  assert!(state.admit_provider(&owner,&a,&aa,t(50),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(11)).is_err());
+  let state=state.admit_provider(&owner,&a,&aa,t(8),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(11)).unwrap();
+  let state=state.claim(&owner,b.clone(),&bb,t(11),1).unwrap();
   assert!(state.admit_provider(&owner,&b,&bb,t(11),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(12)).is_err());
   assert!(state.require_applied(10,id(10)).is_err());assert!(state.require_applied(11,id(11)).is_ok());
   let mut wrong_boundary=id(11);wrong_boundary.node_id+=1;assert!(state.require_applied(11,wrong_boundary).is_err());
@@ -333,14 +321,14 @@ mod tests{
   assert!(state.acknowledge(&owner,&a,1,BackupSlotKind::Manifest,&claim,object(state.attempt.as_ref().unwrap().manifest.target(),"wrong-version"),id(13)).is_err());
   let state=state.confirm(&owner,&b,&bb,t(12),1,BackupSlotKind::Manifest,&m,sha(&manifest),retained(&m),id(13)).unwrap();
   let state=state.start(&owner,&b,&bb,t(12),1,BackupSlotKind::Content,t(50),id(14)).unwrap();
-  let claim_id=provider_claim_id(&owner,1,BackupSlotKind::Content,id(14),&provider).unwrap();
+  let claim_id=provider_claim_id(&owner,state.attempt.as_ref().unwrap(),1,BackupSlotKind::Content,id(14),&provider).unwrap();
   let claim=ProviderAdmission{start_log:id(14),admitted_log:id(15),provider:provider.clone(),claim_id};
   let state=state.admit_provider(&owner,&b,&bb,t(12),1,BackupSlotKind::Content,id(14),provider,claim_id,id(15)).unwrap();
   let state=state.acknowledge(&owner,&b,1,BackupSlotKind::Content,&claim,d.clone(),id(16)).unwrap();
   let state=state.confirm(&owner,&b,&bb,t(12),1,BackupSlotKind::Content,&d,sha(&content),retained(&d),id(17)).unwrap();
   let proof=VerifiedBackupCoverage::verify(&manifest,b"cluster",b"group",m.clone(),retained(&m),&manifest,d.clone(),retained(&d),content.as_slice(),t(200),t(12),limits(),32768,8).unwrap();
   let(complete,idle)=state.finish(&owner,&b,&bb,t(12),1,&manifest,proof.clone(),id(18),limits(),b"group",max).unwrap();assert!(idle.active.is_idle());assert_eq!(idle.highwater,1);assert!(complete.attempt.is_none());assert_eq!(&complete.completed.as_ref().unwrap().proof,&proof);
-  assert_eq!(RootBackupTransfer::decode(&complete.encode(18).unwrap()).unwrap(),(18,complete.clone()));assert_eq!(ArchiveTransferState::decode(&idle.encode(18,max).unwrap(),max).unwrap(),(18,idle.clone()));
+  assert_eq!(RootBackupTransfer::decode(&complete.encode(18).unwrap()).unwrap(),(18,complete.clone()));let mut forged=complete.clone();forged.completed.as_mut().unwrap().cuts.reserved_at=id(7);assert!(forged.encode(18).is_err());let mut forged=complete.clone();forged.completed.as_mut().unwrap().cuts.content_admitted_at=id(14);assert!(forged.encode(18).is_err());assert!(complete.require_applied(18,PersistedLogId{node_id:2,..id(18)}).is_err());assert_eq!(ArchiveTransferState::decode(&idle.encode(18,max).unwrap(),max).unwrap(),(18,idle.clone()));
   // Known completed but unpromoted maintenance is kept by exact old
   // immutable refs in the sole bounded abandoned slot; never overwritten.
   use crate::floor_advance::{FloorAdvancePurpose,FloorAdvanceAttempt,PriorRecoveryFloor};
@@ -351,11 +339,20 @@ mod tests{
   assert!(abandoned.cancel_completed(&idle,&attempt,id(20)).is_err());
   let mut new_manifest=SnapshotManifest::decode(&manifest,limits()).unwrap();new_manifest.last_applied=Some(id(21));let new_manifest=new_manifest.encode(limits()).unwrap();
   let purpose2=FloorAdvancePurpose{created:id(20),pending_sha256:[12;32],..purpose};let next_capture=BackupCapture::from_manifest(BackupPurpose::FloorAdvance(purpose2.clone()),&new_manifest,sha(&content),t(200),limits(),b"cluster",b"group").unwrap();
-  let(next,owner2)=abandoned.begin(&idle,b.clone(),&bb,t(13),next_capture.clone(),new_manifest.clone(),captured(&next_capture,&idle),max).unwrap();assert_eq!(next.abandoned,abandoned.abandoned);assert_eq!(owner2.highwater,2);
+  let(next,owner2)=abandoned.begin(&idle,b.clone(),&bb,t(13),next_capture.clone(),new_manifest.clone(),captured(&next_capture,&idle),id(22),max).unwrap();assert_eq!(next.abandoned,abandoned.abandoned);assert_eq!(owner2.highwater,2);
   let a2=next.attempt.as_ref().unwrap();let m2=object(a2.manifest.target(),"other-manifest-v2");let d2=object(a2.content.target(),"other-content-v2");let p2=VerifiedBackupCoverage::verify(&new_manifest,b"cluster",b"group",m2.clone(),retained(&m2),&new_manifest,d2.clone(),retained(&d2),content.as_slice(),t(200),t(12),limits(),32768,8).unwrap();
-  let owner2=owner2.complete_root_backup(2,max).unwrap();let next_complete=RootBackupTransfer{attempt:None,completed:Some(CompletedRootBackup{purpose:BackupPurpose::FloorAdvance(purpose2.clone()),sequence:2,completed_at:id(22),captured_archive:a2.captured_archive.clone(),proof:p2}),abandoned:abandoned.abandoned.clone()};
-  assert!(next_complete.require_owner(&owner2).is_ok());assert!(next_complete.cancel_completed(&owner2,&FloorAdvanceAttempt{created:purpose2.created,pending_sha256:purpose2.pending_sha256},id(23)).is_err());assert_eq!(next_complete.abandoned,abandoned.abandoned);
-  let(next,owner)=complete.begin(&idle,b.clone(),&bb,t(13),capture.clone(),manifest.clone(),captured(&capture,&idle),max).unwrap();assert_eq!(owner.highwater,2);assert_ne!(next.attempt.as_ref().unwrap().manifest.target().object_key,m.object_key);assert_eq!(next.completed,complete.completed);
+  let provider=ProviderIdentity{certificate_sha256:[11;32],enrollment_revision:3,enrollment_sha256:[12;32],process_sha256:[13;32]};
+  let next=next.start(&owner2,&b,&bb,t(13),2,BackupSlotKind::Manifest,t(50),id(23)).unwrap();let claim_id=provider_claim_id(&owner2,next.attempt.as_ref().unwrap(),2,BackupSlotKind::Manifest,id(23),&provider).unwrap();
+  let next=next.admit_provider(&owner2,&b,&bb,t(13),2,BackupSlotKind::Manifest,id(23),provider.clone(),claim_id,id(24)).unwrap();let claim=ProviderAdmission{start_log:id(23),admitted_log:id(24),claim_id,provider:provider.clone()};
+  let next=next.acknowledge(&owner2,&b,2,BackupSlotKind::Manifest,&claim,m2.clone(),id(25)).unwrap();
+  let next=next.confirm(&owner2,&b,&bb,t(13),2,BackupSlotKind::Manifest,&m2,sha(&new_manifest),retained(&m2),id(26)).unwrap();
+  let next=next.start(&owner2,&b,&bb,t(13),2,BackupSlotKind::Content,t(50),id(27)).unwrap();let claim_id=provider_claim_id(&owner2,next.attempt.as_ref().unwrap(),2,BackupSlotKind::Content,id(27),&provider).unwrap();
+  let next=next.admit_provider(&owner2,&b,&bb,t(13),2,BackupSlotKind::Content,id(27),provider.clone(),claim_id,id(28)).unwrap();let claim=ProviderAdmission{start_log:id(27),admitted_log:id(28),claim_id,provider};
+  let next=next.acknowledge(&owner2,&b,2,BackupSlotKind::Content,&claim,d2.clone(),id(29)).unwrap();
+  let next=next.confirm(&owner2,&b,&bb,t(13),2,BackupSlotKind::Content,&d2,sha(&content),retained(&d2),id(30)).unwrap();
+  let(next_complete,owner2)=next.finish(&owner2,&b,&bb,t(13),2,&new_manifest,p2,id(31),limits(),b"group",max).unwrap();
+  assert!(next_complete.require_owner(&owner2).is_ok());assert!(next_complete.cancel_completed(&owner2,&FloorAdvanceAttempt{created:purpose2.created,pending_sha256:purpose2.pending_sha256},id(32)).is_err());assert_eq!(next_complete.abandoned,abandoned.abandoned);
+  let(next,owner)=complete.begin(&idle,b.clone(),&bb,t(13),capture.clone(),manifest.clone(),captured(&capture,&idle),id(19),max).unwrap();assert_eq!(owner.highwater,2);assert_ne!(next.attempt.as_ref().unwrap().manifest.target().object_key,m.object_key);assert_eq!(next.completed,complete.completed);
  }
  #[test]fn root_backup_action_outer_codec_and_scope_is_exact(){
   let(c,manifest,_)=capture();let action=super::super::control::ArchiveAction::RootBackup(RootBackupAction::Begin{purpose:BackupPurpose::InitialRoot,manifest,content_sha256:c.content_sha256,required_through:c.required_through});

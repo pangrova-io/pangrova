@@ -179,7 +179,7 @@ impl CoverageCursor{
 
 // Durable original scope owner: bounded frontier + rolling transcript, not
 // one Meta row per historical receipt or an unbounded whole-history scan.
-use super::super::{root_backup::ProviderIdentity,transfer::ArchiveAuthority};
+use super::super::{transfer::ProviderIdentity,transfer::ArchiveAuthority};
 use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
 pub const MAX_COVERAGE_CHECKPOINT_BYTES:usize=512+(DEPTH+1)*(1+32+2* (2+crate::immutable_root_ref::MAX_OBJECT_TEXT_BYTES)+8+32+2+32+32);
 #[derive(Clone,Debug,Eq,PartialEq)]

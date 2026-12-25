@@ -190,6 +190,18 @@ impl OriginalReadWitness{
   let len=source.len();let hash=source.sha256();if len<34||len>Self::maximum_stream_bytes(budget)?{return Err(CodecError::Bounds)}
   Self::require_target_stream(source.open_reader()?.as_mut(),len,hash,root,transfer,target,usage,limits,budget)
  }
+ /// Current original terminal receipt index preparation/retirement only.
+ /// The same sealed parser resolves exact reachable pages; require each
+ /// final page's authenticated prefix to match the selected operation key.
+ /// Receipt bytes and FixedRetention are not part of this purpose.
+ pub fn require_index_operation_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,operation:&[u8],target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  let key=operation_key(&root.scope_id,operation)?.path();
+  let(resolved,_)=Self::resolve_target_stream(source.open_reader()?.as_mut(),source.len(),source.sha256(),root,transfer,limits,budget)?;
+  let ResolvedArchiveRead::Page(n,prefix)=&resolved else{return Err(CodecError::Inconsistent)};
+  let bits=DEPTH.checked_sub(usize::from(n.height)).ok_or(CodecError::Bounds)?;
+  if (0..bits).any(|i|prefix[i/8]&(0x80>>(i%8))!=key[i/8]&(0x80>>(i%8)))||!matches!(usage,OriginalReadUse::Range{offset:0,length} if length==n.object.size_bytes as u64){return Err(CodecError::Inconsistent)}
+  Self::require_resolved_target(resolved,target,usage,limits)
+ }
  /// Exact current coverage frontier only. Ancestor pages may be read to
  /// reconstruct the one selected path; retention and receipt targets must
  /// be the actual pending page/pivot, not another reachable subtree.
@@ -385,7 +397,7 @@ mod tests{
  }
  #[test]fn durable_coverage_one_page_cas_resume_and_exact_retention_renewal(){
   use coverage::{CoverageIdentity,CoverageProgress,CoveragePageEvidence,DurableCoverage};
-  use super::super::{root_backup::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
+  use super::super::{transfer::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
   use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
   let t=|epoch_second|InstantValue{epoch_second,nano:0};let id=|index|PersistedLogId{term:1,node_id:1,index};
   let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
@@ -434,7 +446,7 @@ mod tests{
  }
  #[test]fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_observed_state(){
   use coverage::{CoverageIdentity,CoverageProgress,CoveragePageEvidence,DurableCoverage,extension::{CoverageExtensionKind as K,ExtensionObservation as O}};
-  use super::super::{root_backup::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor,RecoveryVerifiedEvidence},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
+  use super::super::{transfer::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor,RecoveryVerifiedEvidence},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
   use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
   let t=|epoch_second|InstantValue{epoch_second,nano:0};let id=|index|PersistedLogId{term:1,node_id:1,index};
   let mut fixture=Fixture::default();let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();let root=insert(&empty,&mut fixture,b"extend",0);let transfer=transfer(1);
@@ -476,6 +488,34 @@ mod tests{
   let transfer=transfer(8);let node=node(&root).unwrap();let raw=fixture.read_original(&node.object).unwrap();let bounds=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:2*1024*1024};let direct=OriginalReadWitness{root_commitment:root.commitment(limits()).unwrap(),ancestors:vec![]};
   let edges=direct.discover_edges(&root,&transfer,&node.object,&raw,limits(),bounds).unwrap();assert!(edges.iter().any(|e|e.next==ReadNext::Receipt));
   for edge in edges{let proof=OriginalReadWitness{root_commitment:direct.root_commitment,ancestors:vec![ReadAncestor{bytes:raw.clone(),next:edge.next.clone()}]};proof.require_target(&root,&transfer,&edge.object,OriginalReadUse::Range{offset:edge.offset,length:edge.length},limits(),bounds).unwrap();let mut wrong=edge.object.clone();wrong.version_id="different".into();assert!(proof.require_target(&root,&transfer,&wrong,OriginalReadUse::FixedRetention,limits(),bounds).is_err());}
+  // A current receipt-index path purpose is narrower than a general
+  // captured witness: exact reachable page along the selected operation
+  // key only, no receipt bytes, partial range or retention stat.
+  let direct_source=FixtureWitnessSource(direct.encode(bounds).unwrap());
+  let root_usage=OriginalReadUse::Range{offset:0,length:node.object.size_bytes as u64};
+  OriginalReadWitness::require_index_operation_source(&direct_source,&root,&transfer,b"new", &node.object,root_usage,limits(),bounds).unwrap();
+  assert!(OriginalReadWitness::require_index_operation_source(&direct_source,&root,&transfer,b"new",&node.object,OriginalReadUse::FixedRetention,limits(),bounds).is_err());
+  assert!(OriginalReadWitness::require_index_operation_source(&direct_source,&root,&transfer,b"new",&node.object,OriginalReadUse::Range{offset:0,length:1},limits(),bounds).is_err());
+  let mut sibling_checked=false;
+  let domain=ArchiveDomain{scope:&root.scope_id,limits:limits(),transfer:Some(&transfer)};
+  for edge in direct.discover_edges(&root,&transfer,&node.object,&raw,limits(),bounds).unwrap(){
+   let proof=OriginalReadWitness{root_commitment:direct.root_commitment,ancestors:vec![ReadAncestor{bytes:raw.clone(),next:edge.next.clone()}]};
+   let source=FixtureWitnessSource(proof.encode(bounds).unwrap());
+   let usage=OriginalReadUse::Range{offset:edge.offset,length:edge.length};
+   match OriginalReadWitness::follow(&domain,&node,[0;32],&raw,edge.next,bounds.max_total_bytes).unwrap(){
+    ResolvedArchiveRead::Receipt(_)=>assert!(OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,b"new",&edge.object,usage,limits(),bounds).is_err()),
+    ResolvedArchiveRead::Page(child,prefix)=>{
+     let bits=DEPTH-usize::from(child.height);let matches=|op:&[u8]|{let key=operation_key(&root.scope_id,op).unwrap().path();(0..bits).all(|i|prefix[i/8]&(0x80>>(i%8))==key[i/8]&(0x80>>(i%8)))};
+     let operations=(0..8).map(|i|format!("proof-{i}")).collect::<Vec<_>>();
+     let good=operations.iter().find(|op|matches(op.as_bytes())).unwrap();
+     let bad=operations.iter().find(|op|!matches(op.as_bytes())).unwrap();
+     OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,good.as_bytes(),&edge.object,usage,limits(),bounds).unwrap();
+     assert!(OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,bad.as_bytes(),&edge.object,usage,limits(),bounds).is_err());
+     sibling_checked=true;
+    },
+   }
+  }
+  assert!(sibling_checked);
   // Stream the same canonical physical proof over tiny fragments; never
   // request/materialize the complete ancestor stream.
   struct Fragments{bytes:std::io::Cursor<Vec<u8>>,max_request:usize}

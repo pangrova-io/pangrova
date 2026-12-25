@@ -1,7 +1,7 @@
 //! Current original scoped retention-extension selection. Distinct write
 //! preview and read-only reconciliation; no broad provider authority.
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},immutable_root_ref::ImmutableObjectRef,storage_model::{CodecError,PersistedLogId},
- receipt_archive_model::{root_backup::ProviderIdentity,safety::FixedRetentionEvidence,transfer::ArchiveAuthority,index_pages::coverage::extension::{CoverageExtensionKind,ExtensionAdmission}}};
+ receipt_archive_model::{transfer::ProviderIdentity,safety::FixedRetentionEvidence,transfer::ArchiveAuthority,index_pages::coverage::extension::{CoverageExtensionKind,ExtensionAdmission}}};
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageExtensionStartClaim{
  pub route:MetaScopeRoute,pub progress:[u8;32],pub kind:CoverageExtensionKind,pub original:ImmutableObjectRef,pub owner:ArchiveAuthority,
  pub started:PersistedLogId,pub absolute_deadline:InstantValue,pub before:FixedRetentionEvidence,pub required:InstantValue,

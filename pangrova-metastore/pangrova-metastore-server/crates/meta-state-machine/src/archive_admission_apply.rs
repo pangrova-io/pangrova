@@ -138,7 +138,7 @@ pub fn select_current_archive_read(view:&ReadView<'_>,g:u64,applied:meta_protoco
  if policy.safe_through_revision>0{meta_protocol::receipt_archive_model::retention::advance_terminal_watermark(&policy,rev,clock).map_err(ioerr)?;}
  let limits=policy.limits(&budget).map_err(ioerr)?;
  let root_key=state_model::archive_root_key(g,scope).map_err(ioerr)?;let root_raw=need(view,Family::State,&root_key)?;let(ar,root)=ArchiveRoot::decode(&root_raw,limits).map_err(ioerr)?;prior(ar,rev)?;
- let transfer_key=state_model::archive_transfer_key(g,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(tr,rev)?;
+ let transfer_key=state_model::archive_transfer_key(g,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(tr,rev)?;transfer.require_applied(tr,applied).map_err(ioerr)?;transfer.require_current_route(&route).map_err(ioerr)?;
  root.require_original_transfer(&transfer,limits).map_err(ioerr)?;
  if root.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("selected archive root/namespace ownership mismatch"))}
  let hot_receipt=view.read(Family::Auxiliary,&state_model::receipt_key(g,scope,operation).map_err(ioerr)?).map_err(ioerr)?;

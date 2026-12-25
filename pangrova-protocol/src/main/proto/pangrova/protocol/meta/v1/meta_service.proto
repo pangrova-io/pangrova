@@ -628,6 +628,8 @@ enum MetaBackupSlot {
   META_BACKUP_SLOT_UNSPECIFIED = 0;
   META_BACKUP_SLOT_MANIFEST = 1;
   META_BACKUP_SLOT_CONTENT = 2;
+  META_BACKUP_SLOT_RECEIPT = 3; // Exact original selected terminal hot receipt.
+  META_BACKUP_SLOT_INDEX = 4; // Exact canonical reserved index page.
 }
 message MetaBackupObjectTarget {
   MetaBackupObjectProvider provider = 1;
@@ -657,10 +659,12 @@ message MetaBackupSlotClaim {
   AnchorInstant absolute_deadline = 6;
   // Original exact requested fixed protection horizon; frozen at START.
   AnchorInstant required_through = 7;
+  bytes archive_operation_id = 8; // Required exactly for RECEIPT/INDEX; absent for MANIFEST/CONTENT.
 }
 message MetaBackupPreflightRequest {
-  // Before reservation: root checks the exact current next sequence and
-  // canonical derived target; this pure check does not reserve or write.
+  // Pure check: next exact backup/terminal receipt reservation, or the
+  // actual durable Reserved index slot, never arbitrary target permission.
+  // Every receipt/index check binds its original selected operation.
   MetaBackupSlotClaim claim = 1;
   RaftLogId expected_applied = 2;
 }
@@ -741,6 +745,16 @@ message MetaCoverageCurrentWitness {
   MetaBackupOwner current_owner = 3;
   MetaBackupCapturedReadUse usage = 4;
 }
+// Exact current active terminal receipt's canonical index path only.
+// No captured recovery grant, generic object read, or receipt payload.
+message MetaReceiptIndexPathWitness {
+  ReadRoute scope_route = 1;
+  optional uint64 transfer_sequence = 2;
+  bytes archive_operation_id = 3;
+  MetaBackupOwner current_owner = 4;
+  bytes root_commitment_sha256 = 5;
+  RaftLogId expected_applied = 6;
+}
 message MetaBackupKnownCustody {
   ReadRoute scope_route = 1;
   optional uint64 transfer_sequence = 2;
@@ -798,6 +812,7 @@ message MetaBackupReadClaim {
     MetaBackupCapturedWitness captured_witness = 8;
     MetaBackupKnownCustody captured_custody = 9;
     MetaCoverageCurrentWitness coverage_current_witness = 10; // current cursor; snapshot-manifest digest must be absent
+    MetaReceiptIndexPathWitness receipt_index_path_witness = 11; // exact current active receipt; index pages only
   }
 }
 message MetaBackupReadEnd {
