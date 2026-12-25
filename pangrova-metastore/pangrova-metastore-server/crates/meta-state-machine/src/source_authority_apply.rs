@@ -25,7 +25,13 @@ use std::{io,collections::{BTreeMap,BTreeSet}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev==0||rev>previous{return Err(err("source authority record revision outside pinned boundary"))}Ok(())}
 struct Selected<'a,'b>{view:&'a ReadView<'b>,generation:u64,previous:u64,raw:BTreeMap<(Family,Vec<u8>),Option<Vec<u8>>>,bytes:usize,max_records:usize,max_bytes:usize,exhausted:bool,membership:meta_protocol::storage_model::PersistedStoredMembership,applied:meta_protocol::storage_model::PersistedLogId}
-impl Selected<'_, '_>{
+impl<'a,'b> Selected<'a,'b>{
+ fn at_prior(view:&'a ReadView<'b>,generation:u64,prior:meta_protocol::storage_model::PersistedLogId,
+  membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits)->Self{
+  Self{view,generation,previous:prior.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+   max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied:prior}
+ }
+
  fn get(&mut self,key:Vec<u8>)->io::Result<Option<Vec<u8>>>{self.get_family(Family::State,key)}
  fn get_family(&mut self,family:Family,key:Vec<u8>)->io::Result<Option<Vec<u8>>>{
   let index=(family,key.clone());
@@ -562,10 +568,10 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
  // The sole ApplyCore has already compared the exact HardState membership preimage.
  let membership_raw=view.read(Family::HardState, state_model::APPLIED_MEMBERSHIP_KEY).map_err(err)?.ok_or_else(||err("missing applied membership"))?;
  let membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&membership_raw,snapshot_limits.membership).map_err(err)?;
- let mut selected=Selected{view,generation:g,previous:prev,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
+ let prior_id=previous_id.ok_or_else(||err("source transport lacks applied log identity"))?;
+ let mut selected=Selected::at_prior(view,g,prior_id,membership,limits);
  let Some((route,activation))=selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{selected.compare(batch)?;return Ok(reject(if selected.exhausted{SourceAuthorityRejection::Capacity}else{SourceAuthorityRejection::StaleRoute}))};
  if route!=cmd.route||activation!=cmd.activation_version{selected.compare(batch)?;return Ok(reject(SourceAuthorityRejection::StaleRoute));}
- let prior_id=previous_id.ok_or_else(||err("source transport lacks applied log identity"))?;
  if !selected.require_transport(&cmd.intent,&cmd.transport_actor,&route,prior_id)?{selected.compare(batch)?;return Ok(reject(SourceAuthorityRejection::PermissionDenied))}
 
  let domain_key=source_domain_budget_key(g).map_err(err)?;
@@ -1130,6 +1136,50 @@ mod physical_authority_tests {
   let mut b=AtomicBatch::new(limits);b.delete(Family::State,&credential_key).unwrap();
   b.put(Family::Auxiliary,&credential_key,&credential.encode(5).unwrap()).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
   assert!(check(t(3),membership.clone()));
+  // The original persisted qualification can be checksummed and have an
+  // earlier index yet still be from a future leader. The incoming command
+  // must not make its own leader authoritative for the Selected preimage.
+  let prior_id=PersistedLogId{index:9,..id};
+  let incoming=PersistedLogId{term:2,node_id:1,index:10};
+  let qkey=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1,&target.scope_id).unwrap();
+  let genuine=db.read_view().unwrap().read(Family::State,&qkey).unwrap().unwrap();
+  let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&genuine).unwrap();
+  let mut future=q.clone();future.activated=PersistedLogId{term:incoming.term,node_id:incoming.node_id,..q.activated};
+  let corrupt=future.encode().unwrap();
+  assert!(future.activated.index<prior_id.index&&future.activated.at_or_before(incoming));
+  let mut b=AtomicBatch::new(limits);b.put(Family::State,&qkey,&corrupt).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  let selected_limits=super::super::typed_apply::ApplyLimits{max_anchors:10,max_receipt_bytes:32768,scan_records:64,scan_bytes:1024*1024};
+  let actual_gate=|prior|{
+   let view=db.read_view().unwrap();let mut selected=Selected::at_prior(&view,1,prior,membership.clone(),selected_limits);
+   selected.active_route(&target.scope_id).unwrap().is_some()
+  };
+  assert!(!actual_gate(prior_id));
+  // A byte-exact hot original receipt must not be disclosed by a future
+  // selected route. Exercise the actual stage entrypoint, then commit only
+  // the enclosing test marker and confirm original rows are untouched.
+  let root_route=scope(ROOT_DIRECTORY_SCOPE).binding().unwrap();
+  let transport=|route:&MetaScopeRoute|meta_protocol::source_transport_model::SourceTransportActor::from_selected(
+   &RootActorRole::Coordinator,root_route.clone(),registry.clone(),route,cert,&actor.encode(5).unwrap(),&process.encode(5).unwrap(),prior_id).unwrap();
+  let owner=source_publication_model::DdlExecutionOwner{execution_id:"query".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fence:3,coordinator_certificate_sha256:cert,coordinator_enrollment_revision:5};
+  let mut command=SourceAuthorityCommand{route:target.clone(),operation_id:b"query".to_vec(),absolute_deadline:t(15),
+   intent:SourceIntent::RevokeInsertRestrict(source_publication_model::RevokeSourceIntent{owner:owner.clone(),table:meta_protocol::source_acl_model::TableIdentity{tenant:"tenant".into(),catalog:"lake".into(),schema:"raw".into(),table:"t".into()},actor_principal:"owner".into(),target_role:"writer".into(),subject_attestation_sha256:[11;32]}),intent_sha256:[0;32],observed_at:t(3),activation_version:5,archive_evidence:None,transport_actor:transport(&target)};
+  command.intent_sha256=command.digest().unwrap();command.validate().unwrap();
+  let source_receipt=OperationReceipt::SourceAuthority(SourceAuthorityReceipt{operation_id:command.operation_id.clone(),intent_sha256:command.intent_sha256,applied_revision:6,absolute_deadline:command.absolute_deadline,outcome:SourceOutcome::RevokedInsert{removed_count:1,authorization_revision:2,recorded_at:t(2)}});
+  let source_key=state_model::receipt_key(1,&target.scope_id,&command.operation_id).unwrap();let source_raw=source_receipt.encode(32768).unwrap();
+
+  let membership_limits=meta_protocol::storage_model::MembershipLimits{max_configs:2,max_voters_per_config:8,max_nodes:8,max_endpoint_bytes:1024,max_payload_bytes:32768};
+  let snapshot_limits=meta_protocol::snapshot_model::SnapshotLimits{membership:membership_limits,supported_features:u64::MAX,max_manifest_bytes:65536,max_records:4096,max_stream_bytes:16*1024*1024,max_key_bytes:4096,max_value_bytes:128*1024};
+  let crypto=rustls::crypto::aws_lc_rs::default_provider();
+  let mut b=AtomicBatch::new(limits);b.put(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY,&membership.encode(membership_limits).unwrap()).unwrap();
+  b.put(Family::Auxiliary,&source_key,&source_raw).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  let mut b=AtomicBatch::new(limits);
+  {let view=db.read_view().unwrap();let response=stage_source_authority(&view,1,Some(prior_id),incoming,&command,&mut b,selected_limits,snapshot_limits,&crypto).unwrap();
+   assert!(matches!(response,TypedResponse::SourceAuthorityRejected{reason:SourceAuthorityRejection::StaleRoute,..}));}
+  b.put(Family::HardState,b"source-prior-test-marker",b"applied").unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  {let view=db.read_view().unwrap();assert_eq!(view.read(Family::Auxiliary,&source_key).unwrap(),Some(source_raw));
+   assert!(view.read(Family::State,&source_domain_budget_key(1).unwrap()).unwrap().is_none());}
+  let mut b=AtomicBatch::new(limits);b.put(Family::State,&qkey,&genuine).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  assert!(actual_gate(prior_id));assert!(actual_gate(incoming)); // genuine prior survives normal leader change
   assert!(!check(t(1),membership.clone())); // observed before committed registry clock
   let mut wrong=membership.clone();wrong.membership.nodes[0].1="other:1".into();assert!(!check(t(3),wrong));
   let mut b=AtomicBatch::new(limits);b.put(Family::State,&clock_key,&state_model::encode_clock(t(0),6).unwrap()).unwrap();
