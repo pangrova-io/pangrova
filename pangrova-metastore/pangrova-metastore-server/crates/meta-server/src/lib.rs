@@ -20,3 +20,4 @@ mod user_admission;
 pub mod root_emergency_operator;
 pub mod observability;
 pub mod readiness_probe;
+pub mod genesis_bundle;

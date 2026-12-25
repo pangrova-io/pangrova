@@ -57,10 +57,14 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    object store as a separate dependency when configured, not a replacement for
    the local writable disks of consensus voters.
 5. **An explicit service lifecycle.** Start only from the authorized state for
-   that installation. Ordinary serving expects an already admitted store and
-   must not create one on error. Preserve the original directories and identities
-   across a restart. The supervisor must allow the configured shutdown window to
-   complete. Deployment or restart must not automatically change voter membership.
+   that installation. Generate canonical unsigned genesis and manifest-body bytes
+   offline with `meta-server prepare-genesis <spec.json> <genesis-out> <manifest-body-out>`,
+   sign `<manifest-body-out>` externally with the operator Ed25519 key, and
+   initialize fresh voters with `fresh-root`. Ordinary `serve` expects an already
+   admitted store and must not create one on error. Preserve the original
+   directories and identities across a restart. The supervisor must allow the
+   configured shutdown window to complete. Deployment or restart must not
+   automatically change voter membership.
 
 The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
 defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)
