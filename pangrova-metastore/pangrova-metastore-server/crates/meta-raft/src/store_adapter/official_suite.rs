@@ -345,7 +345,7 @@ mod concrete {
     }
     #[inline(never)]
     fn actual_streamed_snapshot_body()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(async move{
-        use crate::state_machine::{SnapshotGrantIdentity,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
+        use crate::state_machine::{SnapshotGrantIdentity,SnapshotArchiveAuthority,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
         use crate::{live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
         use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::{InstantValue,TypedCommand},execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome},state_model::{self,ReceiptBudget},storage_model::PersistedLogId,root_directory_model::{self,FEATURE_ROOT_DIRECTORY,ROOT_DIRECTORY_SCOPE},receipt_archive_model::retention::ArchiveRetentionPolicy,snapshot_admin_role::{RoleAction,RoleIntent,ScopedAdminRoleCommand,GrantAction,GrantIntent,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,ScopedArchiveAuthority}};
         use meta_storage::Family;
@@ -451,9 +451,21 @@ mod concrete {
         let leader_current_rows=leader.qualification_records().await.unwrap();
         drop(copies);drop(third);drop(db3);drop(third_dir); // no concurrent owner for destination identity
         struct Clock;impl crate::state_machine::TrustedReadClock for Clock{fn now(&self)->io::Result<InstantValue>{Ok(admin::t(1031))}}
-        let runtime=GroupRecoveryRuntime{placement:places[0].clone(),clock:Arc::new(Clock),crypto:crypto.clone(),authority:execution.root.qualification_archive_authority(),local:execution.root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
+        let floor_observation=execution.root.qualification_refreshable_floor_observation();
+        let runtime=GroupRecoveryRuntime{placement:places[0].clone(),clock:Arc::new(Clock),crypto:crypto.clone(),authority:floor_observation.clone(),local:execution.root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
         leader.arm_live(db1.clone(),LiveHorizon::new(10_000,100).unwrap(),runtime).await.unwrap();
         let make_deadline=||crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1030),admin::t(1300),std::time::Duration::from_secs(120)).unwrap();
+        let prior_selector=db1.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap();
+        let stale_hydration=leader.plan_floor_hydration(make_deadline()).await.unwrap().unwrap();
+        let stale=stale_hydration.execute().await.err().expect("stale original provider observation must fail");
+        assert!(stale.to_string().contains("floor provider retention observation stale before current session"),"{stale}");
+        assert_eq!(db1.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap(),prior_selector);
+        assert_eq!(leader.applied_state().await.unwrap().0,Some(leader_current));
+        assert_eq!(leader.qualification_records().await.unwrap(),leader_current_rows);
+        // The original sealed floor, immutable references and exact selected
+        // grants remain unchanged; independently observe them at current time.
+        floor_observation.refresh(&leader,&places[0],admin::t(1031),c.entry.membership).await;
+        let make_stream=||crate::state_machine::read_deadline::SnapshotStreamDeadline::new(make_deadline(),Arc::new(Clock));
         let hydration=leader.plan_floor_hydration(make_deadline()).await.unwrap().unwrap();let prepared=hydration.execute().await.unwrap();leader.publish_floor_hydration(prepared).await.unwrap();
         {let mut b=leader.get_snapshot_builder().await;let selected=b.build_snapshot().await.unwrap();assert_eq!(selected.meta.last_log_id,Some(captured_id));}
         let peer=execution.root.peer.clone();
@@ -465,8 +477,8 @@ mod concrete {
         let empty_dir=root.child(4).unwrap();let directory=GroupDirectory::new(&empty_dir.0,OsStr::new("data")).unwrap();
         let (empty_db,mut empty)=StateMachine::create_new(&directory,&destination,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,Arc::new(Semaphore::new(2)),crypto.clone()).await.unwrap();
         let receiver=empty.snapshot_receiver(CHUNK as u64).await.unwrap();let foreign=leader.snapshot_receiver(CHUNK as u64).await.unwrap();assert!(!receiver.same_owner(&foreign));drop(foreign);
-        let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
-        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(empty.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(empty.applied_state().await.unwrap().0,None);
+        let mut stream=make_stream();let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk,&mut stream).await.unwrap();}
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),&mut stream).await.unwrap();assert!(empty.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(empty.applied_state().await.unwrap().0,None);
         drop(receiver);drop(empty);drop(empty_db);drop(empty_dir);
         // A real historical target, individually replayed from the exact
         // signed original Genesis and committed typed log prefix.
@@ -475,21 +487,68 @@ mod concrete {
         capture_setup_replay(&mut target,&entries[..before_grants]).await;assert_eq!(target.applied_state().await.unwrap().0,Some(preceding));
         let receiver=target.snapshot_receiver(CHUNK as u64).await.unwrap();
         let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
-        let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
-        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("snapshot exact selected grant absent"));assert_eq!(target.applied_state().await.unwrap().0,Some(preceding));
+        let mut stream=make_stream();let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk,&mut stream).await.unwrap();}
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),&mut stream).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("snapshot exact selected grant absent"));assert_eq!(target.applied_state().await.unwrap().0,Some(preceding));
         capture_setup_replay(&mut target,&entries[before_grants..after_grants]).await;assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
-        assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();let(_,chunk)=source.next_chunk().unwrap().unwrap();assert!(broken.chunk(1,chunk.clone()).await.is_err());
-        let mut wrong=digest;wrong[0]^=1;let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();receive=receive.chunk(0,chunk).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        assert!(receive.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        let mut stream=make_stream();assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest,&mut stream).await.is_err());
+        let mut stream=make_stream();let broken=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();let(_,chunk)=source.next_chunk().unwrap().unwrap();assert!(broken.chunk(1,chunk.clone(),&mut stream).await.is_err());
+        let mut stream=make_stream();let mut wrong=digest;wrong[0]^=1;let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong,&mut stream).await.unwrap();receive=receive.chunk(0,chunk,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk,&mut stream).await.unwrap();}
+        assert!(receive.finish(destination.clone(),peer.clone(),authority.clone(),&mut stream).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        // Hold each real physical queue after the exact whole artifact has
+        // been received. Timeout must return while the queue is still held;
+        // no provider permission or selector/Apply publication is inferred.
+        let held_selection=target_db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
+        // Actual physical stream begin and chunk queues, and wall rollback
+        // across two original chunks while still above initial wall time.
+        let short=||crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1030),admin::t(1300),Duration::from_secs(1)).unwrap();
+        let held=receiver.qualification_storage_permits().acquire_many_owned(2).await.unwrap();
+        let mut stream=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(short(),Arc::new(Clock));
+        let error=tokio::time::timeout(Duration::from_secs(3),receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream)).await.expect("begin stayed queued past original deadline").err().unwrap();
+        assert_eq!(error.kind(),io::ErrorKind::TimedOut);drop(held);
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
+        let mut stream=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(short(),Arc::new(Clock));let queued=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();
+        let(offset,chunk)=source.next_chunk().unwrap().unwrap();let held=receiver.qualification_storage_permits().acquire_many_owned(2).await.unwrap();
+        let error=tokio::time::timeout(Duration::from_secs(3),queued.chunk(offset,chunk,&mut stream)).await.expect("chunk stayed queued past original deadline").err().unwrap();
+        assert_eq!(error.kind(),io::ErrorKind::TimedOut);drop(held);
+        struct DirectedClock(std::sync::atomic::AtomicI64);impl crate::state_machine::TrustedReadClock for DirectedClock{fn now(&self)->io::Result<InstantValue>{Ok(admin::t(self.0.load(std::sync::atomic::Ordering::Acquire)))}}
+        let wall=Arc::new(DirectedClock(std::sync::atomic::AtomicI64::new(1031)));let mut stream=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(make_deadline(),wall.clone());
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let receiving=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();
+        wall.0.store(1032,std::sync::atomic::Ordering::Release);let(offset,chunk)=source.next_chunk().unwrap().unwrap();let receiving=receiving.chunk(offset,chunk,&mut stream).await.unwrap();
+        wall.0.store(1031,std::sync::atomic::Ordering::Release);let(offset,chunk)=source.next_chunk().unwrap().unwrap();assert!(receiving.chunk(offset,chunk,&mut stream).await.err().unwrap().to_string().contains("snapshot stream clock regressed"));
+        assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));assert_eq!(target_db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),held_selection);
+        for pool in [receiver.qualification_storage_permits(),authority.provider_io_permits()]{
+            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
+            let short=crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1030),admin::t(1300),Duration::from_secs(5)).unwrap();
+            let mut stream=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(short,Arc::new(Clock));
+            let mut queued=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){queued=queued.chunk(offset,chunk,&mut stream).await.unwrap();}
+            let held=pool.acquire_many_owned(2).await.unwrap();
+            let error=tokio::time::timeout(Duration::from_secs(10),queued.finish(destination.clone(),peer.clone(),authority.clone(),&mut stream)).await.expect("finalization stayed queued beyond original deadline").err().unwrap();
+            assert_eq!(error.kind(),io::ErrorKind::TimedOut);assert!(error.to_string().contains("snapshot stream permit deadline"),"{error}");drop(held);
+            assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));assert_eq!(target_db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),held_selection);
+        }
+        // Same sealed genuine historical snapshot and provider proof. The
+        // final peer-authority sample advances after provider verification;
+        // clock rollback while queued for actual selector must still deny.
+        let held_rows=target.qualification_records().await.unwrap();
+        let wall=Arc::new(DirectedClock(std::sync::atomic::AtomicI64::new(1031)));
+        let mut stream=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(make_deadline(),wall.clone());
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
+        let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk,&mut stream).await.unwrap();}
+        let mut owned=receive.finish(destination.clone(),peer.clone(),authority.clone(),&mut stream).await.unwrap();
+        wall.0.store(1032,std::sync::atomic::Ordering::Release);stream.check().unwrap();owned.advance_stream_deadline(&stream).unwrap();
+        wall.0.store(1031,std::sync::atomic::Ordering::Release);
+        let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains("expired before physical selector commit"),"{denial}");
+        assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));assert_eq!(target_db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),held_selection);
+        assert_eq!(target.qualification_records().await.unwrap(),held_rows);
         let mut stale=identities.clone();stale[0]=SnapshotGrantIdentity{sha256:[9;32],..stale[0].clone()};
         for(scope_grants,clock,expire,reason)in[(stale,admin::t(1031),None,"snapshot exact selected grant absent"),(identities.clone(),admin::t(1190),None,"unavailable"),(identities.clone(),admin::t(1031),Some((3,admin::t(1190))),"expired before physical selector commit")]{
             let auth=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:scope_grants,clock,expire_on_sample:expire});
-            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-            let owned=receive.finish(destination.clone(),peer.clone(),auth,make_deadline()).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut stream=make_stream();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk,&mut stream).await.unwrap();}
+            let owned=receive.finish(destination.clone(),peer.clone(),auth,&mut stream).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         }
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        let owned=receive.finish(destination.clone(),peer,authority,make_deadline()).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut stream=make_stream();let mut receive=receiver.begin(&meta,manifest,bytes,digest,&mut stream).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk,&mut stream).await.unwrap();}
+        let owned=receive.finish(destination.clone(),peer,authority,&mut stream).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
         assert_eq!(target.applied_state().await.unwrap().0,Some(captured_id));assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
         let installed_rows=target.qualification_records().await.unwrap();drop(receiver);drop(target);drop(target_db);drop(target_dir);
         // Independently replay the same original typed commands to the

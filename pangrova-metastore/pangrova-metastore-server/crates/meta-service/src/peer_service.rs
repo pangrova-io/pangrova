@@ -20,6 +20,9 @@ fn peer_error(e:io::Error)->Status{
         io::ErrorKind::InvalidData=>Status::invalid_argument("invalid peer frame"),
         _=>Status::unavailable("peer operation unavailable")}
 }
+fn snapshot_peer_error(e:io::Error)->Status{
+    if e.kind()==io::ErrorKind::TimedOut{Status::deadline_exceeded("snapshot ingress deadline")}else{peer_error(e)}
+}
 /// The actual committed directory resolver is supplied at trusted server
 /// composition. This port is intentionally not implemented with a static
 /// config roster, cached caller claims, SQL identity or default grant.
@@ -385,13 +388,13 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let meta=SnapshotMetaOf::<MetaConfig>{last_log_id:optional_id(header.last_log_id)?,last_membership:membership};
         let sha:[u8;32]=header.artifact_sha256.try_into().map_err(|_|invalid("raw artifact SHA-256 length"))?;
         let mut receive=slot.ingress.begin_snapshot(&context,vote(required(header.vote,"vote presence")?)?,meta,
-            header.canonical_snapshot_manifest,required(header.artifact_bytes,"artifact byte count presence")?,sha,deadline,self.clock.clone()).await.map_err(peer_error)?;
+            header.canonical_snapshot_manifest,required(header.artifact_bytes,"artifact byte count presence")?,sha,deadline,self.clock.clone()).await.map_err(snapshot_peer_error)?;
         while let Some(frame)=tokio::time::timeout_at(deadline.monotonic_end(),stream.message()).await.map_err(|_|Status::deadline_exceeded("snapshot ingress deadline"))??{
             let Some(Value::Chunk(chunk))=frame.value else{return Err(invalid("unexpected second peer snapshot header or absent chunk"))};
             if chunk.data.is_empty()||chunk.data.len()>slot.limits.max_chunk_bytes{return Err(invalid("peer snapshot chunk size"))}
-            receive=receive.write_chunk(required(chunk.offset,"snapshot chunk offset presence")?,chunk.data).await.map_err(peer_error)?;
+            receive=receive.write_chunk(required(chunk.offset,"snapshot chunk offset presence")?,chunk.data).await.map_err(snapshot_peer_error)?;
         }
-        let SnapshotResponse{vote}=slot.ingress.finish_snapshot(&context,receive).await.map_err(peer_error)?;
+        let SnapshotResponse{vote}=slot.ingress.finish_snapshot(&context,receive).await.map_err(snapshot_peer_error)?;
         Ok(wire::PeerSnapshotResponse{vote:Some(encode_vote(vote))})
     }
     /// Dedicated private peer-only listener, actual TLS with required client

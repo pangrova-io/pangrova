@@ -44,13 +44,12 @@ pub struct PeerTransportLimits{
 pub struct PeerSnapshotReceive{
     inner:SnapshotReceive,vote:openraft::type_config::alias::VoteOf<MetaConfig>,
     meta:openraft::type_config::alias::SnapshotMetaOf<MetaConfig>,peer:crate::peer::VerifiedPeer,
-    deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
+    deadline:crate::state_machine::read_deadline::SnapshotStreamDeadline,
 }
 impl PeerSnapshotReceive{
     pub async fn write_chunk(mut self,offset:u64,bytes:Vec<u8>)->io::Result<Self>{
-        self.deadline.check(self.clock.now()?,None).map_err(|_|io::Error::other("snapshot ingress deadline"))?;
-        self.inner=tokio::time::timeout_at(self.deadline.end,self.inner.chunk(offset,bytes)).await.map_err(err)??;
-        self.deadline.check(self.clock.now()?,None).map_err(|_|io::Error::other("snapshot ingress deadline"))?;Ok(self)
+        self.inner=self.inner.chunk(offset,bytes,&mut self.deadline).await?;
+        self.deadline.check()?;Ok(self)
     }
 }
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -666,29 +665,34 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
         meta:openraft::type_config::alias::SnapshotMetaOf<MetaConfig>,manifest:Vec<u8>,bytes:u64,sha:[u8;32],
         deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
         ->io::Result<PeerSnapshotReceive>{
-        let peer=self.authority.authorize(context,&self.group.placement).await?;
+        let mut deadline=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(deadline,clock);
+        let peer=deadline.wait(self.authority.authorize(context,&self.group.placement),"snapshot initial peer authorization deadline").await?;
         self.group.guard.snapshot(&self.group.placement,&peer,&vote,&meta)?;
-        self.group.state.require_snapshot_ingress(self.group.receiver.db_for_startup()).await?;
-        deadline.check(clock.now()?,None).map_err(|_|io::Error::other("snapshot ingress deadline"))?;
-        let inner=tokio::time::timeout_at(deadline.end,self.group.receiver.begin(&meta,manifest,bytes,sha)).await.map_err(err)??;
-        Ok(PeerSnapshotReceive{inner,vote,meta,peer,deadline,clock})
+        self.group.state.require_snapshot_ingress(self.group.receiver.db_for_startup(),&mut deadline).await?;
+        let inner=self.group.receiver.begin(&meta,manifest,bytes,sha,&mut deadline).await?;
+        deadline.check()?;Ok(PeerSnapshotReceive{inner,vote,meta,peer,deadline})
     }
-    pub async fn finish_snapshot(&self,context:&A::Context,receive:PeerSnapshotReceive)
+    pub async fn finish_snapshot(&self,context:&A::Context,mut receive:PeerSnapshotReceive)
         ->io::Result<openraft::raft::SnapshotResponse<MetaConfig>>{
         if !self.group.receiver.same_owner(receive.inner.receiver()){return Err(io::Error::other("snapshot stream belongs to another physical receiver"))}
-        let peer=self.authority.authorize(context,&self.group.placement).await?;
+        let finalization=&mut receive.deadline;
+        let peer=finalization.wait(self.authority.authorize(context,&self.group.placement),"snapshot finalization peer deadline").await?;
         if peer!=receive.peer{return Err(io::Error::other("snapshot source authority changed during transfer"))}
         self.group.guard.snapshot(&self.group.placement,&peer,&receive.vote,&receive.meta)?;
-        let data=receive.inner.finish(self.group.placement.clone(),peer.clone(),self.archive_authority.clone(),receive.deadline).await?;
-        receive.deadline.check(receive.clock.now()?,None).map_err(|_|io::Error::other("snapshot ingress deadline"))?;
+        let mut data=receive.inner.finish(self.group.placement.clone(),peer.clone(),self.archive_authority.clone(),finalization).await?;
+        finalization.check()?;
         // Revalidate actual current authority after disk verification as well.
-        if self.authority.authorize(context,&self.group.placement).await?!=peer{return Err(io::Error::other("snapshot source authority changed after verification"))}
-        receive.deadline.check(receive.clock.now()?,None).map_err(|_|io::Error::other("snapshot ingress deadline"))?;
+        let current=finalization.wait(self.authority.authorize(context,&self.group.placement),"snapshot finalization peer deadline").await?;
+        if current!=peer{return Err(io::Error::other("snapshot source authority changed after verification"))}
+        finalization.check()?;data.advance_stream_deadline(finalization)?;
         self.group.raft.install_full_snapshot(receive.vote,openraft::type_config::alias::SnapshotOf::<MetaConfig,SnapshotData>{meta:receive.meta,snapshot:data}).await.map_err(err)
     }
     pub async fn wait_for_recovery(&self,timeout:Duration)->io::Result<()>{self.group.wait_for_recovery(timeout).await}
     pub async fn shutdown(&self)->io::Result<()>{self.group.shutdown().await}
     #[cfg(test)] pub(crate) fn qualification_raft(&self)->ActualRaft{self.group.qualification_raft()}
+    #[cfg(test)] pub(crate) fn qualification_peer_queue<B:PeerAuthorizer>(&self,authority:B)->PeerIngress<B>{
+        self.group.bind_peer_authority(authority,self.archive_authority.clone())
+    }
 }
 
 mod root_backup_provider;

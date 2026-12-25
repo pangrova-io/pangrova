@@ -209,6 +209,28 @@ impl ApplyCore {
         }).await.map_err(|e|{failure_check.db.quarantine();ioerr(e)})?
     }
 
+    /// The original state gate and physical semaphore, with the one stream
+    /// deadline checked in both queues and on the owned blocking worker.
+    /// Only the fixed ingress validation/selected-aware artifact GC uses this.
+    pub(super) async fn run_snapshot_stream<T,F>(&self,deadline:&mut super::read_deadline::SnapshotStreamDeadline,f:F)->io::Result<T>
+    where T:Send+'static,F:FnOnce(&Inner)->io::Result<T>+Send+'static{
+        let owned=self.0.clone();let permit=deadline.acquire(owned.permits.clone()).await?;
+        let failure_check=owned.clone();let mut worker=(*deadline).clone();
+        let (result,observed)=tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            let _guard=loop{
+                worker.check()?;
+                match owned.gate.try_lock(){
+                    Ok(guard)=>break guard,
+                    Err(std::sync::TryLockError::Poisoned(_))=>{owned.db.quarantine();return Err(error("state owner serialization gate poisoned"))},
+                    Err(std::sync::TryLockError::WouldBlock)=>std::thread::sleep(worker.deadline().remaining_monotonic().min(std::time::Duration::from_millis(1))),
+                }
+            };
+            worker.check()?;let result=f(&owned)?;worker.check()?;Ok::<_,io::Error>((result,worker))
+        }).await.map_err(|e|{failure_check.db.quarantine();ioerr(e)})??;
+        *deadline=observed;deadline.check()?;Ok(result)
+    }
+
     pub(super) fn host_permits(&self)->Arc<Semaphore>{self.0.permits.clone()}
     pub(crate) async fn applied_state(&self)->io::Result<Applied>{
         self.run(|inner|{

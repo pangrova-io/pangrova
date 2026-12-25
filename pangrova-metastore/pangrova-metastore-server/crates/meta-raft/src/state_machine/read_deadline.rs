@@ -8,6 +8,50 @@ use tokio::time::Instant;
 pub enum DeadlineFailure{Exceeded,ClockRegressed}
 #[derive(Clone,Copy,Debug)]
 pub struct ReadDeadline{pub(crate) start_wall:InstantValue,pub(crate) absolute:InstantValue,pub(crate) end:Instant}
+/// Local lifetime of one original peer snapshot stream, beginning before
+/// the first peer authorization. It does not
+/// issue new time or authority; every queue and phase reuses the very same
+/// original absolute/monotonic limit and non-regressing trusted clock.
+#[derive(Clone)]
+pub(crate) struct SnapshotStreamDeadline{
+ deadline:ReadDeadline,clock:std::sync::Arc<dyn super::TrustedReadClock>,observed:Option<InstantValue>,
+}
+impl SnapshotStreamDeadline{
+ pub(crate) fn new(deadline:ReadDeadline,clock:std::sync::Arc<dyn super::TrustedReadClock>)->Self{Self{deadline,clock,observed:None}}
+ pub(crate) fn deadline(&self)->ReadDeadline{self.deadline}
+ // Advance only from the exact same physically owned stream. Never
+ // replace its original clock, absolute deadline or monotonic start.
+ pub(crate) fn advance_from(&mut self,next:&Self)->std::io::Result<()>{
+  if !std::sync::Arc::ptr_eq(&self.clock,&next.clock)||self.deadline.start_wall!=next.deadline.start_wall||
+   self.deadline.absolute!=next.deadline.absolute||self.deadline.end!=next.deadline.end||
+   next.observed.is_none()||self.observed.is_some_and(|prior|next.observed.is_none_or(|v|v<prior)){
+   return Err(std::io::Error::other("snapshot stream deadline identity or observation changed"))
+  }
+  self.observed=next.observed;Ok(())
+ }
+ pub(crate) fn check(&mut self)->std::io::Result<()>{
+  let wall=self.clock.now()?;
+  if wall.nano%1000!=0{return Err(std::io::Error::other("snapshot stream clock is not canonical"))}
+  self.deadline.check(wall,self.observed).map_err(|failure|match failure{
+   DeadlineFailure::Exceeded=>std::io::Error::new(std::io::ErrorKind::TimedOut,"snapshot stream deadline"),
+   DeadlineFailure::ClockRegressed=>std::io::Error::other("snapshot stream clock regressed"),
+  })?;self.observed=Some(wall);Ok(())
+ }
+ /// Only pure asynchronous queue waits use timeout_at. Physical work
+ /// carries the same deadline and joins its owned blocking operation.
+ pub(crate) async fn wait<T>(&mut self,future:impl std::future::Future<Output=std::io::Result<T>>,message:&'static str)->std::io::Result<T>{
+  self.check()?;
+  let result=tokio::time::timeout_at(self.deadline.end,future).await.map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,message))??;
+  self.check()?;Ok(result)
+ }
+ pub(crate) async fn acquire(&mut self,semaphore:std::sync::Arc<tokio::sync::Semaphore>)->std::io::Result<tokio::sync::OwnedSemaphorePermit>{
+  self.check()?;
+  let permit=tokio::time::timeout_at(self.deadline.end,semaphore.acquire_owned()).await
+   .map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"snapshot stream permit deadline"))?
+   .map_err(std::io::Error::other)?;
+  self.check()?;Ok(permit)
+ }
+}
 /// One configured local maintenance operation and its real polling interval.
  /// Bounds scheduling only, never a write/clock/retention authority.
  pub const RECOVERY_MAINTENANCE_POLL_MILLIS:u64=2_000;

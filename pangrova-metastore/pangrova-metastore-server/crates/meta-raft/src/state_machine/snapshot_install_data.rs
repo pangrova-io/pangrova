@@ -48,9 +48,9 @@ impl WitnessedArchiveReader for Session{
 impl AuthorizedSnapshotArchiveReader for Session{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{self.0.require_current_scope(route,root,manifest,applied)}
 }
-pub(super) struct FinalGrantCheck{pub(super) grants:Vec<SnapshotGrantIdentity>,pub(super) observed_at:InstantValue,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline}
+pub(super) struct FinalGrantCheck{pub(super) grants:Vec<SnapshotGrantIdentity>,pub(super) observed_at:InstantValue,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,stream:super::read_deadline::SnapshotStreamDeadline}
 impl FinalGrantCheck{
- pub(super) fn require_live(&mut self,minimum:Option<InstantValue>)->io::Result<()>{let now=self.clock.now()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,Some(self.observed_at)).is_err()||minimum.is_some_and(|d|now>=d){return Err(err("snapshot original grant expired or clock regressed before selector commit"))}self.observed_at=now;Ok(())}
+ pub(super) fn require_live(&mut self,minimum:Option<InstantValue>)->io::Result<()>{self.stream.check()?;let now=self.clock.now()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,Some(self.observed_at)).is_err()||minimum.is_some_and(|d|now>=d){return Err(err("snapshot original grant expired or clock regressed before selector commit"))}self.observed_at=now;self.stream.check()}
 }
 pub(super) struct IncomingProof{proof:VerifiedSnapshotArchive,session:Session,grants:Vec<SnapshotGrantIdentity>,last_observed:Option<InstantValue>,permits:Arc<tokio::sync::Semaphore>,deadline:super::read_deadline::ReadDeadline}
 impl IncomingProof{
@@ -61,14 +61,14 @@ impl IncomingProof{
  /// Consume the exact one-use provider proof OUTSIDE the state/write gate.
  /// The selector subsequently compares exact original local grants/role and
  /// checks only the same local clock under the original pre-WAL gate.
- pub(super) fn consume(mut self,manifest:&[u8],limits:SnapshotLimits)->io::Result<FinalGrantCheck>{
+ pub(super) fn consume(mut self,manifest:&[u8],limits:SnapshotLimits,stream:super::read_deadline::SnapshotStreamDeadline)->io::Result<FinalGrantCheck>{
   let current=self.session.0.local_grants()?;
   if current!=self.grants{return Err(err("snapshot install original authorization grant changed"))}
   self.proof.consume_for_selector(manifest,limits,&mut self.session).map_err(err)?;
   if self.session.0.local_grants()?!=self.grants{return Err(err("snapshot install grant changed during final role check"))}
   let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,self.last_observed).is_err(){return Err(err("snapshot install actor clock not canonical or regressed"))}
   let clock=self.session.0.local_clock();
-  Ok(FinalGrantCheck{grants:self.grants,observed_at:now,clock,deadline:self.deadline})
+  Ok(FinalGrantCheck{grants:self.grants,observed_at:now,clock,deadline:self.deadline,stream})
  }
 }
 pub(super) enum Provenance{
@@ -124,18 +124,27 @@ impl SnapshotData{
   proof.require_route_roster(grants.iter().map(|g|&g.route)).map_err(err)?;
   Ok(Self{physical,provenance:Provenance::IncomingPending(IncomingProof{proof,session,grants,last_observed:None,permits:authority.provider_io_permits(),deadline}),advertisement:None})
  }
- pub(super) async fn qualify_for_install(self,limits:SnapshotLimits)->io::Result<Self>{
+ pub(super) async fn qualify_for_install(self,limits:SnapshotLimits,finalization:&mut super::read_deadline::SnapshotStreamDeadline)->io::Result<Self>{
   let Self{physical,provenance,advertisement}=self;
   let Provenance::IncomingPending(mut pending)=provenance else{return Ok(Self{physical,provenance,advertisement})};
-  let permit=pending.permits.clone().acquire_owned().await.map_err(err)?;
-  tokio::task::spawn_blocking(move||{
-   let _permit=permit;
+  let permit=finalization.acquire(pending.permits.clone()).await?;
+  let mut worker=(*finalization).clone();
+  let (verified,observed)=tokio::task::spawn_blocking(move||{
+   let _permit=permit;worker.check()?;
    pending.precheck()?;
-   let final_check=pending.consume(physical.manifest(),limits)?;
+   let mut final_check=pending.consume(physical.manifest(),limits,worker.clone())?;
    // Session is dropped here; final selected state gate has no provider
    // client, network/ReadIndex callback or remote mutable capability.
-   Ok(Self{physical,provenance:Provenance::Incoming(final_check),advertisement:None})
-  }).await.map_err(err)?
+   worker.check()?;final_check.stream.advance_from(&worker)?;Ok::<_,io::Error>((Self{physical,provenance:Provenance::Incoming(final_check),advertisement:None},worker))
+  }).await.map_err(err)??;
+  *finalization=observed;finalization.check()?;
+  let mut verified=verified;verified.advance_stream_deadline(finalization)?;Ok(verified)
+ }
+ /// After the final peer authorization this exact lifetime travels through
+ /// the Raft install queue to the physical pre-WAL grant callback.
+ pub(crate) fn advance_stream_deadline(&mut self,stream:&super::read_deadline::SnapshotStreamDeadline)->io::Result<()>{
+  let Provenance::Incoming(check)=&mut self.provenance else{return Err(err("snapshot stream missing final original grant proof"))};
+  check.stream.advance_from(stream)
  }
  pub(super) fn into_parts(self)->(PhysicalSnapshot,Provenance){(self.physical,self.provenance)}
  pub fn prepare_transfer(self,max_bytes:u64,chunk:usize)->io::Result<SnapshotAdvertisementSource>{

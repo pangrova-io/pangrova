@@ -38,6 +38,30 @@ impl crate::peer::PeerAuthorizer for FixturePeerAuthority{
   }
  }
 }
+/// Actual same physical ingress; only the test's existing exact peer
+/// authorization is held in a separate pure admission queue.
+struct QueuedPeerAuthority{original:FixturePeerAuthority,permits:Arc<Semaphore>,entered:Arc<AtomicUsize>}
+impl crate::peer::PeerAuthorizer for QueuedPeerAuthority{
+ type Context=crate::peer::VerifiedPeer;
+ fn authorize<'a>(&'a self,context:&'a Self::Context,target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<crate::peer::VerifiedPeer>>+Send+'a{async move{
+  self.entered.fetch_add(1,Ordering::SeqCst);
+  let _permit=self.permits.acquire().await.map_err(error)?;crate::peer::PeerAuthorizer::authorize(&self.original,context,target).await
+ }}
+}
+#[inline(never)]
+fn queued_snapshot_authorization<'a>(source:&'a Node,target:&'a FixtureIngress,authority:FixturePeerAuthority)->std::pin::Pin<Box<dyn Future<Output=()>+Send+'a>>{Box::pin(async move{
+ use sha2::{Digest,Sha256};use std::io::Read;
+ let mut original=source.get_snapshot().await.unwrap().expect("actual original Ready snapshot");
+ let manifest=original.snapshot.manifest().to_vec();let mut digest=Sha256::new();let mut bytes=0u64;let mut buffer=[0u8;4096];
+ let reader=original.snapshot.read_handle().unwrap();loop{let n=reader.read(&mut buffer).unwrap();if n==0{break}digest.update(&buffer[..n]);bytes+=n as u64;}
+ assert!(bytes>0);let selected=target.qualification_raft().get_snapshot().await.unwrap().unwrap().meta;
+ let permits=Arc::new(Semaphore::new(1));let held=permits.clone().acquire_owned().await.unwrap();let entered=Arc::new(AtomicUsize::new(0));
+ let peer=authority.voters.get(&1).unwrap().clone();let queued=target.qualification_peer_queue(QueuedPeerAuthority{original:authority,permits,entered:entered.clone()});
+ let wall=now().unwrap();let deadline=ReadDeadline::start_recovery(wall,shift(wall,5),Duration::from_millis(100)).unwrap();
+ let error=tokio::time::timeout(Duration::from_secs(2),queued.begin_snapshot(&peer,openraft::impls::Vote::new_committed(1,1),original.meta,manifest,bytes,digest.finalize().into(),deadline,Arc::new(FixtureClock))).await.expect("first actual peer authorization stayed queued past original deadline").err().unwrap();
+ assert_eq!(entered.load(Ordering::SeqCst),1);assert_eq!(error.kind(),io::ErrorKind::TimedOut);assert!(error.to_string().contains("snapshot initial peer authorization deadline"));drop(held);
+ assert_eq!(target.qualification_raft().get_snapshot().await.unwrap().unwrap().meta,selected);
+})}
 #[derive(Clone)]struct InProcess{
  nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,
  local:crate::peer::VerifiedPeer,guard:crate::peer::PeerFrameGuard,
@@ -198,6 +222,7 @@ async fn readindex_case(){
  eprintln!("actual ReadIndex all physical voters started");
  for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
  let copies:Vec<_>=running.iter().map(|node|node.qualification_raft()).collect();
+ queued_snapshot_authorization(&copies[0],&running[1],authority.clone()).await;
  // Actual peer guard receives transport-authorized fixture identities; a
  // different group and a high vote are denied before either can reach Raft.
  let wrong={let mut p=authority.voters.get(&1).unwrap().clone();p.placement.group_id.push(1);p};

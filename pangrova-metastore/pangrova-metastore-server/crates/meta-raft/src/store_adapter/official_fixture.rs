@@ -8,7 +8,7 @@ use crate::state_machine::{StateMachine,SnapshotData,SnapshotBuilder};
 use crate::store_adapter::StoreReader;
 use futures_util::{Stream,StreamExt,FutureExt,stream};
 use openraft::{OptionalSend,RaftLogReader,entry::RaftEntry,
-    storage::{EntryResponder,RaftLogStorage},impls::{leader_id_adv::LeaderId,BasicNode,Membership},LogId,
+    storage::{EntryResponder,RaftLogStorage,RaftSnapshotBuilder},impls::{leader_id_adv::LeaderId,BasicNode,Membership},LogId,
     type_config::alias::{LogIdOf,StoredMembershipOf,SnapshotMetaOf,SnapshotOf}};
 use std::{sync::atomic::AtomicUsize,panic::AssertUnwindSafe,collections::BTreeMap};
 
@@ -55,16 +55,39 @@ impl FixtureState {
         Ok(())
     }
 }
+// Construct the concrete original futures away from the nested upstream
+// polling frame; report the actual phase/future size, not a synthetic case.
+#[inline(never)]
+fn fixture_future<F:Future>(phase:&'static str,make:impl FnOnce()->F)->std::pin::Pin<Box<F>>{
+    eprintln!("explicit fixture phase {phase} enter");
+    let original=make();
+    eprintln!("explicit fixture phase {phase} concrete future bytes={}",std::mem::size_of_val(&original));
+    Box::pin(original)
+}
+struct FixtureSnapshotBuilder{original:Box<SnapshotBuilder>}
+impl RaftSnapshotBuilder<MetaConfig> for FixtureSnapshotBuilder{
+    type SnapshotData=SnapshotData;
+    async fn build_snapshot(&mut self)->io::Result<SnapshotOf<MetaConfig,SnapshotData>>{
+        let result=fixture_future("build_snapshot",move ||self.original.build_snapshot()).await;
+        eprintln!("explicit fixture phase build_snapshot exit");
+        result
+    }
+}
 impl RaftStateMachine<MetaConfig> for FixtureState {
     type SnapshotData=SnapshotData;
-    type SnapshotBuilder=SnapshotBuilder;
+    type SnapshotBuilder=FixtureSnapshotBuilder;
     async fn applied_state(&mut self)->io::Result<(Option<LogIdOf<MetaConfig>>,StoredMembershipOf<MetaConfig>)>{
+        let result=fixture_future("applied_state",||async move {
         let applied=self.actual.applied_state().await?;
         self.capture_retained(applied.0).await?;
         Ok(applied)
+        }).await;
+        eprintln!("explicit fixture phase applied_state exit");
+        result
     }
     async fn apply<S>(&mut self,mut entries:S)->io::Result<()>
     where S:Stream<Item=Result<EntryResponder<MetaConfig>,io::Error>>+Unpin+OptionalSend {
+        let result=fixture_future("apply",||async move {
         let Some(first)=entries.next().await else {return Ok(())};
         if let (Some(step),Ok((entry,None)))=(self.steps.get(self.cursor),&first) {
             let (applied,_)=self.actual.applied_state().await?;
@@ -86,12 +109,22 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
         // Every ORIGINAL entry, error and responder is passed unchanged.
         // Unknown gap remains rejected by actual production StateMachine.
         self.actual.apply(stream::iter([first]).chain(entries)).await
+        }).await;
+        eprintln!("explicit fixture phase apply exit");
+        result
     }
     async fn try_create_snapshot_builder(&mut self,force:bool)->Option<Self::SnapshotBuilder>{
-        self.actual.try_create_snapshot_builder(force).await
+        let result=fixture_future("try_create_snapshot_builder",move ||self.actual.try_create_snapshot_builder(force)).await;
+        eprintln!("explicit fixture phase try_create_snapshot_builder exit");
+        result.map(|original|FixtureSnapshotBuilder{original:Box::new(original)})
     }
-    async fn get_snapshot_builder(&mut self)->Self::SnapshotBuilder{self.actual.get_snapshot_builder().await}
+    async fn get_snapshot_builder(&mut self)->Self::SnapshotBuilder{
+        let original=fixture_future("get_snapshot_builder",move ||self.actual.get_snapshot_builder()).await;
+        eprintln!("explicit fixture phase get_snapshot_builder exit");
+        FixtureSnapshotBuilder{original:Box::new(original)}
+    }
     async fn install_snapshot(&mut self,m:&SnapshotMetaOf<MetaConfig>,data:SnapshotData)->io::Result<()>{
+        let result=fixture_future("install_snapshot",||async move {
         if std::ptr::eq(self.steps,TRANSFER){
             // Upstream hands the leader's selected local handle directly to
             // another process. Adapt ONLY this exact zero-scope fixture into
@@ -113,20 +146,29 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
             let mut source=data.prepare_transfer(config().snapshot.max_stream_bytes,16)?;
             let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
             let receiver=self.actual.snapshot_receiver(16).await?;
-            let mut incoming=receiver.begin(m,manifest,bytes,digest).await?;
-            while let Some((offset,chunk))=source.next_chunk()?{incoming=incoming.chunk(offset,chunk).await?;}
             let peer=VerifiedPeer{placement:source_placement,process_incarnation:b"official-fixture-voter-1".to_vec(),
                 role:PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:0,index:2}};
             let authority=Arc::new(FixtureSnapshotAuthority{target:dest.clone(),identities:Vec::new(),
                 clock:InstantValue{epoch_second:1000,nano:0},expire_on_sample:None});
             let start=InstantValue{epoch_second:1000,nano:0};let deadline=crate::state_machine::read_deadline::ReadDeadline::start_recovery(start,InstantValue{epoch_second:1120,nano:0},std::time::Duration::from_secs(120)).map_err(|_|io::Error::other("exact transfer fixture deadline"))?;
-            let verified=incoming.finish(dest,peer,authority,deadline).await?;
+            struct Clock(InstantValue);impl crate::state_machine::TrustedReadClock for Clock{fn now(&self)->io::Result<InstantValue>{Ok(self.0)}}
+            let mut finalization=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(deadline,Arc::new(Clock(start)));
+            let mut incoming=receiver.begin(m,manifest,bytes,digest,&mut finalization).await?;
+            while let Some((offset,chunk))=source.next_chunk()?{incoming=incoming.chunk(offset,chunk,&mut finalization).await?;}
+            let verified=incoming.finish(dest,peer,authority,&mut finalization).await?;
             return self.actual.install_snapshot(m,verified).await
         }
         self.actual.install_snapshot(m,data).await
+        }).await;
+        eprintln!("explicit fixture phase install_snapshot exit");
+        result
     }
     async fn get_current_snapshot(&mut self)->io::Result<Option<SnapshotOf<MetaConfig,SnapshotData>>>{
+        let result=fixture_future("get_current_snapshot",||async move {
         self.actual.get_current_snapshot().await
+        }).await;
+        eprintln!("explicit fixture phase get_current_snapshot exit");
+        result
     }
 }
 struct AdaptedBuilder<B> { actual:B, steps:&'static[Step], completed:Arc<AtomicUsize> }

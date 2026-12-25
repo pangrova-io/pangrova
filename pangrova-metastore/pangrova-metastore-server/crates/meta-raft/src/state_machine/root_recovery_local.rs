@@ -560,7 +560,33 @@ pub(crate) mod tests{
   pub(crate) floor:meta_protocol::group_recovery_floor::GroupRecoveryFloor,
   pub(crate) next_index:u64,pub(crate) peer:VerifiedPeer,pub(crate) local:LocalRootRecoveryIdentity,pub(crate) active_scopes:Vec<MetaScopeRoute>,pub(crate) base:InstantValue,original_provider:FixtureRecoveryProvider,
  }
+ /// The fixture's immutable provider bytes and one permit owner never change.
+ /// Only a new observation from the actual selected released floor may update
+ /// the provider session between the explicit stale-negative and positive cases.
+ pub(crate) struct FixtureFloorObservation{
+  provider:std::sync::Mutex<FixtureRecoveryProvider>,
+ }
+ impl FixtureFloorObservation{
+  pub(crate) async fn refresh(&self,sm:&StateMachine,place:&GroupPlacementIdentity,now:InstantValue,member:MembershipLimits){
+   let credential=self.provider.lock().unwrap().facts.credential;
+   let p=place.clone();
+   let actual=sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,credential,now,member)}).await.unwrap();
+   let mut original=self.provider.lock().unwrap();
+   assert_eq!(actual.observed_at,now);
+   assert!(actual.observed_at>original.facts.observed_at);
+   assert!(original.facts.same_authority(&actual));
+   assert_eq!(actual.floor.as_ref().unwrap().backup,original.proof);
+   original.facts=actual;
+  }
+ }
+ impl SnapshotArchiveAuthority for FixtureFloorObservation{
+  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.provider.lock().unwrap().provider_io_permits()}
+  fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{self.provider.lock().unwrap().open(target,peer,manifest,deadline)}
+  fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_floor_recovery(target,local,floor,deadline)}
+  fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_root_recovery(target,peer,manifest,deadline)}
+ }
  impl QualifiedRootFixture{
+  pub(crate) fn qualification_refreshable_floor_observation(&self)->Arc<FixtureFloorObservation>{Arc::new(FixtureFloorObservation{provider:std::sync::Mutex::new(self.original_provider.clone())})}
   pub(crate) fn qualification_archive_authority(&self)->Arc<dyn SnapshotArchiveAuthority>{Arc::new(self.original_provider.clone())}
  }
  /// Same controlled original Ready fixture, actual typed provider admission,
