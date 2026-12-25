@@ -447,19 +447,24 @@ then queries one schema at a time. Select an exact schema if the manifest
 exceeds that limit. One monotonic timeout covers the entire traversal.
 
 ```python
-from pangrova import CatalogCollectionLimits
+import os
 
-with client.iter_tables(("lakehouse",), schema_pattern="raw%", timeout=60) as tables:
-    for namespace, table in tables:
-        print(namespace, table)
+from pangrova import CatalogCollectionLimits, Client
 
-with client.iter_data_files(("lakehouse", "raw", "samples")) as files:
-    for file in files:
-        print(file)
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    with client.iter_tables(("lakehouse",), schema_pattern="raw%", timeout=60) as tables:
+        for namespace, table in tables:
+            print(namespace, table)
 
-# Intentionally collect a small listing; a limit error returns no partial list.
-tables = client.list_tables(("lakehouse", "raw"),
-    limits=CatalogCollectionLimits(max_rows=1000, max_bytes=8 * 1024 * 1024))
+    with client.iter_data_files(("lakehouse", "raw", "samples")) as files:
+        for file in files:
+            print(file)
+
+    # Intentionally collect a small listing; a limit error returns no partial list.
+    tables = client.list_tables(
+        ("lakehouse", "raw"),
+        limits=CatalogCollectionLimits(max_rows=1000, max_bytes=8 * 1024 * 1024),
+    )
 ```
 
 Every `list_*` and `describe_*` convenience call is bounded: the defaults
