@@ -320,9 +320,22 @@ public final class ShowDescribeExecutor {
         CatalogAccess authority = currentAuthority(context);
         List<String> scope = stmt.scope();
         if (scope.isEmpty()) {
+            if (authority == null) {
+                return control.listLive().stream().map(this::controlRow).toList();
+            }
+            String tenantId = context.tenantId();
             return control.listLive().stream()
-                    .filter(record -> authority == null || authority.canSelectTable(
-                            record.catalog(), record.schema(), record.table()))
+                    .filter(record -> {
+                        if (!authority.canSelectTable(record.catalog(), record.schema(), record.table())) {
+                            return false;
+                        }
+                        var snapshot = authority.catalog(record.catalog()).orElseThrow(() ->
+                                new CatalogBackendException(
+                                        "Meta catalog roster changed during metadata read: "
+                                                + record.catalog()));
+                        requireProjectionMatches(snapshot, tenantId);
+                        return true;
+                    })
                     .map(this::controlRow)
                     .toList();
         }
