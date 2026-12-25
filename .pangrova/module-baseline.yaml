@@ -4572,6 +4572,7 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-ai-postgresql
+        - pangrova-metastore-api
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
@@ -4728,6 +4729,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
+        - pangrova-metastore-client
         - pangrova-observability-sdk
         - pangrova-protocol
         - pangrova-security-access
@@ -5565,6 +5567,7 @@ artifacts:
       - org.pangrova.worker.bootstrap
       - org.pangrova.worker.bootstrap.config
       - org.pangrova.worker.bootstrap.lifecycle
+      - org.pangrova.worker.bootstrap.membership
       - org.pangrova.worker.bootstrap.ownership
       - org.pangrova.worker.bootstrap.phase
       - org.pangrova.worker.bootstrap.registration
@@ -5695,6 +5698,7 @@ artifacts:
       - org.pangrova.testing.nativefixture
       - org.pangrova.worker.bootstrap
       - org.pangrova.worker.bootstrap.config
+      - org.pangrova.worker.bootstrap.membership
       - org.pangrova.worker.bootstrap.ownership
       - org.pangrova.worker.bootstrap.phase
       - org.pangrova.worker.bootstrap.registration
@@ -5723,6 +5727,7 @@ artifacts:
       - org.pangrova.worker.result
       - org.pangrova.worker.shuffle
       - org.pangrova.worker.task
+      - org.pangrova.worker.task.admission
       - org.pangrova.worker.task.memory
       - org.pangrova.worker.task.report
       - org.pangrova.worker.transport

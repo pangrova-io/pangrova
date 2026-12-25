@@ -67,6 +67,9 @@ public final class WorkerBootstrap {
             if (metaMembershipFactory != null || refs.metaMembership() != null) {
                 throw new IllegalStateException("Worker Meta membership already configured");
             }
+            if (refs.taskAdmissionAuthority() != null) {
+                throw new IllegalStateException("Worker task admission authority already configured");
+            }
             metaMembershipFactory = checkNotNull(factory, "meta membership factory");
         } finally {
             lifecycle.configured();
@@ -602,7 +605,9 @@ public final class WorkerBootstrap {
     private void startPhases() {
         var incarnation = ensureAdmissionIncarnation();
         if (metaMembershipFactory != null) {
-            refs.setMetaMembership(metaMembershipFactory.apply(incarnation));
+            var membership = metaMembershipFactory.apply(incarnation);
+            refs.setMetaMembership(membership);
+            refs.setTaskAdmissionAuthority(membership);
         }
         observability.initialize(config);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());

@@ -3,11 +3,16 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.metastore.client.WorkerExecutionAuthorityClient;
 import org.pangrova.metastore.client.WorkerMetaMembershipDeployment;
 import org.pangrova.server.bootstrap.MetaClientDeployment;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
+import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
 import org.pangrova.worker.bootstrap.membership.WorkerMembership;
+import org.pangrova.worker.task.admission.TaskAdmissionProof;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -15,7 +20,7 @@ import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
-final class WorkerMetaMembershipAdapter implements WorkerMembership {
+final class WorkerMetaMembership implements WorkerMembership {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -23,9 +28,10 @@ final class WorkerMetaMembershipAdapter implements WorkerMembership {
     private final MetaClientDeployment deployment;
     private final ScheduledExecutorService scheduler;
     private final WorkerMetaMembershipDeployment membership;
+    private final WorkerExecutionAuthorityClient executionAuthority;
     private boolean closed;
 
-    WorkerMetaMembershipAdapter(MetaDeploymentSettings settings, ProcessIncarnationStore process) {
+    WorkerMetaMembership(MetaDeploymentSettings settings, ProcessIncarnationStore process) {
         Objects.requireNonNull(settings, "settings");
         Objects.requireNonNull(process, "process");
         this.deployment = new MetaClientDeployment(settings);
@@ -35,6 +41,8 @@ final class WorkerMetaMembershipAdapter implements WorkerMembership {
             this.scheduler = created;
             this.membership = new WorkerMetaMembershipDeployment(deployment.client(), deployment.route(),
                     process, LEASE, CALL_CAP, RENEWAL, created);
+            this.executionAuthority = deployment.client().workerExecutionAuthority(
+                    deployment.route(), membership.workerRegistryRoute());
         } catch (RuntimeException failure) {
             if (created != null) {
                 created.shutdownNow();
@@ -57,6 +65,38 @@ final class WorkerMetaMembershipAdapter implements WorkerMembership {
     @Override
     public boolean admissionOpen() {
         return membership.admissionOpen();
+    }
+
+    @Override
+    public TaskAdmissionProof verify(TaskAdmissionSealRequest seal) {
+        Objects.requireNonNull(seal, "seal");
+        try {
+            var lease = membership.currentReadyLease();
+            var selected = executionAuthority.read(seal, lease, CALL_CAP);
+            selected.requireFresh();
+            membership.requireSameMembership(lease);
+            membership.currentReadyLease();
+            return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt());
+        } catch (io.grpc.StatusRuntimeException failure) {
+            throw authorityFailure(failure);
+        } catch (IllegalStateException unavailable) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Original Worker hard Meta membership is not ready for task admission", unavailable);
+        } catch (IllegalArgumentException invalid) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Original Worker task selection request is invalid", invalid);
+        }
+    }
+
+    static TaskAdmissionAuthorityException authorityFailure(
+            io.grpc.StatusRuntimeException failure) {
+        var code = failure.getStatus().getCode();
+        if (code == io.grpc.Status.Code.PERMISSION_DENIED) {
+            return new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Meta task selection denied for this Worker incarnation", failure);
+        }
+        return new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                "Meta task admission authority unavailable: " + code, failure);
     }
 
     @Override

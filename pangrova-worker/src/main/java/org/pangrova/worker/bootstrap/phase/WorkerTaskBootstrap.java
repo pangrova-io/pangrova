@@ -321,11 +321,7 @@ public final class WorkerTaskBootstrap {
             WorkerComponentRefs refs,
             TaskManager tm,
             WorkerTaskOwnership ownership) {
-        if (config.coordinatorUrl() != null && !config.coordinatorUrl().isBlank()) {
-            // The task endpoint may become reachable before the first control
-            // handshake completes; reject every task during that window.
-            tm.requireControlEpochHandshake();
-        }
+        configureAdmissionFence(config, refs, tm);
         // F-CHAIN-CACHE-02: wire the recent-file-access tracker so every task
         // submission feeds split paths into the heartbeat-reported sample.
         // Reuse via refs so the heartbeat phase reads the same tracker.
@@ -344,6 +340,19 @@ public final class WorkerTaskBootstrap {
         LOG.info(
                 "event=task_manager_components_wired cancellationPropagator=true");
         startTaskCleanup(config, tm, ownership);
+    }
+
+    /** Meta selection proof replaces the legacy HTTP handshake while keeping the epoch fence armed. */
+    static void configureAdmissionFence(
+            WorkerBootstrapConfig config, WorkerComponentRefs refs, TaskManager tm) {
+        var authority = refs.taskAdmissionAuthority();
+        if (authority != null) {
+            tm.configureMetaTaskAdmission(authority);
+        } else if (config.coordinatorUrl() != null && !config.coordinatorUrl().isBlank()) {
+            // The task endpoint may become reachable before the first control
+            // handshake completes; reject every task during that window.
+            tm.requireControlEpochHandshake();
+        }
     }
 
     /** The task registry owns retention; the bootstrap owner closes its single timer. */

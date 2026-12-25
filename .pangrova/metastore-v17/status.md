@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-25
-- Reference commit: `2c6b4876cf` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `4a03c5a3a8` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -71,7 +71,7 @@ required before Coordinator membership can reach Ready.
 | S22 | P2 | P5 | Paimon native catalog | E | `paimon_head`; production chain not under Meta |
 | S23 | P2 | P5 | Lance native namespace | E | `lance_dataset_root` protocol model; no real chain |
 | S24 | P2 | P2/P5 | External/composite commit | E | transfer/archive proof models; real lost-ACK/concurrency E2E open |
-| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W/V | Production `PangrovaWorkerMain` installs `WorkerMetaMembershipAdapter` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration; wiring tests 18/18 pass. Live production listener `WorkerRegistryService` Register/MarkReady/Renew/Replace/Fence/Drain/Unregister proven by `registry_membership_qualification.rs` (1/1, 216.80s); Java-to-Rust worker registration, task authority, and restart predecessor still open |
+| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W/V | Production `PangrovaWorkerMain` installs `WorkerMetaMembership` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration. With Meta membership, `TaskResource`/`TaskManager` verify the exact canonical task seal through `WorkerExecutionAuthorityClient` using the current Ready lease before any side effect, bind only the verified control epoch while keeping the local fence armed, and fail closed on unavailable/denied/expired proofs; focused Worker/server tests 55/55 pass, Checkstyle 0. Live production listener `WorkerRegistryService` Register/MarkReady/Renew/Replace/Fence/Drain/Unregister proven by `registry_membership_qualification.rs` (1/1, 216.80s); Java-to-Rust live worker registration, Coordinator task-selection emission, and restart predecessor still open |
 | S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; new `registry_membership_qualification.rs` proves live production listener Register -> catalog baseline -> Ready -> Renew -> Drain -> Retire -> Replace, exact receipt resolve, and stale-fence/permission denials over signed-root mTLS; Coordinator production wiring and 2-Coordinator live E2E still open |
 | S27 | P2 | P1/P4 | Global budgets/admission | E | scope budgets + runtime admissions; multi-node budget qualification open |
 | S28 | P2 | P1/P2 | TaskWindow/scope recovery | M/E | only protocol models; TaskWindow runtime not implemented |

@@ -74,7 +74,7 @@ public final class PangrovaWorkerMain {
             if (pangrovaConfig.getOptional(MetaDeploymentOptions.HOST).isPresent()) {
                 var metaDeployment = MetaDeploymentSettings.from(pangrovaConfig);
                 bootstrap.configureMetaMembership(
-                        process -> new WorkerMetaMembershipAdapter(metaDeployment, process));
+                        process -> new WorkerMetaMembership(metaDeployment, process));
                 LOG.info("event=worker_membership_selected type=MetaServer workerId={}", config.workerId());
             }
             try {

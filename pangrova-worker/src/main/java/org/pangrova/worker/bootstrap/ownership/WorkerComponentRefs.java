@@ -733,6 +733,7 @@ public final class WorkerComponentRefs {
     }
 
     private org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership;
+    private org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority;
 
     public org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership() {
         return metaMembership;
@@ -740,6 +741,16 @@ public final class WorkerComponentRefs {
 
     public void setMetaMembership(org.pangrova.worker.bootstrap.membership.WorkerMembership v) {
         this.metaMembership = v;
+    }
+
+    /** Exact Meta task-selection authority sharing the installed hard membership channel. */
+    public org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority() {
+        return taskAdmissionAuthority;
+    }
+
+    public void setTaskAdmissionAuthority(
+            org.pangrova.worker.task.admission.TaskAdmissionAuthority v) {
+        this.taskAdmissionAuthority = v;
     }
 
     public NativeMetricsPublisher nativeMetricsPublisher() {

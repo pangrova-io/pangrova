@@ -3,14 +3,17 @@ package org.pangrova.worker.bootstrap;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.phase.WorkerHeartbeatBootstrap;
 import org.pangrova.worker.bootstrap.phase.WorkerTelemetryInitializer;
 import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -27,6 +30,7 @@ class WorkerMetaMembershipWiringTest {
         var membership = new RecordingMembership();
         try (var tasks = TaskManager.forHttpWiringOnly()) {
             refs.setMetaMembership(membership);
+            refs.setTaskAdmissionAuthority(membership);
             refs.setTaskManager(tasks);
             refs.setNativeCapabilityInventory(CapabilityInventoryCodec.encode(
                     ActualNativeCatalogue.inventory()));
@@ -38,6 +42,7 @@ class WorkerMetaMembershipWiringTest {
             assertThat(membership.request.workerExecutionIdentity())
                     .isEqualTo(tasks.workerExecutionIdentity());
             assertThat(refs.registrationClient()).isNull();
+            assertThat(refs.taskAdmissionAuthority()).isSameAs(membership);
 
             WorkerHeartbeatBootstrap.startHeartbeat(config, refs);
             assertThat(membership.events).containsExactly("register", "startRenewal");
@@ -112,6 +117,12 @@ class WorkerMetaMembershipWiringTest {
         @Override
         public boolean admissionOpen() {
             return true;
+        }
+
+        @Override
+        public TaskAdmissionProof verify(TaskAdmissionSealRequest seal) {
+            events.add("verify");
+            return new TaskAdmissionProof(1L, Instant.now().plusSeconds(30));
         }
 
         @Override

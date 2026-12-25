@@ -76,6 +76,7 @@ final class WorkerBootstrapCleanup {
         }
         membership.close();
         refs.setMetaMembership(null);
+        refs.setTaskAdmissionAuthority(null);
     }
 
     private void closeTasks() {

@@ -1122,8 +1122,12 @@ acknowledgement. `TaskSubmission.task` carries one typed v2 `TaskRequest`.
 Private COPY submissions use the Worker mutual-TLS listener and carry the
 original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
-immutable task structure and plan checksum in Worker Java. The HTTP adapter
-retains the validated submission and its typed callback context together through
+immutable task structure and plan checksum in Worker Java. When Meta hard
+membership is configured, admission first verifies the canonical original task
+seal through Meta's task-selection authority using the exact current Ready lease
+and binds the returned original control epoch; legacy deployments keep the control
+epoch handshake. The HTTP adapter retains the validated submission and its typed
+callback context together through
 task routing and Native task creation. Admission checks a compaction task against its
 JVM preparation grant. Relational execution and callbacks crossing JNI require a
 positive Native memory grant. For retained reads, admission checks the

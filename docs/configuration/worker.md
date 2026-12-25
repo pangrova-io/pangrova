@@ -241,9 +241,16 @@ the hard lease alive while physical tasks drain, then unregisters the exact
 incarnation. Missing, partial or malformed `meta.client.*` values fail startup;
 there is no plaintext or HTTP fallback.
 
-Meta hard membership currently replaces only registration and heartbeat
-authority. Task admission still validates the legacy control epoch handshake
-and stays closed until the Worker task-authority proof is switched to Meta.
+With Meta hard membership installed, the Worker verifies each original canonical task
+through the selected Meta task-selection authority on the same channel using its
+current Ready lease before any admission side effect. The legacy control-epoch fence
+remains armed: only the exact original control epoch returned by that verified proof
+is bound, so retained and maintenance paths sharing the fence stay closed until then
+and afterwards require the exact bound epoch. Unavailable, deadline, expired or
+malformed authority responses reject submission as service unavailable; denied,
+foreign-lease or control-epoch proofs reject as conflict; malformed canonical tasks
+remain bad requests. HTTP registration and the legacy control-epoch handshake remain
+absent in Meta mode, and the legacy handshake remains in use when Meta is not selected.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
