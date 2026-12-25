@@ -192,6 +192,12 @@ public final class MetaClient implements AutoCloseable {
         return new SourceCatalogAuthorityClient(channel, route);
     }
 
+    /** Original managed source publication and stage authority on this same authenticated channel. */
+    public SourcePublicationAuthorityClient sourcePublicationAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new SourcePublicationAuthorityClient(channel, route);
+    }
+
     /** Sole current AuthenticationIssuer source authority through this authenticated channel. */
     public SourceIssuerAuthorityClient sourceIssuerAuthority(MetaRoute route) {
         requireRoute(route);
