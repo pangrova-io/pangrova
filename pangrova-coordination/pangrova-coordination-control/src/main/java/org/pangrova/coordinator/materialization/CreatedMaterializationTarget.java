@@ -23,7 +23,10 @@ final class CreatedMaterializationTarget {
 
     private CreatedMaterializationTarget(QualifiedTableName name, CatalogDeploymentIdentity deployment,
             String fingerprint, InitialWriteIdentity identity) {
-        this.name = name; this.deployment = deployment; this.fingerprint = fingerprint; this.identity = identity;
+        this.name = name;
+        this.deployment = deployment;
+        this.fingerprint = fingerprint;
+        this.identity = identity;
     }
 
     /** Called only by the owner of the already-entered original CREATE. No retry on any exception. */
@@ -38,7 +41,10 @@ final class CreatedMaterializationTarget {
         var staged = original.output();
         requireTarget(name, staged);
         var known = original.commit();
-        if (!staged.equals(known)) throw MaterializationException.evidenceMismatch("CREATE result differs from original staged output");
+        if (!staged.equals(known)) {
+            throw MaterializationException.evidenceMismatch(
+                    "CREATE result differs from original staged output");
+        }
         return new CreatedMaterializationTarget(name, issued, fingerprint, expected);
     }
 

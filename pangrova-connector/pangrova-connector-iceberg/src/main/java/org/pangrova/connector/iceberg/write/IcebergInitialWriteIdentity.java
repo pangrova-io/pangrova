@@ -20,18 +20,24 @@ import org.pangrova.connector.iceberg.handle.IcebergDeclarationProperties;
 /** Captures the current empty native writer layout from a single immutable SDK metadata object. */
 @Internal
 public final class IcebergInitialWriteIdentity {
+    private static final int MAX_LOCATION_BYTES = 8192;
+
     private IcebergInitialWriteIdentity() {}
 
+    /** Captures the exact empty native writer layout, or empty when the metadata is not an initial table. */
     public static Optional<InitialWriteIdentity> capture(SchemaTableName name, TableMetadata m) {
         if (m.formatVersion() != 2 || m.currentSnapshot() != null || !m.snapshots().isEmpty()
                 || !m.refs().isEmpty() || !m.encryptionKeys().isEmpty() || m.lastSequenceNumber() != 0
-                || m.location().length() > 8192 || m.location().getBytes(StandardCharsets.UTF_8).length > 8192) {
+                || m.location().length() > MAX_LOCATION_BYTES
+                || m.location().getBytes(StandardCharsets.UTF_8).length > MAX_LOCATION_BYTES) {
             return Optional.empty();
         }
         try {
             UUID id = UUID.fromString(m.uuid());
-            if (!id.toString().equals(m.uuid()) || (id.getMostSignificantBits() == 0 && id.getLeastSignificantBits() == 0))
+            if (!id.toString().equals(m.uuid())
+                    || (id.getMostSignificantBits() == 0 && id.getLeastSignificantBits() == 0)) {
                 return Optional.empty();
+            }
         } catch (IllegalArgumentException invalid) {
             return Optional.empty();
         }

@@ -19,6 +19,7 @@ public final class IcebergPreparedTableCreate implements PreparedTableCreate {
     private final java.util.Optional<org.pangrova.connector.api.write.InitialWriteIdentity> initial;
     private final AtomicBoolean committedOrUnknown = new AtomicBoolean();
 
+    /** Binds the SDK create transaction to its exact output handle and original empty layout. */
     public IcebergPreparedTableCreate(SchemaTableName name, Schema schema, Transaction transaction) {
         this.transaction = Objects.requireNonNull(transaction, "transaction");
         // Transaction.table() exposes the staged metadata. Do not re-open its public

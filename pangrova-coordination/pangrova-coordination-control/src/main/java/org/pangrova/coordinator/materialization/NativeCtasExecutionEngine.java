@@ -142,11 +142,14 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         if (now.isBefore(permit.issuedAt()) || permit.issuedAt().isBefore(attempt.createdAt())
                 || permit.expiresAt().isAfter(attempt.fence().leaseExpiresAt())
                 || !permit.object().equals(attempt.object()) || !permit.incarnation().equals(attempt.incarnation())
-                || permit.definitionRevision() != attempt.definitionRevision() || !permit.attempt().equals(attempt.id())
-                || !permit.definer().equals(attempt.definer()) || !permit.definer().equals(request.definition().definer())
+                || permit.definitionRevision() != attempt.definitionRevision()
+                || !permit.attempt().equals(attempt.id())
+                || !permit.definer().equals(attempt.definer())
+                || !permit.definer().equals(request.definition().definer())
                 || permit.controlEpoch() != attempt.fence().controlEpoch()
                 || !permit.sourceVectorHash().equals(attempt.sourceVector().canonicalHash())) {
-            throw MaterializationException.writeCapabilityInvalid("Native CTAS capability differs from its original reservation");
+            throw MaterializationException.writeCapabilityInvalid(
+                    "Native CTAS capability differs from its original reservation");
         }
     }
 
