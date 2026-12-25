@@ -9,21 +9,14 @@ use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstra
 use meta_raft::state_machine::{TrustedReadClock,RootBackupRecoveryStatus,read_deadline::ReadDeadline};
 use rustls::pki_types::{CertificateDer,pem::PemObject};
 use sha2::{Digest,Sha256};
-use std::{fs,net::{TcpListener,SocketAddr},path::{Path,PathBuf},process::Command,sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
+use std::{fs,net::{TcpListener,SocketAddr},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
+#[path = "../tests/support/pki.rs"] mod pki;
 struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn private(path:&Path){let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
 fn private_file(path:&Path,bytes:&[u8]){use std::io::Write;let mut options=fs::OpenOptions::new();options.write(true).create_new(true);
  #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}options.open(path).unwrap().write_all(bytes).unwrap();}
-fn openssl(root:&Path,args:&[&str]){let result=Command::new("openssl").current_dir(root).args(args).output().unwrap();
- assert!(result.status.success(),"test-only openssl: {}",String::from_utf8_lossy(&result.stderr));}
 fn pem_leaf(path:&Path)->[u8;32]{let raw=fs::read(path).unwrap();let leaf=CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();Sha256::digest(leaf.as_ref()).into()}
-fn cert(root:&Path,name:&str)->[u8;32]{
- let key=format!("{name}.key");let csr=format!("{name}.csr");let pem=format!("{name}.pem");
- openssl(root,&["req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-subj","/CN=127.0.0.1","-keyout",&key,"-out",&csr]);
- openssl(root,&["x509","-req","-in",&csr,"-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-days","1","-extfile","leaf.ext","-out",&pem]);
- #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(root.join(&key),fs::Permissions::from_mode(0o600)).unwrap()}
- pem_leaf(&root.join(pem))
-}
+fn cert(root:&Path,name:&str)->[u8;32]{pki::issue_cert(root,name)}
 // Explicit directed host-clock fixture, never production. It delegates
 // to actual UTC and advances once, monotonically, after every owner stopped.
 #[derive(Default)]struct AdvancingClock{base:SystemReadClock,offset:AtomicI64}
@@ -61,16 +54,9 @@ fn config(root:&Path,node:u64,peer:SocketAddr,user:SocketAddr,provider:SocketAdd
  st["artifact"]["uniqueness_records"]=serde_json::json!(512);st["artifact"]["uniqueness_bytes"]=serde_json::json!(16*1024*1024);
  OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
 }
-fn operator_key(root:&Path)->[u8;32]{
- openssl(root,&["genpkey","-algorithm","ED25519","-out","operator.key"]);
- openssl(root,&["pkey","-in","operator.key","-pubout","-outform","DER","-out","operator.der"]);
- let der=fs::read(root.join("operator.der")).unwrap();let prefix=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
- der.strip_prefix(&prefix).unwrap().try_into().unwrap()
-}
+fn operator_key(root:&Path)->[u8;32]{pki::operator_key(root)}
 fn signed(root:&Path,key:[u8;32],body:&[u8],provider:&rustls::crypto::CryptoProvider,now:InstantValue)->Arc<VerifiedRootBootstrap>{
- private_file(&root.join("body.bin"),body);
- openssl(root,&["pkeyutl","-sign","-rawin","-inkey","operator.key","-in","body.bin","-out","operator.sig"]);
- let mut signed=body.to_vec();signed.extend(fs::read(root.join("operator.sig")).unwrap());
+ let mut signed=body.to_vec();signed.extend(pki::sign_operator(root,body));
  Arc::new(VerifiedRootBootstrap::verify(&signed,&key,Sha256::digest(key).into(),provider,now).unwrap())
 }
 async fn current_leader(hosts:&[RunningHost],clock:Arc<dyn TrustedReadClock>,admin:[u8;32])->Arc<meta_raft::node::RunningGroup>{
@@ -89,8 +75,7 @@ async fn current_leader(hosts:&[RunningHost],clock:Arc<dyn TrustedReadClock>,adm
 async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let path=std::env::temp_dir().join(format!("pangrova-signed-root-restart-{}",std::process::id()));private(&path);
  let root=Fixture(fs::canonicalize(path).unwrap());let dir=&root.0;
- openssl(dir,&["req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-subj","/CN=Pangrova Test Root","-keyout","ca.key","-out","ca.pem","-days","1"]);
- private_file(&dir.join("leaf.ext"),b"subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\n");
+ pki::write_ca(dir);
  let sockets=(0..7).map(|_|port()).collect::<Vec<_>>();let addrs=sockets.iter().map(|s|s.local_addr().unwrap()).collect::<Vec<_>>();
  let admin_cert=cert(dir,"admin");let recovery_admin=cert(dir,"recovery-admin");let provider_cert=cert(dir,"provider");let mut nodes=Vec::new();
  for n in 0..3u64{
@@ -215,7 +200,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
   backup_transfer_sha256:Sha256::digest(RootBackupTransfer::empty().encode(genesis.index).unwrap()).into(),post_release:None,new_administrator:replacement,
   not_before:shift(now,-1),absolute_deadline:shift(now,30),lease_millis:60_000};
  let canonical=emergency.canonical_bytes().unwrap();private_file(&dir.join("emergency.bin"),&canonical);
- openssl(dir,&["pkeyutl","-sign","-rawin","-inkey","operator.key","-in","emergency.bin","-out","emergency.sig"]);
+ private_file(&dir.join("emergency.sig"),&pki::sign_operator(dir,&canonical));
  let original=wire::SignedRootEmergencyIntent{canonical_body:canonical,operator_public_key:key.to_vec(),detached_signature:fs::read(dir.join("emergency.sig")).unwrap()};
  let node=leader.placement().node_id;let idx=hosts.iter().position(|h|h.group(b"root").unwrap().placement().node_id==node).unwrap();
  let final_owners=hosts.iter().map(|h|Arc::downgrade(&h.group(b"root").unwrap())).collect::<Vec<_>>();

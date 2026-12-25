@@ -1,13 +1,9 @@
 //! Actual final sole AWS-LC provider signed bootstrap qualification,
-//! using ephemeral OpenSSL-generated test key and exact canonical signed body.
+//! using an ephemeral AWS-LC-generated test key and exact canonical signed body.
 use crate::bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap,tests::{fixture,instant}};
 use crate::storage_model::MembershipLimits;
+use aws_lc_rs::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
 use sha2::{Digest,Sha256};
-use std::{fs,io,process::Command,path::PathBuf};
-struct Root(PathBuf);impl Drop for Root{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-fn openssl(args:&[&std::ffi::OsStr])->io::Result<()>{
-    if Command::new("openssl").args(args).output()?.status.success(){Ok(())}else{Err(io::Error::other("test-only openssl failed"))}
-}
 #[test]fn actual_signed_root_bootstrap_nonzero_initializer_and_rejections(){
     let original=fixture();let body=original.canonical_bytes().unwrap();assert_eq!(RootBootstrapManifest::decode(&body).unwrap(),original);
     let limits=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
@@ -15,18 +11,10 @@ fn openssl(args:&[&std::ffi::OsStr])->io::Result<()>{
     let mut wrong_genesis=original.clone();wrong_genesis.descriptor.membership_log_id.node_id=0;
     assert!(wrong_genesis.canonical_bytes().is_err());
     let mut missing_commit=original.clone();missing_commit.root_genesis_sha256=[0;32];assert!(missing_commit.canonical_bytes().is_err());
-    let root=std::env::temp_dir().join(format!("pangrova-root-bootstrap-signature-{}",std::process::id()));
-    let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&root).unwrap();
-    let root=Root(fs::canonicalize(root).unwrap());let key=root.0.join("key.pem");let public=root.0.join("public.der");
-    let message=root.0.join("canonical.bin");let signature=root.0.join("signature.bin");fs::write(&message,&body).unwrap();
-    let os=std::ffi::OsStr::new;
-    openssl(&[os("genpkey"),os("-algorithm"),os("ED25519"),os("-out"),key.as_os_str()]).unwrap();
-    openssl(&[os("pkey"),os("-in"),key.as_os_str(),os("-pubout"),os("-outform"),os("DER"),os("-out"),public.as_os_str()]).unwrap();
-    let spki=fs::read(public).unwrap();
-    let prefix=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
-    let raw:[u8;32]=spki.strip_prefix(&prefix).unwrap().try_into().unwrap();let pin=Sha256::digest(raw).into();
-    openssl(&[os("pkeyutl"),os("-sign"),os("-rawin"),os("-inkey"),key.as_os_str(),os("-in"),message.as_os_str(),os("-out"),signature.as_os_str()]).unwrap();
-    let sig=fs::read(signature).unwrap();assert_eq!(sig.len(),64);
+    let key=Ed25519KeyPair::generate_pkcs8v1(&SystemRandom::new()).unwrap();
+    let pair=Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+    let raw:[u8;32]=pair.public_key().as_ref().try_into().unwrap();let pin=Sha256::digest(raw).into();
+    let signature=pair.sign(&body);let sig=signature.as_ref().to_vec();assert_eq!(sig.len(),64);
     let mut signed=body.clone();signed.extend(&sig);
     let provider=rustls::crypto::aws_lc_rs::default_provider();
     let verified=VerifiedRootBootstrap::verify(&signed,&raw,pin,&provider,instant(120)).unwrap();

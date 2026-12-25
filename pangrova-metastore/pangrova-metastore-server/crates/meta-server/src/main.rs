@@ -16,8 +16,17 @@ fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
  let absolute=InstantValue{epoch_second:t.epoch_second.checked_add(sec).ok_or_else(invalid)?,nano:(n%1_000_000_000) as u32};
  ReadDeadline::start_recovery(t,absolute,cap).map_err(|_|invalid())
 }
-#[tokio::main]
-async fn main()->io::Result<()>{
+/// Fixed worker stack for the sole product runtime. The mounted mTLS peer,
+/// user and provider services plus Raft replication produce deep poll frames
+/// for multi-voter requests; the 2 MiB Tokio default aborts the process with
+/// a stack overflow in unoptimized builds and leaves no margin for larger
+/// production frames. Virtual reservation is per worker thread; pages are
+/// committed only when used.
+const WORKER_STACK_BYTES:usize=8*1024*1024;
+fn main()->io::Result<()>{
+ tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK_BYTES).build()?.block_on(serve())
+}
+async fn serve()->io::Result<()>{
  let args=std::env::args().skip(1).collect::<Vec<_>>();
  if args.as_slice()==["--version"]{println!("meta-server {}",env!("CARGO_PKG_VERSION"));return Ok(())}
  if args.first().is_some_and(|v|v=="prepare-genesis"){

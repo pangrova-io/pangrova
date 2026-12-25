@@ -748,6 +748,7 @@ dependencies = [
 name = "meta-server"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "meta-protocol",
  "meta-raft",
  "meta-service",

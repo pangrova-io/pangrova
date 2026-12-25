@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-25
-- Reference commit: `4a03c5a3a8` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `3b17e38f9a` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -38,15 +38,15 @@ A cell records the strongest verified status plus the evidence anchor.
 |---|---|---|---|---|---|
 | S01 | P0 | P0 | Tree/asset/ownership baseline | V | `.pangrova/metastore-v17/r0-source-baseline.json`, `installed-schema/*`; full release/asset closure missing |
 | S02 | P0 | P1 | Atomic contracts and boundaries | E | `ownership/atomic-contracts.md`; no formal complete service contract set |
-| S03 | P0 | P0 | ADR, exact deps, build baseline | V | 6-crate workspace + pinned `Cargo.lock`, `rust-toolchain.toml`; full release/SBOM/multi-platform closure missing |
+| S03 | P0 | P0 | ADR, exact deps, build baseline | V | 6-crate workspace + pinned `Cargo.lock`, `rust-toolchain.toml`; Rust qualification fixtures now use pure-Rust AWS-LC P-256/Ed25519 PKI (`crates/meta-server/tests/support/pki.rs`) instead of host `openssl`, and `meta-server` production runtime uses fixed 8 MiB Tokio worker stacks to prevent multi-voter stack overflow; full release/SBOM/multi-platform closure missing |
 | S04 | P0 | P5 | Neutral semantic ports | E/W | `meta-protocol` types; Java typed client; real host wired only for SQL sessions partially |
 | S05 | P0 | P0/P1 | Cross-language typed wire | V | Java<->Rust live mTLS interop test (`RustMetaServerInteropTest`, 1/1 pass on release SHA `b1d9f2d7...`); full golden matrix open |
 | S06 | P0 | P2/P4 | Behavioral oracle | E | `.pangrova/metastore-v17/ownership/s06/README.md`, Rust/Java qualification suites; no complete PG<->Meta oracle |
-| S07 | P1 | P1 | Standalone Rust server | V | `meta-server` binary: `serve`, `fresh-root`, `resume-root`, `prepare-genesis`, `probe-ready`; bare-metal OS-process tests; no signed release artifact packaging |
-| S08 | P1 | P2 | Durable Raft log/vote storage | E/V | RocksDB `meta-storage`, `meta-raft` store adapter suites; actual S08 qualification workflow result not re-captured at reference commit |
+| S07 | P1 | P1 | Standalone Rust server | V | `meta-server` binary: `serve`, `fresh-root`, `resume-root`, `prepare-genesis`, `probe-ready`; bare-metal OS-process tests. New `production_listener_mounts_every_meta_rpc_handler` proves all 10 user-listener services (51 RPCs) and all 11 `MetaPeerService` RPCs are mounted on the real pinned-mTLS listener with no UNIMPLEMENTED/test-probe handler, while `MetaBackupProviderService` is absent from MetaServer as the separate provider role; no signed release artifact packaging |
+| S08 | P1 | P2 | Durable Raft log/vote storage | E/V | RocksDB `meta-storage`, `meta-raft` store adapter suites; worktree run at current code: `meta-storage` 24, `meta-state-machine` 13, `meta-service` 19, `meta-raft` 72 passed + 1 known strict-apply red (`actual_unmodified_official_openraft_storage_suite`), `meta-server --lib` 10; S08 actual workflow result not re-captured at reference commit |
 | S09 | P1 | P2 | Deterministic Apply/CAS | E/V | `meta-state-machine` typed apply; crate tests; formal closure open |
 | S10 | P1 | P2 | Snapshot/compaction/backup | E | `snapshot_artifact`, `snapshot_install_*`, snapshot retention; real backup/restore qualification open |
-| S11 | P1 | P2 | 1/3/5 consensus, ReadIndex, membership | V | `crates/meta-server/tests/bare_metal_process_qualification.rs` (1/3/5 voter real `--release` OS processes, passed on `05e77b2e4d`; rerun needed at final SHA); S1 perf recorded there |
+| S11 | P1 | P2 | 1/3/5 consensus, ReadIndex, membership | V | `crates/meta-server/tests/bare_metal_process_qualification.rs` 4/4 passed in debug (`19.52s`) and `--release` (`6.00s`) on the current tree (1/3/5-voter real OS processes, quorum loss/rejoin, restart, isolation + all-RPC mount audit). Release measurements on fresh empty stores, same host: 1-voter read 1916.9 ops/s p99 1253 us RSS 24480 KiB disk 296239 B; 3-voter read 559.9 ops/s p99 2256 us, write 184.8 ops/s p99 5901 us, leader RSS 27200 KiB disk 1092389 B; 5-voter read 203.3 ops/s p99 10162 us, write 80.2 ops/s p99 13558 us, leader RSS 28928 KiB disk 1520498 B. External/remote-host and long-run qualification remain open |
 | S12 | P1 | P2 | Storage/fault qualification | E | `meta-storage` tests; disk/crash/long-run qualification open |
 | S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 114/114 tests (JDK 17) + Checkstyle 0; live Java<->Rust mTLS interop now also proves root `readAdministrator` + `enroll` (exact replay, pre-release non-provider denial, unenrolled leaf denial) |
 | S14 | P1 | P2 | List/Watch/replay | E/V | `RegistryDiscovery` + watch projection; new `registry_membership_qualification.rs` proves live production `WorkerRegistryService` List fixed-cut pages (3 pages), Watch events, point current/fenced/absent, and negative TLS reads on the real signed-root mTLS listener; Java live Watch qualification open |
@@ -95,11 +95,11 @@ required before Coordinator membership can reach Ready.
 
 | Gate | Status | Evidence |
 |---|---|---|
-| 1. Exact-SHA release artifact and process identity | V (prior SHA) | `bare_metal_process_qualification.rs` verifies `--release` binary SHA/digest and process identity; passed at `05e77b2e4d`; must be re-run on final SHA |
-| 2. Ready + public RPC call/status | V (prior SHA) | non-admin pinned mTLS `probe-ready` + real `RootDirectoryReadService` calls; passed at `05e77b2e4d` |
-| 3. Single durable process start/read/restart | V (prior SHA) | RPO=0 SIGTERM+restart test; passed at `05e77b2e4d` |
-| 4. 3/5-voter consistency/recovery/stability | V (prior SHA) | 3-voter and 5-voter real-process quorum, leader kill, minority fail-closed, rejoin; passed at `05e77b2e4d` |
-| 5. Process isolation/resource/shutdown/host deploy | V (prior SHA) | process isolation, owner drain, shutdown checks; passed at `05e77b2e4d` |
+| 1. Exact-SHA release artifact and process identity | V (current tree) | `bare_metal_process_qualification.rs` `--release` 4/4 at current tree (`6.00s`) verifies release binary SHA-256 `1fb5ba30105620fb8099be36d6eda7c995051bb74206819f227f737d118b1750` and process identity; final-SHA CI artifact packaging still open |
+| 2. Ready + public RPC call/status | V (current tree) | Non-admin pinned-mTLS `probe-ready`, real `RootDirectoryReadService` and `ReadRootRecoveryActor` calls, plus all-RPC mount audit (51 user + 11 peer RPCs, `MetaBackupProviderService` absent as separate provider role) passed at current tree |
+| 3. Single durable process start/read/restart | V (current tree) | RPO=0 SIGTERM+restart test passed in debug and `--release` 4/4 at current tree |
+| 4. 3/5-voter consistency/recovery/stability | V (current tree) | 3-voter and 5-voter real-process quorum, leader kill, minority fail-closed, rejoin, and S1 read/write/resource measurements passed in debug and `--release` at current tree; cross-host/long-run qualification open |
+| 5. Process isolation/resource/shutdown/host deploy | V (current tree) | Process isolation, owner drain, graceful shutdown checks, RSS and on-disk measurements passed in debug and `--release` at current tree; external host deployment qualification open |
 
 ## Immediate next work packages
 
