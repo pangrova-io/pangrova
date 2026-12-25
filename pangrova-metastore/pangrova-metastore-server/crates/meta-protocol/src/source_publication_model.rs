@@ -1201,6 +1201,23 @@ mod tests{
          coordinator_certificate_sha256:[25;32],coordinator_enrollment_revision:1};
         let task=OriginalSourceTask{execution:"write".into(),task_id:"task1".into(),stage:0,partition:0,plan_sha256:plan.commitment().unwrap(),worker:worker.clone(),
          admission_seal_sha256:[33;32],attempt_sha256:[34;32],issued_task_sha256:[35;32],physical_inventory_sha256:[36;32],exact_request:frame_ref([37;32],2,"task1"),deadline_epoch_ms:20000,terminal:None};
+        // The new role2 selected status checks the exact originally committed canonical attempt,
+        // not a separate caller-provided current epoch, owner or worker identity.
+        {
+          use crate::original_v2::pangrova::protocol::v2::{TaskAttemptId,ExecutionOwnerIdentity,WorkerExecutionIdentity};
+          use prost::Message;
+          let epoch=source.execution_route.authority_epoch;
+          let mut attempt=TaskAttemptId{query_or_job_id:task.execution.clone(),task_id:task.task_id.clone(),stage_id:0,partition_id:0,plan_epoch:1,attempt_id:1,fencing_token:1,control_epoch:epoch,
+            execution_owner:Some(ExecutionOwnerIdentity{owner_id:plan.owner.clone(),owner_incarnation:plan.owner_incarnation.clone(),fencing_token:plan.fence as u64}),
+            worker_execution_identity:Some(WorkerExecutionIdentity{admission_domain_id:task.worker.fence.identity.admission_domain_id.clone(),incarnation_id:task.worker.fence.identity.incarnation_id.clone()})};
+          let mut selected=task.clone();let raw=attempt.encode_to_vec();selected.attempt_sha256=Sha256::digest(&raw).into();
+          let require=crate::source_task_model::require_selected_worker_attempt;
+          assert!(require(&raw,&selected,&plan,epoch).is_ok());assert!(require(&raw,&selected,&plan,epoch+1).is_err());
+          let mut malformed=raw.clone();malformed.extend([0x58,0x01]);selected.attempt_sha256=Sha256::digest(&malformed).into();assert!(require(&malformed,&selected,&plan,epoch).is_err());
+          attempt.stage_id=1;let foreign_stage=attempt.encode_to_vec();selected.attempt_sha256=Sha256::digest(&foreign_stage).into();assert!(require(&foreign_stage,&selected,&plan,epoch).is_err());attempt.stage_id=0;
+          attempt.partition_id=1;let foreign_partition=attempt.encode_to_vec();selected.attempt_sha256=Sha256::digest(&foreign_partition).into();assert!(require(&foreign_partition,&selected,&plan,epoch).is_err());attempt.partition_id=0;
+          attempt.execution_owner.as_mut().unwrap().owner_id="foreign".into();let raw=attempt.encode_to_vec();selected.attempt_sha256=Sha256::digest(&raw).into();assert!(require(&raw,&selected,&plan,epoch).is_err());
+        }
         let drive_frame=|role:TaskFrameRole,reference:&ImmutableObjectRef,selected_plan:Option<&OriginalSourceTaskPlan>,
                            selected_index:Option<&OriginalTaskPartition>,selected_task:Option<&OriginalSourceTask>|->(OriginalTaskFrame,Option<OriginalTaskPartition>){
           let fc=|action,op:&[u8]|command(SourceIntent::TaskFrame(SourceTaskFrameIntent{owner:plan.authority.clone(),role:role.clone(),accepted_actor_certificate_sha256:[25;32],action}),op);

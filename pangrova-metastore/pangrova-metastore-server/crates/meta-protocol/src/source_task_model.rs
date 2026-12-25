@@ -170,6 +170,21 @@ impl CurrentSourceTask<'_>{
  }
 }
 
+/// Compare the exact original admitted attempt bytes with current selected Worker and owner.
+#[cfg(feature="capability-ingress")]
+pub fn require_selected_worker_attempt(raw:&[u8],task:&OriginalSourceTask,plan:&OriginalSourceTaskPlan,epoch:u64)->Result<(),CodecError>{
+ use crate::original_v2::pangrova::protocol::v2::TaskAttemptId;
+ use prost::Message;
+ if raw.is_empty()||raw.len()>2048||sha(raw)!=task.attempt_sha256{return Err(CodecError::Inconsistent)}
+ let v=TaskAttemptId::decode(raw).map_err(|_|CodecError::NonCanonical)?;
+ if v.encode_to_vec()!=raw{return Err(CodecError::NonCanonical)}
+ let p=&plan.authority;let owner=v.execution_owner.as_ref().ok_or(CodecError::Inconsistent)?;let worker=v.worker_execution_identity.as_ref().ok_or(CodecError::Inconsistent)?;
+ if v.query_or_job_id!=task.execution||v.task_id!=task.task_id||v.stage_id!=task.stage||v.partition_id!=task.partition||v.control_epoch!=epoch||v.plan_epoch==0||v.fencing_token==0
+  ||owner.owner_id!=p.owner||owner.owner_incarnation!=p.owner_incarnation||owner.fencing_token!=p.fence as u64
+  ||worker.admission_domain_id!=task.worker.fence.identity.admission_domain_id||worker.incarnation_id!=task.worker.fence.identity.incarnation_id{return Err(CodecError::Inconsistent)}
+ Ok(())
+}
+
 /// Real original TaskRequest and canonical TaskAdmissionSealRequest
 /// verification, outside replicated apply. Its input bytes come only from
 /// positively verified exact immutable source frames. Original Java network
@@ -202,7 +217,7 @@ pub fn verify_original_task_issue(
  if protocol.major!=2||protocol.minor!=0||protocol.rollout_epoch!="ai-native-function-resource-r3"||protocol.descriptor_set_sha256!=canonical_descriptor||
   seal.protocol.as_ref()!=Some(protocol)||seal.attempt.as_ref()!=Some(attempt)||!matches(seal.canonical_request_checksum.as_ref(),&exact_request.content_sha256)||
   seal.deadline_epoch_ms!=request.deadline_epoch_ms||i128::from(request.deadline_epoch_ms)<=now_ms||attempt.query_or_job_id!=plan.execution||
-  attempt.task_id.is_empty()||attempt.plan_epoch==0||attempt.control_epoch==0||attempt.fencing_token==0||
+  attempt.task_id.is_empty()||attempt.plan_epoch==0||attempt.control_epoch!=current.execution_route.authority_epoch||attempt.fencing_token==0||
   owner.owner_id!=plan.owner||owner.owner_incarnation!=plan.owner_incarnation||owner.fencing_token!=plan.fence as u64||
   worker_identity.admission_domain_id!=worker.fence.identity.admission_domain_id||worker_identity.incarnation_id!=worker.fence.identity.incarnation_id||
   sec.tenant_id!=lance.table.tenant||sec.principal!=plan.principal||request.task_kind!=2||

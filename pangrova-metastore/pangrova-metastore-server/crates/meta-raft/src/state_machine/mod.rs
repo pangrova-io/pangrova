@@ -88,6 +88,8 @@ pub(crate) mod source_bootstrap_read;
 pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualificationOriginal};
 pub mod query_journal_read;
 pub(crate) mod source_authority_read;
+pub use source_authority_read::worker_execution_authority_raft::WorkerExecutionAuthorityObservation;
+pub use meta_state_machine::WorkerExecutionProofIntent;
 pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,OriginalSqlSessionRead,SelectedSqlSessionObservation};
 
 pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};

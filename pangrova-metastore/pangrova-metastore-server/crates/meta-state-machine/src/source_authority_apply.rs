@@ -4,6 +4,8 @@
 mod managed_format_apply;
 #[path="managed_native_policy_apply.rs"]
 mod managed_native_policy_apply;
+#[path="worker_execution_authority_read.rs"]
+pub(crate) mod worker_execution_authority_read;
 use meta_protocol::{
  command_model::{TypedResponse,MetaScopeRoute},
  root_directory_model::{self,ScopeRoute,RouteState,RootActorEnrollment,RootActorProcess,RootActorRole,GroupDescriptor,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},

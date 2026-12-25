@@ -354,6 +354,52 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "ReadWorkerExecutionAuthorityRequest"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "worker_registry_route" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "workerRegistryRoute" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "task_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "owner_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
+    field { name: "owner_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
+    field { name: "fencing_token" number: 7 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "fencingToken" proto3_optional: true }
+    field { name: "attempt_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptSha256" }
+    field { name: "original_request_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalRequestSha256" }
+    field { name: "admission_seal_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSealSha256" }
+    field { name: "original_control_epoch" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalControlEpoch" proto3_optional: true }
+    field { name: "status_deadline" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+    field { name: "canonical_attempt_body" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalAttemptBody" }
+    oneof_decl { name: "_fencing_token" }
+    oneof_decl { name: "_original_control_epoch" }
+  }
+  message_type {
+    name: "WorkerExecutionAuthorityObservation"
+    field { name: "root_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "rootRoute" }
+    field { name: "worker_registry_route" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "workerRegistryRoute" }
+    field { name: "selected_source_route" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "selectedSourceRoute" }
+    field { name: "selected_execution_route" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "selectedExecutionRoute" }
+    field { name: "applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "expires_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "task_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "taskRevision" proto3_optional: true }
+    field { name: "selected_worker" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "selectedWorker" }
+    field { name: "worker_enrollment_revision" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "workerEnrollmentRevision" proto3_optional: true }
+    field { name: "worker_registration_revision" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "workerRegistrationRevision" proto3_optional: true }
+    field { name: "attempt_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptSha256" }
+    field { name: "original_request_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalRequestSha256" }
+    field { name: "admission_seal_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSealSha256" }
+    field { name: "original_control_epoch" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "originalControlEpoch" proto3_optional: true }
+    oneof_decl { name: "_task_revision" }
+    oneof_decl { name: "_worker_enrollment_revision" }
+    oneof_decl { name: "_worker_registration_revision" }
+    oneof_decl { name: "_original_control_epoch" }
+  }
+  message_type {
+    name: "ReadWorkerExecutionAuthorityResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerExecutionAuthorityObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "WorkerProcessIdentity"
     field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
     field { name: "admission_domain_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "admissionDomainId" }
@@ -3152,6 +3198,7 @@ file {
   }
   service {
     name: "ExecutionOwnerService"
+    method { name: "ReadWorkerExecutionAuthority" input_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityResponse" }
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
     method { name: "ReadExecutionOwnership" input_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest" output_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse" }
     method { name: "MutateExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest" output_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse" }

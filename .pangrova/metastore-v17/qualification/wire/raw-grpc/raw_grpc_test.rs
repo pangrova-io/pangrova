@@ -17,6 +17,7 @@ mod tests{
       if request.get_ref()!=&self.expected{return Err(Status::invalid_argument("fixture request binding"))}
       Ok(Response::new(ReadCurrentExecutionAnchorResponse{result:Some(read_current_execution_anchor_response::Result::Unavailable(CurrentAnchorUnavailable{reason:current_anchor_unavailable::Reason::Unavailable as i32}))}))
    }
+   async fn read_worker_execution_authority(&self,_:Request<ReadWorkerExecutionAuthorityRequest>)->Result<Response<ReadWorkerExecutionAuthorityResponse>,Status>{Err(Status::unimplemented("original anchor transport probe only"))}
    async fn read_execution_ownership(&self,_:Request<ReadExecutionOwnershipRequest>)->Result<Response<ReadExecutionOwnershipResponse>,Status>{Err(Status::unimplemented("original anchor transport probe only"))}
    async fn mutate_execution_owner(&self,_:Request<ExecutionOwnerMutationRequest>)->Result<Response<ExecutionOwnerMutationResponse>,Status>{Err(Status::unimplemented("original anchor transport probe only"))}
    async fn resolve_execution_owner(&self,_:Request<ResolveExecutionOwnerRequest>)->Result<Response<ResolveExecutionOwnerResponse>,Status>{Err(Status::unimplemented("original anchor transport probe only"))}

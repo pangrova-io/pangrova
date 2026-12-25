@@ -1,6 +1,8 @@
 //! Actual SourceAuthority preflight and status. A single selected current
 //! co-located root/registry/source read, and the same state-owner transport
 //! and original action qualification before any receipt disclosure.
+#[path="worker_execution_authority_raft.rs"]
+pub(crate) mod worker_execution_authority_raft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
 use meta_storage::{ReadView,Family};

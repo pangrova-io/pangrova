@@ -1,5 +1,7 @@
 //! The actual canonical internal ExecutionAnchor RPC. It has no generic KV
 //! or caller actor, and uses the same selected live Raft owners.
+#[path="worker_execution_authority_service.rs"]
+mod worker_execution_authority_service;
 use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute,InstantValue}};
 use meta_raft::{node::RunningGroup,state_machine::{ReadOutcome,ReadFailure,ReadRequest,TrustedReadClock,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use std::{collections::BTreeMap,sync::Arc,io};
@@ -26,7 +28,7 @@ fn encode(outcome:ReadOutcome)->wire::ReadCurrentExecutionAnchorResponse{
 }
 pub struct ExecutionOwnerService{root:Arc<RunningGroup>,groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
 impl ExecutionOwnerService{
- pub fn into_server(self)->wire::execution_owner_service_server::ExecutionOwnerServiceServer<Self>{wire::execution_owner_service_server::ExecutionOwnerServiceServer::new(self).max_decoding_message_size(16*1024).max_encoding_message_size(super::execution_owner_codec::BULK_REPLY_BYTES)}
+ pub fn into_server(self)->ExecutionOwnerTransport<Self>{ExecutionOwnerTransport::new(self)}
  /// The supervisor supplies only its authenticated, already recovered
  /// actual group handles. A stale/missing local group is unavailable; never
  /// redirect to an arbitrary requester-provided endpoint. Fresh root
@@ -46,6 +48,7 @@ impl ExecutionOwnerService{
 }
 #[tonic::async_trait]
 impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOwnerService{
+ async fn read_worker_execution_authority(&self,request:Request<wire::ReadWorkerExecutionAuthorityRequest>)->Result<Response<wire::ReadWorkerExecutionAuthorityResponse>,Status>{self.original_worker_execution_authority(request).await}
  async fn read_current_execution_anchor(&self,request:Request<wire::ReadCurrentExecutionAnchorRequest>)->Result<Response<wire::ReadCurrentExecutionAnchorResponse>,Status>{
   let cert=super::peer_service::certificate(&request)?;let w=request.into_inner();let route=route(required(w.route,"route presence")?)?;
   let request=ReadRequest{route:route.clone(),execution_id:w.execution_id,absolute_deadline:time(required(w.absolute_deadline,"absolute deadline presence")?)?,minimum_applied_revision:w.minimum_applied_revision};
@@ -82,4 +85,23 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
   }.await.unwrap_or_else(|e|W::Unavailable(c::unavailable(e)));Ok(Response::new(wire::ReadExecutionOwnershipResponse{result:Some(result)}))
  }
 
+}
+
+// The existing original ExecutionOwner service, with a narrow predecode bound for the exact Worker selected proof.
+use std::{convert::Infallible,task::{Context,Poll}};
+use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
+use wire::execution_owner_service_server::{ExecutionOwnerService as ExecutionRpc,ExecutionOwnerServiceServer};
+const WORKER_PROOF_PATH:&str="/pangrova.protocol.meta.v1.ExecutionOwnerService/ReadWorkerExecutionAuthority";
+const WORKER_PROOF_BYTES:usize=4096;
+pub struct ExecutionOwnerTransport<T:ExecutionRpc>{original:ExecutionOwnerServiceServer<T>,worker:ExecutionOwnerServiceServer<T>}
+impl<T:ExecutionRpc> Clone for ExecutionOwnerTransport<T>{fn clone(&self)->Self{Self{original:self.original.clone(),worker:self.worker.clone()}}}
+impl<T:ExecutionRpc> ExecutionOwnerTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
+ original:ExecutionOwnerServiceServer::from_arc(inner.clone()).max_decoding_message_size(16*1024).max_encoding_message_size(super::execution_owner_codec::BULK_REPLY_BYTES),
+ worker:ExecutionOwnerServiceServer::from_arc(inner).max_decoding_message_size(WORKER_PROOF_BYTES).max_encoding_message_size(WORKER_PROOF_BYTES),
+}}}
+impl<T:ExecutionRpc> NamedService for ExecutionOwnerTransport<T>{const NAME:&'static str=<ExecutionOwnerServiceServer<T> as NamedService>::NAME;}
+impl<T:ExecutionRpc,B> Service<http::Request<B>> for ExecutionOwnerTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
+ type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
+ fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==WORKER_PROOF_PATH{self.worker.call(req)}else{self.original.call(req)}}
 }
