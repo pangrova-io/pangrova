@@ -54,24 +54,34 @@ installed; legacy request-scoped settings remain available.
 When `meta.client.host` is present, the Coordinator installs one
 `CoordinatorMetaRuntime` over the selected mTLS MetaServer connection. It does
 not install legacy PostgreSQL Coordinator registry self-registration and does
-not use the PostgreSQL/JDBC Worker registry for membership discovery. Metadata
-catalog persistence and the existing control lease/execution-anchor backends
-remain selected by their own configuration until their separate Meta cutover.
-Missing, partial or malformed `meta.client.*` values fail startup; setting any
-other `meta.client.*` key without `meta.client.host` also fails startup. With
-`meta.client.host` absent, legacy behavior is unchanged.
+not use the PostgreSQL/JDBC Worker registry for membership discovery. In Meta
+mode the Coordinator also selects Meta execution-owner anchors and a read-only
+verified catalog deployment projection instead of their PostgreSQL stores;
+table projections and unrelated metadata stores remain on their configured
+backends until their separate Meta cutover. Missing, partial or malformed
+`meta.client.*` values fail startup; setting any other `meta.client.*` key
+without `meta.client.host` also fails startup. With `meta.client.host` absent,
+legacy behavior is unchanged.
 
 On startup the Coordinator validates the exact configured initial root route,
-resolves the current `system/coordinator-registry/v1` and
-`system/worker-registry/v1` routes through the selected root, and performs the
-Meta operation chain: `Register`, read a complete fixed catalog baseline, then
-`MarkReady`. It renews the hard lease on a bounded scheduler (30 second lease,
-10 second renewal interval, 10 second operation budget), reports not-ready while
-no Ready hard lease is live, and drains then retires the exact member during
-shutdown. Registration, baseline, readiness or route failures fail startup and
-never fall back to PostgreSQL registration. A fresh process registers directly;
-replacing an already registered Meta Coordinator process requires the exact
-previous process fence, which this client does not yet acquire automatically.
+resolves the current `system/coordinator-registry/v1`,
+`system/worker-registry/v1`, `system/security-source-publication/v1` and
+`system/execution-owner/v1` routes through the selected root, and performs the
+Meta operation chain: `Register`, read a complete fixed catalog baseline,
+materialize and install every verified catalog descriptor into the local catalog
+graph and read-only deployment projection, then `MarkReady`. It renews the hard
+lease on a bounded scheduler (30 second lease, 10 second renewal interval, 10
+second operation budget), reports not-ready while no Ready hard lease is live,
+and drains then retires the exact member during shutdown. Registration, baseline,
+readiness or route failures fail startup and never fall back to PostgreSQL
+registration. A fresh process registers directly; replacing an already
+registered Meta Coordinator process requires the exact previous process fence,
+which this client does not yet acquire automatically.
+
+A PostgreSQL catalog seed directory is refused in Meta mode. When the verified
+baseline contains catalogs, the operator must configure the exact versioned
+catalog config provider route under `meta.catalog-config-provider.storage.*`;
+a missing or unsupported provider fails startup before `MarkReady`.
 
 Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
 List projection on a bounded interval and replaces the Coordinator `WorkerManager`
@@ -85,10 +95,20 @@ send HTTP registration or heartbeat traffic.
 Meta mode requires a durable `coordinator.admission.state-directory` and the
 operator-provisioned enrolled Coordinator identity and catalog baseline on the
 selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode.
-The SQL session endpoint stays disabled until the production Coordinator also
-wires Meta execution-owner anchors, SourceAuthority `FreezeQuery` admission and a
-QueryJournal accepted-assignment provider for `SET`; enabling only the session
-store would leave a guaranteed-failing assignment path.
+The SQL session endpoint stays disabled until the production Coordinator is
+configured with a dedicated AuthenticationIssuer channel for SourceAuthority
+`FreezeQuery` admission and a QueryJournal accepted-assignment provider for
+`SET`; enabling only the session store would leave a guaranteed-failing
+assignment path. Tenant-limited and quality-read execution-anchor admission
+remains unavailable in Meta mode and fails closed because the Meta
+execution-owner protocol does not model PostgreSQL tenant slots or parent links.
+
+Meta Worker task dispatch also fails closed until original SourceAuthority task
+selection records are provisioned. The Coordinator derives and validates the
+canonical task-admission seal and installs the exact task-selection boundary
+before network dispatch, but no production registrar for the required original
+source, plan, admission and frame records exists yet; tasks are refused before
+dispatch instead of being sent without Meta selection.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -104,6 +124,7 @@ store would leave a guaranteed-failing assignment path.
 | `meta.client.certificate-chain` | path | — | Enrolled Coordinator service PEM leaf and chain |
 | `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
 | `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
+| `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
 
 
 ## Exact Stage imports

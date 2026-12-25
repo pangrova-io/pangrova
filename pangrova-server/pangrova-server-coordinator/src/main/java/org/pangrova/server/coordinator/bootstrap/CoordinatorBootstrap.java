@@ -28,6 +28,9 @@ import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.catalog.federation.PluginFederationHandleFactory;
@@ -73,6 +76,7 @@ public final class CoordinatorBootstrap {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBootstrap.class);
     private static final java.time.Duration EXECUTION_OWNER_LEASE_TTL = java.time.Duration.ofSeconds(30);
+    private static final int META_EXECUTION_ANCHOR_MAX_ANCHORS = 4096;
 
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
@@ -95,6 +99,9 @@ public final class CoordinatorBootstrap {
 
     private ProcessIncarnationStore processStore;
     private MetaDeploymentSettings metaDeployment;
+    private MetaCatalogDeploymentProjection metaCatalogProjection;
+    private ObjectLocation metaCatalogConfigLocation;
+    private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
     private CoordinatorMetaRuntime metaRuntime;
     private SecretResolver secretResolver;
     private ObservabilityBootstrap observability;
@@ -177,6 +184,24 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException("Meta hosts must configure the exact selected initial root route");
         }
         metaDeployment = settings;
+        metaCatalogProjection = new MetaCatalogDeploymentProjection();
+    }
+
+    /** Installs the sole configured exact versioned catalog config provider route for verified baselines. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void configureMetaCatalogConfigProvider(ObjectLocation location,
+            ObjectStoreAccessorProvider accessorOwner) {
+        if (!lifecycle.canConfigureStartup() || metaDeployment == null || metaCatalogConfigLocation != null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta catalog config provider must be configured once before Meta startup");
+        }
+        java.util.Objects.requireNonNull(location, "location");
+        java.util.Objects.requireNonNull(accessorOwner, "accessorOwner");
+        if (accessorOwner.storageType() != location.profile().type()) {
+            throw new IllegalArgumentException("Catalog config accessor differs from its configured provider route");
+        }
+        metaCatalogConfigLocation = location;
+        metaCatalogConfigAccessor = accessorOwner;
     }
 
     /** Trusted metadata-owner factory only; no public SQL or Worker admission is installed. */
@@ -382,6 +407,8 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
+            query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
+                    new CoordinatorMetaTaskSelectionEmitter(() -> metaRuntime, null));
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -647,11 +674,20 @@ public final class CoordinatorBootstrap {
     }
 
     private void closeOwnedResources() {
-        CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
-                query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
-                http, moduleBootstrap,
-                nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory, executionAuthority,
-                metadataDataSource, security, observability, coordinationProvider, metaRuntime));
+        try {
+            CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
+                    query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
+                    http, moduleBootstrap,
+                    nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory,
+                    executionAuthority, metadataDataSource, security, observability, coordinationProvider,
+                    metaRuntime));
+        } finally {
+            ObjectStoreAccessorProvider accessor = metaCatalogConfigAccessor;
+            metaCatalogConfigAccessor = null;
+            if (accessor != null) {
+                accessor.close();
+            }
+        }
     }
 
     private void initSecretResolver() {
@@ -741,7 +777,10 @@ public final class CoordinatorBootstrap {
                     "coordinator registry");
             dataCatalog.publish(DataCatalogStores.jdbc(
                     metadataDataSource, artifactStores.builds(metadataDataSource)));
-            var deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
+            var jdbcDeployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
+            CatalogDeploymentRepository deployments = metaDeployment == null
+                    ? jdbcDeployments : java.util.Objects.requireNonNull(metaCatalogProjection,
+                            "Meta catalog deployment projection must be configured");
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
@@ -811,8 +850,14 @@ public final class CoordinatorBootstrap {
                     tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
-            jdbc.catalogSeedDirectory().ifPresent(directory ->
-                    StartupCatalogs.install(directory, deployments, connectorHandleFactory));
+            if (metaDeployment == null) {
+                jdbc.catalogSeedDirectory().ifPresent(directory ->
+                        StartupCatalogs.install(directory, jdbcDeployments, connectorHandleFactory));
+            } else if (jdbc.catalogSeedDirectory().isPresent()) {
+                throw new IllegalStateException(
+                        "Meta catalog membership refuses a PostgreSQL catalog seed directory; "
+                                + "use the verified Meta baseline");
+            }
             var cache = jdbc.cache().open(cl);
             try {
                 var federationFactory = new PluginFederationHandleFactory(cl, secretResolver, cache);
@@ -960,9 +1005,21 @@ public final class CoordinatorBootstrap {
             processStore.claimAuthority("coordinator-meta-membership");
             incarnation = processStore.identity().incarnationId();
         }
+        org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore executionAnchors;
+        if (metaMode) {
+            executionAnchors = new MetaExecutionAnchorStore(() -> {
+                CoordinatorMetaRuntime runtime = metaRuntime;
+                if (runtime == null) {
+                    throw new IllegalStateException("Coordinator Meta runtime is not initialized");
+                }
+                return runtime.executionAnchorAuthority(META_EXECUTION_ANCHOR_MAX_ANCHORS);
+            }, META_EXECUTION_ANCHOR_MAX_ANCHORS);
+        } else {
+            executionAnchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
+                    metadataDataSource);
+        }
         executionAuthority = new org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority(
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(metadataDataSource),
-                config.coordinatorId(), incarnation, EXECUTION_OWNER_LEASE_TTL);
+                executionAnchors, config.coordinatorId(), incarnation, EXECUTION_OWNER_LEASE_TTL);
     }
 
     private CoordinatorMetaRuntime openMetaRuntime() {
@@ -972,12 +1029,19 @@ public final class CoordinatorBootstrap {
         if (processStore == null) {
             throw new IllegalStateException("Coordinator Meta membership requires durable process identity");
         }
-        return new CoordinatorMetaRuntime(metaDeployment, config.coordinatorId(),
+        var runtime = new CoordinatorMetaRuntime(metaDeployment, config.coordinatorId(),
                 processStore.identity().incarnationId(), config.coordinatorTransportAdvertisedHost(),
                 new org.pangrova.coordination.api.membership.WorkerShuffleDeployment(
                         config.shuffleMode().name(),
                         config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
                                 ? config.featureFlags().shuffleProvider() : null));
+        if (metadataBootstrap != null) {
+            runtime.configureCatalogBaselineInstaller(new MetaCatalogBaselineInstaller(
+                    java.util.Objects.requireNonNull(metaCatalogProjection, "Meta catalog projection"),
+                    metadataBootstrap.catalogRegistry(), metadataBootstrap.metadataCache(),
+                    metaCatalogConfigLocation, metaCatalogConfigAccessor));
+        }
+        return runtime;
     }
 
     private void startIndexing() {

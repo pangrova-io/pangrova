@@ -135,12 +135,24 @@ final class QueryBootstrap {
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
     private WorkerRegistry metaWorkerRegistry;
+    private java.util.function.LongSupplier metaControlEpoch;
+    private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
         if (metaSqlSessionStore != null || sqlSessions != null) {
             throw new IllegalStateException("Meta SQL session store must be bound before query startup");
         }
         metaSqlSessionStore = java.util.Objects.requireNonNull(store, "metaSqlSessionStore");
+    }
+
+    /** Selects the Meta execution-route control epoch and exact task-selection emission before dispatch. */
+    void configureMetaTaskAuthority(java.util.function.LongSupplier controlEpoch,
+            org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter selectionEmitter) {
+        if (metaControlEpoch != null || queryManager != null) {
+            throw new IllegalStateException("Meta task authority must be bound before query startup");
+        }
+        metaControlEpoch = java.util.Objects.requireNonNull(controlEpoch, "controlEpoch");
+        metaTaskSelectionEmitter = java.util.Objects.requireNonNull(selectionEmitter, "selectionEmitter");
     }
 
     /** Selects the authoritative Meta WorkerRegistry before QueryBootstrap startup. */
@@ -768,6 +780,9 @@ final class QueryBootstrap {
                 embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        if (metaControlEpoch != null) {
+            queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);
+        }
         queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
         if (stageImports != null) {
             var writes = stageImports.writeAdmission();

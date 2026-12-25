@@ -36,7 +36,10 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.net.InetAddress;
@@ -52,6 +55,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -152,6 +156,48 @@ final class MetaSqlSessionStoreTest {
                     () -> store.mutationReceipt(OWNER,
                             new SqlSessionState.ReceiptKey(opened.selection().sessionId(), opId)));
             assertEquals(SqlSessionFailureReason.RECEIPT_EXPIRED, expired.reason());
+        }
+    }
+
+    @Test
+    void authorizedQuerySessionSetUsesExactAdmittedRevisionAndExecutionOwner() throws Exception {
+        try (var fixture = new Fixture()) {
+            String queryId = UUID.randomUUID().toString();
+            var ddlOwner = new SourceCatalogIntentCodec.DdlOwner(
+                    new ExecutionAnchor(queryId, "coord-1", "inc-1", 7L,
+                            Instant.now().minusSeconds(1), Instant.now().plusSeconds(60)),
+                    "33".repeat(32), 1L);
+            var store = new MetaSqlSessionStore(fixture.client.sourceIssuerAuthority(ROUTE),
+                    id -> Optional.empty(), (session, mutation) -> ddlOwner);
+            var opened = store.openOrReplay(OWNER,
+                    new SqlSessionState.Open(Sha256Digests.sha256Hex("open-key-authorized"),
+                            Map.of("catalog", "lake", "schema", "sales"), 60_000L));
+            String raw = Sha256Digests.sha256Hex("raw-set-request");
+            String scoped = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0tenant-a\0"
+                    + opened.selection().sessionId() + "\0" + opened.selection().revision() + "\0" + raw);
+            var admission = new SqlSessionAdmission(queryId, opened, opened.properties(),
+                    Optional.empty(), raw, scoped);
+            var session = new QuerySession(queryId, opened.properties(),
+                    new UserIdentity("alice", Set.of(), Map.of(), Instant.now()), "tenant-a",
+                    Optional.empty(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                    java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(),
+                    Optional.of(admission));
+            var committed = store.set(session, new SqlSessionState.Mutation(queryId,
+                    opened.selection(), "schema", "analytics"));
+            assertEquals(1L, committed.selection().revision());
+            assertEquals("analytics", committed.properties().get("schema"));
+            assertThrows(SqlSessionException.class, () -> store.set(session,
+                    new SqlSessionState.Mutation(queryId,
+                            new SqlSessionState.Selection(opened.selection().sessionId(), 2),
+                            "schema", "other")));
+            var noAdmission = new MetaSqlSessionStore(fixture.client.sourceIssuerAuthority(ROUTE),
+                    id -> Optional.empty());
+            SqlSessionException unavailable = assertThrows(SqlSessionException.class,
+                    () -> noAdmission.set(session, new SqlSessionState.Mutation(queryId,
+                            opened.selection(), "schema", "analytics")));
+            assertEquals(SqlSessionFailureReason.UNAVAILABLE, unavailable.reason());
         }
     }
 

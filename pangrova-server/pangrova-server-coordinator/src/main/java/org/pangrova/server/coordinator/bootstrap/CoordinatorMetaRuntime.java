@@ -10,13 +10,18 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
+import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
 import org.pangrova.metastore.client.VerifiedCoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.server.bootstrap.MetaClientDeployment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +48,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             ByteString.copyFromUtf8("system/coordinator-registry/v1");
     private static final ByteString WORKER_REGISTRY_SCOPE =
             ByteString.copyFromUtf8("system/worker-registry/v1");
+    private static final ByteString SOURCE_SCOPE =
+            ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final ByteString EXECUTION_SCOPE =
+            ByteString.copyFromUtf8("system/execution-owner/v1");
     private static final int MAX_PORT = 65_535;
     private static final int WORKER_PAGE_MEMBERS = 128;
     private static final int WORKER_PAGE_BYTES = 1_048_576;
@@ -59,10 +68,14 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final String host;
     private final WorkerShuffleDeployment shuffleDeployment;
     private final Tuning tuning;
+    private final MetaDeploymentSettings deploymentSettings;
     private final MetaClientDeployment deployment;
     private final MetaClient client;
+    private final MetaRoute rootRoute;
     private final MetaRoute coordinatorRegistryRoute;
     private final MetaRoute workerRegistryRoute;
+    private final MetaRoute sourceRoute;
+    private final MetaRoute executionRoute;
     private final RegistryDiscovery discovery;
     private final MetaWorkerRegistry workerRegistry;
     private final ScheduledExecutorService scheduler;
@@ -70,6 +83,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private volatile WorkerManager workerManager;
     private ScheduledFuture<?> renewalTask;
     private ScheduledFuture<?> workerTask;
+    private CatalogBaselineInstaller catalogBaselineInstaller;
     private boolean startAttempted;
     private boolean started;
     private boolean registered;
@@ -91,15 +105,21 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         this.host = requiredText(host, "host");
         this.shuffleDeployment = Objects.requireNonNull(shuffleDeployment, "shuffleDeployment");
         this.tuning = Objects.requireNonNull(tuning, "tuning");
+        this.deploymentSettings = settings;
         MetaClientDeployment opened = new MetaClientDeployment(settings);
         RegistryDiscovery openedDiscovery = null;
         ScheduledExecutorService createdScheduler = null;
         try {
-            MetaRoute rootRoute = opened.route();
-            this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(rootRoute,
+            MetaRoute selectedRoot = opened.route();
+            this.rootRoute = selectedRoot;
+            this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
                     COORDINATOR_REGISTRY_SCOPE, deadline(tuning.callBudget()));
-            this.workerRegistryRoute = opened.client().resolveScopeRoute(rootRoute,
+            this.workerRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
                     WORKER_REGISTRY_SCOPE, deadline(tuning.callBudget()));
+            this.sourceRoute = opened.client().resolveScopeRoute(selectedRoot,
+                    SOURCE_SCOPE, deadline(tuning.callBudget()));
+            this.executionRoute = opened.client().resolveScopeRoute(selectedRoot,
+                    EXECUTION_SCOPE, deadline(tuning.callBudget()));
             this.deployment = opened;
             this.client = opened.client();
             openedDiscovery = client.registryDiscovery(workerRegistryRoute, WORKER_PAGE_MEMBERS,
@@ -145,6 +165,13 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         registered = true;
         VerifiedCoordinatorCatalogBaseline baseline = session.readCatalogBaseline(tuning.baselineLimits(),
                 deadline(tuning.baselineBudget()));
+        if (catalogBaselineInstaller != null) {
+            catalogBaselineInstaller.install(baseline, tuning.baselineLimits().maximumRecords());
+        } else if (!baseline.records().isEmpty()) {
+            throw new IllegalStateException(
+                    "Verified catalog baseline contains catalogs but no local projection is configured");
+        }
+        baseline.requireLive();
         CoordinatorMembershipReceipt readyReceipt = session.markReady(baseline, deadline(tuning.callBudget()));
         if (readyReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
                 || !session.readyLeaseLive()) {
@@ -161,9 +188,113 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 coordinatorId, incarnation, workerRegistry.activeWorkerInfos().size());
     }
 
+    /** Installs the sole local projection used before MarkReady; must be configured before start. */
+    synchronized void configureCatalogBaselineInstaller(CatalogBaselineInstaller installer) {
+        if (startAttempted || catalogBaselineInstaller != null) {
+            throw new IllegalStateException("Coordinator Meta catalog baseline installer is already configured");
+        }
+        catalogBaselineInstaller = Objects.requireNonNull(installer, "installer");
+    }
+
     /** The selected read-only Worker discovery projection. */
     MetaWorkerRegistry workerRegistry() {
         return workerRegistry;
+    }
+
+    /** Exact resolved source-authority route on the selected channel. */
+    MetaRoute sourceRoute() {
+        return sourceRoute;
+    }
+
+    /** Exact resolved execution-owner route on the selected channel. */
+    MetaRoute executionRoute() {
+        return executionRoute;
+    }
+
+    /** Exact Meta execution-route authority epoch stamped into issued task attempts. */
+    long executionAuthorityEpoch() {
+        return executionRoute.authorityEpoch();
+    }
+
+    /** Exact selected root route used by the sole Meta channel. */
+    MetaRoute rootRoute() {
+        return rootRoute;
+    }
+
+    /** Current acknowledged own Coordinator process fence; not authorization by itself. */
+    synchronized CoordinatorProcessFence currentProcessFence() {
+        if (session == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta membership is not initialized");
+        }
+        return session.expectedPrivatePeerFence();
+    }
+
+    /** Fresh current Coordinator enrollment on the selected channel, never a cached identity. */
+    CurrentCoordinatorEnrollment readCoordinatorEnrollment(Instant deadline) {
+        var selectedClient = this.client;
+        if (selectedClient == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta membership is closed or not initialized");
+        }
+        var identity = CoordinatorProcessIdentity.newBuilder()
+                .setCoordinatorId(coordinatorId).setIncarnation(incarnation).build();
+        var response = selectedClient.coordinatorMembershipClient(coordinatorRegistryRoute, identity)
+                .readEnrollment(Objects.requireNonNull(deadline, "deadline"));
+        if (!response.hasEnrollment()) {
+            throw new IllegalStateException("Current Coordinator Meta enrollment is unavailable");
+        }
+        return response.getEnrollment();
+    }
+
+    /** Original selected execution-owner client bound to the current own process fence. */
+    synchronized ExecutionOwnerClient executionOwner(int maxAnchors) {
+        if (session == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered membership");
+        }
+        if (!registeredLeaseLive()) {
+            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered hard lease");
+        }
+        return client.executionOwner(executionRoute, session.expectedPrivatePeerFence(), maxAnchors);
+    }
+
+    /** Exact execution-owner authority for the single Meta anchor store. */
+    synchronized MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors) {
+        ExecutionOwnerClient owner = executionOwner(maxAnchors);
+        return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(), this::requireLive);
+    }
+
+    /** Original selected query-journal client on the same authenticated channel. */
+    synchronized QueryJournalAuthorityClient queryJournalAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.queryJournalAuthority(executionRoute);
+    }
+
+    /** Original selected source publication/task client on the same authenticated channel. */
+    synchronized SourcePublicationAuthorityClient sourcePublicationAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.sourcePublicationAuthority(sourceRoute);
+    }
+
+    /** Exact Meta client for role-specific external credentials on this selected route. */
+    synchronized MetaClient selectedClient() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client;
+    }
+
+    /** Selected Meta transport settings used only to derive role-specific selected credentials. */
+    synchronized MetaDeploymentSettings settings() {
+        return deploymentSettings;
+    }
+
+    /** Receives one complete verified baseline before MarkReady is committed. */
+    @FunctionalInterface
+    interface CatalogBaselineInstaller {
+        void install(VerifiedCoordinatorCatalogBaseline baseline, int maximumCatalogs);
     }
 
     synchronized void attachWorkerManager(WorkerManager manager) {

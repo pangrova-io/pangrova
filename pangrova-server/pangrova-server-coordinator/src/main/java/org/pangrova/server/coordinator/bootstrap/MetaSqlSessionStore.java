@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.query.execution.dispatch.task.SqlSessionSetAuthority;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -17,6 +18,7 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionStore;
 
 import java.time.Duration;
@@ -35,24 +37,44 @@ import java.util.function.Function;
  * Durable SQL session store backed solely by MetaServer's {@code SourceAuthorityService}
  * via the authenticated {@link SourceIssuerAuthorityClient}. Zero PostgreSQL fallback.
  */
-final class MetaSqlSessionStore implements SqlSessionStore {
+final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthority {
     private static final Duration DEFAULT_CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
+    /** Admits the exact SQL-session query and returns its original execution owner. */
+    @FunctionalInterface
+    interface SetAdmission {
+        SourceCatalogIntentCodec.DdlOwner admit(QuerySession session, SqlSessionState.Mutation mutation);
+    }
+
     private final SourceIssuerAuthorityClient issuerClient;
     private final Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners;
+    private final SetAdmission setAdmission;
     private final Duration callTimeout;
 
     MetaSqlSessionStore(SourceIssuerAuthorityClient issuerClient,
             Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners) {
-        this(issuerClient, ddlOwners, DEFAULT_CALL_TIMEOUT);
+        this(issuerClient, ddlOwners, null, DEFAULT_CALL_TIMEOUT);
     }
 
     MetaSqlSessionStore(SourceIssuerAuthorityClient issuerClient,
             Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners,
             Duration callTimeout) {
+        this(issuerClient, ddlOwners, null, callTimeout);
+    }
+
+    MetaSqlSessionStore(SourceIssuerAuthorityClient issuerClient,
+            Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners,
+            SetAdmission setAdmission) {
+        this(issuerClient, ddlOwners, setAdmission, DEFAULT_CALL_TIMEOUT);
+    }
+
+    MetaSqlSessionStore(SourceIssuerAuthorityClient issuerClient,
+            Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners,
+            SetAdmission setAdmission, Duration callTimeout) {
         this.issuerClient = Objects.requireNonNull(issuerClient, "issuerClient");
         this.ddlOwners = Objects.requireNonNull(ddlOwners, "ddlOwners");
+        this.setAdmission = setAdmission;
         this.callTimeout = Objects.requireNonNull(callTimeout, "callTimeout");
         if (callTimeout.isZero() || callTimeout.isNegative() || callTimeout.compareTo(MAX_CALL_TIMEOUT) > 0) {
             throw new IllegalArgumentException("Invalid Meta SQL session call timeout");
@@ -174,13 +196,45 @@ final class MetaSqlSessionStore implements SqlSessionStore {
         if (ddlOwner.isEmpty()) {
             return replaySet(metaOwner, owner, mutation);
         }
+        return setWithOwner(owner, mutation, ddlOwner.orElseThrow());
+    }
+
+    @Override
+    public SqlSessionState set(QuerySession session, SqlSessionState.Mutation mutation) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(mutation, "mutation");
+        var admitted = session.sqlSessionAdmission().orElseThrow(
+                () -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
+        if (!admitted.queryId().equals(mutation.operationId())
+                || !admitted.queryId().equals(session.queryId())
+                || !admitted.state().selection().equals(mutation.expected())) {
+            throw new SqlSessionException(SqlSessionFailureReason.MUTATION_CONFLICT);
+        }
+        if (setAdmission == null) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        var owner = admitted.state().owner();
+        if (!owner.equals(new SqlSessionState.Owner(session.tenantId(),
+                session.userIdentity() == null ? null : session.userIdentity().principal()))) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        var ddlOwner = setAdmission.admit(session, mutation);
+        if (ddlOwner == null || !ddlOwner.anchor().executionId().equals(mutation.operationId())) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        return setWithOwner(owner, mutation, ddlOwner);
+    }
+
+    private SqlSessionState setWithOwner(SqlSessionState.Owner owner, SqlSessionState.Mutation mutation,
+            SourceCatalogIntentCodec.DdlOwner ddlOwner) {
+        var metaOwner = toMetaOwner(owner);
         Instant deadline = deadline();
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
             var actor = issuerClient.currentIssuerActor(deadline, workflow);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             var action = new SetProperty(mutation.expected().sessionId(), mutation.expected().revision(),
-                    mutation.operationId(), ddlOwner.get(), toMetaProperty(mutation.property(), mutation.value()));
+                    mutation.operationId(), ddlOwner, toMetaProperty(mutation.property(), mutation.value()));
             var result = issuerClient.mutateSession(issuer, action, deadline, workflow);
             if (result instanceof SourceIssuerAuthorityClient.SessionCommitted committed) {
                 return toState(owner, committed.session(), committed.revision(),

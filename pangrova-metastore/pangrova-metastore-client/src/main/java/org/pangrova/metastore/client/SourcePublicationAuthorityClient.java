@@ -201,7 +201,7 @@ public final class SourcePublicationAuthorityClient {
         var encoded =
                 SourceTaskIntentCodec.task(
                         plan, actorCertificate, action, operation, absoluteDeadline);
-        return taskCall(encoded, new TaskReceipt(action.tag(), action.mayEnterIo()));
+        return taskCall(encoded, new TaskReceipt(action.tag(), action.mayEnterIo(), false));
     }
 
     /** Freeze the original immutable task frame transition, not a provider grant. */
@@ -215,7 +215,7 @@ public final class SourcePublicationAuthorityClient {
         var encoded =
                 SourceTaskIntentCodec.frame(
                         owner, role, actorCertificate, action, operation, absoluteDeadline);
-        return taskCall(encoded, new TaskReceipt(action.tag(), action.mayEnterIo()));
+        return taskCall(encoded, new TaskReceipt(action.tag(), action.mayEnterIo(), true));
     }
 
     private OriginalCall taskCall(EncodedIntent encoded, TaskReceipt task) {
@@ -297,7 +297,7 @@ public final class SourcePublicationAuthorityClient {
     private record NativePolicyReceipt(String policySha256, String exclusiveNamespaceSha256)
             implements NativeReceipt {}
 
-    private record TaskReceipt(int tag, boolean mayEnterIo) {}
+    private record TaskReceipt(int tag, boolean mayEnterIo, boolean frame) {}
 
     public sealed interface Mutation permits Known, Entered, Unavailable {}
 
@@ -358,11 +358,13 @@ public final class SourcePublicationAuthorityClient {
                                 && original.stage.mayEnterIo()
                                 && result.getEntered().getKind()
                                         == SourceAuthorityEntered.Kind.STAGE;
+                var expectedKind = original.task != null && original.task.frame()
+                        ? SourceAuthorityEntered.Kind.STAGE
+                        : SourceAuthorityEntered.Kind.TASK;
                 boolean taskEntered =
                         original.task != null
                                 && original.task.mayEnterIo()
-                                && result.getEntered().getKind()
-                                        == SourceAuthorityEntered.Kind.TASK;
+                                && result.getEntered().getKind() == expectedKind;
                 if (!(stageEntered || taskEntered) || !result.getEntered().hasReceipt()) {
                     throw invalid("Unexpected original source entry");
                 }

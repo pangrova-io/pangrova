@@ -261,7 +261,7 @@ final class SourcePublicationAuthorityClientTlsTest {
                         .setAction(mode == 6 ? 7 : 6).setStateSha256(ByteString.copyFromUtf8("a".repeat(32))))
                         .build();
                 response.setEntered(SourceAuthorityEntered.newBuilder().setKind(mode == 5
-                        ? SourceAuthorityEntered.Kind.STAGE : SourceAuthorityEntered.Kind.TASK).setReceipt(receipt));
+                        ? SourceAuthorityEntered.Kind.TASK : SourceAuthorityEntered.Kind.STAGE).setReceipt(receipt));
             } else if (count == 1 || mode == 1 || mode == 3 || mode == 4) {
                 response.setEntered(SourceAuthorityEntered.newBuilder().setKind(SourceAuthorityEntered.Kind.STAGE)
                         .setReceipt(receipt));

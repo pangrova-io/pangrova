@@ -14,6 +14,15 @@ import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
+import org.pangrova.execution.context.TaskRequestFactory;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.rest.config.WriteConfig;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaseline;
@@ -146,7 +155,8 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.workers.unavailable = true;
             await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
                     assertThat(manager.getActiveWorkers()).isEmpty());
-            assertThat(fixture.runtime.readyLeaseLive()).isTrue();
+            await().atMost(Duration.ofSeconds(1)).untilAsserted(() ->
+                    assertThat(fixture.runtime.readyLeaseLive()).isTrue());
 
             fixture.workers.unavailable = false;
             fixture.workers.includeWorker = false;
@@ -155,6 +165,109 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.workers.includeWorker = true;
             await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
                     assertThat(manager.getActiveWorkers()).hasSize(1));
+        }
+    }
+
+    @Test
+    void metaTaskSelectionEmitterDerivesExactSealAndFailsClosedWithoutRegistrar() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var fence = fixture.runtime.currentProcessFence();
+            var worker = workerInfo("00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-000000000002");
+            var request = taskRequest(fixture.runtime.executionAuthorityEpoch(), fence, worker);
+            var expected = CanonicalTaskAdmissionSeals.create(request.taskRequest());
+            var calls = new AtomicInteger();
+            var emitted = new org.pangrova.protocol.v2.TaskAdmissionSealRequest[1];
+            var emitter = new CoordinatorMetaTaskSelectionEmitter(() -> fixture.runtime,
+                    (runtime, exact, seal, selectedWorker) -> {
+                        assertThat(runtime).isSameAs(fixture.runtime);
+                        assertThat(exact).isEqualTo(request);
+                        assertThat(selectedWorker).isEqualTo(worker);
+                        emitted[0] = seal;
+                        calls.incrementAndGet();
+                    });
+            emitter.emit(request, worker);
+            assertThat(calls).hasValue(1);
+            assertThat(emitted[0]).isEqualTo(expected);
+            assertThat(emitted[0].getCanonicalRequestChecksum().getDigest())
+                    .isEqualTo(CanonicalTaskAdmissionSeals.create(request.taskRequest())
+                            .getCanonicalRequestChecksum().getDigest());
+
+            var failed = new CoordinatorMetaTaskSelectionEmitter(() -> fixture.runtime, null);
+            assertThatThrownBy(() -> failed.emit(request, worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("externally provisioned original SourceAuthority task records");
+
+            var wrongEpoch = taskRequest(fixture.runtime.executionAuthorityEpoch() + 1, fence, worker);
+            assertThatThrownBy(() -> emitter.emit(wrongEpoch, worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("control epoch");
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    private static WorkerInfo workerInfo(String admissionDomain, String incarnation) {
+        var identity = new WorkerExecutionIdentity(admissionDomain, incarnation);
+        return new WorkerInfo("worker-meta", "127.0.0.1", 8090, 0, 0,
+                org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
+                0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null,
+                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, identity);
+    }
+
+    private static SubmitTaskRequest taskRequest(long controlEpoch,
+            CoordinatorProcessFence fence, WorkerInfo worker) {
+        var session = new QuerySession("query-meta-task", java.util.Map.of(),
+                new UserIdentity("test-user", java.util.Set.of(), java.util.Map.of(), Instant.now()),
+                "tenant-1", java.util.Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(), java.util.Optional.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty());
+        var grant = StageResourceGrant.newBuilder().setGrantId("meta-task-grant")
+                .setNativeMemoryBytes(1024L).setCpuSlots(4).build();
+        var binding = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder()
+                .setConnector(org.pangrova.protocol.v2.ConnectorWriteBinding.newBuilder()).build();
+        var write = new WriteConfig("catalog.schema.table", "APPEND", List.of(), null, 0L,
+                java.util.Base64.getEncoder().encodeToString(binding.toByteArray()));
+        var raw = TaskRequestFactory.buildDmlWriteRequest(new TaskRequestFactory.DmlWriteTask(
+                session, new TaskRequestFactory.FrozenStagePlan(new byte[]{1, 2, 3}), grant,
+                List.of(), List.of(), List.of(), write, 30, TaskAttemptDescriptor.of(1, 0))).taskRequest();
+        var attempt = raw.getAttempt().toBuilder()
+                .setControlEpoch(controlEpoch)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId(fence.getIdentity().getCoordinatorId())
+                        .setOwnerIncarnation(fence.getIdentity().getIncarnation())
+                        .setFencingToken(1))
+                .setWorkerExecutionIdentity(worker.workerExecutionIdentity().toProto())
+                .build();
+        return SubmitTaskRequest.from(raw.toBuilder().setAttempt(attempt).build());
+    }
+
+    @Test
+    void configuredCatalogBaselineInstallerClosesBeforeReadyAndFailureFailClosed() throws Exception {
+        try (var fixture = new Fixture()) {
+            var installed = new AtomicInteger();
+            fixture.runtime.configureCatalogBaselineInstaller((baseline, maximum) -> {
+                assertThat(baseline.records()).isEmpty();
+                assertThat(maximum).isEqualTo(1024);
+                assertThat(fixture.coordinator.events).containsExactly("register");
+                baseline.requireLive();
+                installed.incrementAndGet();
+            });
+            fixture.runtime.start(18080);
+            assertThat(installed).hasValue(1);
+            assertThat(fixture.coordinator.events).containsExactly("register", "markReady");
+        }
+        try (var fixture = new Fixture()) {
+            fixture.runtime.configureCatalogBaselineInstaller((baseline, maximum) -> {
+                throw new IllegalStateException("baseline installation refused");
+            });
+            assertThatThrownBy(() -> fixture.runtime.start(18080))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessageContaining("baseline installation refused");
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            assertThat(fixture.coordinator.events).containsExactly("register");
         }
     }
 
@@ -247,7 +360,9 @@ final class CoordinatorMetaRuntimeTlsTest {
         public void resolveScopeRoute(ResolveScopeRouteRequest request,
                 StreamObserver<ResolveScopeRouteResponse> out) {
             String scope = request.getScopeId().toStringUtf8();
-            if (!scope.equals("system/coordinator-registry/v1") && !scope.equals("system/worker-registry/v1")) {
+            if (!scope.equals("system/coordinator-registry/v1") && !scope.equals("system/worker-registry/v1")
+                    && !scope.equals("system/security-source-publication/v1")
+                    && !scope.equals("system/execution-owner/v1")) {
                 out.onNext(ResolveScopeRouteResponse.newBuilder().setUnavailable(
                         WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.PERMISSION_DENIED)).build());
                 out.onCompleted();

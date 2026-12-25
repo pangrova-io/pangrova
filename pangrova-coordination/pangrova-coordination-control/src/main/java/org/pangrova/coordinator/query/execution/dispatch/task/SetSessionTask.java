@@ -49,7 +49,9 @@ public final class SetSessionTask implements MetadataTask<SetSessionStatement> {
         try (var operation = authority.enterOperation()) {
             var mutation = new SqlSessionState.Mutation(context.queryId(), admitted.state().selection(),
                     statement.propertyName(), statement.value());
-            var committed = store.set(admitted.state().owner(), mutation);
+            var committed = store instanceof SqlSessionSetAuthority authorized
+                    ? authorized.set(session, mutation)
+                    : store.set(admitted.state().owner(), mutation);
             var row = TypedRow.builder().putString("session_id", committed.selection().sessionId().toString())
                     .putLong("revision", committed.selection().revision()).build();
             return StatementResult.fromRows(List.of(row), null, StatementCategory.SESSION);

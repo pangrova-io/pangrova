@@ -60,6 +60,16 @@ final class QueryExecutionBootstrap {
         this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
     }
 
+    /** Selects the Meta execution-route epoch and exact task-selection emission before dispatch. */
+    void configureMetaTaskAuthority(java.util.function.LongSupplier controlEpoch,
+            org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter selectionEmitter) {
+        if (metaControlEpoch != null || metaTaskSelectionEmitter != null) {
+            throw new IllegalStateException("Meta task authority is already configured");
+        }
+        metaControlEpoch = Objects.requireNonNull(controlEpoch, "controlEpoch");
+        metaTaskSelectionEmitter = Objects.requireNonNull(selectionEmitter, "selectionEmitter");
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(QueryExecutionBootstrap.class);
 
     private final CoordinatorBootstrapConfig config;
@@ -98,6 +108,8 @@ final class QueryExecutionBootstrap {
         stageImportWrites = java.util.Objects.requireNonNull(admission);
     }
     private ShuffleCoordinatorSession shuffleSession;
+    private java.util.function.LongSupplier metaControlEpoch;
+    private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
     private WorkerManager workerManager;
     private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory metadataFactory;
     private SqlCompiler compiler;
@@ -196,14 +208,21 @@ final class QueryExecutionBootstrap {
         if (config.shuffleTlsConfig() != null) {
             rtd.configureCopyTaskTls(config.shuffleTlsConfig());
         }
-        if (coordinationService != null) {
+        if (metaControlEpoch != null) {
+            rtd.setControlEpochSupplier(metaControlEpoch);
+        } else if (coordinationService != null) {
             rtd.setControlEpochSupplier(coordinationService::getCurrentEpoch);
+        }
+        if (coordinationService != null) {
             rtd.setExecutionOwnerResolver(executionId -> {
                 var anchor = coordinationService.requireExecutionAnchor(executionId);
                 return new org.pangrova.protocol.rest.task.ExecutionOwnerIdentity(
                         anchor.ownerId(), anchor.ownerIncarnation(),
                         anchor.fencingToken());
             });
+        }
+        if (metaTaskSelectionEmitter != null) {
+            rtd.setMetaTaskSelectionEmitter(metaTaskSelectionEmitter);
         }
         if (metadataDataSource != null && accessControl != null && coordinationService != null) {
             rtd.setCopySourceBinder(new CopySourceTaskBinder(

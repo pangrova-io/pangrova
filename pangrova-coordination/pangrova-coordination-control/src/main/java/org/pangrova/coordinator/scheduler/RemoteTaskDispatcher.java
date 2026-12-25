@@ -94,6 +94,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     private volatile Function<String, ExecutionOwnerIdentity> executionOwnerResolver;
     private volatile Function<org.pangrova.protocol.v2.TaskRequest,
             org.pangrova.protocol.v2.ArtifactStorageAuthority> originalInputResolver;
+    private volatile MetaTaskSelectionEmitter metaTaskSelectionEmitter;
 
     /** Installs explicit mutual-TLS identity and CA for private COPY task submissions. */
     public void configureCopyTaskTls(ShuffleTlsConfig config) {
@@ -269,8 +270,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         requireEncryptedCopyTaskTransport(stamped, worker);
         byte[] body = stamped.encode();
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
+        boolean selected = false;
         for (boolean epochRetry = false; ; epochRetry = true) {
             verifyControlIdentityStillCurrent(stamped, worker);
+            if (!selected) {
+                emitMetaTaskSelection(stamped, worker);
+                selected = true;
+            }
             HttpResponse<byte[]> response = sendPost(stamped, worker, body, deadline, epochRetry);
             if (response.statusCode() != HTTP_EPOCH_AHEAD) {
                 return handleResponse(worker, response, stamped);
@@ -337,6 +343,14 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     public void setExecutionOwnerResolver(
             Function<String, ExecutionOwnerIdentity> resolver) {
         this.executionOwnerResolver = checkNotNull(resolver, "resolver must not be null");
+    }
+
+    /** Installs the exact Meta task-selection emission required before Worker dispatch. */
+    public void setMetaTaskSelectionEmitter(MetaTaskSelectionEmitter emitter) {
+        if (metaTaskSelectionEmitter != null) {
+            throw new IllegalStateException("Meta task-selection emitter is already installed");
+        }
+        metaTaskSelectionEmitter = checkNotNull(emitter, "emitter must not be null");
     }
 
     private HttpResponse<byte[]> sendPost(SubmitTaskRequest request, WorkerInfo worker,
@@ -482,6 +496,12 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         var stamped = alreadyBound ? request
                 : bindSourceInput(bindControlIdentity(bindWorkerIdentity(request, worker)));
         requireEncryptedCopyTaskTransport(stamped, worker);
+        try {
+            verifyControlIdentityStillCurrent(stamped, worker);
+            emitMetaTaskSelection(stamped, worker);
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(classifyAndWrap(failure, worker.host()));
+        }
         byte[] body = stamped.encode();
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
 
@@ -495,6 +515,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
                     settleCircuitBreaker(breakerKey, classified);
                     throw classified;
                 });
+    }
+
+    private void emitMetaTaskSelection(SubmitTaskRequest stamped, WorkerInfo worker) {
+        MetaTaskSelectionEmitter emitter = metaTaskSelectionEmitter;
+        if (emitter != null) {
+            emitter.emit(stamped, worker);
+        }
     }
 
     private void requireEncryptedCopyTaskTransport(SubmitTaskRequest request, WorkerInfo worker) {
