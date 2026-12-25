@@ -14,6 +14,7 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.Preparation;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
@@ -26,6 +27,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourcePrepareOperationIntent;
+import org.pangrova.protocol.meta.v1.SourceQualificationOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceStageOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 
@@ -69,10 +71,11 @@ public final class SourcePublicationAuthorityClient {
         private final String manifestSha256;
         private final StageAction stage;
         private final TaskReceipt task;
+        private final NativeReceipt nativeFormat;
 
         private OriginalCall(SourcePublicationAuthorityClient owner, EncodedIntent intent,
                 SourceAuthorityMutationRequest request, Write write, Preparation preparation,
-                Acceptance acceptance, String manifestSha256, StageAction stage, TaskReceipt task) {
+                Acceptance acceptance, String manifestSha256, StageAction stage, TaskReceipt task, NativeReceipt nativeFormat) {
             this.owner = owner;
             this.intent = intent;
             this.request = request;
@@ -82,6 +85,7 @@ public final class SourcePublicationAuthorityClient {
             this.manifestSha256 = manifestSha256;
             this.stage = stage;
             this.task = task;
+            this.nativeFormat = nativeFormat;
         }
 
         public ByteString operationId() { return intent.operationId(); }
@@ -94,7 +98,7 @@ public final class SourcePublicationAuthorityClient {
         var encoded = SourcePublicationIntentCodec.prepare(original, action, absoluteDeadline);
         var request = request(encoded).setPrepare(SourcePrepareOperationIntent.newBuilder()
                 .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
-        return new OriginalCall(this, encoded, request, original, action, null, null, null, null);
+        return new OriginalCall(this, encoded, request, original, action, null, null, null, null, null);
     }
 
     /** Freeze the original publication CAS and expected selected native manifest. */
@@ -104,7 +108,7 @@ public final class SourcePublicationAuthorityClient {
         var encoded = SourcePublicationIntentCodec.accept(original, action, operation, absoluteDeadline);
         var request = request(encoded).setAccept(SourceAcceptOperationIntent.newBuilder()
                 .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
-        return new OriginalCall(this, encoded, request, original, null, action, exactManifestSha256, null, null);
+        return new OriginalCall(this, encoded, request, original, null, action, exactManifestSha256, null, null, null);
     }
 
     /** Freeze the original Stage transition and exact current actor identity. */
@@ -114,7 +118,7 @@ public final class SourcePublicationAuthorityClient {
                 operation, absoluteDeadline);
         var request = request(encoded).setStage(SourceStageOperationIntent.newBuilder()
                 .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
-        return new OriginalCall(this, encoded, request, original, null, null, null, action, null);
+        return new OriginalCall(this, encoded, request, original, null, null, null, action, null, null);
     }
 
     /** Freeze the original elected task transition, including its role-specific actor. */
@@ -135,8 +139,36 @@ public final class SourcePublicationAuthorityClient {
     private OriginalCall taskCall(EncodedIntent encoded, TaskReceipt task) {
         var request = request(encoded).setTask(SourceTaskOperationIntent.newBuilder()
                 .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
-        return new OriginalCall(this, encoded, request, null, null, null, null, null, task);
+        return new OriginalCall(this, encoded, request, null, null, null, null, null, task, null);
     }
+
+    /** The original managed format transition uses the same one source channel and receipt path.
+     * No fresh native I/O grant is returned until the selected provider admission is qualified.
+     */
+    public OriginalCall originalManagedFormat(ManagedFormatIntentCodec.Write write,
+            ManagedFormatIntentCodec.Action action, ByteString operation, Instant absoluteDeadline) {
+        var encoded = ManagedFormatIntentCodec.original(write, action, operation, absoluteDeadline);
+        var request = request(encoded).setManagedFormat(ManagedFormatOperationIntent.newBuilder()
+                .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
+        return new OriginalCall(this, encoded, request, null, null, null, null, null, null,
+                new NativeFormatReceipt(write.format(), action.tag(), action instanceof ManagedFormatIntentCodec.SlotEffect));
+    }
+
+    /** Submit precisely the original signed native qualification artifact; no SDK permission is implied. */
+    public OriginalCall originalNativePolicy(ManagedFormatIntentCodec.PolicyInstall policy,
+            ByteString operation, Instant absoluteDeadline) {
+        var encoded = ManagedFormatIntentCodec.originalPolicy(policy, operation, absoluteDeadline);
+        var request = request(encoded).setQualify(SourceQualificationOperationIntent.newBuilder()
+                .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
+        return new OriginalCall(this, encoded, request, null, null, null, null, null, null,
+                new NativePolicyReceipt(policy.policySha256(), policy.exclusiveNamespaceSha256()));
+    }
+
+    private sealed interface NativeReceipt permits NativeFormatReceipt, NativePolicyReceipt {}
+    private record NativeFormatReceipt(ManagedFormatIntentCodec.Format format, int action, boolean effect)
+            implements NativeReceipt {}
+    private record NativePolicyReceipt(String policySha256, String exclusiveNamespaceSha256)
+            implements NativeReceipt {}
 
     private record TaskReceipt(int tag, boolean mayEnterIo) {}
 
@@ -265,6 +297,24 @@ public final class SourcePublicationAuthorityClient {
                 throw invalid("Wrong exact original task receipt");
             }
             SourceAuthorityChecks.digest(value.getStateSha256());
+        } else if (original.nativeFormat instanceof NativeFormatReceipt nativeFormat) {
+            var value = receipt.getManagedFormat();
+            if (!receipt.hasManagedFormat() || !value.hasAction()
+                    || value.getFormatValue() != nativeFormat.format().tag()
+                    || value.getAction() != nativeFormat.action()
+                    || value.hasEffectStateSha256() != nativeFormat.effect()) {
+                throw invalid("Wrong exact original managed format receipt");
+            }
+            SourceAuthorityChecks.digest(value.getJournalSha256());
+            SourceAuthorityChecks.digest(value.getHeadSha256());
+            if (value.hasEffectStateSha256()) SourceAuthorityChecks.digest(value.getEffectStateSha256());
+        } else if (original.nativeFormat instanceof NativePolicyReceipt policy) {
+            var value = receipt.getNativeProofPolicyQualified();
+            if (!receipt.hasNativeProofPolicyQualified()
+                    || !SourceAuthorityChecks.digestMatches(policy.policySha256(), value.getPolicySha256())
+                    || !SourceAuthorityChecks.digestMatches(policy.exclusiveNamespaceSha256(),
+                            value.getExclusiveNamespaceSha256())) throw invalid("Wrong original native policy receipt");
+            SourceAuthorityChecks.digest(value.getCustodyRootSha256());
         } else throw invalid("Unknown original source outcome");
         return receipt;
     }

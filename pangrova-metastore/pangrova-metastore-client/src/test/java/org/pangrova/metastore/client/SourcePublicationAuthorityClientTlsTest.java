@@ -10,8 +10,13 @@ import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
+import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
@@ -29,6 +34,7 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -174,6 +180,46 @@ final class SourcePublicationAuthorityClientTlsTest {
                 ByteString.copyFromUtf8("start"), deadline);
     }
 
+    @Test
+    void nativeKnownReceiptAndResolutionNeverGrantPhysicalIoOrAcceptWrongAction() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var identity = new ManagedFormatIntentCodec.Identity("tenant", "native", "db", "t", "inc", 1,
+                    UUID.fromString("04040404-0404-0404-0404-040404040404"), "s3://bucket/db/t", "07".repeat(32),
+                    ByteString.copyFromUtf8("original-sdk"));
+            var policy = new ObjectRef(new ExactObjectRevision(StorageType.S3, "5a".repeat(32),
+                    "private/native-proof/native-policy/" + "5b".repeat(32) + ".bin", "original-version", 100),
+                    "5d".repeat(32));
+            var namespace = new ManagedFormatIntentCodec.Namespace("s3://control/private/native-proof",
+                    "5a".repeat(32), "5c".repeat(32), "5b".repeat(32), policy);
+            var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "coordinator", "process", 1,
+                    Instant.ofEpochSecond(1), deadline.plusSeconds(10)), f.certificate, 1);
+            var write = new ManagedFormatIntentCodec.Write(ManagedFormatIntentCodec.Format.PAIMON, identity, namespace,
+                    owner, "writer", "08".repeat(32), "09".repeat(32), "0a".repeat(32), "0b".repeat(32),
+                    "0c".repeat(32), "0d".repeat(32), "0e".repeat(32), "0f".repeat(32), 1);
+            var effect = new ManagedFormatIntentCodec.SlotEffect(new ManagedFormatIntentCodec.WriteCheckpoint(
+                    UUID.fromString("50414e47-534c-8000-8000-000000000001")), "29".repeat(32), "2a".repeat(32),
+                    new ManagedFormatIntentCodec.ProviderAdmit(RaftLogId.newBuilder().setTerm(1).setNodeId(1)
+                            .setIndex(6).build(), new ManagedFormatIntentCodec.Actor(f.certificate, "1f".repeat(32), 1),
+                            "2b".repeat(32)));
+            var original = api.originalManagedFormat(write, effect, ByteString.copyFromUtf8("native-action6"), deadline);
+            f.service.mode = 11;
+            var receipt = assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.mutate(original, workflow(deadline))).receipt();
+            assertEquals(receipt, assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.resolve(original, deadline, workflow(deadline))).receipt());
+            for (int mode = 12; mode <= 15; mode++) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS,
+                        assertThrows(StatusRuntimeException.class, () -> api.mutate(original, workflow(deadline)))
+                                .getStatus().getCode());
+            }
+            assertEquals(5, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
     private static MetaCallDeadline workflow(Instant deadline) {
         return MetaCallDeadline.start(deadline, Duration.ofSeconds(10));
     }
@@ -196,7 +242,12 @@ final class SourcePublicationAuthorityClientTlsTest {
             if (mode == 4) {
                 receipt = receipt.toBuilder().setAppliedRevision(request.getRoute().getDirectoryRevision()).build();
             }
-            if (mode == 8 || mode == 9 || mode == 10) {
+            if (mode >= 11 && mode <= 15) {
+                receipt = nativeReceipt(request, mode);
+                if (mode == 12) response.setEntered(SourceAuthorityEntered.newBuilder()
+                        .setKind(SourceAuthorityEntered.Kind.NATIVE_PROVIDER).setReceipt(receipt));
+                else response.setReceipt(receipt);
+            } else if (mode == 8 || mode == 9 || mode == 10) {
                 long revision = switch (mode) {
                     case 8 -> request.getRoute().getDirectoryRevision() - 1;
                     case 9 -> Long.MAX_VALUE;
@@ -225,9 +276,19 @@ final class SourcePublicationAuthorityClientTlsTest {
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
             resolutions.incrementAndGet();
-            out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(receipt(request.getOriginal(), 2, 2))
-                    .build());
+            var exact = request.getOriginal().hasManagedFormat() ? nativeReceipt(request.getOriginal(), 11)
+                    : receipt(request.getOriginal(), 2, 2);
+            out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(exact).build());
             out.onCompleted();
+        }
+
+        private static SourceAuthorityMutationReceipt nativeReceipt(SourceAuthorityMutationRequest original, int mode) {
+            var value = ManagedFormatOutcome.newBuilder().setFormat(mode == 15 ? ManagedFormatOutcome.Format.ICEBERG
+                    : ManagedFormatOutcome.Format.PAIMON).setAction(mode == 13 ? 7 : 6)
+                    .setJournalSha256(ByteString.copyFromUtf8("j".repeat(32)))
+                    .setHeadSha256(ByteString.copyFromUtf8("h".repeat(32)));
+            if (mode != 14) value.setEffectStateSha256(ByteString.copyFromUtf8("e".repeat(32)));
+            return receipt(original, 2, 2).toBuilder().setManagedFormat(value).build();
         }
 
         private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest original, int ordinal,

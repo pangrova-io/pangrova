@@ -17,6 +17,27 @@ public record IcebergInitialSeed(TableIdentity identity, StorageType provider, C
         String metadataUri, byte[] wire, String sha256) {
     public static final int MAX_BYTES = 4 * 1024 * 1024;
 
+    /** Exact source-issued table-root identity, distinct from the SDK table UUID.
+     * The selected Meta receipt remains with the host; this planning value authorizes no I/O.
+     */
+    @Internal
+    public record RootAllocation(UUID rootId, String qualifiedWarehouse) {
+        public RootAllocation {
+            Objects.requireNonNull(rootId);
+            Objects.requireNonNull(qualifiedWarehouse);
+            long high = rootId.getMostSignificantBits();
+            long low = rootId.getLeastSignificantBits();
+            if ((high & 0xffffffffffffff00L) != 0x50414e4754528000L || (high & 0xffL) > 3
+                    || (low >>> 62) != 2 || ((high & 3L) == 0 && (low & 0x3fffffffffffffffL) == 0)
+                    || qualifiedWarehouse.endsWith("/")) {
+                throw new IllegalArgumentException("Invalid original source-issued native table root");
+            }
+            String scheme = qualifiedWarehouse.startsWith("s3://") ? "s3" : "oss";
+            StorageObjectScope.canonical(scheme, qualifiedWarehouse);
+        }
+        public String tableRoot() { return qualifiedWarehouse + "/pg-" + rootId; }
+    }
+
     public IcebergInitialSeed {
         Objects.requireNonNull(identity);
         Objects.requireNonNull(scope);

@@ -39,6 +39,21 @@ final class IcebergInitialMetadata {
     }
 
     static IcebergInitialSeed plan(SourceCatalogDeclaration declaration, ConnectorTableMetadata definition) {
+        String root = declaration.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + UUID.randomUUID();
+        return planAtExactRoot(declaration, definition, root);
+    }
+
+    static IcebergInitialSeed plan(SourceCatalogDeclaration declaration, ConnectorTableMetadata definition,
+            IcebergInitialSeed.RootAllocation selected) {
+        String warehouse = declaration.properties().get("warehouse").replaceAll("/+$", "");
+        if (!warehouse.equals(selected.qualifiedWarehouse())) {
+            throw new IllegalArgumentException("Original selected Iceberg warehouse differs");
+        }
+        return planAtExactRoot(declaration, definition, selected.tableRoot());
+    }
+
+    private static IcebergInitialSeed planAtExactRoot(SourceCatalogDeclaration declaration,
+            ConnectorTableMetadata definition, String root) {
         var properties = IcebergSchemaBuilder.declaredTableProperties(
                 definition.typedColumns(), definition.properties());
         var schema = TypeUtil.assignIncreasingFreshIds(
@@ -50,7 +65,6 @@ final class IcebergInitialMetadata {
                     "Original initial Iceberg role requires its ordinary unpartitioned table");
         }
         var tableProperties = IcebergFormatVersions.creationProperties(schema, properties);
-        String root = declaration.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + UUID.randomUUID();
         var location = IcebergReservedWritePlan.location(declaration, root);
         var metadata = TableMetadata.newTableMetadata(schema, spec, SortOrder.unsorted(), root, tableProperties);
         String uri = root + "/metadata/00000-" + metadata.uuid() + IcebergPublicationMetadata.extension(metadata);

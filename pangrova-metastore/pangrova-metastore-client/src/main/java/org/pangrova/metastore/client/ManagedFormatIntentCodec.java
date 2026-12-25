@@ -1,0 +1,280 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.frame;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** Exact original managed format intent. Encoding is not SDK I/O authority. */
+@Internal
+public final class ManagedFormatIntentCodec {
+    private static final int MANAGED_FORMAT = 37;
+    private static final int MAX_TEXT = 4096;
+    private static final int MAX_NATIVE_POLICY = 8192;
+    private static final int MAX_NATIVE_ORIGIN = 64 * 1024;
+    private static final byte[] POLICY_PREFIX = ascii("PANGROVA-META-ORIGINAL-SIGNED-NATIVE-PROOF-POLICY-V17\0");
+    private static final byte[] ORIGIN_PREFIX = ascii("PANGROVA-META-ORIGINAL-SIGNED-NATIVE-NAMESPACE-V17\0");
+    private static final int NAME_PROOF_BYTES = 32 + 2 * 256 * 32;
+
+    private ManagedFormatIntentCodec() {}
+
+    public enum Format {
+        ICEBERG(1), PAIMON(2);
+        private final int tag;
+        Format(int tag) { this.tag = tag; }
+        int tag() { return tag; }
+    }
+
+    public record Identity(String tenant, String catalog, String schema, String table,
+            String deploymentIncarnation, long deploymentRevision, UUID tableUuid,
+            String tableRoot, String storageNamespaceSha256, ByteString nativeCatalogNamespaceId) {
+        public Identity {
+            if (deploymentRevision <= 0 || Objects.requireNonNull(tableUuid).equals(new UUID(0, 0))
+                    || nativeCatalogNamespaceId.isEmpty() || nativeCatalogNamespaceId.size() > 128) throw invalid();
+            digestBytes(storageNamespaceSha256);
+            for (String part : List.of(tenant, catalog, schema, table)) if (part.equals("*")) throw invalid();
+        }
+    }
+
+    public record Namespace(String rootUri, String providerScopeSha256, String exclusiveNamespaceSha256,
+            String signedPolicySha256, ObjectRef originalSignedPolicy) {
+        public Namespace {
+            digestBytes(providerScopeSha256);
+            digestBytes(exclusiveNamespaceSha256);
+            digestBytes(signedPolicySha256);
+            originalSignedPolicy.requireLimit(MAX_NATIVE_POLICY);
+            if (!originalSignedPolicy.revision().scopeSha256().equals(providerScopeSha256)) throw invalid();
+        }
+    }
+
+    public record Write(Format format, Identity identity, Namespace proofNamespace, DdlOwner owner,
+            String principal, String fingerprint, String subjectAttestationSha256, String queryAdmissionSha256,
+            String authorizationReceiptSha256, String declarationSha256, String electedFragmentsSha256,
+            String writeOutputBindingSha256, String baseHeadSha256, long baseHeadRevision) {
+        public Write {
+            Objects.requireNonNull(format);
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(proofNamespace);
+            Objects.requireNonNull(owner);
+            if (owner.anchor().fencingToken() <= 0 || baseHeadRevision <= 0) throw invalid();
+            for (String digest : List.of(fingerprint, subjectAttestationSha256, queryAdmissionSha256,
+                    authorizationReceiptSha256, declarationSha256, electedFragmentsSha256,
+                    writeOutputBindingSha256, baseHeadSha256)) digestBytes(digest);
+        }
+    }
+
+    public sealed interface Action permits Admit, Publish, AbortNeverDispatched, SlotEffect {
+        int tag();
+    }
+    public record Admit() implements Action { @Override public int tag() { return 1; } }
+    public record Publish(String expectedPreparationSha256) implements Action {
+        public Publish { digestBytes(expectedPreparationSha256); }
+        @Override public int tag() { return 2; }
+    }
+    public record AbortNeverDispatched(String expectedJournalSha256) implements Action {
+        public AbortNeverDispatched { digestBytes(expectedJournalSha256); }
+        @Override public int tag() { return 3; }
+    }
+    public sealed interface Address permits OriginalName, WriteCheckpoint, GlobalNamePage {
+        UUID reservation();
+    }
+    /** Exact two original compact authenticated paths, not an arbitrary URI or I/O grant. */
+    public record OriginalName(UUID reservation, String nameClaimSha256, ByteString originalCompactProof)
+            implements Address {
+        public OriginalName {
+            digestBytes(nameClaimSha256);
+            if (originalCompactProof.size() != NAME_PROOF_BYTES) throw invalid();
+        }
+    }
+    public record WriteCheckpoint(UUID reservation) implements Address {}
+    public record GlobalNamePage(UUID reservation, String expectedGlobalCustodySha256) implements Address {
+        public GlobalNamePage { digestBytes(expectedGlobalCustodySha256); }
+    }
+    public record Actor(String certificateSha256, String permanentProcessSha256, long enrollmentRevision) {
+        public Actor {
+            digestBytes(certificateSha256);
+            digestBytes(permanentProcessSha256);
+            if (enrollmentRevision <= 0) throw invalid();
+        }
+    }
+    public sealed interface Effect permits ProviderAdmit, Acknowledge {
+        RaftLogId originalCut();
+        Actor provider();
+        String claimSha256();
+    }
+    public record ProviderAdmit(RaftLogId originalCut, Actor provider, String claimSha256) implements Effect {}
+    /** A typed original native slot may be empty; generic immutable root/manifest guards are unchanged. */
+    public record Acknowledge(RaftLogId originalCut, Actor provider, String claimSha256,
+            ExactObjectRevision original, String contentSha256) implements Effect {
+        public Acknowledge { Objects.requireNonNull(original); digestBytes(contentSha256); }
+    }
+    public record SlotEffect(Address address, String expectedJournalSha256, String expectedSlotSha256,
+            Effect effect) implements Action {
+        public SlotEffect {
+            Objects.requireNonNull(address);
+            Objects.requireNonNull(effect);
+            digestBytes(expectedJournalSha256);
+            digestBytes(expectedSlotSha256);
+            digestBytes(effect.claimSha256());
+        }
+        @Override public int tag() { return effect instanceof ProviderAdmit ? 6 : 7; }
+    }
+
+    /** The actual immutable signed artifact from the original qualified signer, not re-signed or rebuilt by Java. */
+    public record SignedArtifact(ByteString canonicalOriginalWire, ObjectRef original) {
+        public SignedArtifact {
+            Objects.requireNonNull(canonicalOriginalWire);
+            Objects.requireNonNull(original);
+            if (canonicalOriginalWire.size() > MAX_NATIVE_ORIGIN
+                    || original.revision().sizeBytes() != canonicalOriginalWire.size()
+                    || !original.contentSha256().equals(HexFormat.of().formatHex(
+                            Sha256Digests.sha256().digest(canonicalOriginalWire.toByteArray())))) throw invalid();
+        }
+        private byte[] signedBody(byte[] prefix, int maximum) {
+            original.requireLimit(maximum);
+            byte[] raw = canonicalOriginalWire.toByteArray();
+            if (raw.length <= prefix.length || !Arrays.equals(raw, 0, prefix.length, prefix, 0, prefix.length)) {
+                throw invalid();
+            }
+            return Arrays.copyOfRange(raw, prefix.length, raw.length);
+        }
+    }
+    public sealed interface PolicyAction permits InitialPolicy, RefreshPolicy {}
+    public record InitialPolicy(SignedArtifact originalOrigin) implements PolicyAction {}
+    public record RefreshPolicy(String expectedPolicySha256, String expectedGlobalCustodySha256)
+            implements PolicyAction {
+        public RefreshPolicy { digestBytes(expectedPolicySha256); digestBytes(expectedGlobalCustodySha256); }
+    }
+    public record PolicyInstall(String administratorCertificateSha256, long administratorEnrollmentRevision,
+            SignedArtifact originalPolicy, String policySha256, String exclusiveNamespaceSha256, PolicyAction action) {
+        public PolicyInstall {
+            digestBytes(administratorCertificateSha256);
+            digestBytes(policySha256);
+            digestBytes(exclusiveNamespaceSha256);
+            if (administratorEnrollmentRevision <= 0 || !originalPolicy.original().revision().objectKey()
+                    .endsWith("/native-policy/" + policySha256 + ".bin")) throw invalid();
+            Objects.requireNonNull(action);
+        }
+    }
+    public static EncodedIntent originalPolicy(PolicyInstall policy, ByteString operation, Instant deadline) {
+        return SourcePublicationIntentCodec.command(31, operation, encode(out -> {
+            out.writeByte(3);
+            out.write(digestBytes(policy.administratorCertificateSha256()));
+            out.writeLong(policy.administratorEnrollmentRevision());
+            out.write(policy.originalPolicy().signedBody(POLICY_PREFIX, MAX_NATIVE_POLICY));
+            ImmutableRootRefCodec.writeObject(out, policy.originalPolicy().original());
+            if (policy.action() instanceof InitialPolicy initial) {
+                out.writeByte(1);
+                out.write(initial.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
+                ImmutableRootRefCodec.writeObject(out, initial.originalOrigin().original());
+            } else if (policy.action() instanceof RefreshPolicy refresh) {
+                out.writeByte(2);
+                out.write(digestBytes(refresh.expectedPolicySha256()));
+                out.write(digestBytes(refresh.expectedGlobalCustodySha256()));
+            } else throw invalid();
+        }), deadline);
+    }
+
+    public static EncodedIntent original(Write write, Action action, ByteString operation, Instant deadline) {
+        return SourcePublicationIntentCodec.command(MANAGED_FORMAT, operation, encode(out -> {
+            write(out, write);
+            out.writeByte(action.tag());
+            if (action instanceof Publish publish) out.write(digestBytes(publish.expectedPreparationSha256()));
+            else if (action instanceof AbortNeverDispatched abort) out.write(digestBytes(abort.expectedJournalSha256()));
+            else if (action instanceof SlotEffect slot) writeEffect(out, slot);
+        }), deadline);
+    }
+
+    private static void write(DataOutputStream out, Write write) throws IOException {
+        out.writeByte(write.format().tag());
+        var identity = write.identity();
+        for (String part : List.of(identity.tenant(), identity.catalog(), identity.schema(), identity.table())) {
+            text(out, part, 1024);
+        }
+        text(out, identity.deploymentIncarnation(), MAX_TEXT);
+        out.writeLong(identity.deploymentRevision());
+        uuid(out, identity.tableUuid());
+        text(out, identity.tableRoot(), MAX_TEXT);
+        out.write(digestBytes(identity.storageNamespaceSha256()));
+        frame(out, identity.nativeCatalogNamespaceId().toByteArray());
+        var namespace = write.proofNamespace();
+        text(out, namespace.rootUri(), MAX_TEXT);
+        out.write(digestBytes(namespace.providerScopeSha256()));
+        out.write(digestBytes(namespace.exclusiveNamespaceSha256()));
+        out.write(digestBytes(namespace.signedPolicySha256()));
+        ImmutableRootRefCodec.writeObject(out, namespace.originalSignedPolicy());
+        var owner = write.owner();
+        var anchor = owner.anchor();
+        for (String part : List.of(anchor.executionId(), anchor.ownerId(), anchor.ownerIncarnation())) {
+            text(out, part, MAX_TEXT);
+        }
+        out.writeLong(anchor.fencingToken());
+        out.write(digestBytes(owner.coordinatorCertificate()));
+        out.writeLong(owner.enrollmentRevision());
+        text(out, write.principal(), MAX_TEXT);
+        for (String digest : List.of(write.fingerprint(), write.subjectAttestationSha256(), write.queryAdmissionSha256(),
+                write.authorizationReceiptSha256(), write.declarationSha256(), write.electedFragmentsSha256(),
+                write.writeOutputBindingSha256(), write.baseHeadSha256())) out.write(digestBytes(digest));
+        out.writeLong(write.baseHeadRevision());
+    }
+
+    private static void writeEffect(DataOutputStream out, SlotEffect slot) throws IOException {
+        var address = slot.address();
+        out.writeByte(address instanceof OriginalName ? 1 : address instanceof WriteCheckpoint ? 2 : 3);
+        uuid(out, address.reservation());
+        if (address instanceof OriginalName name) {
+            out.write(digestBytes(name.nameClaimSha256()));
+            name.originalCompactProof().writeTo(out);
+        } else if (address instanceof GlobalNamePage page) out.write(digestBytes(page.expectedGlobalCustodySha256()));
+        out.write(digestBytes(slot.expectedJournalSha256()));
+        out.write(digestBytes(slot.expectedSlotSha256()));
+        var effect = slot.effect();
+        var cut = effect.originalCut();
+        if (!cut.hasTerm() || !cut.hasNodeId() || !cut.hasIndex() || cut.getIndex() == 0) throw invalid();
+        out.writeLong(cut.getTerm());
+        out.writeLong(cut.getNodeId());
+        out.writeLong(cut.getIndex());
+        out.write(digestBytes(effect.provider().certificateSha256()));
+        out.write(digestBytes(effect.provider().permanentProcessSha256()));
+        out.writeLong(effect.provider().enrollmentRevision());
+        out.write(digestBytes(effect.claimSha256()));
+        if (effect instanceof Acknowledge ack) {
+            var original = ack.original();
+            out.writeByte(switch (original.provider()) { case S3 -> 1; case OSS -> 2; default -> throw invalid(); });
+            out.write(digestBytes(original.scopeSha256()));
+            text(out, original.objectKey(), 1024);
+            text(out, original.versionId(), 1024);
+            out.writeLong(original.sizeBytes());
+            out.write(digestBytes(ack.contentSha256()));
+        }
+    }
+
+    private static void uuid(DataOutputStream out, UUID value) throws IOException {
+        Objects.requireNonNull(value);
+        out.writeLong(value.getMostSignificantBits());
+        out.writeLong(value.getLeastSignificantBits());
+    }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid exact original managed format intent");
+    }
+}
