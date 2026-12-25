@@ -669,7 +669,17 @@ impl TaskWindowAttempt {
                 { return Err(bad()); }
             }
             TaskWindowAttemptState::Superseded => {
-                if self.terminal.is_some() || self.credit_released != self.dispatch.is_none() { return Err(bad()); }
+                match (&self.dispatch, self.credit_released, &self.terminal) {
+                    (None, true, None) => {}
+                    (Some(_), false, None) => {}
+                    (Some(_), true, Some(terminal)) => {
+                        terminal.validate()?;
+                        if terminal.outcome != TaskWindowOutcome::Cancelled
+                            || terminal.drain_state != TaskWindowDrainState::Drained
+                        { return Err(bad()); }
+                    }
+                    _ => return Err(bad()),
+                }
             }
             TaskWindowAttemptState::Unknown => {
                 let terminal = self.terminal.as_ref().ok_or_else(bad)?;

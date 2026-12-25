@@ -71,7 +71,12 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    through the typed Java client (`MetaClient.rootRecoveryAuthority`):
    `readAdministrator` returns the exact applied enrollment revision,
    `enroll`/`revoke` manage actor identities, and `provisionScope` creates new
-   scope routes pending recovery qualification. Before root retention release,
+   scope routes pending recovery qualification. Scope policies are immutable
+   once committed: retrying the same operation ID returns the exact original
+   receipt, while a different operation ID for an existing scope conflicts. An
+   invalid, overflowing or locally unrepresentable budget is rejected as a
+   typed capacity/authority outcome and must not be retried as a different
+   scope policy until corrected. Before root retention release,
    only the BackupProvider role may be enrolled; other roles require their
    scope route to be provisioned and recovery-qualified first. Keep the original
    operation ID and deadline when retrying an operator mutation so MetaServer
@@ -82,11 +87,15 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    pinned mTLS authentication, per-method pre-decode message limits and
    configured `task_window_requests` admission limit. Task windows require an
    active execution-owner scope and a live Coordinator-owned ExecutionAnchor;
-   provisioning that scope requires the qualified journal provider role. Do not
-   expose `TaskWindowService` or the backup provider service on peer or
-   provider-only listeners. After a clean restart, verify an authorized
+   provisioning that scope requires the qualified journal provider role. A
+   cancelled superseded dispatched attempt requires proven drain, preserves the
+   replacement attempt, and releases its quota/slot occupancy only after that
+   drain is committed; expiry, maximum counts or restart never release held
+   custody. Do not expose `TaskWindowService` or the backup provider service on
+   peer or provider-only listeners. After a clean restart, verify an authorized
    `ReadTaskWindow`/`ResolveTaskWindow` returns the same committed coverage,
-   frontier and receipt rather than repeating a mutation.
+   frontier and receipt rather than repeating a mutation, and that exhausted
+   scope and registry quotas remain exhausted.
 6. **Non-root group placement hosts.** A non-root group voter uses
    `authority.kind=remote` with pinned `root_seeds` and the original
    `operator_signer_sha256_hex`. That host owns no root directory group, user

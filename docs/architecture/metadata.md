@@ -41,10 +41,19 @@ limited to a never-dispatched attempt or a task whose declared sink contract is
 explicitly pure/idempotent, with a new attempt id and explicit supersession.
 Quota and slot capacity are released from the execution budget only after
 proven worker drain or terminal custody; expiry, TTL, maximum counts and
-restart never release custody. The runtime is qualified by protocol, state
-machine, snapshot/restart and live production-listener tests, including
-coordinator replacement with an unchanged scope fence and a real mounted
-TaskWindow RPC service.
+restart never release custody. Cancelling a superseded dispatched attempt
+preserves the newer replacement attempt and requires a proven drain before
+releasing the superseded attempt's hold. Scope budgets are immutable,
+root-provisioned policies: an invalid, overflowing or locally unrepresentable
+budget is rejected as a typed capacity/authority outcome without committing a
+partial scope or quarantining the applied state machine. The runtime is
+qualified by protocol, state machine, snapshot/restart and live
+production-listener tests, including coordinator replacement with an unchanged
+scope fence and a real mounted TaskWindow RPC service. A single-host
+three-voter production-runtime qualification exercises scope budget
+creation/replay/conflict, concurrent reservation capacity, cross-scope
+isolation, stale fences, leader failover with quorum loss/denial, and restart
+durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
 The Rust MetaServer's S19 terminal receipt archive also admits the Source
 publication scope. Only completed single-Raft-apply Source outcomes are

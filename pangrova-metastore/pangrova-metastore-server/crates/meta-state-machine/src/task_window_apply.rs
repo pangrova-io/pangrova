@@ -470,12 +470,17 @@ fn plan_existing(
                     root_new.credits_used = root_new.credits_used.checked_sub(target.credit_cost).ok_or_else(|| err("task window credit underflow"))?;
                 }
                 TaskWindowAttemptState::Dispatched | TaskWindowAttemptState::Superseded => {
+                    if attempt.state == TaskWindowAttemptState::Superseded && attempt.credit_released {
+                        return Ok(Err(TaskWindowRejection::Conflict));
+                    }
                     let Some(dispatch) = attempt.dispatch.as_ref() else {
                         return Ok(Err(TaskWindowRejection::Conflict));
                     };
                     if dispatch.request_checksum != *request_checksum { return Ok(Err(TaskWindowRejection::Conflict)); }
                     if !*proven_drain || drain_proof_sha256.is_none() { return Ok(Err(TaskWindowRejection::DrainUnproven)); }
-                    target.state = TaskWindowAttemptState::Cancelled;
+                    if attempt.state == TaskWindowAttemptState::Dispatched {
+                        target.state = TaskWindowAttemptState::Cancelled;
+                    }
                     target.terminal = Some(TaskWindowAttemptTerminal {
                         outcome: TaskWindowOutcome::Cancelled,
                         drain_state: TaskWindowDrainState::Drained,

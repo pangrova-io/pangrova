@@ -573,6 +573,80 @@ async fn stale_owner_scope_incarnation_budget_exhaustion_and_replacement_matrix(
     assert_eq!(rejected(response), TaskWindowRejection::Capacity);
 }
 
+#[tokio::test]
+async fn proven_drain_cancels_a_superseded_dispatched_attempt_and_releases_its_credit() {
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture.qualified().await;
+    let anchor = acquire(&mut execution, &db, &sm, "execution-superseded-drain").await;
+    let owner = owner_fence(&anchor);
+    let identity = open_window(&mut execution, &db, &sm, &owner, "execution-superseded-drain", "window-drain", 1, 1, 2, 50, 5).await;
+    receipt(submit(&mut execution, &db, &sm, b"reserve-drain", identity.clone(),
+        reserve_action(&owner, 0, TaskWindowSinkContract::PureIdempotent, [61; 16], 1), 6, 100,
+    ).await);
+    receipt(submit(&mut execution, &db, &sm, b"dispatch-drain-1", identity.clone(),
+        dispatch_action(&owner, 0, 1, [61; 16]), 7, 100,
+    ).await);
+    let replaced = submit(&mut execution, &db, &sm, b"replace-drain", identity.clone(),
+        TaskWindowAction::Replace {
+            owner_fence: owner.clone(), slot_index: 0, superseded_attempt_number: 1,
+            superseded_attempt_id: [61; 16], new_attempt_number: 2, new_attempt_id: [62; 16], credit_cost: 1,
+        }, 8, 100,
+    ).await;
+    assert!(matches!(receipt(replaced).outcome, meta_protocol::task_window_model::TaskWindowReceiptOutcome::Replaced { new_attempt_number: 2, .. }));
+    assert_eq!(root_from_db(&db, &identity).credits_used, 2);
+    // The superseded dispatched attempt still holds one credit until exact
+    // proven drain custody, never after an unproven cancellation.
+    let unproven = submit(&mut execution, &db, &sm, b"cancel-drain-unproven", identity.clone(),
+        TaskWindowAction::Cancel {
+            owner_fence: owner.clone(), slot_index: 0, attempt_number: 1, attempt_id: [61; 16],
+            request_checksum: request(0), cancel_window: false, proven_drain: false,
+            drain_proof_sha256: None,
+        }, 9, 100,
+    ).await;
+    assert_eq!(rejected(unproven), TaskWindowRejection::DrainUnproven);
+    assert_eq!(root_from_db(&db, &identity).credits_used, 2);
+    let drained = submit(&mut execution, &db, &sm, b"cancel-drain-proven", identity.clone(),
+        TaskWindowAction::Cancel {
+            owner_fence: owner.clone(), slot_index: 0, attempt_number: 1, attempt_id: [61; 16],
+            request_checksum: request(0), cancel_window: false, proven_drain: true,
+            drain_proof_sha256: Some([81; 32]),
+        }, 10, 100,
+    ).await;
+    let drained_receipt = receipt(drained);
+    assert_eq!(drained_receipt.state, TaskWindowState::Open);
+    assert_eq!(drained_receipt.credits_used, 1);
+    assert_eq!(drained_receipt.slots_reserved, 1);
+    assert!(matches!(drained_receipt.outcome, meta_protocol::task_window_model::TaskWindowReceiptOutcome::Cancelled { cancel_window: false, proven_drain: true, .. }));
+    let root = root_from_db(&db, &identity);
+    assert_eq!(root.credits_used, 1);
+    assert_eq!(root.slots_reserved, 1);
+    assert_eq!(root.state, TaskWindowState::Open);
+    // Settling the same already-drained superseded attempt again conflicts.
+    let duplicate = submit(&mut execution, &db, &sm, b"cancel-drain-duplicate", identity.clone(),
+        TaskWindowAction::Cancel {
+            owner_fence: owner.clone(), slot_index: 0, attempt_number: 1, attempt_id: [61; 16],
+            request_checksum: request(0), cancel_window: false, proven_drain: true,
+            drain_proof_sha256: Some([81; 32]),
+        }, 11, 100,
+    ).await;
+    assert_eq!(rejected(duplicate), TaskWindowRejection::Conflict);
+    // The replacement completes and releases the final held credit plus the
+    // whole window quota back to the execution budget.
+    receipt(submit(&mut execution, &db, &sm, b"dispatch-drain-2", identity.clone(),
+        dispatch_action(&owner, 0, 2, [62; 16]), 12, 100,
+    ).await);
+    let complete = submit(&mut execution, &db, &sm, b"complete-drain", identity.clone(),
+        complete_action(&identity, &owner, 0, 2, [62; 16], TaskWindowOutcome::Finished,
+            interval(0, 0), TaskWindowDrainState::Drained, Some(2), Some(manifest("task-window/drain-output"))), 13, 100,
+    ).await;
+    let complete = receipt(complete);
+    assert_eq!(complete.state, TaskWindowState::Complete);
+    assert!(complete.released);
+    assert_eq!(complete.credits_used, 0);
+    let budget = budget_from_db(&db);
+    assert_eq!((budget.task_windows, budget.task_window_slots, budget.task_window_credits), (0, 0, 0));
+}
+
 async fn window_pure(
     execution: &mut QualifiedExecutionFixture, db: &GroupDb, sm: &StateMachine,
     owner: &TaskWindowOwnerFence, identity: &TaskWindowIdentity,

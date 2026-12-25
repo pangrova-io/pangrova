@@ -20,6 +20,7 @@ mod user_admission;
 #[cfg(test)] mod remote_host_qualification;
 #[cfg(test)] mod root_backup_recovery_qualification;
 #[cfg(test)] mod clock_uncertainty_qualification;
+#[cfg(test)] mod budget_admission_qualification;
 
 pub mod root_emergency_operator;
 pub mod observability;

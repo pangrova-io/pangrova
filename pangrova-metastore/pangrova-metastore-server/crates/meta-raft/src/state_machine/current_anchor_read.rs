@@ -31,7 +31,7 @@ pub(super) async fn with_verified_view<T,F>(raft:&Raft<MetaConfig,StateMachine>,
  where T:Send+'static,F:FnOnce(&Inner,&ReadView<'_>,&Selected,&[u8],&[u8],PersistedLogId,InstantValue)->io::Result<Result<T,ReadFailure>>+Send+'static{
  deadline_check(deadline,clock.as_ref(),None)?;
  let cap=deadline.end;let bound=cap.saturating_duration_since(tokio::time::Instant::now());
- let barrier=match tokio::time::timeout_at(cap,raft.ensure_linearizable(openraft::LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(bound.min(Duration::from_millis(250))))).await{
+ let barrier=match tokio::time::timeout_at(cap,raft.ensure_linearizable(openraft::LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(bound.min(Duration::from_secs(2))))).await{
   Ok(Ok(v))=>log_from_library(v.log_id()),
   Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))))=>{deadline_check(deadline,clock.as_ref(),None)?;return Err(ReadFailure::NoQuorum)},
   Ok(Err(_))=>{deadline_check(deadline,clock.as_ref(),None)?;return Err(ReadFailure::Unavailable)},
