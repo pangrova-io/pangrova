@@ -1330,7 +1330,7 @@ impl RootBackupPlan{
   let capture=a.capture.clone();let manifest=a.canonical_manifest.clone();let sequence=a.sequence;
   Ok(Self{facts,activation_version,capture,manifest,sequence,release_qualified})
  }
- pub fn active(&self)->Option<&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt>{self.facts.backup.attempt.as_ref()}
+ pub fn active(&self)->Option<&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt>{self.facts.backup.attempt.as_deref()}
  pub fn release_qualified(&self)->bool{self.release_qualified}
  pub fn needs_claim(&self)->bool{self.active().is_some_and(|a|a.holder!=self.owner())}
  pub fn slot(&self,kind:meta_protocol::receipt_archive_model::root_backup::BackupSlotKind,deadline:super::read_deadline::ReadDeadline)->io::Result<crate::node::BackupSlotClaim>{

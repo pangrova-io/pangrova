@@ -223,7 +223,9 @@ impl ActiveArchiveTransfer{
  }
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum ArchiveActiveTransfer{Idle,Receipt(ActiveArchiveTransfer),RootBackup{sequence:u64}}
+// The selected active original receipt is large; root/idle states must not
+// reserve its full two-slot stack footprint in every nested state owner.
+pub enum ArchiveActiveTransfer{Idle,Receipt(Box<ActiveArchiveTransfer>),RootBackup{sequence:u64}}
 impl ArchiveActiveTransfer{
  pub fn is_idle(&self)->bool{matches!(self,Self::Idle)}
  pub fn receipt(&self)->Option<&ActiveArchiveTransfer>{if let Self::Receipt(v)=self{Some(v)}else{None}}
@@ -252,7 +254,7 @@ impl ArchiveTransferState{
  pub fn decode(bytes:&[u8],max:u64)->Result<(u64,Self),CodecError>{
   let (revision,features,p)=storage_model::decode(Kind::ArchiveTransferState,bytes,super::retention::FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,MAX_TRANSFER_PAYLOAD)?;
   let mut r=Cursor::new(p);let cluster_incarnation=read_frame(&mut r,MAX_OP_ID)?;let scope_id=read_frame(&mut r,MAX_OP_ID)?;let namespace=ArchiveNamespace::read(&mut r)?;let highwater=r.u64()?;
-  let active=match r.u8()?{0=>ArchiveActiveTransfer::Idle,1=>{let route=MetaScopeRoute::read(&mut r)?;let sequence=r.u64()?;let created=PersistedLogId::read_payload(&mut r)?;let actor=ArchiveAuthority::read(&mut r)?;let root_commitment=hash(&mut r)?;let operation_id=read_frame(&mut r,MAX_OP_ID)?;let receipt_sha256=hash(&mut r)?;let receipt=TransferSlot::read(&mut r,max)?;let (index_reserved_at,index)=match r.u8()?{0=>(None,None),1=>(Some(PersistedLogId::read_payload(&mut r)?),Some(TransferSlot::read(&mut r,max)?)),_=>return Err(CodecError::Kind)};ArchiveActiveTransfer::Receipt(ActiveArchiveTransfer{route,sequence,created,actor,root_commitment,operation_id,receipt_sha256,receipt,index,index_reserved_at})},2=>ArchiveActiveTransfer::RootBackup{sequence:r.u64()?},_=>return Err(CodecError::Kind)};
+  let active=match r.u8()?{0=>ArchiveActiveTransfer::Idle,1=>{let route=MetaScopeRoute::read(&mut r)?;let sequence=r.u64()?;let created=PersistedLogId::read_payload(&mut r)?;let actor=ArchiveAuthority::read(&mut r)?;let root_commitment=hash(&mut r)?;let operation_id=read_frame(&mut r,MAX_OP_ID)?;let receipt_sha256=hash(&mut r)?;let receipt=TransferSlot::read(&mut r,max)?;let (index_reserved_at,index)=match r.u8()?{0=>(None,None),1=>(Some(PersistedLogId::read_payload(&mut r)?),Some(TransferSlot::read(&mut r,max)?)),_=>return Err(CodecError::Kind)};ArchiveActiveTransfer::Receipt(Box::new(ActiveArchiveTransfer{route,sequence,created,actor,root_commitment,operation_id,receipt_sha256,receipt,index,index_reserved_at}))},2=>ArchiveActiveTransfer::RootBackup{sequence:r.u64()?},_=>return Err(CodecError::Kind)};
   r.finish()?;let v=Self{cluster_incarnation,scope_id,namespace,highwater,active};if features!=v.required_features(){return Err(CodecError::Feature)}if v.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,v))
  }
  pub(super) fn prior_committed_sequence(&self)->Result<u64,CodecError>{match &self.active{ArchiveActiveTransfer::Idle=>Ok(self.highwater),ArchiveActiveTransfer::Receipt(a) if a.sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),ArchiveActiveTransfer::RootBackup{sequence} if *sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),_=>Err(CodecError::Inconsistent)}}
@@ -286,7 +288,7 @@ impl ArchiveTransferState{
   operation_receipt_storage_bytes(&self.scope_id,&receipt,limits.max_receipt_payload)?;
   if target.size_bytes!=i64::try_from(hot_receipt.len()).map_err(|_|CodecError::Bounds)?||target.content_sha256!=sha(hot_receipt){return Err(CodecError::Checksum)}
   let sequence=self.highwater.checked_add(1).ok_or(CodecError::Bounds)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,sequence,SlotKind::Receipt,&target,limits.max_object_bytes)?;
-  next.highwater=sequence;next.active=ArchiveActiveTransfer::Receipt(ActiveArchiveTransfer{route:route.clone(),sequence,created,actor,root_commitment:root.commitment(limits)?,operation_id:receipt.operation_id()?.to_vec(),receipt_sha256:sha(hot_receipt),receipt:TransferSlot::reserved(target),index:None,index_reserved_at:None});next.checked(limits.max_object_bytes)
+  next.highwater=sequence;next.active=ArchiveActiveTransfer::Receipt(Box::new(ActiveArchiveTransfer{route:route.clone(),sequence,created,actor,root_commitment:root.commitment(limits)?,operation_id:receipt.operation_id()?.to_vec(),receipt_sha256:sha(hot_receipt),receipt:TransferSlot::reserved(target),index:None,index_reserved_at:None}));next.checked(limits.max_object_bytes)
  }
  /// Recovery only of same original execution anchor and strictly newer fence.
  /// Never changes an already STARTED slot back to RESERVED.
@@ -465,4 +467,11 @@ mod tests{
   let mut foreign=actor(2);foreign.actor.execution_id="foreign".into();let foreign_anchor=anchor(&foreign,100);assert!(state.claim_recovery(foreign,&foreign_anchor,time(11),limits().max_object_bytes).is_err());
   let raw=state.encode(10,limits().max_object_bytes).unwrap();let recovered=ArchiveTransferState::decode(&raw,limits().max_object_bytes).unwrap().1;assert_eq!(recovered,state);assert!(matches!(&recovered.active.receipt().unwrap().receipt.phase,SlotPhase::Started(_)));
  }
+}
+
+#[cfg(test)]
+#[test]
+fn original_receipt_active_owner_has_bounded_inline_storage(){
+ assert!(std::mem::size_of::<ArchiveActiveTransfer>()<=32);
+ assert!(std::mem::size_of::<ArchiveTransferState>()<=256);
 }
