@@ -102,3 +102,6 @@ pub use directory_route_read::ResolvedScopeRoute;
 pub(crate) mod coverage_extension_read;
 
 pub(crate) mod receipt_archive_provider_read;
+
+pub(crate) mod receipt_admission_read;
+pub use receipt_admission_read::{ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,ReceiptAdmissionObservationClock};

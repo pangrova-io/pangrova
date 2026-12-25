@@ -108,7 +108,7 @@ fn selected_archive(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:P
  if [br,pr,ar].iter().any(|n|*n>applied.index)||policy.scope_id!=scope||archive.scope_id!=scope{return inner.corrupt("journal archive selected mismatch")}
  Ok((archive,limits))
 }
-fn select_command(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&QueryJournalOriginal,certificate:[u8;32],pending_only:bool)->std::io::Result<Result<(QueryJournalCommand,ArchiveRoot,ArchiveLimits),ReadFailure>>{
+pub(super) fn select_command(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&QueryJournalOriginal,certificate:[u8;32],pending_only:bool)->std::io::Result<Result<(QueryJournalCommand,ArchiveRoot,ArchiveLimits),ReadFailure>>{
  if original.route.scope_id!=EXECUTION_OWNER_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
  let(role,cert,revision)=original.intent.transport_subject();
  if cert!=certificate{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -134,6 +134,19 @@ fn select_command(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u
  }
  Ok(Ok((command,archive,limits)))
 }
+/// Same selected original role/owner validation as prepare/resolve. The
+/// archived body never authorizes a new provider START or other effect.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_cold_journal_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent,mutation:bool)->std::io::Result<Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,ReadFailure>>{
+ use meta_protocol::receipt_admission_intent::{ReceiptAdmissionActorCut,ReceiptAdmissionIntent};
+ let ReceiptAdmissionIntent::QueryJournal{intent:body,absolute_deadline,resolve}=intent else{return Ok(Err(ReadFailure::PermissionDenied))};
+ if *resolve==mutation{return Ok(Err(ReadFailure::PermissionDenied))}
+ let original=QueryJournalOriginal{route:route.clone(),intent:body.clone(),operation_id:body.operation_id().map_err(err)?,intent_sha256:QueryJournalCommand::intent_digest(body,*absolute_deadline).map_err(err)?,absolute_deadline:*absolute_deadline};
+ let(command,_,_)=match select_command(inner,view,selected,cluster,group,applied,observed,&original,certificate,mutation)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ if mutation&&!command.intent.custody_only(){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
+ let a=command.transport;
+ Ok(Ok(ReceiptAdmissionActorCut{certificate_sha256:a.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.root_route,registry_route:a.registry_route,scope_route:route.clone(),coordinator:None}))
+}
 fn known_receipt(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId,command:&QueryJournalCommand,limits:ArchiveLimits)->std::io::Result<Result<Option<QueryJournalReceipt>,ReadFailure>>{
  let key=state_model::receipt_key(selected.generation,EXECUTION_OWNER_SCOPE,&command.operation_id).map_err(err)?;
  let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(None))};
@@ -157,28 +170,35 @@ fn require_new_qualification(inner:&Inner,view:&ReadView<'_>,selected:&Selected,
  let(pr,policy)=QueryJournalProviderAuthority::decode(&raw).map_err(err)?;
  Ok(pr<=applied.index&&policy.scope_policy_sha256==*scope_policy_sha256&&policy.qualify(*scope_policy_sha256,evidence.clone(),inner.crypto_provider()?).is_ok())
 }
-pub(crate) enum QueryJournalPrepared{Known(QueryJournalReceipt),New(QueryJournalCommand)}
-pub(crate) async fn prepare(root:&ActualRaft,original:QueryJournalOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<QueryJournalPrepared,ReadFailure>{
+pub(crate) enum QueryJournalPrepared{Known(QueryJournalReceipt),New(QueryJournalCommand),Cold(QueryJournalCommand)}
+pub(crate) async fn prepare(root:&ActualRaft,original:QueryJournalOriginal,certificate:[u8;32],cold:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<QueryJournalPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(mut command,archive,limits)=match select_command(inner,view,selected,cluster,group,applied,observed,&original,certificate,true)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>return Ok(Ok(QueryJournalPrepared::Known(r))),Ok(None)=>(),Err(e)=>return Ok(Err(e))}
-  if archive.count!=0||observed>=command.absolute_deadline{return Ok(Err(ReadFailure::Unavailable))}
+  if observed>=command.absolute_deadline{return Ok(Err(ReadFailure::Unavailable))}
   if matches!(&command.intent,QueryJournalIntent::QualifyProvider{..}){
    if !require_new_qualification(inner,view,selected,applied,&command)?{return Ok(Err(ReadFailure::PermissionDenied))}
   }else if !command.intent.custody_only(){
    if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}
   }
+  if archive.count!=0&&cold.is_none(){return Ok(Ok(QueryJournalPrepared::Cold(command)))}
+  if let Some(evidence)=cold.as_ref(){
+   use meta_protocol::receipt_archive_model::retention::{resolve_admission,AdmissionDecision};
+   let proof=evidence.decode_for_policy(limits).map_err(err)?;
+   if !matches!(resolve_admission(&archive,&command.route.scope_id,&command.operation_id,meta_protocol::receipt_archive_model::ReceiptKind::QueryJournal,command.intent_sha256,None,Some(&proof),limits),Ok(AdmissionDecision::ProvenNewOperation)){return Ok(Err(ReadFailure::PermissionDenied))}
+  }
   if let QueryJournalIntent::Start{selector,terminal,..}=&command.intent{
    let intent=QueryJournalTransferReadIntent{route:command.route.clone(),selector:selector.clone(),terminal:*terminal,purpose:meta_state_machine::JournalTransferReadPurpose::LiveOriginalOwner};
    if !meta_state_machine::qualify_query_journal_start(view,selected.generation,applied,&intent,&command.transport,observed,command.absolute_deadline,crate::codec::stored_from_library(&selected.applied.1),inner.apply_limits,inner.crypto_provider()?)?{return Ok(Err(ReadFailure::PermissionDenied))}
   }
-  command.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);
+  command.archive_evidence=match cold{Some(evidence)=>Some(evidence),None=>Some(archive.empty_admission_evidence(limits).map_err(err)?)};
   Ok(Ok(QueryJournalPrepared::New(command)))
  }).await?;Ok(cut.value)
 }
-pub(crate) async fn resolve(root:&ActualRaft,original:QueryJournalOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<QueryJournalReceipt,ReadFailure>{
+pub(crate) enum QueryJournalResolve{Known(QueryJournalReceipt),Cold,Missing}
+pub(crate) async fn resolve(root:&ActualRaft,original:QueryJournalOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<QueryJournalResolve,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let(command,_,limits)=match select_command(inner,view,selected,cluster,group,applied,observed,&original,certificate,false)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>Ok(Ok(r)),Ok(None)=>Ok(Err(ReadFailure::Unavailable)),Err(e)=>Ok(Err(e))}
+  let(command,archive,limits)=match select_command(inner,view,selected,cluster,group,applied,observed,&original,certificate,false)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>Ok(Ok(QueryJournalResolve::Known(r))),Ok(None)=>Ok(Ok(if archive.count==0{QueryJournalResolve::Missing}else{QueryJournalResolve::Cold})),Err(e)=>Ok(Err(e))}
  }).await?;Ok(cut.value)
 }

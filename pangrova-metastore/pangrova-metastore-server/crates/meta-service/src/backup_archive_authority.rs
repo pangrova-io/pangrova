@@ -46,6 +46,16 @@ impl<R:CurrentProviderResolver> RootArchiveAuthority<R>{
 }
 impl<R:CurrentProviderResolver> SnapshotArchiveAuthority for RootArchiveAuthority<R>{
  fn provider_io_permits(&self)->Arc<Semaphore>{self.permits.clone()}
+ fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:meta_raft::state_machine::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
+  let binding=self.binding.get().ok_or_else(||err("actual original provider owner not yet bound"))?.clone();
+  let root=binding.root.upgrade().ok_or_else(||err("actual original provider owner stopped"))?;
+  if target!=root.placement()||!clock.same_source(&self.clock){return Err(err("receipt admission must be the same current physical root/clock owner"))}
+  let current=self.runtime.block_on(root.receipt_admission_selection(selected.request.clone(),deadline,clock.clone())).map_err(|e|err(format!("{e:?}")))?;
+  if !selected.same_current(&current)||current.archive.hot_receipt.is_some()||current.archive.root.count==0{return Err(err("current cold receipt admission cut changed"))}
+  let authority_deadline=deadline;let deadline=deadline.shorten_to(clock.now()?,current.expires_at.min(current.required_through()?)).map_err(|_|err("current cold receipt admission deadline"))?;
+  Ok(Box::new(ColdReceiptSession{binding,selected:current,authority_deadline,deadline,clock,runtime:self.runtime.clone(),spool:self.spool.clone(),intent:None}))
+ }
+
  fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{
   let bytes=manifest.encode(self.limits).map_err(err)?;let session=self.session(target,Some(peer.clone()),Sha256::digest(&bytes).into(),true,deadline)?;
   session.original.proof.require_selected_manifest(&bytes,self.limits).map_err(err)?;Ok(Box::new(session))
@@ -180,5 +190,38 @@ impl<R:CurrentProviderResolver> Seek for ProviderReader<R>{
   let size=u64::try_from(self.object.size_bytes).map_err(err)?;
   let p=match seek{SeekFrom::Start(p)=>i128::from(p),SeekFrom::Current(n)=>i128::from(self.position)+i128::from(n),SeekFrom::End(n)=>i128::from(size)+i128::from(n)};
   let p=u64::try_from(p).map_err(err)?;if p>size{return Err(err("original provider seek outside object"))}self.position=p;Ok(p)
+ }
+}
+
+struct ColdReceiptSession<R>{binding:Arc<RootArchivePeerOwner<R>>,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>,intent:Option<Arc<super::witness_spool::SealedWitness>>}
+impl<R:CurrentProviderResolver> ColdReceiptSession<R>{
+ fn fresh(&self)->io::Result<meta_raft::state_machine::ReceiptAdmissionSelection>{
+  self.deadline.check(self.clock.now()?,Some(self.selected.observed)).map_err(|_|err("cold receipt permission expired"))?;
+  let root=self.binding.root.upgrade().ok_or_else(||err("actual original provider owner stopped"))?;
+  let current=self.runtime.block_on(root.receipt_admission_selection(self.selected.request.clone(),self.authority_deadline,self.clock.clone())).map_err(|e|err(format!("{e:?}")))?;
+  if !self.selected.same_current(&current){return Err(err("current original receipt actor/root/route changed"))}
+  Ok(current)
+ }
+}
+impl<R:CurrentProviderResolver> WitnessedArchiveReader for ColdReceiptSession<R>{
+ fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
+  let current=self.fresh().map_err(codec)?;if current.archive.root_commitment()?!=root||budget.max_page_reads!=current.path_budget().max_page_reads||budget.max_total_bytes!=current.path_budget().max_total_bytes||self.intent.is_some(){return Err(CodecError::Inconsistent)}
+  let body=current.request.intent.encode_body()?;let maximum=OriginalReadWitness::maximum_stream_bytes(budget)?;let deadline=self.deadline;let clock=self.clock.clone();
+  let (builder,intent)=self.spool.new_admission_path(&current.request.route.scope_id,root,budget,maximum,&body,current.request.intent.purpose().maximum_body_bytes() as u64,Arc::new(move||deadline.check(clock.now()?,None).map_err(|_|err("original admission proof deadline"))))?;
+  self.intent=Some(intent);Ok(builder)
+ }
+ fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
+  use wire::meta_backup_read_claim::CapturedArchiveMember as M;
+  let current=self.fresh().map_err(codec)?;let intent=current.request.intent.as_ref();let operation=intent.operation_id()?;let digest=intent.intent_sha256()?;let purpose=intent.purpose();
+  let OriginalReadUse::Range{offset,length}=usage else{return Err(CodecError::Inconsistent)};
+  OriginalReadWitness::require_receipt_admission_source(witness,&current.archive.root,&current.archive.transfer,&operation,purpose.kind(),digest,object,usage,current.archive.limits,current.path_budget())?;
+  let required=current.required_through().map_err(codec)?;
+  use meta_protocol::receipt_admission_intent::ReceiptAdmissionPurpose as P;
+  let selection=wire::MetaReceiptAdmissionWitness{scope_route:Some(wire_route(&current.request.route)),purpose:match purpose{P::WorkerMutation=>1,P::WorkerResolve=>2,P::ExecutionMutation=>3,P::ExecutionResolve=>4,P::QueryJournalMutation=>5,P::QueryJournalResolve=>6},receipt_kind:match purpose.kind(){meta_protocol::receipt_archive_model::ReceiptKind::Worker=>2,meta_protocol::receipt_archive_model::ReceiptKind::ExecutionOwner=>10,meta_protocol::receipt_archive_model::ReceiptKind::QueryJournal=>13,_=>return Err(CodecError::Inconsistent)},archive_operation_id:operation,stable_intent_sha256:digest.to_vec(),original_user_certificate_sha256:current.request.user_certificate.to_vec(),original_user_authority_sha256:current.actor_sha256.to_vec(),original_absolute_deadline:intent.absolute_deadline().map(wire_time),root_commitment_sha256:current.archive.root_commitment()?.to_vec(),expected_applied:Some(wire::RaftLogId{term:Some(current.archive.applied.term),node_id:Some(current.archive.applied.node_id),index:Some(current.archive.applied.index)})};
+  let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&current.root_route)),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:Some(M::ReceiptAdmissionWitness(selection))};
+  let sealed=self.intent.as_ref().ok_or(CodecError::Inconsistent)?;
+  let result=self.runtime.block_on(self.binding.client.read_receipt_admission_range(claim,sealed.as_ref(),witness,self.deadline,self.clock.clone())).map_err(codec)?;
+  let after=self.fresh().map_err(codec)?;if result.2<after.required_through().map_err(codec)?{return Err(CodecError::Inconsistent)}
+  Ok(result.0)
  }
 }

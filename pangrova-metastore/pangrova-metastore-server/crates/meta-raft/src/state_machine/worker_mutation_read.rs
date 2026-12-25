@@ -7,7 +7,7 @@ use meta_storage::{Family,ReadView};
 use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,worker_read::WorkerReadRevision};
 use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-struct WorkerMutationCut{qualified_worker_pool_id:Option<String>,identity:WorkerIdentity,authority:WorkerAdmissionAuthority,revision:WorkerReadRevision,archive_root:ArchiveRoot,archive_limits:ArchiveLimits}
+struct WorkerMutationCut{root_route:MetaScopeRoute,qualified_worker_pool_id:Option<String>,identity:WorkerIdentity,authority:WorkerAdmissionAuthority,revision:WorkerReadRevision,archive_root:ArchiveRoot,archive_limits:ArchiveLimits}
 fn selected_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline)->io::Result<Result<WorkerMutationCut,ReadFailure>>{
  if route.scope_id!=WORKER_REGISTRY_SCOPE||route.group_id!=group||route.cluster_incarnation!=cluster||certificate==[0;32]{return Ok(Err(ReadFailure::StaleRoute))}
  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
@@ -27,7 +27,24 @@ fn selected_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clus
  let Some(policy)=view.read(Family::State,&state_model::archive_retention_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("worker archive policy missing")};let(pr,policy)=ArchiveRetentionPolicy::decode(&policy).map_err(err)?;if pr>applied.index||policy.scope_id!=scope{return inner.corrupt("worker archive policy mismatch")};let archive_limits=policy.limits(&budget).map_err(err)?;
  let Some(root_raw)=view.read(Family::State,&state_model::archive_root_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("worker archive root missing")};let(ar,archive_root)=ArchiveRoot::decode(&root_raw,archive_limits).map_err(err)?;if ar>applied.index||archive_root.scope_id!=scope{return inner.corrupt("worker archive root mismatch")}
  let cap=InstantValue{epoch_second:deadline.start_wall.epoch_second.checked_add(5).ok_or_else(||err("worker read wall cap overflow"))?,nano:deadline.start_wall.nano};let expires_at=deadline.absolute.min(cap);
- Ok(Ok(WorkerMutationCut{qualified_worker_pool_id:actor.qualified_worker_pool_id,identity,authority,revision:WorkerReadRevision{route:route.clone(),activation_version,generation:g,applied,observed_at:observed,expires_at},archive_root,archive_limits}))
+ Ok(Ok(WorkerMutationCut{root_route,qualified_worker_pool_id:actor.qualified_worker_pool_id,identity,authority,revision:WorkerReadRevision{route:route.clone(),activation_version,generation:g,applied,observed_at:observed,expires_at},archive_root,archive_limits}))
+}
+/// Reuses the original current Worker transport selection. A small Resolve
+/// has no original mutation body; its current exact identity/pool is still
+/// independently selected and later compared to the archived original.
+pub(super) struct ColdWorkerActor{pub(super) facts:meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,pub(super) identity:WorkerIdentity,pub(super) pool:Option<String>,pub(super) expires:InstantValue}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_cold_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline)->io::Result<Result<ColdWorkerActor,ReadFailure>>{
+ use meta_protocol::receipt_admission_intent::{ReceiptAdmissionActorCut,ReceiptAdmissionIntent};
+ let current=match selected_worker_actor(inner,view,selected,cluster,group,applied,observed,route,certificate,deadline)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ if let Some(intent)=intent{match intent{
+  ReceiptAdmissionIntent::WorkerMutation(v) if mutation&&v.identity==current.identity&&v.scope_id==route.scope_id=>(),
+  ReceiptAdmissionIntent::WorkerResolve{..} if !mutation=>(),
+  _=>return Ok(Err(ReadFailure::PermissionDenied)),
+ }}
+ if mutation{if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
+ let a=&current.authority;let facts=ReceiptAdmissionActorCut{certificate_sha256:a.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:current.root_route,registry_route:route.clone(),scope_route:route.clone(),coordinator:None};
+ Ok(Ok(ColdWorkerActor{facts,identity:current.identity,pool:current.qualified_worker_pool_id,expires:current.revision.expires_at}))
 }
 pub(crate) struct WorkerPreparedMutation{pub identity:WorkerIdentity,pub authority:WorkerAdmissionAuthority,pub activation:u64,pub observed:InstantValue,pub evidence:Option<ArchiveAdmissionEvidence>}
 pub(crate) async fn prepare_worker_mutation(root:&ActualRaft,route:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<WorkerPreparedMutation,ReadFailure>{let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{let current=match selected_worker_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,deadline)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}let evidence=if current.archive_root.count==0{Some(current.archive_root.empty_admission_evidence(current.archive_limits).map_err(err)?)}else{None};Ok(Ok(WorkerPreparedMutation{identity:current.identity,authority:current.authority,activation:current.revision.activation_version,observed,evidence}))}).await?;Ok(cut.value)}

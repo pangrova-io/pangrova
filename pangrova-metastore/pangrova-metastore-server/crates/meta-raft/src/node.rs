@@ -752,12 +752,37 @@ impl RunningGroup {
  pub async fn mutate_worker(&self,route:meta_protocol::command_model::MetaScopeRoute,intent:meta_protocol::worker_model::WorkerIntent,intent_sha256:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::command_model::TypedResponse,crate::state_machine::ReadFailure>{
   use crate::state_machine::{ReadFailure,worker_mutation_read::prepare_worker_mutation};use meta_protocol::{command_model::TypedCommand,worker_model::{WorkerAction,WorkerCommand}};
   if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||intent.scope_id!=route.scope_id||intent.absolute_deadline!=deadline.absolute||intent.digest().ok()!=Some(intent_sha256){return Err(ReadFailure::PermissionDenied)}
-  let prepared=prepare_worker_mutation(&self.raft,route.clone(),certificate,deadline,clock.clone()).await?;if prepared.identity!=intent.identity{return Err(ReadFailure::PermissionDenied)}
+  let mut prepared=prepare_worker_mutation(&self.raft,route.clone(),certificate,deadline,clock.clone()).await?;if prepared.identity!=intent.identity{return Err(ReadFailure::PermissionDenied)}
   if let WorkerAction::Register{registration,..}=&intent.action{let validator=meta_protocol::capability_inventory::OriginalInventoryValidator::from_pinned_source().map_err(|_|ReadFailure::Unavailable)?;validator.validate(&registration.capability_inventory).map_err(|_|ReadFailure::PermissionDenied)?;}
-  let command=WorkerCommand{route,intent,intent_sha256,observed_at:prepared.observed,activation_version:prepared.activation,archive_evidence:prepared.evidence,authority:prepared.authority};command.validate().map_err(|_|ReadFailure::PermissionDenied)?;
+  let (mut deadline,mut clock)=(deadline,clock);
+  let evidence=if prepared.evidence.is_none(){
+   use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+   let original=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerMutation(intent.clone()))};
+   let resolved=self.cold_receipt_admission(original,deadline,clock.clone()).await?;
+   let (bounded,accumulated,latest)=resolved.finish_timing(deadline)?;deadline=bounded;clock=accumulated;
+   if let AdmissionDecision::ExactReplay(OperationReceipt::Worker(receipt))=resolved.decision{return Ok(meta_protocol::command_model::TypedResponse::Worker(receipt))}
+   if !matches!(resolved.decision,AdmissionDecision::ProvenNewOperation){return Err(ReadFailure::PermissionDenied)}
+   if resolved.selected.actor.enrollment_revision!=prepared.authority.enrollment_revision||resolved.selected.actor.enrollment_sha256!=prepared.authority.enrollment_sha256||resolved.selected.actor.permanent_process_sha256!=prepared.authority.permanent_process_sha256||resolved.selected.archive.activation_version!=prepared.activation{return Err(ReadFailure::PermissionDenied)}
+   prepared.observed=latest;resolved.evidence
+  }else{prepared.evidence};
+  let command=WorkerCommand{route,intent,intent_sha256,observed_at:prepared.observed,activation_version:prepared.activation,archive_evidence:evidence,authority:prepared.authority};command.validate().map_err(|_|ReadFailure::PermissionDenied)?;
   self.submit_root_control_command(TypedCommand::Worker(command),deadline,clock).await
  }
- pub async fn resolve_worker_operation(&self,route:meta_protocol::command_model::MetaScopeRoute,operation_id:Vec<u8>,digest:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerOperationStatus,crate::state_machine::ReadFailure>{if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||digest==[0;32]||meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(crate::state_machine::ReadFailure::PermissionDenied)}crate::state_machine::worker_mutation_read::resolve_worker_operation(&self.raft,route,certificate,operation_id,digest,deadline,clock).await}
+ pub async fn resolve_worker_operation(&self,route:meta_protocol::command_model::MetaScopeRoute,operation_id:Vec<u8>,digest:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerOperationStatus,crate::state_machine::ReadFailure>{if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||digest==[0;32]||meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(crate::state_machine::ReadFailure::PermissionDenied)}{
+  use crate::state_machine::{ReadFailure,WorkerOperationStatus};
+  use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+  let status=crate::state_machine::worker_mutation_read::resolve_worker_operation(&self.raft,route.clone(),certificate,operation_id.clone(),digest,deadline,clock.clone()).await?;
+  if !matches!(status,WorkerOperationStatus::Unavailable){return Ok(status)}
+  let request=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerResolve{operation_id,intent_sha256:digest})};
+  let result=self.cold_receipt_admission(request,deadline,clock).await?;
+  result.finish_timing(deadline)?;
+  match result.decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::Worker(r))=>Ok(WorkerOperationStatus::Receipt(r)),
+   AdmissionDecision::ProvenNewOperation=>Ok(WorkerOperationStatus::KnownMissing{revision:crate::state_machine::WorkerReadRevision{route,activation_version:result.selected.archive.activation_version,generation:result.selected.archive.generation,applied:result.selected.archive.applied,observed_at:result.selected.observed,expires_at:result.selected.expires_at}}),
+   AdmissionDecision::Conflict=>Err(ReadFailure::PermissionDenied),
+   _=>Ok(WorkerOperationStatus::Unavailable),
+  }
+ }}
 }
 
 mod worker_private;
@@ -773,3 +798,5 @@ mod directory_route;
 
 mod coverage_extension;
 pub use coverage_extension::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted,CoverageWitnessClaim,CoverageMaintenanceWork};
+
+mod receipt_admission;

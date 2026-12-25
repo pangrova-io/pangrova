@@ -516,6 +516,7 @@ pub(crate) mod tests{
  #[derive(Clone)]struct FixtureRecoveryProvider{facts:RootCaptureFacts,placement:GroupPlacementIdentity,peer:VerifiedPeer,manifest:Vec<u8>,content:Vec<u8>,proof:VerifiedBackupCoverage,known_objects:Vec<(ImmutableObjectRef,Vec<u8>,CoverageRetention)>,observed_retention:Option<InstantValue>,permits:Arc<tokio::sync::Semaphore>}
  struct FixtureClock(InstantValue);impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{Ok(self.0)}}
  impl SnapshotArchiveAuthority for FixtureRecoveryProvider{
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.permits.clone()}
   fn open(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(err("fixture only root recovery"))}
   fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
@@ -580,6 +581,7 @@ pub(crate) mod tests{
   }
  }
  impl SnapshotArchiveAuthority for FixtureFloorObservation{
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.provider.lock().unwrap().provider_io_permits()}
   fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{self.provider.lock().unwrap().open(target,peer,manifest,deadline)}
   fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_floor_recovery(target,local,floor,deadline)}

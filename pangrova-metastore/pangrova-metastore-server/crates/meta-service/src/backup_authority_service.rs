@@ -34,6 +34,16 @@ fn receipt_index_claim(v:&wire::MetaBackupReadClaim,witness_length:u64,witness_s
  Ok(meta_raft::node::ReceiptIndexPathClaim{root_route:route(required(v.route.clone(),"root route")?)?,scope_route:route(required(w.scope_route.clone(),"current receipt scope route")?)?,sequence:required(w.transfer_sequence,"exact transfer sequence")?,operation:w.archive_operation_id.clone(),owner:owner(w.current_owner.clone())?,
   root_commitment:hash(w.root_commitment_sha256.clone())?,expected_applied:log(w.expected_applied.clone())?,original:reference(v.original.clone())?,absolute_deadline:time(required(v.absolute_deadline,"deadline")?)?,required_through:time(required(v.required_through,"retention horizon")?)?,offset:required(v.offset,"index page offset")?,length:required(v.length,"index page length")?,witness_length,witness_sha256})
 }
+fn receipt_admission_claim(v:&wire::MetaBackupReadClaim,intent_length:u64,intent_body_sha256:[u8;32],witness_length:u64,witness_sha256:[u8;32])->Result<meta_raft::state_machine::ReceiptAdmissionRangeClaim,Status>{
+ use wire::meta_backup_read_claim::CapturedArchiveMember as M;
+ use meta_protocol::{receipt_admission_intent::ReceiptAdmissionPurpose as P,receipt_archive_model::ReceiptKind};
+ let Some(M::ReceiptAdmissionWitness(w))=&v.captured_archive_member else{return Err(invalid())};
+ if !v.canonical_snapshot_manifest_sha256.is_empty()||w.archive_operation_id.is_empty()||w.archive_operation_id.len()>128{return Err(invalid())}
+ let purpose=match w.purpose{1=>P::WorkerMutation,2=>P::WorkerResolve,3=>P::ExecutionMutation,4=>P::ExecutionResolve,5=>P::QueryJournalMutation,6=>P::QueryJournalResolve,_=>return Err(invalid())};
+ let kind=match w.receipt_kind{2=>ReceiptKind::Worker,10=>ReceiptKind::ExecutionOwner,13=>ReceiptKind::QueryJournal,_=>return Err(invalid())};
+ if purpose.kind()!=kind{return Err(invalid())}
+ Ok(meta_raft::state_machine::ReceiptAdmissionRangeClaim{root_route:route(required(v.route.clone(),"root route")?)?,scope_route:route(required(w.scope_route.clone(),"exact original operation scope")?)?,purpose,kind,operation_id:w.archive_operation_id.clone(),intent_sha256:hash(w.stable_intent_sha256.clone())?,user_certificate:hash(w.original_user_certificate_sha256.clone())?,actor_sha256:hash(w.original_user_authority_sha256.clone())?,original_deadline:w.original_absolute_deadline.map(time).transpose()?,root_commitment:hash(w.root_commitment_sha256.clone())?,expected_applied:log(w.expected_applied.clone())?,original:reference(v.original.clone())?,absolute_deadline:time(required(v.absolute_deadline,"operation read deadline")?)?,required_through:time(required(v.required_through,"original retention horizon")?)?,offset:required(v.offset,"original range offset")?,length:required(v.length,"original range length")?,intent_length,intent_body_sha256,witness_length,witness_sha256})
+}
 fn invalid()->Status{Status::invalid_argument("incomplete or noncanonical original backup authority request")}
 fn hash(bytes:Vec<u8>)->Result<[u8;32],Status>{
  let v:[u8;32]=bytes.try_into().map_err(|_|invalid())?;if v==[0;32]{return Err(invalid())}Ok(v)
@@ -134,6 +144,41 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
   let now=self.clock.now().map_err(|_|status(ReadFailure::Unavailable))?;if now<initial{return Err(status(ReadFailure::Unavailable))}
   let mut deadline=ReadDeadline::start_recovery(now,absolute,end.saturating_duration_since(tokio::time::Instant::now())).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
   let length=required(header.witness_bytes,"exact canonical witness bytes")?;let digest=hash(header.witness_sha256)?;
+  if matches!(&read.captured_archive_member,Some(M::ReceiptAdmissionWitness(_))){
+   let intent_length=required(header.original_intent_bytes,"exact original intent bytes")?;let intent_digest=hash(header.original_intent_sha256)?;
+   let claim=receipt_admission_claim(read,intent_length,intent_digest,length,digest)?;
+   let clock=meta_raft::state_machine::ReceiptAdmissionObservationClock::new(self.clock.clone(),deadline,now).map_err(|_|status(ReadFailure::Unavailable))?;
+   let pre=self.root.preflight_receipt_admission_range(claim.clone(),cert,caller,deadline,clock.clone()).await.map_err(status)?;
+   deadline=deadline.shorten_to(clock.now().map_err(|_|status(ReadFailure::Unavailable))?,pre.expires_at).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
+   let pool=self.spool.clone();let scope=claim.scope_route.scope_id.clone();let intent_cap=pre.maximum_intent_bytes;let witness_cap=pre.maximum_witness_bytes;let spool_permit=permit.clone();
+   let (mut intent_spool,mut witness_spool)=tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||{let _permit=spool_permit;pool.reserve_admission(&scope,intent_length,length,intent_cap,witness_cap)})).await.map_err(|_|status(ReadFailure::DeadlineExceeded))?.map_err(|_|status(ReadFailure::Unavailable))?.map_err(|_|Status::resource_exhausted("cold receipt combined spool quota"))?;
+   let mut previous=now;let mut intent_offset=0u64;
+   loop{
+    let sampled=clock.now().map_err(|_|status(ReadFailure::Unavailable))?;deadline.check(sampled,Some(previous)).map_err(|_|status(ReadFailure::DeadlineExceeded))?;previous=sampled;
+    let Some(frame)=tokio::time::timeout_at(deadline.monotonic_end(),stream.message()).await.map_err(|_|status(ReadFailure::DeadlineExceeded))?? else{break};
+    match required(frame.value,"exact cold original proof frame")?{
+     Value::OriginalIntentChunk(chunk) if intent_offset<intent_length=>{
+      let offset=required(chunk.offset,"exact original intent offset")?;if offset!=intent_offset{return Err(invalid())}
+      intent_offset=intent_offset.checked_add(chunk.data.len() as u64).ok_or_else(invalid)?;
+      let spool_permit=permit.clone();
+      intent_spool=tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||{let _permit=spool_permit;intent_spool.append(offset,&chunk.data)?;Ok::<_,std::io::Error>(intent_spool)})).await.map_err(|_|status(ReadFailure::DeadlineExceeded))?.map_err(|_|status(ReadFailure::Unavailable))?.map_err(|_|invalid())?;
+     },
+     Value::Chunk(chunk) if intent_offset==intent_length=>{
+      let offset=required(chunk.offset,"exact original path offset")?;let spool_permit=permit.clone();
+      witness_spool=tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||{let _permit=spool_permit;witness_spool.append(offset,&chunk.data)?;Ok::<_,std::io::Error>(witness_spool)})).await.map_err(|_|status(ReadFailure::DeadlineExceeded))?.map_err(|_|status(ReadFailure::Unavailable))?.map_err(|_|invalid())?;
+     },
+     _=>return Err(invalid()),
+    }
+   }
+   let seal=|sealed| -> Arc<dyn WitnessProofSource>{Arc::new(AdmittedWitness{sealed,permit:permit.clone(),cancelled:cancelled.clone(),clock:clock.clone(),deadline})};
+   let intent=seal(intent_spool.finish(intent_digest).map_err(|_|invalid())?);let witness=seal(witness_spool.finish(digest).map_err(|_|invalid())?);
+   let observed=self.root.verify_receipt_admission_range(claim,intent,witness,cert,caller,deadline,clock.clone()).await.map_err(status)?;
+   deadline.check(clock.now().map_err(|_|status(ReadFailure::Unavailable))?,Some(previous)).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
+   if observed.provider!=pre.provider||observed.preview_claim_id.is_some(){return Err(status(ReadFailure::PermissionDenied))}
+   let observation=wire::MetaBackupAuthorityObservation{request:Some(raw),observed_applied:Some(wire_log(observed.applied)),expires_at:Some(wire_time(observed.expires_at)),preview:None,provider_logical_id:observed.provider_logical_id,provider_process_incarnation:observed.provider_process_incarnation};
+   return Ok(Response::new(wire::MetaBackupCapturedAuthorityObservation{observation:Some(observation),witness_bytes:Some(length),witness_sha256:digest.to_vec(),original_intent_bytes:Some(intent_length),original_intent_sha256:intent_digest.to_vec()}))
+  }
+  if header.original_intent_bytes.is_some()||!header.original_intent_sha256.is_empty(){return Err(invalid())}
   let (witness,expected_provider):(Option<Arc<dyn WitnessProofSource>>,Option<ProviderIdentity>)=match &read.captured_archive_member{
    Some(M::CapturedWitness(_)|M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_))=>{
     if length<34||length>MAX_CANONICAL_WITNESS_BYTES||length>self.spool.max_per_witness(){return Err(invalid())}
@@ -190,7 +235,7 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
    let claim=read_claim(raw.clone(),witness)?;
    self.observe(raw,claim,cert,caller,deadline,expected_provider).await?
   };
-  Ok(Response::new(wire::MetaBackupCapturedAuthorityObservation{observation:Some(observation),witness_bytes:Some(length),witness_sha256:digest.to_vec()}))
+  Ok(Response::new(wire::MetaBackupCapturedAuthorityObservation{observation:Some(observation),witness_bytes:Some(length),witness_sha256:digest.to_vec(),original_intent_bytes:None,original_intent_sha256:Vec::new()}))
  }
  async fn admit_backup_put(&self,request:Request<wire::MetaBackupAdmitPutRequest>)->Result<Response<wire::MetaBackupAdmitPutResponse>,Status>{
   let cert=certificate(&request)?;let raw=request.into_inner();let caller=hash(raw.original_peer_certificate_sha256)?;

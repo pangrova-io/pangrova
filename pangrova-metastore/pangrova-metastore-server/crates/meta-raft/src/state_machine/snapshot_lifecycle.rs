@@ -1426,6 +1426,21 @@ pub(crate) fn qualification_grant_batch_bytes(snapshot:SnapshotLimits,entries:us
     while lower<upper{let middle=lower+(upper-lower)/2;if covers(middle){upper=middle}else{lower=middle+1}}
     Ok(lower)
 }
+/// Smallest actual scan byte bound for the existing fully qualified root
+/// fixture, without weakening any production configuration check.
+#[cfg(test)]
+pub(crate) fn qualification_min_scan_bytes(batch:meta_storage::BatchLimits,
+    entry:meta_protocol::entry_model::EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,
+    runtime:SnapshotRuntimeLimits,ceiling:usize)->io::Result<usize>{
+    let covers=|n|require_configuration(batch,entry,ApplyLimits{scan_bytes:n,..apply},snapshot,runtime);
+    let(mut lower,mut upper)=(apply.scan_bytes,ceiling);
+    if lower>upper{return Err(err("invalid original fixture scan byte search"))}
+    covers(upper)?;
+    while lower<upper{let mid=lower+(upper-lower)/2;if covers(mid).is_ok(){upper=mid}else{lower=mid+1}}
+    covers(lower)?;
+    if lower>apply.scan_bytes&&covers(lower-1).is_ok(){return Err(err("original scan byte search was not minimal"))}
+    Ok(lower)
+}
 fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
     apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits)->io::Result<()>{
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;
@@ -1621,6 +1636,13 @@ impl SnapshotReceive{
 #[derive(Clone)]
 pub(crate) struct StartupStateReader(ApplyCore);
 impl StartupStateReader{
+    pub(crate) async fn receipt_provider_authority(&self,expected:GroupDb)->io::Result<(Arc<dyn super::SnapshotArchiveAuthority>,Arc<dyn super::TrustedReadClock>)>{
+      self.0.run(move|inner|{
+        if !inner.db.same_instance(&expected){return Err(err("receipt provider physical state owner changed"))}
+        let runtime=inner.live_recovery.get().ok_or_else(||err("current original receipt provider authority unavailable"))?;Ok((runtime.authority.clone(),runtime.clock.clone()))
+      }).await
+    }
+
     /// Same actual state owner, no commit and no external effects. The
     /// projected log is derived exclusively from the committed local
     /// leader vote and exact already-applied physical tail. The subsequent

@@ -132,15 +132,18 @@ impl OperatorConfig{
         }
         if p.max_captured_witness_bytes!=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
         let simultaneous=u64::try_from(host.provider_io_workers.checked_add(user_listener.provider_control_requests).ok_or_else(||invalid("captured witness worker count overflow"))?).map_err(other)?;
-        let required_spool=simultaneous.checked_mul(p.max_captured_witness_bytes).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
+        let required_spool=simultaneous.checked_mul(meta_service::witness_spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
         // Both local builders and independent reverse verifiers can use the
         // same selected scope. Reserving their complete actual concurrency
         // prevents outgoing proofs from consuming their own reverse quota.
         if required_spool>p.captured_witness_scope_bytes||required_spool>p.captured_witness_spool_bytes{return Err(invalid("captured witness spool cannot cover actual concurrent outbound and reverse proof owners"))}
         let spool=meta_service::witness_spool::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
         // Disk proof quota is independent of in-memory incremental page
-        // parser resources; charge actual current reverse worker concurrency.
-        buffered=buffered.checked_add(user_listener.provider_control_requests.checked_mul(4*1024*1024).ok_or_else(||invalid("captured witness parser memory overflow"))?).ok_or_else(||invalid("host captured witness parser memory overflow"))?;
+        // parser resources; charge actual bounded outbound and reverse concurrency.
+        // Bound decoded original typed intent, raw body, canonical recheck and
+        // hashing copies independently of the incrementally streamed pages.
+        let cold_parser=meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES.checked_mul(6).and_then(|v|v.checked_add(4*1024*1024)).ok_or_else(||invalid("cold original intent parser memory overflow"))?;
+        buffered=buffered.checked_add(usize::try_from(simultaneous).map_err(other)?.checked_mul(cold_parser).ok_or_else(||invalid("captured witness parser memory overflow"))?).ok_or_else(||invalid("host captured witness parser memory overflow"))?;
         let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls,spool};
         ValidatedAuthority::Root{user_listener:Some(user_listener),backup_provider:Some(backup_provider)}
 
@@ -268,7 +271,7 @@ mod tests{
         let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
         assert!(validate(&under).err().unwrap().to_string().contains("full legal canonical"));
         for field in ["captured_witness_scope_bytes","captured_witness_spool_bytes"]{
-            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*maximum-1);
+            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*meta_service::witness_spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES-1);
             assert!(validate(&insufficient).err().unwrap().to_string().contains("actual concurrent outbound and reverse"));
         }
         let mut overflow=fixture.clone();overflow["authority"]["backup_provider"]["captured_witness_spool_bytes"]=serde_json::json!(u64::MAX);

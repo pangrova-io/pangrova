@@ -11,13 +11,25 @@ async fn authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32
  require_route(route)?;let v=authority_read::authorize(root,root,route.clone(),certificate,deadline,clock).await?;
  if v.cut.root.group_id!=route.group_id||v.cut.registry.group_id!=route.group_id{return Err(ReadFailure::StaleRoute)}Ok(v)
 }
-fn same(a:&VerifiedActorContext,b:&VerifiedActorContext)->bool{a.cut==b.cut&&a.fence==b.fence&&a.member_revision==b.member_revision&&a.credential_revision==b.credential_revision&&a.member_expires_at==b.member_expires_at&&a.root_applied.at_or_before(b.root_applied)&&a.registry_applied.at_or_before(b.registry_applied)&&a.observed<=b.observed}
+pub(super) fn same(a:&VerifiedActorContext,b:&VerifiedActorContext)->bool{a.cut==b.cut&&a.fence==b.fence&&a.member_revision==b.member_revision&&a.credential_revision==b.credential_revision&&a.member_expires_at==b.member_expires_at&&a.root_applied.at_or_before(b.root_applied)&&a.registry_applied.at_or_before(b.registry_applied)&&a.observed<=b.observed}
 async fn finish(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],before:&VerifiedActorContext,observed:InstantValue,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{let after=authorization(root,route,certificate,deadline,clock.clone()).await?;if !same(before,&after)||after.observed<observed{return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;if clock.now().map_err(|_|ReadFailure::Unavailable)? >= after.member_expires_at{return Err(ReadFailure::PermissionDenied)}Ok(after)}
-fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,ctx:&VerifiedActorContext)->io::Result<Result<(),ReadFailure>>{
+pub(super) fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,ctx:&VerifiedActorContext)->io::Result<Result<(),ReadFailure>>{
  if observed<ctx.observed||!ctx.registry_applied.at_or_before(applied)||observed>=ctx.member_expires_at{return Ok(Err(ReadFailure::Unavailable))}
  if let Err(e)=authority_read::exact_membership(selected,&ctx.cut.target_group,cluster,group,applied){return Ok(Err(e))}
  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,route)?{return Ok(Err(e))}
  let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("execution root retention marker absent")};let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}Ok(Ok(()))
+}
+/// Same exact existing Coordinator ReadIndex/fence proof, either original
+/// live mutation or explicit read-only receipt resolution.
+pub(super) async fn cold_execution_authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
+ require_route(route)?;
+ let current=if mutation{authority_read::authorize_live(root,root,route.clone(),certificate,deadline,clock).await?}else{authorization(root,route,certificate,deadline,clock).await?};
+ if let Some(intent)=intent{if !matches!(intent,meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::Execution{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence){return Err(ReadFailure::PermissionDenied)}}
+ Ok(current)
+}
+pub(super) fn cold_execution_facts(v:&VerifiedActorContext)->io::Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut>{
+ use meta_protocol::receipt_admission_intent::{ReceiptAdmissionActorCut,ReceiptCoordinatorCut};use sha2::{Digest,Sha256};
+ Ok(ReceiptAdmissionActorCut{certificate_sha256:v.certificate,enrollment_revision:v.cut.enrollment_revision,enrollment_sha256:Sha256::digest(v.cut.enrollment.encode(v.cut.enrollment_revision).map_err(err)?).into(),permanent_process_sha256:v.cut.permanent_process_sha256,root_route:v.cut.root.clone(),registry_route:v.cut.registry.clone(),scope_route:v.cut.target.clone(),coordinator:Some(ReceiptCoordinatorCut{fence:v.fence.clone(),member_revision:v.member_revision,credential_revision:v.credential_revision,expires_at:v.member_expires_at})})
 }
 fn selected_archive(inner:&Inner,view:&ReadView<'_>,g:u64,applied:PersistedLogId,route:&MetaScopeRoute)->io::Result<(u64,ArchiveRoot,ArchiveLimits)>{
  let need=|key:&[u8]|view.read(Family::State,key).map_err(err)?.ok_or_else(||err("execution scope missing original selected row"));

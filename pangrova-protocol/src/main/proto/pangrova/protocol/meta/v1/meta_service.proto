@@ -755,6 +755,37 @@ message MetaReceiptIndexPathWitness {
   bytes root_commitment_sha256 = 5;
   RaftLogId expected_applied = 6;
 }
+// Original authenticated ordinary operation only. The exact typed intent
+// is sealed in a separate bounded ordered stream section before its
+// original index/receipt witness. A Worker Resolve has its small original
+// operation+digest request instead of an unavailable registration body.
+enum MetaReceiptAdmissionPurpose {
+  META_RECEIPT_ADMISSION_PURPOSE_UNSPECIFIED = 0;
+  META_RECEIPT_ADMISSION_PURPOSE_WORKER_MUTATION = 1;
+  META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE = 2;
+  META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_MUTATION = 3;
+  META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE = 4;
+  META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION = 5;
+  META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE = 6;
+}
+enum MetaReceiptAdmissionKind {
+  META_RECEIPT_ADMISSION_KIND_UNSPECIFIED = 0;
+  META_RECEIPT_ADMISSION_KIND_WORKER = 2;
+  META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER = 10;
+  META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL = 13;
+}
+message MetaReceiptAdmissionWitness {
+  ReadRoute scope_route = 1;
+  MetaReceiptAdmissionPurpose purpose = 2;
+  MetaReceiptAdmissionKind receipt_kind = 3;
+  bytes archive_operation_id = 4;
+  bytes stable_intent_sha256 = 5;
+  bytes original_user_certificate_sha256 = 6; // exact original presented user TLS identity
+  bytes original_user_authority_sha256 = 7; // independently recomputed current selected typed actor facts
+  AnchorInstant original_absolute_deadline = 8; // absent only Worker Resolve
+  bytes root_commitment_sha256 = 9;
+  RaftLogId expected_applied = 10;
+}
 message MetaBackupKnownCustody {
   ReadRoute scope_route = 1;
   optional uint64 transfer_sequence = 2;
@@ -768,11 +799,15 @@ message MetaBackupCapturedReadHeader {
   MetaBackupReadClaim claim = 1;
   optional uint64 witness_bytes = 2;
   bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4; // admission only, before witness chunks
+  bytes original_intent_sha256 = 5;
 }
 message MetaBackupCapturedAuthorityHeader {
   MetaBackupAuthorityRequest request = 1;
   optional uint64 witness_bytes = 2;
   bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4; // admission only, before witness chunks
+  bytes original_intent_sha256 = 5;
 }
 message MetaBackupWitnessChunk {
   optional uint64 offset = 1;
@@ -782,18 +817,22 @@ message MetaBackupCapturedReadFrame {
   oneof value {
     MetaBackupCapturedReadHeader header = 1;
     MetaBackupWitnessChunk chunk = 2;
+    MetaBackupWitnessChunk original_intent_chunk = 3; // own exact offset, admission only
   }
 }
 message MetaBackupCapturedAuthorityFrame {
   oneof value {
     MetaBackupCapturedAuthorityHeader header = 1;
     MetaBackupWitnessChunk chunk = 2;
+    MetaBackupWitnessChunk original_intent_chunk = 3; // own exact offset, admission only
   }
 }
 message MetaBackupCapturedAuthorityObservation {
   MetaBackupAuthorityObservation observation = 1;
   optional uint64 witness_bytes = 2;
   bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4;
+  bytes original_intent_sha256 = 5; // no full original intent echo
 }
 message MetaBackupReadClaim {
   ReadRoute route = 1;
@@ -813,6 +852,7 @@ message MetaBackupReadClaim {
     MetaBackupKnownCustody captured_custody = 9;
     MetaCoverageCurrentWitness coverage_current_witness = 10; // current cursor; snapshot-manifest digest must be absent
     MetaReceiptIndexPathWitness receipt_index_path_witness = 11; // exact current active receipt; index pages only
+    MetaReceiptAdmissionWitness receipt_admission_witness = 12; // exact current original user intent; index path and matching leaf range
   }
 }
 message MetaBackupReadEnd {

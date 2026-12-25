@@ -334,6 +334,13 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records,scan_bytes};
  let snapshot=SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
+ // The actual complete root snapshot admits larger canonical coverage
+ // records than the SQL-only selected roster bound. Derive the smallest
+ // jointly qualified byte grant with the original configuration checker;
+ // keep the exact independent SQL scan record limit and negative.
+ let scan_bytes=super::snapshot_lifecycle::qualification_min_scan_bytes(batch,entry,apply_limits,snapshot,runtime,8*1024*1024).unwrap();
+ let apply_limits=ApplyLimits{scan_bytes,..apply_limits};
+ assert_eq!(apply_limits.scan_records,145);
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
  let initial=root::qualify_initial_root(&db,&mut sm,&place,membership,apply_limits,snapshot).await;
  let mut f=qualify_execution_domain_fixture(&db,&mut sm,&place,&mut [],&mut Vec::new(),initial,membership,snapshot,apply_limits,&provider,32,true).await;
@@ -365,7 +372,8 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
  // corrupted fixture before the genuine mutation.
  let key=sql::sql_tenant_roster_key(g,"tenant-a").unwrap();let raw=value(&db,Family::State,&key);
  let(rev,sql::SqlSessionCell::TenantRoster(mut corrupt))=sql::SqlSessionCell::decode(&raw).unwrap()else{panic!("actual original SQL roster")};
- corrupt.active[0].principal_sha256=corrupt.active[8].principal_sha256;
+ let first_principal=corrupt.active[0].principal_sha256;assert_ne!(first_principal,corrupt.active[8].principal_sha256);
+ corrupt.active[0].principal_sha256=corrupt.active[8].principal_sha256;corrupt.active[8].principal_sha256=first_principal;
  let bad=sql::SqlSessionCell::TenantRoster(corrupt).encode(rev).unwrap();assert_eq!(bad.len(),raw.len());
  let mut write=meta_storage::AtomicBatch::new(batch);write.put(Family::State,&key,&bad).unwrap();assert_eq!(db.commit(write).unwrap(),meta_storage::CommitOutcome::Applied);
  let n=used();let refused=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(close.clone()),close.shared_operation_id().unwrap(),5).await;

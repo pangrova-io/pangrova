@@ -126,7 +126,7 @@ async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,crypto:Arc<r
  (db,state,permits)
 }
 #[inline(never)]
-fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
+fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>,archive:Arc<dyn super::SnapshotArchiveAuthority>,clock:Arc<dyn TrustedReadClock>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
  let(batch,entry,_,_,_)=fixture_limits();
  let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();
@@ -145,8 +145,7 @@ fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,
  let local=authority.voters.get(&placement.node_id).unwrap().clone();
  let leaf=if placement.node_id==1{[4;32]}else{[19+placement.node_id as u8;32]};
  let process=local.process_incarnation.clone();
- let archive=Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority);
- let recovery=crate::node::GroupRecoveryRuntime{placement:placement.clone(),clock:Arc::new(FixtureClock),crypto,authority:archive.clone(),
+ let recovery=crate::node::GroupRecoveryRuntime{placement:placement.clone(),clock,crypto,authority:archive.clone(),
    local:super::LocalRootRecoveryIdentity{process_incarnation:process.clone(),certificate_sha256:leaf},recovery_timeout:Duration::from_secs(30)};
  Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon,recovery).await.unwrap()
     .authorize_existing_root(leaf,&process).await.unwrap().run().bind_peer_authority(authority,archive))
@@ -217,7 +216,7 @@ async fn readindex_case(){
  let authority=FixturePeerAuthority{voters:Arc::new(places.iter().map(|p|(p.node_id,crate::peer::VerifiedPeer{placement:p.clone(),process_incarnation:if p.node_id==1{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},role:crate::peer::PeerRole::Voter,membership_log_id:meta_protocol::storage_model::PersistedLogId{term:0,node_id:1,index:0}})).collect())};
  let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let mut running=Vec::new();
  for (placement,db,state,permits) in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{
-  let id=placement.node_id;eprintln!("actual ReadIndex starting physical voter {id}");let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,provider.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);
+  let id=placement.node_id;eprintln!("actual ReadIndex starting physical voter {id}");let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,provider.clone(),Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority),Arc::new(FixtureClock)).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);
  }
  eprintln!("actual ReadIndex all physical voters started");
  for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
@@ -343,7 +342,7 @@ async fn receipt_reserve_case(){
  drop(replicas);
  let authority=FixturePeerAuthority{voters:Arc::new(places.iter().map(|p|(p.node_id,crate::peer::VerifiedPeer{placement:p.clone(),process_incarnation:if p.node_id==1{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:0,node_id:1,index:0}})).collect())};
  let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let mut running=Vec::new();
- for(placement,db,state,permits)in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{let id=placement.node_id;let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,crypto.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);}
+ for(placement,db,state,permits)in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{let id=placement.node_id;let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,crypto.clone(),Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority),Arc::new(FixtureClock)).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);}
  for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
  let choose=|excluded:Option<usize>|{let nodes=running.clone();async move{tokio::time::timeout(Duration::from_secs(15),async{loop{for (i,node) in nodes.iter().enumerate(){if excluded==Some(i){continue}let raft=node.qualification_raft();if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),raft.ensure_linearizable(ReadPolicy::ReadIndex)).await{return (i,raft)}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.unwrap()}};
  let (first,leader)=choose(None).await;let group=running[first].qualification_group();
@@ -391,3 +390,7 @@ async fn receipt_reserve_case(){
  }}
  for(i,node) in running.iter().enumerate(){if i!=first{node.shutdown().await.unwrap();}}nodes.lock().unwrap().clear();
 }
+
+#[cfg(test)]
+#[path="cold_receipt_native_qualification.rs"]
+mod cold_receipt_native_qualification;

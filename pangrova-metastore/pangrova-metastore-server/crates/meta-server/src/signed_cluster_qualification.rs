@@ -41,7 +41,7 @@ fn config(root:&Path,node:u64,peer:SocketAddr,user:SocketAddr,provider:SocketAdd
  j["authority"]["user_listener"]["bind"]=serde_json::json!(user.to_string());
  j["authority"]["user_listener"]["tls"]=serde_json::json!({"ca_pem":root.join("ca.pem"),"certificate_pem":root.join(format!("user-{node}.pem")),"private_key_pem":root.join(format!("user-{node}.key"))});
  j["authority"]["backup_provider"]=serde_json::json!({"https_uri":format!("https://{provider}"),"dns_name":"127.0.0.1","certificate_sha256_hex":hex(&provider_cert),
-  "ca_pem":root.join("ca.pem"),"admin_certificate_pem":root.join("admin.pem"),"admin_private_key_pem":root.join("admin.key"),"max_captured_witness_bytes":269485865,"captured_witness_spool_bytes":1077943460,"captured_witness_scope_bytes":1077943460});
+  "ca_pem":root.join("ca.pem"),"admin_certificate_pem":root.join("admin.pem"),"admin_private_key_pem":root.join("admin.key"),"max_captured_witness_bytes":269485865,"captured_witness_spool_bytes":1094851748,"captured_witness_scope_bytes":1094851748});
  j["groups"][0]["group_id_hex"]=serde_json::json!(hex(b"root"));j["groups"][0]["node_id"]=serde_json::json!(node);
  let st=&mut j["groups"][0]["storage"];
  // Canonical complete root backup/floor envelopes include the bounded

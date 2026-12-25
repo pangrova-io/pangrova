@@ -4,13 +4,14 @@ use super::{StateMachine,apply_core::{Inner,Selected},current_anchor_read::{Read
 use crate::codec::{MetaConfig,stored_from_library};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId};
 use meta_storage::{Family,ReadView};
+use sha2::Digest;
 use openraft::Raft;
 use std::{io,sync::Arc};
 type ActualRaft=Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(super) struct DirectoryCut{pub(super) enrollment_revision:u64,pub(super) enrollment:RootActorEnrollment,pub(super) root:MetaScopeRoute,pub(super) target:MetaScopeRoute,pub(super) registry:MetaScopeRoute,pub(super) root_group:GroupDescriptor,pub(super) registry_group:GroupDescriptor,pub(super) target_group:GroupDescriptor,pub(super) ordinary_floor:Option<(PersistedLogId,InstantValue)>}
+pub(super) struct DirectoryCut{pub(super) enrollment_revision:u64,pub(super) enrollment:RootActorEnrollment,pub(super) permanent_process_sha256:[u8;32],pub(super) root:MetaScopeRoute,pub(super) target:MetaScopeRoute,pub(super) registry:MetaScopeRoute,pub(super) root_group:GroupDescriptor,pub(super) registry_group:GroupDescriptor,pub(super) target_group:GroupDescriptor,pub(super) ordinary_floor:Option<(PersistedLogId,InstantValue)>}
 /// Private and only constructed through actual root + registry ReadIndex.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(super) struct VerifiedActorContext{pub(super) certificate:[u8;32],pub(super) fence:CoordinatorFence,pub(super) member_revision:u64,pub(super) credential_revision:u64,pub(super) member_expires_at:InstantValue,pub(super) cut:DirectoryCut,pub(super) root_applied:PersistedLogId,pub(super) registry_applied:PersistedLogId,pub(super) observed:InstantValue}
@@ -98,7 +99,7 @@ async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaS
   if !enrollment.permits_coordinator_read(&root_route,&registry,&target,certificate){return Ok(Err(ReadFailure::PermissionDenied))}
   for scope in [&target_scope,&registry_scope]{if let Err(e)=require_qualified_scope(inner,view,selected,scope,applied)?{return Ok(Err(e))}}
   let ordinary_floor=if ordinary{require_live_ordinary_floor(inner,view,observed)?.ok()}else{None};
-  Ok(Ok(DirectoryCut{enrollment_revision,enrollment,root:root_route,target,registry,root_group,registry_group,target_group,ordinary_floor}))
+  Ok(Ok(DirectoryCut{enrollment_revision,enrollment,permanent_process_sha256:sha2::Sha256::digest(&raw).into(),root:root_route,target,registry,root_group,registry_group,target_group,ordinary_floor}))
  }).await?;
  let cut=root_cut.value;let lookup=cut.clone();
  let member=with_verified_view(registry,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{

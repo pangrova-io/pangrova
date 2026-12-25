@@ -96,5 +96,7 @@ pub mod query_journal_command;
 
 pub mod original_transfer_cuts;
 
+pub mod receipt_admission_intent;
+
 #[cfg(test)]
 mod source_java_publication_qualification;

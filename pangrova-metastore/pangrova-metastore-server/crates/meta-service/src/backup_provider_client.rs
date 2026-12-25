@@ -176,32 +176,37 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
  /// observation. No bytes escape before exact terminal + EOF + current role.
  pub async fn read_range(&self,input:wire::MetaBackupReadClaim,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   if input.captured_archive_member.is_some(){return Err(invalid())}
-  self.read_selected(input,None,deadline).await
+  self.read_selected(input,None,None,deadline,None).await
  }
  pub async fn read_captured_range(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   use wire::meta_backup_read_claim::CapturedArchiveMember as M;
   if !matches!((&input.captured_archive_member,witness),(Some(M::CapturedWitness(_)),Some(_))|(Some(M::CapturedCustody(_)),None)){return Err(invalid())}
-  self.read_selected(input,witness,deadline).await
+  self.read_selected(input,witness,None,deadline,None).await
  }
  pub(super) async fn read_coverage_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::CoverageCurrentWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
-  self.read_selected(input,Some(witness),deadline).await
+  self.read_selected(input,Some(witness),None,deadline,None).await
  }
- async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+  if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
+  self.read_selected(input,Some(witness),Some(intent),deadline,Some(clock.as_ref())).await
+ }
+ async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline,cold_clock:Option<&dyn TrustedReadClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    use wire::meta_backup_read_frame::Value;
+   let clock=cold_clock.unwrap_or(self.0.clock.as_ref());check(clock,deadline)?;
    let length=required(input.length)?;let offset=required(input.offset)?;
    let target=required(required(input.original.as_ref())?.target.as_ref())?;
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
    use wire::meta_backup_read_claim::CapturedArchiveMember as M;
    let captured=input.captured_archive_member.is_some();
-   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,Some(M::CoverageCurrentWitness(w))=>w.usage==2,Some(M::ReceiptIndexPathWitness(_))=>false,None=>false};
+   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,Some(M::CoverageCurrentWitness(w))=>w.usage==2,Some(M::ReceiptIndexPathWitness(_)|M::ReceiptAdmissionWitness(_))=>false,None=>false};
    if (fixed&&(length!=0||offset!=0))||(!fixed&&length==0)||(!captured&&length>CHUNK as u64)||size>self.0.max_object||offset.checked_add(length).is_none_or(|v|v>size){return Err(invalid())}
    if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
-   let(p,mut c)=self.connect(deadline).await?;
+   let(p,mut c)=self.connect(deadline).await?;check(clock,deadline)?;
    let (mut stream,mut producer)=if captured{
-    let(frames,producer)=captured_frames(input,witness)?;
+    let(frames,producer)=captured_frames(input,witness,intent)?;
     let mut req=Request::new(frames);req.set_timeout(deadline.remaining_monotonic());
     let stream=c.max_encoding_message_size(super::backup_authority_service::CAPTURED_CONTROL).read_captured_archive_range(req).await;
     (stream.map_err(|_|invalid())?.into_inner(),Some(producer))
@@ -210,7 +215,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
     (c.read_exact_backup_range(req).await.map_err(|_|invalid())?.into_inner(),None)
    };
    let mut data=Vec::new();data.try_reserve_exact(usize::try_from(length).map_err(|_|invalid())?).map_err(|_|invalid())?;let mut sha=Sha256::new();
-   loop{check(self.0.clock.as_ref(),deadline)?;
+   loop{check(clock,deadline)?;
     match required(required(stream.message().await.map_err(|_|invalid())?)?.value)?{
      Value::Chunk(chunk)=>{
       if chunk.offset!=Some(offset+data.len() as u64)||chunk.data.is_empty()||chunk.data.len()>CHUNK||
@@ -222,10 +227,10 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
       let observed=time(required(end.observed_at)?).map_err(|_|invalid())?;
       let retained=time(required(end.retained_through)?).map_err(|_|invalid())?;
       if data.len() as u64!=length||end.next_offset!=Some(offset+length)||end.bytes_read!=Some(length)||end.range_sha256!=digest||
-       retained<minimum||retained<=observed||observed>self.0.clock.now()?||observed.nano%1000!=0||stream.message().await.map_err(|_|invalid())?.is_some(){return Err(invalid())}
+       retained<minimum||retained<=observed||observed>clock.now()?||observed.nano%1000!=0||stream.message().await.map_err(|_|invalid())?.is_some(){return Err(invalid())}
       drop(stream);
       if let Some(task)=producer.take(){task.await.map_err(|_|invalid())??;}
-      self.require_current(&p,deadline).await?;return Ok((data,observed,retained))
+      check(clock,deadline)?;self.require_current(&p,deadline).await?;check(clock,deadline)?;return Ok((data,observed,retained))
 
      }
     }
@@ -236,7 +241,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
 
 /// One original captured stream sender. The sealed spool reader owns its
 /// charged resource until the real producer stops, even if RPC is canceled.
-fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>)
+fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>)
  ->io::Result<(tokio_stream::wrappers::ReceiverStream<wire::MetaBackupCapturedReadFrame>,tokio::task::JoinHandle<io::Result<()>>)>{
  use wire::{meta_backup_captured_read_frame::Value,MetaBackupCapturedReadFrame as Frame,MetaBackupCapturedReadHeader,MetaBackupWitnessChunk};
  use super::witness_spool::{MAX_CANONICAL_WITNESS_BYTES,WITNESS_CHUNK_BYTES};
@@ -244,9 +249,19 @@ fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_prot
   Some(w)=>{if w.len()==0||w.len()>MAX_CANONICAL_WITNESS_BYTES{return Err(invalid())}(w.len(),w.sha256(),Some(w.open_reader().map_err(|_|invalid())?))},
   None=>(0,Sha256::digest([]).into(),None),
  };
+ let(intent_len,intent_digest,intent_reader)=match intent{
+  Some(i)=>{if i.len()==0||i.len()>meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64{return Err(invalid())}(Some(i.len()),i.sha256().to_vec(),Some(i.open_reader().map_err(|_|invalid())?))},
+  None=>(None,Vec::new(),None),
+ };
  let(tx,rx)=tokio::sync::mpsc::channel(2);
  let producer=tokio::task::spawn_blocking(move||{
-  tx.blocking_send(Frame{value:Some(Value::Header(MetaBackupCapturedReadHeader{claim:Some(input),witness_bytes:Some(len),witness_sha256:digest.to_vec()}))}).map_err(|_|invalid())?;
+  tx.blocking_send(Frame{value:Some(Value::Header(MetaBackupCapturedReadHeader{claim:Some(input),witness_bytes:Some(len),witness_sha256:digest.to_vec(),original_intent_bytes:intent_len,original_intent_sha256:intent_digest.clone()}))}).map_err(|_|invalid())?;
+  if let Some(mut source)=intent_reader{
+   let len=intent_len.ok_or_else(invalid)?;let mut offset=0;let mut sha=Sha256::new();
+   while offset<len{let width=(len-offset).min(WITNESS_CHUNK_BYTES as u64) as usize;let mut data=vec![0;width];source.read_exact(&mut data)?;sha.update(&data);
+    tx.blocking_send(Frame{value:Some(Value::OriginalIntentChunk(MetaBackupWitnessChunk{offset:Some(offset),data}))}).map_err(|_|invalid())?;offset+=width as u64;}
+   let mut extra=[0];if source.read(&mut extra)?!=0||<[u8;32]>::from(sha.finalize()).as_slice()!=intent_digest.as_slice(){return Err(invalid())}
+  }
   if let Some(mut source)=reader{
    let mut offset=0;let mut sha=Sha256::new();
    while offset<len{let width=(len-offset).min(WITNESS_CHUNK_BYTES as u64) as usize;let mut data=vec![0;width];source.read_exact(&mut data)?;sha.update(&data);

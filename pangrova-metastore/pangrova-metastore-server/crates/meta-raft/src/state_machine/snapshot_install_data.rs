@@ -28,6 +28,8 @@ pub trait SnapshotArchiveAuthority:Send+Sync{
  /// Dedicated bounded external provider I/O admission; never the Raft/state
  /// host pool that a reverse root ReadIndex itself needs.
  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>;
+ /// Same sole host provider, explicitly typed current original operation.
+ fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:super::receipt_admission_read::ReceiptAdmissionSelection,deadline:super::read_deadline::ReadDeadline,clock:Arc<super::receipt_admission_read::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>;
  fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>;
  /// Same fixed original host provider authority; root recovery has its own
  /// explicit current role and immutable backup handle, never a fallback to an

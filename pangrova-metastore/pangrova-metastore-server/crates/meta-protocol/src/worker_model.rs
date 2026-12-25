@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 const INTENT_DOMAIN: &[u8] = b"PANGROVA-META-INTENT-V1\0WORKER_MEMBERSHIP\0";
 const MAX_METADATA: usize = 1_048_576;
 const MAX_INVENTORY: usize = 3_145_728;
+/// Existing canonical Worker intent decoder ceiling, also the sealed cold intent cap.
+pub const MAX_WORKER_INTENT_BYTES:usize=MAX_METADATA+MAX_INVENTORY+32_768;
 pub const FEATURE_WORKER_REGISTRY:u64=2;
 /// Legal maximum encoded rejection, including all 128 Unicode worker-id characters.
 pub const MIN_WORKER_RECEIPT_PAYLOAD:usize=774;
@@ -582,7 +584,7 @@ fn read_registration(r:&mut Cursor<'_>)->Result<WorkerRegistration,CodecError>{
 }
 impl WorkerIntent {
     pub fn decode_canonical(bytes:&[u8])->Result<Self,CodecError>{
-        if bytes.len()>MAX_METADATA+MAX_INVENTORY+32_768{return Err(CodecError::Bounds)}
+        if bytes.len()>MAX_WORKER_INTENT_BYTES{return Err(CodecError::Bounds)}
         let bytes_in=bytes.strip_prefix(INTENT_DOMAIN).ok_or(CodecError::Kind)?;
         let mut r=Cursor::new(bytes_in);
         let scope_id=read_frame(&mut r,128)?;let operation_id=read_frame(&mut r,128)?;
@@ -1129,7 +1131,7 @@ impl WorkerRegistrationRecord {
         opt_text(&mut p,&self.qualified_worker_pool_id)?;Ok(p)
     }
     pub fn decode_canonical(bytes:&[u8])->Result<Self,CodecError>{
-        if bytes.len()>MAX_METADATA+MAX_INVENTORY+32_768{return Err(CodecError::Bounds)}
+        if bytes.len()>MAX_WORKER_INTENT_BYTES{return Err(CodecError::Bounds)}
         let mut r=Cursor::new(bytes);let v=Self{fence:read_fence(&mut r)?,revision:r.u64()?,registered_at:InstantValue::read(&mut r)?,registration:read_registration(&mut r)?,qualified_worker_pool_id:read_optional_text(&mut r)?};
         r.finish()?;if v.canonical_bytes()?.as_slice()!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
     }

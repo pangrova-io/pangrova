@@ -202,6 +202,25 @@ impl OriginalReadWitness{
   if (0..bits).any(|i|prefix[i/8]&(0x80>>(i%8))!=key[i/8]&(0x80>>(i%8)))||!matches!(usage,OriginalReadUse::Range{offset:0,length} if length==n.object.size_bytes as u64){return Err(CodecError::Inconsistent)}
   Self::require_resolved_target(resolved,target,usage,limits)
  }
+ /// Current authenticated original operation admission only. A reachable
+ /// index page must lie on that precise operation path. A receipt read
+ /// additionally matches the leaf scope/kind/stable intent and exact
+ /// immutable original byte range; no unrelated body or retention stat.
+ pub fn require_receipt_admission_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  kind.require_scope(&root.scope_id)?;if intent_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+  let key=operation_key(&root.scope_id,operation)?.path();
+  let(resolved,_)=Self::resolve_target_stream(source.open_reader()?.as_mut(),source.len(),source.sha256(),root,transfer,limits,budget)?;
+  match &resolved{
+   ResolvedArchiveRead::Page(n,prefix)=>{
+    let bits=DEPTH.checked_sub(usize::from(n.height)).ok_or(CodecError::Bounds)?;
+    if (0..bits).any(|i|prefix[i/8]&(0x80>>(i%8))!=key[i/8]&(0x80>>(i%8)))||!matches!(usage,OriginalReadUse::Range{offset:0,length} if length==n.object.size_bytes as u64){return Err(CodecError::Inconsistent)}
+   },
+   ResolvedArchiveRead::Receipt(leaf)=>{
+    if leaf.scope_id!=root.scope_id||leaf.operation_id!=operation||leaf.kind!=kind||leaf.intent_sha256!=intent_sha256||!matches!(usage,OriginalReadUse::Range{offset,length} if offset==leaf.offset&&length==leaf.length){return Err(CodecError::Inconsistent)}
+   },
+  }
+  Self::require_resolved_target(resolved,target,usage,limits)
+ }
  /// Exact current coverage frontier only. Ancestor pages may be read to
  /// reconstruct the one selected path; retention and receipt targets must
  /// be the actual pending page/pivot, not another reachable subtree.
@@ -503,7 +522,13 @@ mod tests{
    let source=FixtureWitnessSource(proof.encode(bounds).unwrap());
    let usage=OriginalReadUse::Range{offset:edge.offset,length:edge.length};
    match OriginalReadWitness::follow(&domain,&node,[0;32],&raw,edge.next,bounds.max_total_bytes).unwrap(){
-    ResolvedArchiveRead::Receipt(_)=>assert!(OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,b"new",&edge.object,usage,limits(),bounds).is_err()),
+    ResolvedArchiveRead::Receipt(leaf)=>{
+     assert!(OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,b"new",&edge.object,usage,limits(),bounds).is_err());
+     OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,leaf.intent_sha256,&edge.object,usage,limits(),bounds).unwrap();
+     assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,b"foreign",leaf.kind,leaf.intent_sha256,&edge.object,usage,limits(),bounds).is_err());
+     assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,[99;32],&edge.object,usage,limits(),bounds).is_err());
+     assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,leaf.intent_sha256,&edge.object,OriginalReadUse::FixedRetention,limits(),bounds).is_err());
+    },
     ResolvedArchiveRead::Page(child,prefix)=>{
      let bits=DEPTH-usize::from(child.height);let matches=|op:&[u8]|{let key=operation_key(&root.scope_id,op).unwrap().path();(0..bits).all(|i|prefix[i/8]&(0x80>>(i%8))==key[i/8]&(0x80>>(i%8)))};
      let operations=(0..8).map(|i|format!("proof-{i}")).collect::<Vec<_>>();
@@ -511,6 +536,8 @@ mod tests{
      let bad=operations.iter().find(|op|!matches(op.as_bytes())).unwrap();
      OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,good.as_bytes(),&edge.object,usage,limits(),bounds).unwrap();
      assert!(OriginalReadWitness::require_index_operation_source(&source,&root,&transfer,bad.as_bytes(),&edge.object,usage,limits(),bounds).is_err());
+     OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,good.as_bytes(),ReceiptKind::ExecutionOwner,[3;32],&edge.object,usage,limits(),bounds).unwrap();
+     assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,bad.as_bytes(),ReceiptKind::ExecutionOwner,[3;32],&edge.object,usage,limits(),bounds).is_err());
      sibling_checked=true;
     },
    }
