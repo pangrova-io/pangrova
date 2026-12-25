@@ -288,9 +288,13 @@ class PangrovaIterableDataset(IterableDataset):
                     previous = cursor
                     # Delivered position is only a draft, not committed output.
                     candidate = previous.advance(start, stop) if previous is not None else None
+                    columns = convert_arrow_batch(batch, self.selection.manifest, self.columns,
+                                                  output_max_bytes=self.output_max_bytes,
+                                                  media_columns=self.media_columns)
+                    # Conversion owns its output; do not keep the prior Arrow
+                    # backing buffers while the next source batch is decoded.
+                    del batch
                     yield {"shard_id": shard.shard_id, "start": start, "stop": stop,
-                           "previous": previous, "candidate": candidate,
-                           "columns": convert_arrow_batch(batch, self.selection.manifest, self.columns,
-                                                          output_max_bytes=self.output_max_bytes,
-                                                          media_columns=self.media_columns)}
+                           "previous": previous, "candidate": candidate, "columns": columns}
+                    del columns
                     cursor = candidate
