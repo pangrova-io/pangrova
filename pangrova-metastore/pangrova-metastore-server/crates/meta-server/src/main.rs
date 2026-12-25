@@ -85,13 +85,30 @@ async fn serve()->io::Result<()>{
    if root_created.index==0{return Err(invalid())}
    let target=runtime::start_pending_target(config,&root_id,&process,Path::new(&args[4]),root_created,
     if mode=="fresh-target"{TargetStart::Fresh}else{TargetStart::ResumePending},clock.clone(),provider).await?;
-   let applied=target.await_activated(startup).await.map(|placement|Some(placement.root_applied.index));
-   let applied=match applied{
-    Ok(value)=>value,
-    Err(error)=>{
+   meta_server::observability::emit("bootstrap_ready",mode,&args[2],"ok",None,None);
+   let activated={
+    let activation=target.await_activated(startup);tokio::pin!(activation);
+    tokio::select!{
+     result=&mut activation=>Some(result),
+     signal=signals.wait()=>{signal?;None}
+    }
+   };
+   let applied=match activated{
+    Some(Ok(placement))=>Some(placement.root_applied.index),
+    Some(Err(error))=>{
      let stop=end(shutdown)?;let _=signals.drain(target.shutdown(),stop).await;
      meta_server::observability::emit("startup_failed",mode,&args[2],"error",Some(meta_server::observability::error_class(&error)),None);
      return Err(error)
+    }
+    None=>{
+     meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
+     let stop=end(shutdown)?;
+     let outcome=signals.drain(target.shutdown(),stop).await;
+     match &outcome{
+      Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
+      Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
+     }
+     return outcome
     }
    };
    meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,applied);
