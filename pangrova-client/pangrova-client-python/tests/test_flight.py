@@ -537,6 +537,41 @@ class FlightTest(unittest.TestCase):
 
 
 class CatalogCursorTest(unittest.TestCase):
+    def test_native_catalog_rejects_missing_column_names_without_losing_valid_empty_results(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            replies = iter([
+                (pa.schema([]), []),
+                (pa.schema([("", pa.int64())]), [
+                    pa.record_batch([pa.array([7], type=pa.int64())], names=[""])]),
+                (pa.schema([("snapshot_id", pa.int64())]), []),
+            ])
+            submitted = []
+            cancelled = []
+
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    submitted.append(body["query"])
+                    server.schema, server.batches = next(replies)
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                if path.endswith("/cancel"):
+                    cancelled.append(path)
+                    return 202, {"query_id": fixture.query_id, "cancelled": True, "outcome": "CANCEL_ACCEPTED"}
+                return 200, streaming_status(fixture, server)
+
+            fixture.override = response
+            table = ("lake", "raw", "items")
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                for invalid_schema in ("zero columns", "unnamed column"):
+                    with self.subTest(schema=invalid_schema):
+                        with self.assertRaisesRegex(ProtocolError, "missing column names"):
+                            client.list_snapshots(table)
+                self.assertEqual(client.list_snapshots(table), [])
+            self.assertEqual(submitted, ['SHOW SNAPSHOTS FROM "lake"."raw"."items"'] * 3)
+            self.assertEqual(len(server.tickets), 3)
+            self.assertEqual(len(cancelled), 2)
+
     def test_large_sparse_metadata_stream_and_bounded_list(self):
         fixture = CoordinatorFixture()
         with result_server() as server:

@@ -533,6 +533,8 @@ class Client:
                 if stream.schema is None:
                     raise ProtocolError("Metadata statement returned no result schema")
                 names = tuple(stream.schema.names)
+                if not names or not all(names):
+                    raise ProtocolError("Metadata statement returned a result schema with missing column names")
                 if len(set(names)) != len(names):
                     raise ProtocolError("Metadata statement returned duplicate column names")
                 if expected_columns is not None:
