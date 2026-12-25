@@ -191,7 +191,17 @@ impl IcebergHead{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.identity.append(p)?;if self.head_revision==0||self.head_revision>i64::MAX as u64{return Err(CodecError::Bounds)}nonzero(&self.declaration_sha256)?;
   self.identity.require_original_object(&self.metadata,MAX_NATIVE_METADATA_BYTES)?;p.extend(self.head_revision.to_be_bytes());self.metadata.append(p,MAX_NATIVE_METADATA_BYTES)?;
-  match &self.previous_metadata{None=>p.push(0),Some(previous)=>{if previous==&self.metadata{return Err(CodecError::Inconsistent)}self.identity.require_original_object(previous,MAX_NATIVE_METADATA_BYTES)?;p.push(1);previous.append(p,MAX_NATIVE_METADATA_BYTES)?;}}match &self.accepted{None=>p.push(0),Some(accepted)=>{if self.previous_metadata.is_none()||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}p.push(1);accepted.append(p,&self.identity)?;}}
+  match &self.previous_metadata {
+   None => p.push(0),
+   Some(previous) => {
+    self.identity.require_original_object(previous,MAX_NATIVE_METADATA_BYTES)?;
+    // Both are original members of this table. An Iceberg catalog pointer stores the URI,
+    // so a new provider version at the same object key is not a new metadata location.
+    if previous.object_key==self.metadata.object_key { return Err(CodecError::Inconsistent); }
+    p.push(1);previous.append(p,MAX_NATIVE_METADATA_BYTES)?;
+   }
+  }
+  match &self.accepted{None=>p.push(0),Some(accepted)=>{if self.previous_metadata.is_none()||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}p.push(1);accepted.append(p,&self.identity)?;}}
   p.extend(self.declaration_sha256);Ok(())
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let identity=ManagedFormatIdentity::read(r)?;let head_revision=r.u64()?;let metadata=ImmutableObjectRef::read(r,MAX_NATIVE_METADATA_BYTES)?;let previous_metadata=match r.u8()?{0=>None,1=>Some(ImmutableObjectRef::read(r,MAX_NATIVE_METADATA_BYTES)?),_=>return Err(CodecError::Kind)};let accepted=match r.u8()?{0=>None,1=>Some(IcebergAccepted::read(r,&identity)?),_=>return Err(CodecError::Kind)};let v=Self{identity,head_revision,metadata,previous_metadata,accepted,declaration_sha256:hash(r)?};v.append(&mut Vec::new())?;Ok(v)}
@@ -199,7 +209,7 @@ impl IcebergHead{
  /// Original private SDK-proven ordinary append. Actual selected verified
  /// preparation must already have been produced by original stage owner.
  pub fn publish(&self,expected_head:Hash,base:&ImmutableObjectRef,next:ImmutableObjectRef,accepted:IcebergAccepted)->Result<Self,CodecError>{
-  if self.commitment()?!=expected_head||base!=&self.metadata||next==self.metadata||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}
+  if self.commitment()?!=expected_head||base!=&self.metadata||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}
   let prior=self.accepted.as_ref();if accepted.parent_fingerprint!=prior.map(|p|p.fingerprint)||accepted.sequence_number!=prior.map_or(0,|p|p.sequence_number).checked_add(1).ok_or(CodecError::Bounds)?||prior.is_some_and(|p|p.snapshot_id==accepted.snapshot_id){return Err(CodecError::Inconsistent)}
   let v=Self{identity:self.identity.clone(),head_revision:self.head_revision.checked_add(1).ok_or(CodecError::Bounds)?,metadata:next,previous_metadata:Some(base.clone()),declaration_sha256:self.declaration_sha256,accepted:Some(accepted)};v.append(&mut Vec::new())?;Ok(v)
  }
@@ -322,6 +332,28 @@ impl ManagedFormatHead{
   let mut raw=Vec::new();published.append(&mut raw).unwrap();let mut r=Cursor::new(&raw);assert_eq!(IcebergHead::read(&mut r).unwrap(),published);r.finish().unwrap();
   // Original tag/feature/envelope bytes are independent of the new heap owner.
   let mut original=vec![15];original.extend(&raw);let expected=crate::storage_model::encode(crate::storage_model::Kind::SourcePublicationState,2,MANAGED_SOURCE_FEATURES,&original,64*1024).unwrap();let cell=crate::source_publication_model::SourceCell::IcebergHead(Box::new(published));assert_eq!(cell.encode(2).unwrap(),expected);assert_eq!(crate::source_publication_model::SourceCell::decode(&expected).unwrap(),(2,cell));
+ }
+ #[test]fn iceberg_head_changes_location_not_just_the_provider_version() {
+  let id=identity("tenant");
+  let base=object(&id,"metadata/v0.json",[1;32]);
+  let head=IcebergHead{identity:id.clone(),head_revision:1,metadata:base.clone(),previous_metadata:None,
+      declaration_sha256:[11;32],accepted:None};
+  let expected=head.commitment().unwrap();
+  let accepted=IcebergAccepted{fingerprint:[10;32],parent_fingerprint:None,snapshot_id:1,sequence_number:1,
+      membership:membership(&id,ManagedFormat::Iceberg,[10;32]),declaration_sha256:[11;32]};
+  let changed_at_same_uri=ImmutableObjectRef{version_id:"new-version".into(),content_sha256:[2;32],..base.clone()};
+  assert!(head.publish(expected,&base,changed_at_same_uri.clone(),accepted.clone()).is_err());
+  let invalid=IcebergHead{head_revision:2,metadata:changed_at_same_uri.clone(),previous_metadata:Some(base.clone()),
+      accepted:Some(accepted.clone()),..head.clone()};
+  assert!(invalid.commitment().is_err());
+  // Physical location identity is independent of the content hash. The SDK proves the
+  // authored metadata bytes; the head binds exact prior and current provider members.
+  let next=object(&id,"metadata/v1.json",base.content_sha256);
+  assert!(head.publish(expected,&changed_at_same_uri,next.clone(),accepted.clone()).is_err());
+  let good=head.publish(expected,&base,next.clone(),accepted).unwrap();
+  assert_eq!(good.previous_metadata,Some(base));assert_eq!(good.metadata,next);
+  let mut wire=Vec::new();good.append(&mut wire).unwrap();let mut r=Cursor::new(&wire);
+  assert_eq!(IcebergHead::read(&mut r).unwrap(),good);r.finish().unwrap();
  }
  #[test]fn paimon_head_points_to_the_exact_main_branch_sdk_schema_object(){
   let id=identity("tenant");
