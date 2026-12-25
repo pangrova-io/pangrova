@@ -83,11 +83,7 @@ impl WorkerSoftTelemetrySample {
                 return Err(CodecError::Bounds);
             }
             weight = weight
-                .checked_add(
-                    PATH_OVERHEAD_BYTES
-                        .checked_add(path.chars().count().saturating_mul(2))
-                        .ok_or(CodecError::Bounds)?,
-                )
+                .checked_add(PATH_OVERHEAD_BYTES.checked_add(path.len()).ok_or(CodecError::Bounds)?)
                 .ok_or(CodecError::Bounds)?;
         }
         let mut tenants = BTreeSet::new();
@@ -100,11 +96,7 @@ impl WorkerSoftTelemetrySample {
                 return Err(CodecError::Bounds);
             }
             weight = weight
-                .checked_add(
-                    TENANT_OVERHEAD_BYTES
-                        .checked_add(tenant.tenant_id.chars().count().saturating_mul(2))
-                        .ok_or(CodecError::Bounds)?,
-                )
+                .checked_add(TENANT_OVERHEAD_BYTES.checked_add(tenant.tenant_id.len()).ok_or(CodecError::Bounds)?)
                 .ok_or(CodecError::Bounds)?;
         }
         if weight > MAX_SOFT_TELEMETRY_SAMPLE_BYTES {
@@ -118,10 +110,10 @@ impl WorkerSoftTelemetrySample {
         self.validate()?;
         let mut weight = SAMPLE_BASE_BYTES;
         for path in &self.cached_file_paths {
-            weight += PATH_OVERHEAD_BYTES + path.chars().count() * 2;
+            weight += PATH_OVERHEAD_BYTES + path.len();
         }
         for tenant in &self.tenant_usage {
-            weight += TENANT_OVERHEAD_BYTES + tenant.tenant_id.chars().count() * 2;
+            weight += TENANT_OVERHEAD_BYTES + tenant.tenant_id.len();
         }
         Ok(weight)
     }
@@ -281,6 +273,10 @@ mod tests {
         wide.cached_file_paths = (0..MAX_SOFT_TELEMETRY_CACHED_PATHS).map(|i| format!("{i:02}-{}", "x".repeat(180))).collect();
         assert!(wide.cached_file_paths.iter().all(|p| p.chars().count() <= MAX_SOFT_TELEMETRY_TEXT_CHARS));
         assert!(wide.validate().is_err());
+        let mut multibyte = sample();
+        multibyte.cached_file_paths = vec!["\u{1f600}".repeat(MAX_SOFT_TELEMETRY_TEXT_CHARS); 24];
+        assert!(multibyte.cached_file_paths.iter().all(|p| p.chars().count() <= MAX_SOFT_TELEMETRY_TEXT_CHARS));
+        assert!(multibyte.validate().is_err());
     }
 
     #[test]
