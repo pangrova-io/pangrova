@@ -12,7 +12,37 @@ permissions:
   actions: read
 
 jobs:
+  qualification-scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve exact optional qualification input
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          SDK_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          SDK_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .pangrova/ci/linux-portable-sdk/qualification-scope.py probe \
+            --receipt "$RUNNER_TEMP/sdk-input/receipt.json" >> "$GITHUB_OUTPUT"
+      - name: Retain exact source input and scheduling receipt
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.scope.outputs.artifact }}
+          path: ${{ runner.temp }}/sdk-input/receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
   producer:
+    needs: qualification-scope
+    if: needs.qualification-scope.outputs.run == 'true'
     name: Seal test userspace (${{ matrix.platform.name }})
     strategy:
       fail-fast: false
@@ -72,7 +102,7 @@ jobs:
   consumer:
     name: Verify same userspace (${{ matrix.platform.name }}, runner ${{ matrix.sample }})
     needs: producer
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.producer.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:

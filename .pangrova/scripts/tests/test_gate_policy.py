@@ -1259,10 +1259,11 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', producer)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', producer)
         self.assertIn('--prepare-campaign', producer)
-        self.assertIn('--shards 6', producer)
+        self.assertIn('--shards 12', producer)
         self.assertIn('artifact-id: ${{ steps.harness-artifact.outputs.artifact-id }}', producer)
         self.assertIn('fail-fast: false', shards)
-        self.assertIn('shard: [0, 1, 2, 3, 4, 5]', shards)
+        self.assertIn('shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]', shards)
+        self.assertIn('["shards"] == 12', shards)
         self.assertIn('artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}', shards)
         self.assertIn('digest-mismatch: error', shards)
         self.assertIn('--campaign-dir "$executables" --shard-index "$SHARD"', shards)
@@ -1281,7 +1282,8 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('seal-jmh-jdk.py restore', shards)
         self.assertNotIn('actions/setup-java@', shards)
         self.assertIn('[[ "$BUILD" == success && "$FORKS" == success ]]', aggregate)
-        self.assertIn('for i in {0..5}', aggregate)
+        self.assertIn('["shards"] == 12', aggregate)
+        self.assertIn('for i in {0..11}', aggregate)
         self.assertIn('--aggregate-campaign --evidence-dir target/jmh', aggregate)
         for chunk in (producer, shards, aggregate):
             for arg in ('--run-id "$GITHUB_RUN_ID"', '--run-attempt "$GITHUB_RUN_ATTEMPT"',
