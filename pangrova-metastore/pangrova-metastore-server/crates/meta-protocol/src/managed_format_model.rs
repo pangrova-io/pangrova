@@ -315,6 +315,8 @@ impl ManagedFormatHead{
   assert!(published.publish(head.commitment().unwrap(),&seed,object(&id,"metadata/v2.json",[4;32]),accepted.clone()).is_err());
   let mut wrong=accepted;wrong.membership.root.owner=RootOwner::ManagedFormat{scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),format:2,stable_table_sha256:id.stable_identity(ManagedFormat::Paimon).unwrap()};assert!(head.publish(head.commitment().unwrap(),&seed,object(&id,"metadata/v3.json",[5;32]),wrong).is_err());
   let mut raw=Vec::new();published.append(&mut raw).unwrap();let mut r=Cursor::new(&raw);assert_eq!(IcebergHead::read(&mut r).unwrap(),published);r.finish().unwrap();
+  // Original tag/feature/envelope bytes are independent of the new heap owner.
+  let mut original=vec![15];original.extend(&raw);let expected=crate::storage_model::encode(crate::storage_model::Kind::SourcePublicationState,2,MANAGED_SOURCE_FEATURES,&original,64*1024).unwrap();let cell=crate::source_publication_model::SourceCell::IcebergHead(Box::new(published));assert_eq!(cell.encode(2).unwrap(),expected);assert_eq!(crate::source_publication_model::SourceCell::decode(&expected).unwrap(),(2,cell));
  }
  #[test]fn managed_format_journal_exact_prepared_candidate_and_accepted_reference(){
   use crate::storage_model::PersistedLogId;
@@ -328,11 +330,12 @@ impl ManagedFormatHead{
   let reference=PaimonReferenceRevision::from_sequence(prep.verified_slots.issued_highwater+1).unwrap();
   assert!(prep.publish(&write,&head,Some(PaimonReferenceRevision::from_sequence(1).unwrap())).is_err());
   let next=prep.publish(&write,&head,Some(reference)).unwrap();prep.require_published_head(&write,&next,Some(reference)).unwrap();
+  let ManagedFormatHead::Paimon(paimon)=&next else{panic!("original Paimon head")};let mut original=vec![16];paimon.append(&mut original).unwrap();let expected=crate::storage_model::encode(crate::storage_model::Kind::SourcePublicationState,2,MANAGED_SOURCE_FEATURES,&original,64*1024).unwrap();let cell=crate::source_publication_model::SourceCell::PaimonHead(Box::new(paimon.clone()));assert_eq!(cell.encode(2).unwrap(),expected);assert_eq!(crate::source_publication_model::SourceCell::decode(&expected).unwrap(),(2,cell));
   assert!(prep.require_published_head(&write,&next,Some(PaimonReferenceRevision::from_sequence(2).unwrap())).is_err());
   assert!(prep.require_published_head(&write,&head,Some(reference)).is_err());
   let mut wrong=prep.clone();wrong.observer=wrong.producer.clone();assert!(wrong.commitment(&write).is_err());
   let journal=ManagedFormatJournal{write,created:log(1),phase:ManagedFormatJournalPhase::Accepted{preparation:prep,head_sha256:next.commitment().unwrap(),published_reference:Some(reference),accepted_at:log(140),operation_id:b"publish".to_vec(),intent_sha256:[23;32]}};
-  let cell=crate::source_publication_model::SourceCell::ManagedFormatJournal(journal);
+  let cell=crate::source_publication_model::SourceCell::ManagedFormatJournal(Box::new(journal));
   let bytes=cell.encode(140).unwrap();assert_eq!(crate::source_publication_model::SourceCell::decode(&bytes).unwrap(),(140,cell.clone()));
   let k=cell.key(9).unwrap();assert_eq!(crate::source_publication_model::validate_source_relative_record(false,&k[9..],&bytes).unwrap().revision,140);
   let wrong=crate::source_publication_model::original_journal_key(9,"other").unwrap();assert!(crate::source_publication_model::validate_source_relative_record(false,&wrong[9..],&bytes).is_err());

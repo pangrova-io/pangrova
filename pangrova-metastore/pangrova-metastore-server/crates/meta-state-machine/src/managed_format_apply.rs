@@ -3,7 +3,7 @@
 //! SDK producer and eager-write journal admission must first be wired.
 use super::*;
 use meta_protocol::managed_format_model::{ManagedFormat,ManagedFormatHead,ManagedFormatIntent,ManagedFormatAction,ManagedFormatJournal,ManagedFormatJournalPhase,NativeNameIndex};
-pub(super) struct Facts{head:ManagedFormatHead,journal:Option<ManagedFormatJournal>}
+pub(super) struct Facts{head:ManagedFormatHead,journal:Option<Box<ManagedFormatJournal>>}
 pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,route:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue)->io::Result<Option<Facts>>{
  // Current source-only rollout has no actual original provider/namespace
  // qualification producer. Fail closed even for a structurally sound old
@@ -27,8 +27,8 @@ pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,
  if w.identity.require_catalog_projection(w.format,&c).is_err(){return Ok(None)}
  let key=source_publication_model::source_head_identity_key(g,&w.identity.table,&w.identity.deployment_incarnation).map_err(err)?;
  let head=match selected.source(key)?{
-  Some(SourceCell::IcebergHead(v))=>ManagedFormatHead::Iceberg(v),
-  Some(SourceCell::PaimonHead(v))=>ManagedFormatHead::Paimon(v),_=>return Ok(None),
+  Some(SourceCell::IcebergHead(v))=>ManagedFormatHead::Iceberg(*v),
+  Some(SourceCell::PaimonHead(v))=>ManagedFormatHead::Paimon(*v),_=>return Ok(None),
  };
  if head.format()!=w.format||head.identity()!=&w.identity{return Ok(None)}
  for idx in NativeNameIndex::for_head(head.identity(),head.format()).map_err(err)?{
@@ -67,7 +67,7 @@ pub(super) fn plan(facts:Facts,intent:&ManagedFormatIntent,cmd:&SourceAuthorityC
    let Ok(head)=preparation.publish(&journal.write,&facts.head,reference)else{return Ok(None)};
    let sha=head.commitment().map_err(err)?;
    journal.phase=ManagedFormatJournalPhase::Accepted{preparation:preparation.clone(),head_sha256:sha,published_reference:reference,accepted_at:applied,operation_id:cmd.operation_id.clone(),intent_sha256:cmd.intent_sha256};
-   cells.push(match head{ManagedFormatHead::Iceberg(v)=>SourceCell::IcebergHead(v),ManagedFormatHead::Paimon(v)=>SourceCell::PaimonHead(v)});
+   cells.push(match head{ManagedFormatHead::Iceberg(v)=>SourceCell::IcebergHead(Box::new(v)),ManagedFormatHead::Paimon(v)=>SourceCell::PaimonHead(Box::new(v))});
    sha
   },
   ManagedFormatAction::AbortNeverDispatched{expected_journal_sha256}=>{

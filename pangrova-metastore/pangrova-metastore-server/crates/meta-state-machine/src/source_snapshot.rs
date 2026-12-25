@@ -98,7 +98,7 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
  }
  fn managed_head(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<ManagedFormatHead>{
   let key=source::source_head_identity_key(self.generation,&id.table,&id.deployment_incarnation).map_err(err)?;
-  let head=match self.source(key)?{SourceCell::IcebergHead(v)=>ManagedFormatHead::Iceberg(v),SourceCell::PaimonHead(v)=>ManagedFormatHead::Paimon(v),_=>return Err(err("managed format head kind differs"))};
+  let head=match self.source(key)?{SourceCell::IcebergHead(v)=>ManagedFormatHead::Iceberg(*v),SourceCell::PaimonHead(v)=>ManagedFormatHead::Paimon(*v),_=>return Err(err("managed format head kind differs"))};
   if head.format()!=format||head.identity()!=id{return Err(err("managed format head identity differs"))}Ok(head)
  }
  fn managed_identity(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<()>{

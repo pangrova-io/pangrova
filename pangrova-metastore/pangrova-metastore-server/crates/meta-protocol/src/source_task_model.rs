@@ -17,14 +17,17 @@ pub const MAX_WINNER_FRAME_BYTES:u64=4*1024*1024;
 /// The current Lance issuer cannot authorize a native task or a synthetic SourceIdentity.
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum OriginalTaskSource{
  Lance(SourceIdentity),
- ManagedNative{format:crate::managed_format_model::ManagedFormat,identity:crate::managed_format_model::ManagedFormatIdentity,head_sha256:Hash,declaration_sha256:Hash},
+ ManagedNative{format:crate::managed_format_model::ManagedFormat,identity:Box<crate::managed_format_model::ManagedFormatIdentity>,head_sha256:Hash,declaration_sha256:Hash},
 }
+// Native-only identity is independently decoded on its own bounded heap.
+#[inline(never)]
+fn read_managed_task_identity(r:&mut Cursor<'_>)->Result<Box<crate::managed_format_model::ManagedFormatIdentity>,CodecError>{Ok(Box::new(crate::managed_format_model::ManagedFormatIdentity::read(r)?))}
 impl OriginalTaskSource{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
   Self::Lance(v)=>{p.push(1);v.append(p)},
   Self::ManagedNative{format,identity,head_sha256,declaration_sha256}=>{p.push(2);p.push(match format{crate::managed_format_model::ManagedFormat::Iceberg=>1,crate::managed_format_model::ManagedFormat::Paimon=>2});identity.append(p)?;nz(head_sha256)?;nz(declaration_sha256)?;p.extend(head_sha256);p.extend(declaration_sha256);Ok(())},
  }}
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match r.u8()?{1=>Self::Lance(SourceIdentity::read(r)?),2=>{let format=match r.u8()?{1=>crate::managed_format_model::ManagedFormat::Iceberg,2=>crate::managed_format_model::ManagedFormat::Paimon,_=>return Err(CodecError::Kind)};Self::ManagedNative{format,identity:crate::managed_format_model::ManagedFormatIdentity::read(r)?,head_sha256:h(r)?,declaration_sha256:h(r)?}},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match r.u8()?{1=>Self::Lance(SourceIdentity::read(r)?),2=>{let format=match r.u8()?{1=>crate::managed_format_model::ManagedFormat::Iceberg,2=>crate::managed_format_model::ManagedFormat::Paimon,_=>return Err(CodecError::Kind)};Self::ManagedNative{format,identity:read_managed_task_identity(r)?,head_sha256:h(r)?,declaration_sha256:h(r)?}},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
  pub fn lance(&self)->Result<&SourceIdentity,CodecError>{match self{Self::Lance(v)=>Ok(v),_=>Err(CodecError::Kind)}}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct OriginalTaskOwner{
@@ -55,7 +58,7 @@ impl OriginalTaskOwner{
  /// must come from the actual selected Native read proof, never caller wire.
  pub fn require_native_head(&self,head:&crate::managed_format_model::ManagedFormatHead,verified_schema:Hash,verified_declaration:Hash)->Result<(),CodecError>{
   self.commitment()?;let OriginalTaskSource::ManagedNative{format,identity,head_sha256,declaration_sha256}=&self.source else{return Err(CodecError::Kind)};
-  if *format!=head.format()||identity!=head.identity()||*head_sha256!=head.commitment()?||self.base_head_revision!=head.revision()||self.base_schema_sha256!=verified_schema||*declaration_sha256!=verified_declaration{return Err(CodecError::Inconsistent)}
+  if *format!=head.format()||identity.as_ref()!=head.identity()||*head_sha256!=head.commitment()?||self.base_head_revision!=head.revision()||self.base_schema_sha256!=verified_schema||*declaration_sha256!=verified_declaration{return Err(CodecError::Inconsistent)}
   match head{crate::managed_format_model::ManagedFormatHead::Iceberg(v)=>{if verified_declaration!=v.declaration_sha256||self.base_version!=v.accepted.as_ref().map_or(0,|a|a.snapshot_id){return Err(CodecError::Inconsistent)}},crate::managed_format_model::ManagedFormatHead::Paimon(v)=>{if verified_schema!=v.schema_fingerprint||self.base_version!=v.snapshot_id{return Err(CodecError::Inconsistent)}}}Ok(())
  }
 }
@@ -560,7 +563,7 @@ impl SourceTaskFrameIntent{
  #[test]fn native_seed_task_zero_version_exact_pointer_not_lance(){
   let identity=ManagedFormatIdentity{table:TableIdentity{tenant:"tenant".into(),catalog:"native".into(),schema:"db".into(),table:"t".into()},deployment_incarnation:"catalog".into(),deployment_revision:1,table_uuid:[7;16],table_root:"s3://bucket/db/t".into(),storage_namespace_sha256:[8;32],native_catalog_namespace_id:b"original-sdk".to_vec()};
   let head=ManagedFormatHead::Paimon(PaimonHead{identity:identity.clone(),head_revision:1,reference_revision:PaimonReferenceRevision::from_sequence(1).unwrap(),snapshot_id:0,schema_id:0,schema_fingerprint:[9;32],initial_schema:ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[8;32],object_key:"db/t/schema/schema-0".into(),version_id:"v1".into(),size_bytes:10,content_sha256:[10;32]},accepted:None});
-  let owner=OriginalTaskOwner{source:OriginalTaskSource::ManagedNative{format:ManagedFormat::Paimon,identity,head_sha256:head.commitment().unwrap(),declaration_sha256:[11;32]},execution_scope:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),execution:"execution".into(),principal:"principal".into(),owner:"coord".into(),owner_incarnation:"one".into(),fence:1,coordinator_certificate_sha256:[12;32],coordinator_enrollment_revision:1,query_admission_sha256:[13;32],authorization_receipt_sha256:[14;32],base_head_revision:1,base_version:0,base_schema_sha256:[9;32]};
+  let owner=OriginalTaskOwner{source:OriginalTaskSource::ManagedNative{format:ManagedFormat::Paimon,identity:Box::new(identity),head_sha256:head.commitment().unwrap(),declaration_sha256:[11;32]},execution_scope:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),execution:"execution".into(),principal:"principal".into(),owner:"coord".into(),owner_incarnation:"one".into(),fence:1,coordinator_certificate_sha256:[12;32],coordinator_enrollment_revision:1,query_admission_sha256:[13;32],authorization_receipt_sha256:[14;32],base_head_revision:1,base_version:0,base_schema_sha256:[9;32]};
   let mut bytes=Vec::new();owner.append(&mut bytes).unwrap();let mut r=Cursor::new(&bytes);assert_eq!(OriginalTaskOwner::read(&mut r).unwrap(),owner);r.finish().unwrap();
   owner.require_native_head(&head,[9;32],[11;32]).unwrap();assert!(owner.source.lance().is_err());assert!(owner.require_native_head(&head,[15;32],[11;32]).is_err());assert!(owner.require_native_head(&head,[9;32],[15;32]).is_err());
   let mut wrong=owner;wrong.base_version=1;assert!(wrong.require_native_head(&head,[9;32],[11;32]).is_err());
