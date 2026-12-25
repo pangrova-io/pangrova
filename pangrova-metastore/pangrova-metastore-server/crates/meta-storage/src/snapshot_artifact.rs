@@ -315,6 +315,18 @@ impl ArtifactStore {
         file.seek(SeekFrom::Start(0))?;
         Ok(SnapshotData{manifest,file,_lease:lease})
     }
+    /// True only for a genuinely absent immutable artifact path under a
+    /// validated private root. A missing/corrupt root or a non-regular entry
+    /// remains an error; existing bytes still require open_selected validation.
+    pub fn selected_missing(&self,manifest:&[u8])->io::Result<bool>{
+        Root::validate(&self.root.path)?;
+        let path=self.root.artifact_path(manifest);
+        match fs::symlink_metadata(&path){
+            Ok(meta)=>{if !meta.is_file()||meta.file_type().is_symlink(){return Err(invalid("snapshot artifact not a regular file"))}Ok(false)},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(true),
+            Err(e)=>Err(e),
+        }
+    }
     pub fn open_selected<V>(&self,manifest:Vec<u8>,max_file_bytes:u64,mut verify:V)->io::Result<SnapshotData>
     where V:FnMut(&mut File,&[u8])->io::Result<()> {
         let path=self.root.artifact_path(&manifest);

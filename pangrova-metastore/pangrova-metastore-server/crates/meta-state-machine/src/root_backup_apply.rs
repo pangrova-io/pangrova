@@ -33,7 +33,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
  // backup effect after initial release binds one actual pending attempt and
  // rechecks the same complete selected voter roster as eventual Stage16.
  let requested=match action{RootBackupAction::Begin{purpose,manifest,content_sha256,required_through}=>Some((purpose.clone(),BackupCapture::from_manifest(purpose.clone(),manifest,*content_sha256,*required_through,snapshot,&route.cluster_incarnation,&route.group_id).ok())),_=>current.attempt.as_ref().map(|a|(a.capture.purpose.clone(),Some(a.capture.clone())))};
- if !action.is_ack()&&!matches!(action,RootBackupAction::Claim{..}|RootBackupAction::Confirm{..}){match requested{Some((BackupPurpose::InitialRoot,Some(_))) if marker.retention_released.is_none()=>{},Some((BackupPurpose::ScopeRecovery(p),Some(capture))) if marker.retention_released.is_some()=>{
+ if !action.is_ack()&&!matches!(action,RootBackupAction::Claim{..}|RootBackupAction::Confirm{..}|RootBackupAction::Abandon{..}){match requested{Some((BackupPurpose::InitialRoot,Some(_))) if marker.retention_released.is_none()=>{},Some((BackupPurpose::ScopeRecovery(p),Some(capture))) if marker.retention_released.is_some()=>{
   let Some((_,facts))=admin else{return denied(ActorOrTransferUnavailable)};
   let pending_key=meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(err)?;let pending_raw=need(view,Family::State,&pending_key)?;let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&pending_raw).map_err(err)? else{return denied(RetentionNotSafe)};
   let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(err)?;let floor_raw=need(view,Family::State,&floor_key)?;let old_floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(err)?;old_floor.require_applied(previous).map_err(err)?;
@@ -91,6 +91,13 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
    current.acknowledge(transfer,actor,*sequence,*kind,claim,original.clone(),applied)
   },
   RootBackupAction::Confirm{sequence,kind,original,observed_sha256,retention}=>match anchor{Some(a)=>current.confirm(transfer,actor,a,clock,*sequence,*kind,original,*observed_sha256,retention.clone(),applied),None=>return denied(ActorOrTransferUnavailable)},
+  RootBackupAction::Abandon{sequence,reserved_at,manifest_sha256,content_sha256}=>{
+   let Some(a)=anchor else{return denied(ActorOrTransferUnavailable)};
+   let Some(_)=admin else{return denied(ActorOrTransferUnavailable)};
+   let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};
+   if !abandon_purpose_selected(view,generation,&marker,&attempt.capture.purpose)?{return denied(RetentionNotSafe)}
+   match current.abandon(transfer,actor,a,clock,*sequence,*reserved_at,*manifest_sha256,*content_sha256,applied,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}
+  },
   RootBackupAction::Finish{sequence,manifest,proof}=>{let (Some(a),Some((role,facts)))=(anchor,admin)else{return denied(ActorOrTransferUnavailable)};let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};if attempt.capture.purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,a,role,facts,ready.ready_at,attempt.capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}match current.finish(transfer,actor,a,clock,*sequence,manifest,proof.clone(),applied,snapshot,&route.group_id,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}},
  };
  let next=match next{Ok(v)=>v,Err(_)=>return denied(UnknownHeld)};
@@ -109,6 +116,24 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
  batch.put(Family::State,&key,&next_bytes).map_err(err)?;
  batch.put(Family::State,clock_key,&state_model::encode_clock(clock,revision).map_err(err)?).map_err(err)?;
  Ok(TypedResponse::ArchiveControl{applied_revision:revision,sequence:next_sequence,outcome:ArchiveControlOutcome::Updated{state_sha256:sha(&next_bytes)}})
+}
+
+/// An active attempt may be abandoned only while its exact captured purpose is
+/// still the selected pending recovery (or the initial unreleased root). This
+/// binds abandon to the attempt's own purpose and revision without granting
+/// any new capture authority or touching the proven floor.
+fn abandon_purpose_selected(view:&ReadView<'_>,generation:u64,marker:&RootGenesisCommitment,purpose:&BackupPurpose)->io::Result<bool>{
+ let pending_key=meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(err)?;
+ if marker.retention_released.is_none(){
+  return Ok(view.read(Family::State,&pending_key).map_err(err)?.is_none()&&matches!(purpose,BackupPurpose::InitialRoot));
+ }
+ let Some(raw)=view.read(Family::State,&pending_key).map_err(err)? else{return Ok(false)};
+ let digest=sha(&raw);
+ Ok(match(meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(err)?,purpose){
+  (meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending),BackupPurpose::ScopeRecovery(p))=>p.pending_scope_id==pending.route.scope_id&&p.pending_created==pending.created&&p.pending_sha256==digest,
+  (meta_protocol::floor_advance::GroupRecoveryPending::FloorAdvance(pending),BackupPurpose::FloorAdvance(p))=>p.created==pending.created&&p.prior==pending.prior&&p.pending_sha256==digest,
+  _=>false,
+ })
 }
 
 #[allow(clippy::too_many_arguments)]

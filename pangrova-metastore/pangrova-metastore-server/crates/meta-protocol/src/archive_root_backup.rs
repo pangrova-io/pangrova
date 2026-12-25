@@ -162,6 +162,25 @@ impl RootBackupTransfer{
   if p.created!=attempt.created||p.pending_sha256!=attempt.pending_sha256||[&a.manifest,&a.content].iter().any(|s|s.dispatch!=ProviderDispatch::Unstarted||!matches!(s.phase,SlotPhase::Reserved)){return Err(CodecError::Inconsistent)}
   let next_transfer=transfer.complete_root_backup(a.sequence,max)?;let next=Self{attempt:None,completed:self.completed.clone(),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;Ok((next,next_transfer))
  }
+ /// Explicit active-attempt abandonment for an attempt that cannot be safely
+ /// resumed or dispatched without the original node-local capture artifact or
+ /// with an unacknowledged START. The exact original attempt sequence,
+ /// reservation revision, capture identity and current holder fence are
+ /// required. A fully acknowledged two-slot attempt is never abandoned: it
+ /// must continue through VERIFY/FINISH without any re-PUT. The abandoned
+ /// sequence remains consumed in the transfer highwater forever, so its
+ /// immutable provider object keys can never be reused, while completed
+ /// custody and every safety floor remain unchanged.
+ pub fn abandon(&self,transfer:&ArchiveTransferState,holder:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,sequence:u64,reserved_at:PersistedLogId,manifest_sha256:Hash,content_sha256:Hash,applied:PersistedLogId,max_archive_object:u64)->Result<(Self,ArchiveTransferState),CodecError>{
+  self.require_owner(transfer)?;holder.require_current(anchor,clock)?;
+  let a=self.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
+  if !a.reserved_at.at_or_before(applied)||a.reserved_at.index>=applied.index{return Err(CodecError::Inconsistent)}
+  if a.sequence!=sequence||a.reserved_at!=reserved_at||a.capture.manifest_sha256!=manifest_sha256||a.capture.content_sha256!=content_sha256||a.holder!=*holder{return Err(CodecError::Inconsistent)}
+  let settled=|slot:&TransferSlot|matches!(slot.phase,SlotPhase::Acknowledged(..)|SlotPhase::Verified(..));
+  if settled(&a.manifest)&&settled(&a.content){return Err(CodecError::Inconsistent)}
+  let next_transfer=transfer.complete_root_backup(a.sequence,max_archive_object)?;
+  let next=Self{attempt:None,completed:self.completed.clone(),abandoned:self.abandoned.clone()};next.require_owner(&next_transfer)?;next.require_applied(applied.index,applied)?;Ok((next,next_transfer))
+ }
  pub fn begin(&self,transfer:&ArchiveTransferState,holder:ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,capture:BackupCapture,canonical_manifest:Vec<u8>,captured_archive:CapturedArchiveRoster,reserved_at:PersistedLogId,max_archive_object:u64)->Result<(Self,ArchiveTransferState),CodecError>{
   self.require_owner(transfer)?;holder.require_current(anchor,clock)?;
   if self.attempt.is_some()||!transfer.active.is_idle()||capture.required_through<=clock{return Err(CodecError::Inconsistent)}
@@ -228,6 +247,7 @@ pub enum RootBackupAction{
  Acknowledge{sequence:u64,kind:BackupSlotKind,claim:ProviderAdmission,original:ImmutableObjectRef},
  Confirm{sequence:u64,kind:BackupSlotKind,original:ImmutableObjectRef,observed_sha256:Hash,retention:FixedRetentionEvidence},
  Finish{sequence:u64,manifest:Vec<u8>,proof:VerifiedBackupCoverage},
+ Abandon{sequence:u64,reserved_at:PersistedLogId,manifest_sha256:Hash,content_sha256:Hash},
 }
 const MAX_MANIFEST_BYTES:usize=256*1024;
 fn manifest_bytes(p:&mut Vec<u8>,raw:&[u8])->Result<(),CodecError>{if raw.is_empty()||raw.len()>MAX_MANIFEST_BYTES{return Err(CodecError::Bounds)}p.extend(u32::try_from(raw.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(raw);Ok(())}
@@ -245,6 +265,7 @@ impl RootBackupAction{
    Self::ProviderAdmit{sequence:s,kind:k,start_log,provider_certificate_sha256,provider_enrollment_revision,claim_id}=>{p.push(17);sequence(p,*s)?;kind(p,*k);if start_log.index==0||*provider_certificate_sha256==[0;32]||*provider_enrollment_revision==0||*claim_id==[0;32]{return Err(CodecError::Inconsistent)}start_log.append_payload(p);p.extend(provider_certificate_sha256);p.extend(provider_enrollment_revision.to_be_bytes());p.extend(claim_id);},
    Self::Confirm{sequence:s,kind:k,original,observed_sha256,retention}=>{p.push(15);sequence(p,*s)?;kind(p,*k);original.append(p,MAX_OBJECT)?;if *observed_sha256!=original.content_sha256{return Err(CodecError::Checksum)}p.extend(observed_sha256);retention.append(p)?;},
    Self::Finish{sequence:s,manifest,proof}=>{p.push(16);sequence(p,*s)?;manifest_bytes(p,manifest)?;proof.append(p)?;},
+   Self::Abandon{sequence:s,reserved_at,manifest_sha256,content_sha256}=>{p.push(27);sequence(p,*s)?;if reserved_at.index==0||*manifest_sha256==[0;32]||*content_sha256==[0;32]{return Err(CodecError::Inconsistent)}reserved_at.append_payload(p);p.extend(manifest_sha256);p.extend(content_sha256);},
   }Ok(())
  }
  pub(crate) fn read(tag:u8,r:&mut Cursor<'_>)->Result<Self,CodecError>{
@@ -256,6 +277,7 @@ impl RootBackupAction{
    17=>Self::ProviderAdmit{sequence:r.u64()?,kind:read_kind(r)?,start_log:PersistedLogId::read_payload(r)?,provider_certificate_sha256:hash(r)?,provider_enrollment_revision:r.u64()?,claim_id:hash(r)?},
    15=>Self::Confirm{sequence:r.u64()?,kind:read_kind(r)?,original:ImmutableObjectRef::read(r,MAX_OBJECT)?,observed_sha256:hash(r)?,retention:FixedRetentionEvidence::read(r)?},
    16=>Self::Finish{sequence:r.u64()?,manifest:read_manifest(r)?,proof:VerifiedBackupCoverage::read(r)?},
+   27=>Self::Abandon{sequence:r.u64()?,reserved_at:PersistedLogId::read_payload(r)?,manifest_sha256:hash(r)?,content_sha256:hash(r)?},
    _=>return Err(CodecError::Kind),
   };v.append(&mut Vec::new())?;Ok(v)
  }
@@ -358,10 +380,53 @@ mod tests{
   assert!(next_complete.require_owner(&owner2).is_ok());assert!(next_complete.cancel_completed(&owner2,&FloorAdvanceAttempt{created:purpose2.created,pending_sha256:purpose2.pending_sha256},id(32)).is_err());assert_eq!(next_complete.abandoned,abandoned.abandoned);
   let(next,owner)=complete.begin(&idle,b.clone(),&bb,t(13),capture.clone(),manifest.clone(),captured(&capture,&idle),id(19),max).unwrap();assert_eq!(owner.highwater,2);assert_ne!(next.attempt.as_ref().unwrap().manifest.target().object_key,m.object_key);assert_eq!(next.completed,complete.completed);
  }
+ #[test]fn explicit_attempt_abandon_binds_attempt_fence_and_never_discards_acknowledged_attempt(){
+  let(capture,manifest,_)=capture();let a=actor(1);let aa=anchor(&a);let b=actor(2);let bb=anchor(&b);let max=1024*1024;
+  let owner=owner();let(state,owner)=RootBackupTransfer::empty().begin(&owner,a.clone(),&aa,t(6),capture.clone(),manifest.clone(),captured(&capture,&owner),id(6),max).unwrap();
+  // Exact sequence/revision/capture/current holder are all required.
+  assert!(state.abandon(&owner,&b,&bb,t(7),1,id(6),capture.manifest_sha256,capture.content_sha256,id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&bb,t(7),1,id(6),capture.manifest_sha256,capture.content_sha256,id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&aa,t(7),2,id(6),capture.manifest_sha256,capture.content_sha256,id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&aa,t(7),1,id(5),capture.manifest_sha256,capture.content_sha256,id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&aa,t(7),1,id(6),[9;32],capture.content_sha256,id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&aa,t(7),1,id(6),capture.manifest_sha256,[9;32],id(7),max).is_err());
+  assert!(state.abandon(&owner,&a,&aa,t(7),1,id(6),capture.manifest_sha256,capture.content_sha256,id(6),max).is_err());
+  let(abandoned,idle)=state.abandon(&owner,&a,&aa,t(7),1,id(6),capture.manifest_sha256,capture.content_sha256,id(7),max).unwrap();
+  assert!(abandoned.attempt.is_none());assert!(idle.active.is_idle());assert_eq!(idle.highwater,1);
+  assert_eq!(abandoned.completed,state.completed);assert_eq!(abandoned.abandoned,state.abandoned);
+  assert_eq!(RootBackupTransfer::decode(&abandoned.encode(7).unwrap()).unwrap(),(7,abandoned.clone()));
+  let(next,owner2)=abandoned.begin(&idle,a.clone(),&aa,t(8),capture.clone(),manifest.clone(),captured(&capture,&idle),id(8),max).unwrap();
+  assert_eq!(owner2.highwater,2);assert_eq!(next.attempt.as_ref().unwrap().sequence,2);
+  assert_ne!(state.attempt.as_ref().unwrap().manifest.target.object_key,next.attempt.as_ref().unwrap().manifest.target.object_key);
+  // One settled slot (manifest verified) with content still Reserved may be
+  // abandoned only because the attempt cannot finish without new content.
+  let state=state.start(&owner,&a,&aa,t(7),1,BackupSlotKind::Manifest,t(50),id(7)).unwrap();
+  let provider=ProviderIdentity{certificate_sha256:[11;32],enrollment_revision:3,enrollment_sha256:[12;32],process_sha256:[13;32]};
+  let claim_id=provider_claim_id(&owner,state.attempt.as_ref().unwrap(),1,BackupSlotKind::Manifest,id(7),&provider).unwrap();
+  let claim=ProviderAdmission{start_log:id(7),admitted_log:id(8),provider:provider.clone(),claim_id};
+  let state=state.admit_provider(&owner,&a,&aa,t(8),1,BackupSlotKind::Manifest,id(7),provider.clone(),claim_id,id(8)).unwrap();
+  let m=object(state.attempt.as_ref().unwrap().manifest.target(),"exact-v1");
+  let state=state.acknowledge(&owner,&a,1,BackupSlotKind::Manifest,&claim,m.clone(),id(9)).unwrap();
+  let state=state.confirm(&owner,&a,&aa,t(12),1,BackupSlotKind::Manifest,&m,sha(&manifest),retained(&m),id(10)).unwrap();
+  let(partial,partial_idle)=state.abandon(&owner,&a,&aa,t(12),1,id(6),capture.manifest_sha256,capture.content_sha256,id(11),max).unwrap();
+  assert!(partial.attempt.is_none());assert_eq!(partial_idle.highwater,1);
+  // Fully acknowledged two-slot attempt must continue to VERIFY/FINISH and
+  // is never abandoned or made eligible for a new provider PUT sequence.
+  let state=state.start(&owner,&a,&aa,t(12),1,BackupSlotKind::Content,t(50),id(11)).unwrap();
+  let claim_id=provider_claim_id(&owner,state.attempt.as_ref().unwrap(),1,BackupSlotKind::Content,id(11),&provider).unwrap();
+  let claim=ProviderAdmission{start_log:id(11),admitted_log:id(12),provider:provider.clone(),claim_id};
+  let state=state.admit_provider(&owner,&a,&aa,t(12),1,BackupSlotKind::Content,id(11),provider,claim_id,id(12)).unwrap();
+  let d=object(state.attempt.as_ref().unwrap().content.target(),"exact-v2");
+  let state=state.acknowledge(&owner,&a,1,BackupSlotKind::Content,&claim,d,id(13)).unwrap();
+  assert!(state.abandon(&owner,&a,&aa,t(12),1,id(6),capture.manifest_sha256,capture.content_sha256,id(14),max).is_err());
+ }
  #[test]fn root_backup_action_outer_codec_and_scope_is_exact(){
   let(c,manifest,_)=capture();let action=super::super::control::ArchiveAction::RootBackup(RootBackupAction::Begin{purpose:BackupPurpose::InitialRoot,manifest,content_sha256:c.content_sha256,required_through:c.required_through});
   let command=TypedCommand::ArchiveControl(super::super::control::ArchiveControlCommand::new(route(),1,t(6),[1;32],[2;32],&actor(1),&action,ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192}).unwrap());
   let encoded=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&encoded,command.required_features(),1,32768).unwrap(),command);
+  let abandon=RootBackupAction::Abandon{sequence:1,reserved_at:id(6),manifest_sha256:c.manifest_sha256,content_sha256:c.content_sha256};
+  let abandon_command=TypedCommand::ArchiveControl(super::super::control::ArchiveControlCommand::new(route(),1,t(7),[1;32],[2;32],&actor(1),&super::super::control::ArchiveAction::RootBackup(abandon),ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192}).unwrap());
+  let encoded=abandon_command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&encoded,abandon_command.required_features(),1,32768).unwrap(),abandon_command);
   let mut wrong=route();wrong.scope_id=b"foreign".to_vec();assert!(super::super::control::ArchiveControlCommand::new(wrong,1,t(6),[1;32],[2;32],&actor(1),&action,ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192}).is_err());
  }
 }

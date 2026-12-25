@@ -544,7 +544,7 @@ impl RunningGroup{
         crate::state_machine::recovery_status(&self.raft,self.placement.clone(),credential,clock,deadline,self.limits.snapshot).await
     }
     pub async fn reopen_root_backup_capture(&self,plan:crate::state_machine::RootBackupPlan,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<crate::state_machine::RootRecoveryCapture>{
+        deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<Option<crate::state_machine::RootRecoveryCapture>>{
         let placement=self.placement.clone();
         tokio::time::timeout_at(deadline.end,self.raft.with_state_machine(move|sm|Box::pin(async move{
             sm.reopen_root_backup_capture(placement,plan,clock,deadline,chunk).await

@@ -1803,7 +1803,7 @@ impl StartupStateReader{
     }
 }
 impl StateMachine{
-    pub(crate) async fn reopen_root_backup_capture(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,plan:RootBackupPlan,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
+    pub(crate) async fn reopen_root_backup_capture(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,plan:RootBackupPlan,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,chunk:usize)->io::Result<Option<RootRecoveryCapture>>{
         let owner=self.snapshots.clone();
         self.core.run(move|inner|{
             if !plan.release_qualified()||plan.needs_claim(){return Err(err("old backup capture no longer qualifies new physical START"))}
@@ -1814,10 +1814,12 @@ impl StateMachine{
             // Exact canonical persisted manifest only. Missing on a new
             // leader is an explicit unavailable retained capture, not
             // permission to capture newer FSM bytes for the old target.
+            // Corrupt, partial or unverified local bytes remain an error.
+            if owner.artifacts.selected_missing(&plan.manifest)?{return Ok(None)}
             let physical=owner.artifacts.open_selected(plan.manifest.clone(),owner.limits.max_stream_bytes,|file,raw|owner.validate_artifact(file,raw,inner.apply_limits).map(|_|()))?;
             let source=meta_storage::SnapshotTransferSource::prepare(physical,owner.limits.max_stream_bytes,chunk)?;
             if source.artifact_sha256()!=plan.capture.content_sha256||source.artifact_bytes()!=plan.capture.content_bytes{return Err(err("exact original local capture digest differs"))}
-            Ok(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())})
+            Ok(Some(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())}))
         }).await
     }
     pub(super) async fn capture_root_recovery(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,credential:[u8;32],

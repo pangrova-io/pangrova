@@ -81,6 +81,7 @@ impl ArchiveAction{
  fn decode(raw:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   let mut r=Cursor::new(raw);let action=match r.u8()?{
    tag@11..=17=>Self::RootBackup(super::root_backup::RootBackupAction::read(tag,&mut r)?),
+   27=>Self::RootBackup(super::root_backup::RootBackupAction::read(27,&mut r)?),
    18=>Self::BeginCoverage{expected_safety:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,required:InstantValue::read(&mut r)?},
    19=>Self::StepCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},
    22=>Self::PrepareCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},

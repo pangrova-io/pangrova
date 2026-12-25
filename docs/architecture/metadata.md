@@ -111,6 +111,26 @@ rather than the read-intent digest. A production Source read or preflight with a
 root obtains the exact current provider proof without caller-supplied
 internal evidence; a missing or unhealthy provider remains unavailable.
 
+The Rust MetaServer root recovery backup records preflight, START, one-use
+provider admission, ACK and VERIFY as durable Raft transitions; the only
+physical writer is the admitted backup provider. If the leader fails after
+capture and before a provider ACK commits, the new leader cannot reuse the old
+leader's node-local capture artifact. It resumes only from durable
+ACK/VERIFIED state without repeating a PUT. Otherwise it may commit an
+explicit `Abandon` action bound to the exact attempt sequence, reservation
+revision, capture digests, current holder fence and still-selected recovery
+purpose, then recapture at the current applied frontier under the next
+never-reused sequence and fresh provider object keys. Abandon never changes a
+completed backup or proven recovery floor, never advances retention before
+verified ACK plus all-voter release, and is rejected for a fully
+acknowledged/verified two-slot attempt that can finish normally. Missing local
+capture bytes are never treated as a usable capture; they can only select the
+explicit committed abandon path when the attempt is unresumable. Corrupt or
+partial local artifacts fail closed without abandoning, and stale
+attempt/fence bindings or provider content mismatches remain denied. The
+abandoned sequence stays consumed so its immutable provider objects can never
+be overwritten or reused.
+
 
 ### Meta catalog/ACL metadata authority
 
