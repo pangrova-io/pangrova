@@ -52,6 +52,7 @@ use tonic::{
 #[path = "../tests/support/pki.rs"]
 mod pki;
 
+static NEXT_QUALIFICATION_PATH: AtomicI64 = AtomicI64::new(0);
 const CLUSTER: &[u8] = b"remote-host-qualification";
 const ROOT_GROUP: &[u8] = b"root";
 const TARGET_GROUP: &[u8] = b"data";
@@ -804,9 +805,11 @@ fn actual_three_voter_pending_target_activation_restart_and_denials() {
 async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = std::env::temp_dir().join(format!(
-        "pangrova-remote-host-qual-{}-{}",
+        "pangrova-remote-host-qual-{}-{}-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        voter_count,
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT_QUALIFICATION_PATH.fetch_add(1, Ordering::Relaxed)
     ));
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
