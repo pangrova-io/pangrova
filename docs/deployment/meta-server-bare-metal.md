@@ -1,0 +1,123 @@
+---
+title: "Rust MetaServer on bare metal"
+description: "Host requirements and acceptance criteria for single- and multi-process Rust MetaServer deployments"
+---
+
+# Rust MetaServer on bare metal
+
+Deploy the standalone Rust `meta-server` executable directly. Docker, Kubernetes and
+Helm are not prerequisites. Run one process per voter. Use one approved release on
+every host of the same target architecture; a process supervisor may restart it, but
+must not select a different startup mode or change its membership.
+
+**Status:** This is a deployment contract and acceptance checklist, not an installer
+or a claim that the current release has passed it. The Rust service does not require
+a PostgreSQL service. That does not make the current Java Coordinator/Worker
+distribution PostgreSQL-free. Qualify the service first, then qualify replacement of
+the application callers as a separate gate.
+
+## Choose the topology
+
+| Voters | Required for quorum | Appropriate use | What does not survive |
+|---|---:|---|---|
+| 1 | 1 | Development or explicitly non-HA edge installation | Loss of the only voter stops the service |
+| 3 | 2 | Default HA acceptance; three independent failure domains in production | Loss of two voters stops quorum operations |
+| 5 | 3 | Production when tolerating two independent voter failures justifies the additional cost | Loss of three voters stops quorum operations |
+
+Three or five processes on one sufficiently provisioned machine are useful for
+exercising independent process identity, transport and durable state. They share
+one machine's power, kernel, storage controller and network; successfully stopping
+one process is **not** evidence for surviving loss of that host. Do not raise a
+one-voter cluster's fault-tolerance rating by simply starting more copies.
+
+## What the operator provisions
+
+1. **A release artifact.** Verify binary identity, target ABI, runtime dependencies
+   and release provenance against an independently approved release. Record its
+   digest for every voter. A test executable, cached object, source compilation,
+   image tag or `--version` output is not a running service. On heterogeneous hosts,
+   verify each platform artifact against the same release and source revision.
+2. **An issued identity per process.** Provide the real cluster, group, voter and
+   process identities and the approved operator configuration. Each voter owns its
+   own credentials. A hostname, PID, slot number or installation directory is not
+   an enrolled identity. Protect private keys with OS file permissions. Do not put
+   key material in process arguments, logs or acceptance reports.
+3. **Non-overlapping local resources.** For each voter set a distinct canonical,
+   persistent `storage_root`, and explicitly assigned peer and user-listener
+   bind addresses. On one machine the sockets and paths must be distinct even
+   though the nodes share an installation of the executable. Ensure the addresses
+   in the issued configuration can be reached and match the identities approved
+   for those endpoints. Do not share one live database directory among processes.
+4. **Capacity and network policy.** Reserve memory per voter for its configured
+   caches, RPC concurrency and outstanding reads; add the OS and co-located
+   services when sizing the host. Reserve disk for the live store, maintenance
+   high-water use and a measured safety margin. Set file descriptor/process limits
+   and measure disk sync latency under the intended parallel load. Restrict peer
+   and operator traffic separately from authorized client traffic. Treat a remote
+   object store as a separate dependency when configured, not a replacement for
+   the local writable disks of consensus voters.
+5. **An explicit service lifecycle.** Start only from the authorized state for
+   that installation. Ordinary serving expects an already admitted store and
+   must not create one on error. Preserve the original directories and identities
+   across a restart. The supervisor must allow the configured shutdown window to
+   complete. Deployment or restart must not automatically change voter membership.
+
+The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
+defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)
+defines the accepted fields. Containers use the same executable and authority
+contract; the [isolated Helm candidate](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/deploy/helm/pangrova-meta/README.md)
+is an alternative packaging surface, not a dependency or proof of readiness.
+
+## Decide whether the requested profile fits
+
+Choose the required profile first; never silently replace three or five voters
+with one. For each host, reserve capacity for the operating system and other
+services. Within what remains, the upper bound for co-located voters is the
+smallest of:
+
+- allocatable CPU divided by the per-voter peak CPU budget;
+- available memory divided by the per-voter peak memory budget;
+- available **persistent** storage divided by the per-voter disk budget.
+
+Round each quotient down. Count WAL growth, live data, compaction high-water
+space and a safety margin in the disk budget. Count configured cache and RPC
+in-flight budgets plus the **measured** process overhead in the memory budget.
+Do not double count host reserves. Do not count RAM-backed temporary storage as
+persistent capacity. File descriptors, disk synchronization latency, bandwidth,
+available ports and required failure domains are separate constraints; passing
+the arithmetic does not establish readiness.
+
+For a reproducible **candidate** planning example only, the repository's Helm
+values request 1 CPU and 1 GiB per voter, limit each voter to 2 CPU and 2 GiB,
+and allocate 20 GiB persistent storage per voter. Using those limits as a
+provisional fit check gives:
+
+| Requested voters | Sum of per-voter CPU budgets | Sum of per-voter memory budgets | Dedicated durable space |
+|---:|---:|---:|---:|
+| 1 | 2 CPU | 2 GiB | 20 GiB |
+| 3 | 6 CPU | 6 GiB | 60 GiB |
+| 5 | 10 CPU | 10 GiB | 100 GiB |
+
+These are neither measured production requirements nor a promise of throughput.
+For production, verify the per-voter budget and distinct failure domain on each
+chosen host; totals across hosts cannot compensate for one undersized host.
+Missing release provenance, an unknown budget, insufficient capacity, duplicate
+identities/directories/ports, or no genuine readiness checks leave the profile
+**not qualified**. Report which prerequisite is missing; do not change the
+profile or advertise the service as ready.
+
+## Acceptance: record each gate separately
+
+| Gate | Required observation |
+|---|---|
+| Per-voter process | The expected executable, release identity, process identity, addresses and durable directory all match. Every voter is a separate OS process. |
+| Genuine readiness | Obtain a fresh, successful authorized application read on the expected current route; check cluster/group identity, committed revision and observation deadline. A live PID, open port, TCP/TLS handshake or leader election alone is insufficient. A read-only deployment role must not need administrator credentials. |
+| Single-node durability | Use an already authorized ordinary operation and read its exact original outcome through the real public service transport. After a clean restart, read that same outcome. Never substitute a repeated mutation for evidence that the original result survived. |
+| Three/five-voter consistency | Record the voters, the starting applied revision and an ordinary committed outcome. With quorum intact after loss of the selected node, obtain a fresh authorized read including that outcome. Without quorum, operations requiring it must not return successful current results. Rejoin existing members through the supported lifecycle and check convergence. |
+| Isolation | With multiple processes on a single host, verify that stopping one does not stop siblings or redirect one process into another's directory. Repeat on independent hosts before claiming machine-level HA. |
+| Client cutover (later) | From the real Coordinator and Worker entry points, qualify registration, a query, dispatch, completion and the exact original result with no PostgreSQL fallback. A server RPC implementation that is not registered on the production listener is not covered. |
+
+Retain the source revision, executable digest, topology, actual operation/result
+identifiers, applied revisions and pass/fail for each gate. Redact keys and
+credential material. Report unrun cases as unrun, including unavailable release
+artifacts, missing operator-provisioned inputs and insufficient physical resources.
