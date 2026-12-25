@@ -1,0 +1,187 @@
+name: Linux full portable Release SDK qualification
+
+# Qualification only. The original release, Native, independent OSS, ASan and
+# UBSan gates are not replaced until independently qualified on the new path.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-full-sdk-qualification.yml'
+      - '.pangrova/ci/linux-portable-sdk/full/**'
+      - '.pangrova/ci/linux-portable-sdk/Dockerfile'
+      - '.pangrova/ci/linux-portable-sdk/run-probe.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PROBE: .pangrova/ci/linux-portable-sdk
+  BASE: sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+  TAG: pangrova-portable-full-sdk:amd64
+  MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
+
+jobs:
+  producer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify qualification input contracts
+        run: python3 "$PROBE/full/test_contract.py"
+      - name: Build and seal the actual original Release SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          work="$RUNNER_TEMP/portable-full-sdk"
+          mkdir -p "$work/evidence"
+          EXPECTED_MACHINE=x86_64 bash "$PROBE/run-probe.sh" check-only > "$work/producer-host.txt"
+          # This is disposable hosted capacity, not a retained compiler cache.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+          docker build --platform linux/amd64 --pull --target full-x86 \
+            --build-arg "BASE_IMAGE=ubuntu@$BASE" --tag pangrova-portable-full-build:amd64 "$PROBE"
+          cid=$(docker create --network bridge --workdir /workspace \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace,readonly" \
+            pangrova-portable-full-build:amd64 bash "$PROBE/full/build-release-sdk.sh")
+          cleanup() {
+            docker cp "$cid:/opt/pangrova-ci/evidence/." "$work/evidence/" || true
+            docker rm -f "$cid" >/dev/null || true
+          }
+          trap cleanup EXIT
+          docker start -a "$cid"
+          [[ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" == 0 ]]
+          docker cp "$cid:/opt/pangrova-ci/evidence/." "$work/evidence/"
+          [[ "$(cat "$work/evidence/source.commit")" == "$GITHUB_SHA" ]]
+          # The checkout was only mounted read-only. The image retains the
+          # SDK and selected immutable userspace, not runner-installed files.
+          docker commit --change "LABEL org.opencontainers.image.revision=$GITHUB_SHA" "$cid" "$TAG"
+          image=$(docker image inspect --format '{{.Id}}' "$TAG")
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$image" > "$work/image-id.txt"
+          printf '%s\n' "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" "source=$GITHUB_SHA" "base=$BASE" > "$work/producer.txt"
+          docker image save "$TAG" | zstd -q -T2 -3 > "$work/image.tar.zst"
+          (cd "$work" && sha256sum image.tar.zst image-id.txt producer.txt producer-host.txt \
+            evidence/source.commit evidence/source-inputs.sha256 evidence/link-witness.sha256 evidence/compiler.txt \
+            evidence/velox.commands evidence/build.execve > checksums.sha256)
+      - name: Retain actual producer diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-full-sdk-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-full-sdk/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload exact verified SDK image and receipts
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-full-sdk-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-full-sdk/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  consumer:
+    needs: producer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare disposable hosted disk before the SDK download
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Download exact original SDK image
+        uses: actions/download-artifact@v8
+        with:
+          name: portable-full-sdk-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-full-sdk
+          digest-mismatch: error
+      - name: Verify original same-run SDK and independent host
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/portable-full-sdk"
+          EXPECTED_MACHINE=x86_64 bash "$PROBE/run-probe.sh" check-only > "$work/consumer-host.txt"
+          (cd "$work"; sha256sum --strict -c checksums.sha256; \
+            printf '%s\n' "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" "source=$GITHUB_SHA" "base=$BASE" | diff -u producer.txt -)
+          [[ "$(cat "$work/evidence/source.commit")" == "$GITHUB_SHA" ]]
+          zstd -qdc "$work/image.tar.zst" | docker image load
+          image=$(docker image inspect --format '{{.Id}}' "$TAG")
+          [[ "$image" == "$(cat "$work/image-id.txt")" ]]
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" == "$GITHUB_SHA" ]]
+          echo "PANGROVA_PORTABLE_SDK_IMAGE=$image" >> "$GITHUB_ENV"
+          # This is only the redundant copied artifact on this disposable runner.
+          rm "$work/image.tar.zst"
+      - name: Build actual same-source Native and original OSS SDK component
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace" --workdir /workspace \
+            --env CARGO_HOME=/tmp/pangrova-cargo --env XDG_CACHE_HOME=/tmp/pangrova-cache \
+            --env CCACHE_DIR=/tmp/pangrova-ccache --env CMAKE_BUILD_PARALLEL_LEVEL=2 \
+            "$PANGROVA_PORTABLE_SDK_IMAGE" bash -euc '
+              sha256sum -c /opt/pangrova-ci/evidence/source-inputs.sha256
+              sha256sum -c /opt/pangrova-ci/evidence/link-witness.sha256
+              export CC=gcc-13 CXX=g++-13 CFLAGS="-march=x86-64-v3 -mtune=generic" CXXFLAGS="-march=x86-64-v3 -mtune=generic"
+              export RUSTFLAGS="-C target-cpu=x86-64-v3"
+              source "$PANGROVA_HOME/env.sh"
+              strace -f -e trace=execve -s 65535 -o /workspace/pangrova-velox/portable-consumer.execve \
+                bash -euc "bash pangrova-lance/bin/build-lance-ffi.sh; cd pangrova-velox; cmake --preset dev-release; cmake --build build --target pangrova_oss_range_qualification; cmake --build build --parallel 2"
+              python3 .pangrova/ci/linux-portable-sdk/full/verify-x86-commands.py pangrova-velox/portable-consumer.execve --execve
+              cd pangrova-velox
+              python3 ../.pangrova/ci/linux-portable-sdk/full/verify-x86-commands.py build/compile_commands.json
+              python3 ../.pangrova/ci/linux-portable-sdk/full/verify-x86-commands.py build/oss-range-qualification/artifact/sdk-compile-commands.json
+              sha256sum -c /opt/pangrova-ci/evidence/link-witness.sha256
+            '
+      - name: Download exact host JDK for the original fixture broker
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/portable-fixture-jdk.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 \
+            'https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz' -o "$archive"
+          printf '%s  %s\n' 0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4 "$archive" | sha256sum -c -
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17.0.21.1+2'
+          distribution: jdkfile
+          jdk-file: ${{ runner.temp }}/portable-fixture-jdk.tar.gz
+          architecture: x64
+          force-download: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/prepare-native-java-fixture
+      - name: Run the original host broker and container CTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          wrapper="$RUNNER_TEMP/portable-ctest-wrapper"
+          mkdir "$wrapper"
+          cp "$PROBE/full/ctest-container.py" "$wrapper/ctest"
+          chmod +x "$wrapper/ctest"
+          PATH="$wrapper:$PATH" TMPDIR=/tmp python3 pangrova-velox/bin/run-native-tests.py \
+            --prepared-java "$RUNNER_TEMP/native-java-fixture" -- --output-junit test-results.xml
+      - name: Retain actual CTest and fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-full-sdk-consumer-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/portable-full-sdk/producer-host.txt
+            ${{ runner.temp }}/portable-full-sdk/consumer-host.txt
+            ${{ runner.temp }}/portable-full-sdk/image-id.txt
+            pangrova-velox/build/test-results.xml
+            pangrova-velox/build/Testing/
+            pangrova-velox/portable-consumer.execve
+            pangrova-velox/build/oss-range-qualification/artifact/sdk-compile-commands.json
+          if-no-files-found: warn
+          retention-days: 7

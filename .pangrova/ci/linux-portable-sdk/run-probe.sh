@@ -2,8 +2,8 @@
 # Runs in the exact sealed qualification image, without a Docker socket or network.
 set -euo pipefail
 export LC_ALL=C OPENBLAS_NUM_THREADS=1
-mode="${1:?build or consume}"
-[[ "$mode" == build || "$mode" == consume ]]
+mode="${1:?build, consume, or check-only}"
+[[ "$mode" == build || "$mode" == consume || "$mode" == check-only ]]
 arch="$(uname -m)"
 case "$arch" in
   x86_64)
@@ -20,7 +20,7 @@ case "$arch" in
 esac
 [[ "$arch" == "${EXPECTED_MACHINE:?missing expected architecture}" ]]
 # Check every CPU the process can actually run on before executing the binary.
-python3 - "$required" <<'PY'
+python3 - "$required" "$mode" <<'PY'
 import os,sys
 required=set(sys.argv[1].split())
 affinity=os.sched_getaffinity(0)
@@ -31,10 +31,13 @@ for group in open("/proc/cpuinfo").read().strip().split("\n\n"):
     if "processor" in fields:
         cores[int(fields["processor"])]=set(fields.get("flags",fields.get("Features","")).split())
 assert affinity and affinity <= cores.keys(), "Missing actual available CPU identities"
-for cpu in affinity:
+for cpu in sorted(affinity):
     missing=required-cores[cpu]
     if missing: raise SystemExit(f"Unsupported CPU {cpu}: {sorted(missing)}")
+    if sys.argv[2] == "check-only":
+        print(f"cpu={cpu} flags={','.join(sorted(cores[cpu]))}")
 PY
+[[ "$mode" != check-only ]] || exit 0
 rustc_bin="/opt/rustup/toolchains/1.98.1-$arch-unknown-linux-gnu/bin/rustc"
 [[ -x "$rustc_bin" ]]
 java_home="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
