@@ -112,10 +112,19 @@ def _convert_columns(batch, manifest, columns, media_columns, budget):
             dtype = field.type.to_pandas_dtype()
             # Charge the result before Arrow null fill/decode allocates.
             budget.reserve(len(values) * np.dtype(dtype).itemsize)
-            view = pc.fill_null(values, pa.scalar(False if pa.types.is_boolean(field.type) else 0,
-                                                  type=field.type)).to_numpy(zero_copy_only=False)
+            if pa.types.is_float16(field.type):
+                # Arrow 20 has no half-precision fill_null kernel. Copy its exact
+                # half bits, then zero only the cells marked null; valid NaNs and
+                # signed zero must not be mistaken for nulls.
+                owned = np.array(values.to_numpy(zero_copy_only=False), dtype=dtype, copy=True)
+                if values.null_count:
+                    owned[np.logical_not(values.is_valid().to_numpy(zero_copy_only=False))] = 0
+            else:
+                view = pc.fill_null(values, pa.scalar(False if pa.types.is_boolean(field.type) else 0,
+                                                      type=field.type)).to_numpy(zero_copy_only=False)
+                owned = np.array(view, dtype=dtype, copy=True)
             # Fill null explicitly; mask always distinguishes valid zero from null.
-            converted[column] = {"values": torch.from_numpy(np.array(view, dtype=dtype, copy=True)),
+            converted[column] = {"values": torch.from_numpy(owned),
                                  "valid": torch.tensor(values.is_valid().to_pylist(), dtype=torch.bool)}
         else:
             # Preserve nullable VECTOR rows with an explicit row mask. A
