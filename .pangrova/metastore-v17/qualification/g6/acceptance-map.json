@@ -22,7 +22,8 @@
         "group::tests::sync_atomic_cas_snapshot_and_failed_prefix",
         "group::tests::corrupt_or_missing_initial_wal_rejects_reopen_after_process_crash",
         "official_suite::concrete::actual_unmodified_official_openraft_storage_suite",
-        "official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47"
+        "official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
+        "official_suite::official_generic_contract::actual_direct_generic_openraft_storage_contract_27"
       ]
     },
     {

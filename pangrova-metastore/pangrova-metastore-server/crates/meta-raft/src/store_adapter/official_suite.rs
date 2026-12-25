@@ -650,3 +650,6 @@ pub(super) use concrete::actual_application_workload;
 
 #[path="official_fixture.rs"]
 mod official_fixture;
+
+#[path="official_generic_contract.rs"]
+mod official_generic_contract;

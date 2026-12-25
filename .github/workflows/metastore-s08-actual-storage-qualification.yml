@@ -200,7 +200,8 @@ jobs:
                 state_machine::worker_state_native_qualification::worker_watch_native_qualification::actual_watch_complete_list_dense_pages_and_compaction_resync \
                 store_adapter::official_suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection \
                 store_adapter::official_suite::concrete::actual_unmodified_official_openraft_storage_suite \
-                store_adapter::official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47; do
+                store_adapter::official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47 \
+                store_adapter::official_suite::official_generic_contract::actual_direct_generic_openraft_storage_contract_27; do
                 diagnostic_name="${test_name##*::}"
                 (cd "$STORE/crates/meta-raft" && timeout 180s "$actual_raft_test" "$test_name" --exact --nocapture --test-threads=1) > "$diagnostic_dir/$diagnostic_name.log" 2>&1
                 diagnostic_status=$?

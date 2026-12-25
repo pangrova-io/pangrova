@@ -43,6 +43,7 @@ MANDATORY=(
     "qualification::concrete::actual_concrete_native_advanced_log_order_rejects_descending_append",
     "qualification::concrete::actual_concrete_native_advanced_log_order_quarantines_descending_reopen",
     "official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
+    "official_suite::official_generic_contract::actual_direct_generic_openraft_storage_contract_27",
     "state_machine::read_index_qualification::actual_three_replica_readindex_same_state_and_partition",
     "state_machine::read_deadline::tests::actual_late_ready_and_clock_regression_rejected",
     "state_machine::worker_state_native_qualification::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen",
@@ -123,6 +124,37 @@ MANDATORY=(
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 
+# Separate stock-compatible direct methods; never replace raw/explicit 47.
+DIRECT_GENERIC_CASES=(
+    "last_membership_in_log_initial",
+    "last_membership_in_log_multi_step",
+    "get_membership_initial",
+    "get_membership_from_log_and_empty_sm",
+    "get_initial_state_without_init",
+    "save_vote",
+    "get_log_entries",
+    "limited_get_log_entries",
+    "leader_bounded_stream",
+    "entries_stream",
+    "try_get_log_entry",
+    "log_reader_reads_new_entries",
+    "initial_logs",
+    "get_log_state",
+    "get_log_id",
+    "purge_logs_upto_0",
+    "purge_logs_upto_5",
+    "purge_logs_upto_20",
+    "delete_logs_after_11",
+    "delete_logs_after_5",
+    "delete_logs_after_0",
+    "delete_logs_after_none",
+    "append_to_log",
+    "snapshot_meta",
+    "snapshot_meta_optional",
+    "apply_single",
+    "apply_multiple",
+)
+
 EXPLICIT_FIXTURE_CASES=(
     ('last_membership_in_log_initial',0),
     ('last_membership_in_log',1),
@@ -194,6 +226,12 @@ def verify_test_log(text):
     print(f"unmodified official OpenRaft Storage Suite: {official!r}")
     if official!=["ok"]:
         problems.append(f"unmodified official Storage Suite not qualified: {official!r}")
+    direct_cases=[line for line in lines if line.startswith("direct generic storage original case ")]
+    expected_direct=[f"direct generic storage original case {name}: ok" for name in DIRECT_GENERIC_CASES]
+    direct_good=sum(line in direct_cases and direct_cases.count(line)==1 for line in expected_direct)
+    print(f"direct generic original OpenRaft storage methods: {direct_good}/{len(DIRECT_GENERIC_CASES)} (independent, not raw/explicit 47)")
+    if direct_cases!=expected_direct:
+        problems.append("missing, duplicate, failed or out-of-order direct original generic storage method")
     case_pattern=re.compile(r"^explicit fixture case (\w+): (ok|FAILED) \(\d+ exact setup steps\)$")
     actual_cases=[line for line in lines if line.startswith("explicit fixture case ")]
     expected_cases=[f"explicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES]
@@ -234,6 +272,7 @@ class QualificationInputs(unittest.TestCase):
                 lock_subset.verify_subset({("a","1"):"x"},bad)
     def test_actual_named_results(self):
         good="\n".join(f"test actual::{name} ... ok" for name in (*MANDATORY,OFFICIAL_STORAGE))
+        good+="\n"+"\n".join(f"direct generic storage original case {name}: ok" for name in DIRECT_GENERIC_CASES)
         good+="\nexplicit fixture dispatcher future: 1272 bytes"
         good+="\n"+"\n".join(f"explicit fixture begin {name}\nexplicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
         summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"*6
@@ -243,6 +282,9 @@ class QualificationInputs(unittest.TestCase):
                     good+"\n"+good.splitlines()[0],
                     good+summary.replace("0 ignored","1 ignored"),
                     good.replace(OFFICIAL_STORAGE+" ... ok",OFFICIAL_STORAGE+" ... FAILED"),
+                    good.replace(f"direct generic storage original case {DIRECT_GENERIC_CASES[-1]}: ok", ""),
+                    good.replace(f"direct generic storage original case {DIRECT_GENERIC_CASES[0]}: ok",f"direct generic storage original case {DIRECT_GENERIC_CASES[0]}: FAILED"),
+                    good+"\n"+f"direct generic storage original case {DIRECT_GENERIC_CASES[0]}: ok",
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)",""),
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: FAILED (1 exact setup steps)"),
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: ok (0 exact setup steps)"),
