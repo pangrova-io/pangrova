@@ -35,6 +35,10 @@ final class CoordinatorHealthConditions implements HealthCheckEndpoint.HealthCon
 
     @Override
     public int activeWorkerCount() {
+        CoordinatorMetaRuntime meta = bootstrap.metaRuntime();
+        if (meta != null && !meta.readyLeaseLive()) {
+            return 0;
+        }
         WorkerManager wm = bootstrap.getWorkerManager();
         return wm != null ? wm.getActiveWorkers().size() : 0;
     }

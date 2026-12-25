@@ -29,6 +29,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `metadata.jdbc-url` | — | Metadata catalog JDBC store |
 | `metadata.cache.l1-max-size` | `10000` | L1 metadata cache entries |
 | `metadata.cache.l1-ttl` | `"60s"` | L1 metadata cache TTL |
+| `meta.client.*` | — | Coordinator Meta hard membership and authoritative Worker discovery; see [Coordinator Meta mode](coordinator.md#meta-mode) |
 
 ## YAML Keys — Worker (`worker.yml`)
 

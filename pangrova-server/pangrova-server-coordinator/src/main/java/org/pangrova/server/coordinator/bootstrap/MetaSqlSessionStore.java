@@ -277,12 +277,12 @@ final class MetaSqlSessionStore implements SqlSessionStore {
 
     private static Property toMetaProperty(String key, String value) {
         return new Property(switch (key) {
-            case "catalog" -> PropertyName.CATALOG;
-            case "schema" -> PropertyName.SCHEMA;
-            case "timezone" -> PropertyName.TIMEZONE;
-            case "locale" -> PropertyName.LOCALE;
-            default -> throw new IllegalArgumentException("Unsupported SQL session property: " + key);
-        }, value);
+                case "catalog" -> PropertyName.CATALOG;
+                case "schema" -> PropertyName.SCHEMA;
+                case "timezone" -> PropertyName.TIMEZONE;
+                case "locale" -> PropertyName.LOCALE;
+                default -> throw new IllegalArgumentException("Unsupported SQL session property: " + key);
+            }, value);
     }
 
     private static String toKey(PropertyName name) {

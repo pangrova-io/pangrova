@@ -48,6 +48,64 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+
+### Meta mode
+
+When `meta.client.host` is present, the Coordinator installs one
+`CoordinatorMetaRuntime` over the selected mTLS MetaServer connection. It does
+not install legacy PostgreSQL Coordinator registry self-registration and does
+not use the PostgreSQL/JDBC Worker registry for membership discovery. Metadata
+catalog persistence and the existing control lease/execution-anchor backends
+remain selected by their own configuration until their separate Meta cutover.
+Missing, partial or malformed `meta.client.*` values fail startup; setting any
+other `meta.client.*` key without `meta.client.host` also fails startup. With
+`meta.client.host` absent, legacy behavior is unchanged.
+
+On startup the Coordinator validates the exact configured initial root route,
+resolves the current `system/coordinator-registry/v1` and
+`system/worker-registry/v1` routes through the selected root, and performs the
+Meta operation chain: `Register`, read a complete fixed catalog baseline, then
+`MarkReady`. It renews the hard lease on a bounded scheduler (30 second lease,
+10 second renewal interval, 10 second operation budget), reports not-ready while
+no Ready hard lease is live, and drains then retires the exact member during
+shutdown. Registration, baseline, readiness or route failures fail startup and
+never fall back to PostgreSQL registration. A fresh process registers directly;
+replacing an already registered Meta Coordinator process requires the exact
+previous process fence, which this client does not yet acquire automatically.
+
+Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
+List projection on a bounded interval and replaces the Coordinator `WorkerManager`
+topology without any registry write. Only Workers with a live Ready lease,
+matching installed shuffle deployment and an un-fenced transport become active.
+An unavailable or expired Meta view yields an empty active roster. HTTP
+`/v1/workers/register`, `/v1/workers/refresh`, `/v1/worker/heartbeat` and worker
+withdrawal return `409` with action `meta-managed`; Workers in Meta mode must not
+send HTTP registration or heartbeat traffic.
+
+Meta mode requires a durable `coordinator.admission.state-directory` and the
+operator-provisioned enrolled Coordinator identity and catalog baseline on the
+selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode.
+The SQL session endpoint stays disabled until the production Coordinator also
+wires Meta execution-owner anchors, SourceAuthority `FreezeQuery` admission and a
+QueryJournal accepted-assignment provider for `SET`; enabling only the session
+store would leave a guaranteed-failing assignment path.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `meta.client.host` | string | — | Selected Meta TLS hostname; enables Meta mode |
+| `meta.client.port` | int | — | Selected Meta TLS port |
+| `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
+| `meta.client.group-id` | hex | — | Exact selected physical group |
+| `meta.client.scope-id` | hex | — | Exact current root scope, `system/root-directory/v1` encoded as bytes |
+| `meta.client.owner-epoch` | decimal | — | Exact nonzero route owner epoch |
+| `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
+| `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
+| `meta.client.root-ca` | path | — | Operator PEM CA |
+| `meta.client.certificate-chain` | path | — | Enrolled Coordinator service PEM leaf and chain |
+| `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
+| `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
+
+
 ## Exact Stage imports
 
 The Coordinator keeps exact managed FILE preparation private by default.

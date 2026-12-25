@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-25
-- Reference commit: `3b17e38f9a` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `60f175f82d` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -50,7 +50,7 @@ A cell records the strongest verified status plus the evidence anchor.
 | S12 | P1 | P2 | Storage/fault qualification | E | `meta-storage` tests; disk/crash/long-run qualification open |
 | S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 114/114 tests (JDK 17) + Checkstyle 0; live Java<->Rust mTLS interop now also proves root `readAdministrator` + `enroll` (exact replay, pre-release non-provider denial, unenrolled leaf denial) |
 | S14 | P1 | P2 | List/Watch/replay | E/V | `RegistryDiscovery` + watch projection; new `registry_membership_qualification.rs` proves live production `WorkerRegistryService` List fixed-cut pages (3 pages), Watch events, point current/fenced/absent, and negative TLS reads on the real signed-root mTLS listener; Java live Watch qualification open |
-| S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing; Meta-side execution owner/query journal admission not wired |
+| S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing. Coordinator Meta mode now selects the authoritative Meta Worker registry and deliberately disables the legacy JDBC SQL-session fallback while the Meta admission chain is incomplete; Meta execution owner/query journal admission and verified catalog-baseline local projection still missing |
 
 S15 prerequisite evidence captured at `57c1b53ad8`: MetaServer `SourceAuthorityService` SQL
 session `Set` requires all of (a) a live Coordinator root-actor enrollment and live
@@ -72,7 +72,7 @@ required before Coordinator membership can reach Ready.
 | S23 | P2 | P5 | Lance native namespace | E | `lance_dataset_root` protocol model; no real chain |
 | S24 | P2 | P2/P5 | External/composite commit | E | transfer/archive proof models; real lost-ACK/concurrency E2E open |
 | S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W/V | Production `PangrovaWorkerMain` installs `WorkerMetaMembership` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration. With Meta membership, `TaskResource`/`TaskManager` verify the exact canonical task seal through `WorkerExecutionAuthorityClient` using the current Ready lease before any side effect, bind only the verified control epoch while keeping the local fence armed, and fail closed on unavailable/denied/expired proofs; focused Worker/server tests 55/55 pass, Checkstyle 0. Live production listener `WorkerRegistryService` Register/MarkReady/Renew/Replace/Fence/Drain/Unregister proven by `registry_membership_qualification.rs` (1/1, 216.80s); Java-to-Rust live worker registration, Coordinator task-selection emission, and restart predecessor still open |
-| S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; new `registry_membership_qualification.rs` proves live production listener Register -> catalog baseline -> Ready -> Renew -> Drain -> Retire -> Replace, exact receipt resolve, and stale-fence/permission denials over signed-root mTLS; Coordinator production wiring and 2-Coordinator live E2E still open |
+| S26 | P2 | P1/P5 | Active-Active/query owner | W/V | Rust `CoordinatorMembershipService` mounted and live-qualified by `registry_membership_qualification.rs`. Production `PangrovaCoordinatorMain` selects Meta only with explicit `meta.client.host` (partial config fails startup); `CoordinatorMetaRuntime` resolves coordinator/worker registry routes over one selected mTLS channel, performs Register -> fixed catalog baseline -> Ready, bounded 30s lease renewal, drain and exact retirement; legacy HA PG registration is not installed in Meta mode. `MetaWorkerRegistry` provides read-only fixed-cut List discovery to `WorkerManager` and clears topology on unavailable/expired views; HTTP Worker register/heartbeat/withdraw returns 409 `meta-managed`. Focused tests 47/47 pass and coordinator Checkstyle is 0. Open: Coordinator Meta task-selection emission, execution owner/query journal/SQL session admission, catalog-baseline local projection, soft telemetry, predecessor restart fence, and 2-Coordinator live Rust E2E |
 | S27 | P2 | P1/P4 | Global budgets/admission | E | scope budgets + runtime admissions; multi-node budget qualification open |
 | S28 | P2 | P1/P2 | TaskWindow/scope recovery | M/E | only protocol models; TaskWindow runtime not implemented |
 | S29 | P2 | P5/P6 | FILE/Stage lifecycle | E | stage/input-frame models; full runtime open |
@@ -103,9 +103,9 @@ required before Coordinator membership can reach Ready.
 
 ## Immediate next work packages
 
-1. S25: Qualify Worker hard Meta registration/renewal/drain/unregister against a live Rust MetaServer, including process restart with an exact Meta predecessor fence.
-2. S15/S04/S13: Coordinator production Meta deployment for SQL sessions, including Meta execution-owner + query-journal admission so `SET` works end to end; remove PG SQL-session store path under Meta deployment.
-3. S26/S14: Coordinator Meta membership and registry discovery instead of legacy HTTP/JDBC registration.
+1. S25/S26: Complete live Java<->Rust Coordinator/Worker task authority, Coordinator Meta task-selection emission, execution-owner/query-journal/SQL-session/catalog-baseline admission, Worker soft telemetry, predecessor restart fence, and 2-Coordinator live E2E.
+2. S15/S04/S13: Finish Coordinator Meta SQL sessions and verified catalog-baseline projection; remove remaining PG metadata authority in Meta deployment.
+3. S14: Java live Watch qualification against the production Rust listener.
 3. S08-S12: Re-run and capture same-SHA actual storage/consensus qualification plus release artifact packaging.
 4. S20-S24: Catalog/ACL and native format authority through typed Meta source clients.
 5. S28-S29: TaskWindow/scope recovery and Stage/FILE runtime.

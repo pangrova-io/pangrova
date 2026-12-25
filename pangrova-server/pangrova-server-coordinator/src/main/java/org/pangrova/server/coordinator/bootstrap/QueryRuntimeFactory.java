@@ -59,6 +59,10 @@ final class QueryRuntimeFactory {
     }
 
     WorkerRegistry createWorkerRegistry() {
+        if (dependencies.metaWorkerRegistry().isPresent()) {
+            LOG.info("event=worker_registry_selected type=MetaServer");
+            return dependencies.metaWorkerRegistry().orElseThrow();
+        }
         if (dependencies.metadataDataSource() != null) {
             LOG.info("event=worker_registry_selected type=JDBC");
             return new JdbcWorkerRegistry(dependencies.metadataDataSource());
@@ -91,14 +95,25 @@ final class QueryRuntimeFactory {
                 || journal.durableRetirement().isEmpty()) {
             return null;
         }
-        if (dependencies.metaSqlSessionStore().isPresent()) {
+        return selectSqlSessionStore(dependencies.metaSqlSessionStore(), dependencies.metaWorkerRegistry(),
+                dependencies.metadataDataSource());
+    }
+
+    /** Selects one SQL session authority; Meta mode never falls back to the legacy JDBC authority. */
+    static SqlSessionStore selectSqlSessionStore(java.util.Optional<SqlSessionStore> metaStore,
+            java.util.Optional<WorkerRegistry> metaRegistry, DataSource metadataDataSource) {
+        if (metaStore.isPresent()) {
             LOG.info("event=sql_session_store_selected type=MetaServer");
-            return dependencies.metaSqlSessionStore().orElseThrow();
+            return metaStore.orElseThrow();
         }
-        if (dependencies.metadataDataSource() == null) {
+        if (metaRegistry.isPresent()) {
+            LOG.warn("event=sql_session_store_selected type=none reason=meta_admission_chain_unavailable");
             return null;
         }
-        return new JdbcSqlSessionStore(dependencies.metadataDataSource());
+        if (metadataDataSource == null) {
+            return null;
+        }
+        return new JdbcSqlSessionStore(metadataDataSource);
     }
 
     org.pangrova.ai.control.embedding.EmbeddingModelRegistry createEmbeddingModelRegistry() {
@@ -190,9 +205,11 @@ final class QueryRuntimeFactory {
             DataSource metadataDataSource,
             QueryAuditService queryAuditService,
             OperatorStatsSource operatorStats,
-            java.util.Optional<SqlSessionStore> metaSqlSessionStore) {
+            java.util.Optional<SqlSessionStore> metaSqlSessionStore,
+            java.util.Optional<WorkerRegistry> metaWorkerRegistry) {
         Dependencies {
             java.util.Objects.requireNonNull(metaSqlSessionStore, "metaSqlSessionStore");
+            java.util.Objects.requireNonNull(metaWorkerRegistry, "metaWorkerRegistry");
         }
 
         Dependencies(
@@ -204,7 +221,20 @@ final class QueryRuntimeFactory {
                 QueryAuditService queryAuditService,
                 OperatorStatsSource operatorStats) {
             this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                    queryAuditService, operatorStats, java.util.Optional.empty());
+                    queryAuditService, operatorStats, java.util.Optional.empty(), java.util.Optional.empty());
+        }
+
+        Dependencies(
+                CoordinatorBootstrapConfig config,
+                TracingProvider tracingProvider,
+                MetricsProvider metricsProvider,
+                ModuleIntegrationBootstrap moduleBootstrap,
+                DataSource metadataDataSource,
+                QueryAuditService queryAuditService,
+                OperatorStatsSource operatorStats,
+                java.util.Optional<SqlSessionStore> metaSqlSessionStore) {
+            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
+                    queryAuditService, operatorStats, metaSqlSessionStore, java.util.Optional.empty());
         }
     }
 

@@ -134,12 +134,21 @@ final class QueryBootstrap {
 
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
+    private WorkerRegistry metaWorkerRegistry;
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
         if (metaSqlSessionStore != null || sqlSessions != null) {
             throw new IllegalStateException("Meta SQL session store must be bound before query startup");
         }
         metaSqlSessionStore = java.util.Objects.requireNonNull(store, "metaSqlSessionStore");
+    }
+
+    /** Selects the authoritative Meta WorkerRegistry before QueryBootstrap startup. */
+    void configureMetaWorkerRegistry(WorkerRegistry registry) {
+        if (metaWorkerRegistry != null || queryManager != null) {
+            throw new IllegalStateException("Meta Worker registry must be bound before query startup");
+        }
+        metaWorkerRegistry = java.util.Objects.requireNonNull(registry, "metaWorkerRegistry");
     }
 
     void configureOssTensor(org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
@@ -591,7 +600,8 @@ final class QueryBootstrap {
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry(),
-                java.util.Optional.ofNullable(metaSqlSessionStore)));
+                java.util.Optional.ofNullable(metaSqlSessionStore),
+                java.util.Optional.ofNullable(metaWorkerRegistry)));
         workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,

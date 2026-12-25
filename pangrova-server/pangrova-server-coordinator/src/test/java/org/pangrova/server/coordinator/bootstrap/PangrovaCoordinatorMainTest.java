@@ -235,4 +235,51 @@ class PangrovaCoordinatorMainTest {
         assertThat(result.metadataJdbcConfig()).isNotNull();
         assertThat(result.metadataJdbcConfig().jdbcUrl()).isEqualTo("jdbc:postgresql://localhost:5432/pangrova");
     }
+
+    @Test
+    void coordinatorMetaConfigurationRequiresExplicitRootRouteAndCompleteValues(@TempDir Path directory)
+            throws Exception {
+        var hostOnly = PangrovaConfiguration.fromYaml(Map.of("meta.client.host", "localhost"));
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(hostOnly,
+                PangrovaCoordinatorMain.buildBootstrapConfig(hostOnly)))
+                .hasMessageContaining("meta.client.port");
+        var partial = PangrovaConfiguration.fromYaml(Map.of("meta.client.scope-id", "04"));
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(partial,
+                PangrovaCoordinatorMain.buildBootstrapConfig(partial)))
+                .hasMessageContaining("Partial meta.client configuration requires meta.client.host");
+
+        Path ca = Files.createFile(directory.resolve("ca.pem"));
+        Path cert = Files.createFile(directory.resolve("cert.pem"));
+        Path key = Files.createFile(directory.resolve("key.pem"));
+        var wrongScope = PangrovaConfiguration.fromYaml(metaConfig(ca, cert, key,
+                java.util.HexFormat.of().formatHex("system/not-root/v1".getBytes(
+                        java.nio.charset.StandardCharsets.US_ASCII))));
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(wrongScope,
+                PangrovaCoordinatorMain.buildBootstrapConfig(wrongScope)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exact selected initial root route");
+
+        var valid = PangrovaConfiguration.fromYaml(metaConfig(ca, cert, key,
+                java.util.HexFormat.of().formatHex("system/root-directory/v1".getBytes(
+                        java.nio.charset.StandardCharsets.US_ASCII))));
+        var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(valid,
+                PangrovaCoordinatorMain.buildBootstrapConfig(valid));
+        assertThat(bootstrap.isStarted()).isFalse();
+        assertThat(bootstrap.metaRuntime()).isNull();
+    }
+
+    private static Map<String, String> metaConfig(Path ca, Path cert, Path key, String scopeHex) {
+        return Map.ofEntries(Map.entry("meta.client.host", "localhost"),
+                Map.entry("meta.client.port", "9876"),
+                Map.entry("meta.client.cluster-incarnation", "0102"),
+                Map.entry("meta.client.group-id", "03"),
+                Map.entry("meta.client.scope-id", scopeHex),
+                Map.entry("meta.client.owner-epoch", "1"),
+                Map.entry("meta.client.directory-revision", "1"),
+                Map.entry("meta.client.authority-epoch", "1"),
+                Map.entry("meta.client.root-ca", ca.toString()),
+                Map.entry("meta.client.certificate-chain", cert.toString()),
+                Map.entry("meta.client.private-key", key.toString()),
+                Map.entry("meta.client.peer-certificate-sha256", "ab".repeat(32)));
+    }
 }

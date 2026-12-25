@@ -27,6 +27,7 @@ import org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.catalog.federation.PluginFederationHandleFactory;
@@ -93,6 +94,8 @@ public final class CoordinatorBootstrap {
     private final CoordinatorDataCatalog dataCatalog = new CoordinatorDataCatalog();
 
     private ProcessIncarnationStore processStore;
+    private MetaDeploymentSettings metaDeployment;
+    private CoordinatorMetaRuntime metaRuntime;
     private SecretResolver secretResolver;
     private ObservabilityBootstrap observability;
     private MetadataBootstrap metadataBootstrap;
@@ -161,6 +164,20 @@ public final class CoordinatorBootstrap {
     private MaintenanceLeadershipBootstrap maintenanceLeadership;
     private BranchTtlCleanupTask branchTtlCleanupTask;
     private org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority;
+
+    /** Installs the one selected Meta deployment before startup; absence keeps legacy membership. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void configureMetaDeployment(MetaDeploymentSettings settings) {
+        if (!lifecycle.canConfigureStartup() || metaDeployment != null) {
+            throw new IllegalStateException("Coordinator Meta deployment must be configured once before startup");
+        }
+        java.util.Objects.requireNonNull(settings, "settings");
+        if (!java.util.Arrays.equals(settings.scopeId(),
+                "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
+            throw new IllegalArgumentException("Meta hosts must configure the exact selected initial root route");
+        }
+        metaDeployment = settings;
+    }
 
     /** Trusted metadata-owner factory only; no public SQL or Worker admission is installed. */
     @org.pangrova.common.api.annotation.Internal
@@ -334,6 +351,10 @@ public final class CoordinatorBootstrap {
         validateInternalAuthSecret();
         startModules();
         if (config.role().isMaintenance()) {
+            if (metaDeployment != null && !config.role().isQuery()) {
+                metaRuntime = openMetaRuntime();
+                metaRuntime.start(config.httpPort());
+            }
             startStreamingBootstrap();
             startBranchCleanup();
             moduleBootstrap.setStreamingBootstrap(streamingBootstrap);
@@ -349,11 +370,19 @@ public final class CoordinatorBootstrap {
     }
 
     private void startQueryAndHttp() {
-        ha = new HighAvailabilityBootstrap(config, ensureDistributedLease(), coordinatorRegistry,
+        if (metaDeployment != null && metaRuntime == null) {
+            metaRuntime = openMetaRuntime();
+        }
+        // Meta mode owns Coordinator membership; legacy PostgreSQL registry registration is not installed.
+        ha = new HighAvailabilityBootstrap(config, ensureDistributedLease(),
+                metaDeployment == null ? coordinatorRegistry : null,
                 metadataDataSource, executionAuthority, modelAuthority,
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 observability.metricsProvider());
         query = buildQueryBootstrap();
+        if (metaRuntime != null) {
+            query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
+        }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         if (generatedAnnModel != null) query.configureGeneratedAnnRead(this::requireGeneratedAnnQueryModel);
@@ -385,6 +414,10 @@ public final class CoordinatorBootstrap {
         }
         http = buildHttpBootstrap();
         int boundPort = http.bind();
+        if (metaRuntime != null) {
+            metaRuntime.attachWorkerManager(query.workerManager());
+            metaRuntime.start(boundPort);
+        }
         ha.start(query, boundPort);
         var invalidationPoller = moduleBootstrap.catalogMaintenance().getInvalidationPoller();
         if (invalidationPoller != null) {
@@ -618,7 +651,7 @@ public final class CoordinatorBootstrap {
                 query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
                 http, moduleBootstrap,
                 nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory, executionAuthority,
-                metadataDataSource, security, observability, coordinationProvider));
+                metadataDataSource, security, observability, coordinationProvider, metaRuntime));
     }
 
     private void initSecretResolver() {
@@ -897,10 +930,19 @@ public final class CoordinatorBootstrap {
     }
 
     private void bindExecutionAuthority() {
+        boolean metaMode = metaDeployment != null;
+        if (metaMode && (admissionStateDirectory == null || admissionStateDirectory.toString().isBlank())) {
+            throw new IllegalStateException(
+                    "Coordinator Meta membership requires coordinator.admission.state-directory");
+        }
         if (metadataDataSource == null) {
             if (config.role().isMaintenance() && config.indexingEnabled()) {
                 throw new IllegalStateException(
                         "maintenance artifact publication requires its durable execution backend");
+            }
+            if (metaMode && processStore == null) {
+                processStore = ProcessIncarnationStore.open(admissionStateDirectory);
+                processStore.claimAuthority("coordinator-meta-membership");
             }
             return;
         }
@@ -908,12 +950,34 @@ public final class CoordinatorBootstrap {
         if (config.role().isQuery() && admissionStateDirectory != null) {
             processStore = ProcessIncarnationStore.open(admissionStateDirectory);
             processStore.claimAuthority("coordinator-statement");
+            if (metaMode) {
+                processStore.claimAuthority("coordinator-meta-membership");
+            }
             JdbcCoordinatorWorkRecovery.publishRetired(metadataDataSource, processStore);
+            incarnation = processStore.identity().incarnationId();
+        } else if (metaMode && processStore == null) {
+            processStore = ProcessIncarnationStore.open(admissionStateDirectory);
+            processStore.claimAuthority("coordinator-meta-membership");
             incarnation = processStore.identity().incarnationId();
         }
         executionAuthority = new org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority(
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(metadataDataSource),
                 config.coordinatorId(), incarnation, EXECUTION_OWNER_LEASE_TTL);
+    }
+
+    private CoordinatorMetaRuntime openMetaRuntime() {
+        if (metaDeployment == null) {
+            return null;
+        }
+        if (processStore == null) {
+            throw new IllegalStateException("Coordinator Meta membership requires durable process identity");
+        }
+        return new CoordinatorMetaRuntime(metaDeployment, config.coordinatorId(),
+                processStore.identity().incarnationId(), config.coordinatorTransportAdvertisedHost(),
+                new org.pangrova.coordination.api.membership.WorkerShuffleDeployment(
+                        config.shuffleMode().name(),
+                        config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
+                                ? config.featureFlags().shuffleProvider() : null));
     }
 
     private void startIndexing() {
@@ -1096,6 +1160,16 @@ public final class CoordinatorBootstrap {
     public int getHttpPort() { return http != null && http.httpServer() != null ? http.httpServer().getPort() : -1; }
     public QueryManager getQueryManager() { return query != null ? query.queryManager() : null; }
     public WorkerManager getWorkerManager() { return query != null ? query.workerManager() : null; }
+    CoordinatorMetaRuntime metaRuntime() { return metaRuntime; }
+
+    /** Requires the live Meta hard lease when Meta mode is installed; legacy mode is unchanged. */
+    @org.pangrova.common.api.annotation.Internal
+    public void requireMetaLive() {
+        CoordinatorMetaRuntime runtime = metaRuntime;
+        if (runtime != null) {
+            runtime.requireLive();
+        }
+    }
     public TracingProvider getTracingProvider() {
         return observability != null ? observability.tracingProvider() : null;
     }

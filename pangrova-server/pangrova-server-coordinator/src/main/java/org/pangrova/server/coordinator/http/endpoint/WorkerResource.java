@@ -75,6 +75,9 @@ public final class WorkerResource {
     @Path("/worker/heartbeat")
     public Response heartbeat(HeartbeatRequest request, @Context ContainerRequestContext context) {
         AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (!workerManager.acceptsHttpRegistration()) {
+            return metaManagedConflict(request.workerId());
+        }
         var identity = request.workerExecutionIdentity();
         var result = workerManager.onHeartbeat(
                 new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
@@ -123,6 +126,9 @@ public final class WorkerResource {
                                      org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity,
                                      @Context ContainerRequestContext context) {
         AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (!workerManager.acceptsHttpRegistration()) {
+            return metaManagedConflict(workerId);
+        }
         if (identity == null) {
             throw new IllegalArgumentException("Worker withdrawal requires execution identity");
         }
@@ -133,6 +139,9 @@ public final class WorkerResource {
     }
 
     private Response doRegister(WorkerRegistrationRequest request, boolean refresh) {
+        if (!workerManager.acceptsHttpRegistration()) {
+            return metaManagedConflict(request.workerId());
+        }
         try {
             request.requireBoundedMetadata(JsonMapperFactory.shared());
         } catch (IllegalArgumentException failure) {
@@ -192,6 +201,14 @@ public final class WorkerResource {
                 request.protocolVersion(), capabilityInventory.getCapabilitiesCount(),
                 capabilityInventory.getModelsCount());
         return Response.ok(controlResponse("registered")).build();
+    }
+
+    private static Response metaManagedConflict(String workerId) {
+        LOG.warn("event=worker_registration_rejected workerId={} reason=meta_managed", workerId);
+        return Response.status(HTTP_STATUS_CONFLICT)
+                .entity(new org.pangrova.protocol.rest.worker.WorkerControlResponse(
+                        "error", "meta-managed",
+                        "Worker membership is owned by MetaServer: " + workerId, null)).build();
     }
 
     private org.pangrova.protocol.rest.worker.WorkerControlResponse controlResponse(
