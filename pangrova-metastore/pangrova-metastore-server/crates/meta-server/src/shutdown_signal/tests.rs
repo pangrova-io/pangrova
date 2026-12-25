@@ -118,10 +118,14 @@ fn original_os_signals_drain_once() {
 async fn deadline_does_not_turn_unfinished_or_late_work_into_success() {
     let never_done = ShutdownSignals::install().unwrap();
     let end = tokio::time::Instant::now() + Duration::from_millis(20);
-    assert!(never_done.drain(std::future::pending(), end).await.is_err());
+    let timeout = never_done.drain(std::future::pending(), end).await.unwrap_err();
+    assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(timeout.to_string(), "actual process drain not confirmed before absolute deadline");
     let already_late = ShutdownSignals::install().unwrap();
     let end = tokio::time::Instant::now() - Duration::from_millis(1);
-    assert!(already_late.drain(async { Ok(()) }, end).await.is_err());
+    let late = already_late.drain(async { Ok(()) }, end).await.unwrap_err();
+    assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(late.to_string(), "actual process drain completed beyond absolute deadline");
 }
 
 #[tokio::test]

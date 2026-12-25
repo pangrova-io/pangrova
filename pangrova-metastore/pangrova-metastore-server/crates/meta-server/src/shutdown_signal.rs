@@ -24,8 +24,8 @@ impl ShutdownSignals{
             tokio::select!{
                 biased;
                 result=&mut join=>{
-                    let result=result.map_err(|_|io::Error::other("actual process drain not confirmed before absolute deadline"))?;
-                    if Instant::now()>=end{return Err(io::Error::other("actual process drain completed beyond absolute deadline"))}
+                    let result=result.map_err(|_|io::Error::new(io::ErrorKind::TimedOut, "actual process drain not confirmed before absolute deadline"))?;
+                    if Instant::now()>=end{return Err(io::Error::new(io::ErrorKind::TimedOut, "actual process drain completed beyond absolute deadline"))}
                     return result;
                 }
                 Some(())=interrupt.recv()=>{},
