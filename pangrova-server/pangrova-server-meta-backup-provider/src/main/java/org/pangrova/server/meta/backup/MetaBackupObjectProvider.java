@@ -139,7 +139,7 @@ final class MetaBackupObjectProvider implements AutoCloseable {
     /** Only after the root persisted original ACK: exact version, encryption, whole bytes and fixed retention. */
     Verification verifyAcknowledged(ExactObjectRevision receipt, String expectedDigest, Instant requiredThrough,
             MetaCallDeadline deadline) throws IOException {
-        preflight(target(receipt));
+        preflightRead(receipt);
         Sha256Digests.requireSha256(expectedDigest, "backup content digest");
         accessor.statReservedRevision(location, receipt, duration(deadline));
         String observed = read(receipt, 0, receipt.sizeBytes(), deadline, ignored -> {}, (offset, data, count) -> {});

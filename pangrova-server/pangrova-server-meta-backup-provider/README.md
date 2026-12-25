@@ -124,3 +124,17 @@ SDKs do not atomically bind a bucket-policy read to a later object PUT.
 A provider response never establishes a root retention release without the
 original exact post-ACK version verification. Required provider read permissions include
 `s3:GetBucketObjectLockConfiguration` or `oss:GetBucketObjectWormConfiguration`.
+
+### Explicit ordinary receipt/index archive owner
+
+The existing primary route and each declared captured alias deny ordinary receipt/index
+content writes unless separately enabled with
+`meta.backup-provider.receipt-index-write=true` or
+`meta.backup-provider.captured.<alias>.receipt-index-write=true`, respectively.
+This is a local deployment restriction, not a grant: the current root independently
+verifies the exact scoped receipt/index operation, original immutable target, actor,
+frozen retention obligation and one-use START admission before the same retained PUT.
+Known immutable ACK verification remains read-only on the exact configured scope;
+revoking local write opt-in does not authorize another PUT. Captured index path reads
+use the bounded original streamed evidence, exact full page and current root
+verification before and after I/O. No route or credential fallback exists.

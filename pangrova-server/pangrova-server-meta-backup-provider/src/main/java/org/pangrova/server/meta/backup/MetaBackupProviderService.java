@@ -70,7 +70,7 @@ final class MetaBackupProviderService {
     private static final int DATA_BYTES = 64 * 1024;
     private static final int NANOS_PER_SECOND = 1_000_000_000;
     private final org.pangrova.server.meta.backup.MetaBackupObjectProvider provider;
-    private final CapturedBackupReadRoutes captured;
+    private final BackupProviderRoutes captured;
     private final MetaBackupAuthorityClient authority;
     private final ByteString providerLeaf;
     private final Path staging;
@@ -82,7 +82,7 @@ final class MetaBackupProviderService {
     private final ScheduledExecutorService cancellation;
 
     MetaBackupProviderService(org.pangrova.server.meta.backup.MetaBackupObjectProvider provider,
-            CapturedBackupReadRoutes captured, MetaBackupAuthorityClient authority, ByteString providerLeaf,
+            BackupProviderRoutes captured, MetaBackupAuthorityClient authority, ByteString providerLeaf,
             Path staging, Duration cap, int maxOperations, long maxCapturedWitnessBytes,
             ExecutorService executor, ScheduledExecutorService cancellation) {
         this.provider = Objects.requireNonNull(provider);
@@ -131,10 +131,12 @@ final class MetaBackupProviderService {
     private void preflight(MetaBackupPreflightRequest request, StreamObserver<MetaBackupPreflightResponse> out) {
         final ByteString leaf;
         final MetaCallDeadline deadline;
+        final MetaBackupObjectProvider selectedProvider;
         try {
             leaf = MetaBackupPeer.originalLeaf();
             requireClaim(request.getClaim(), leaf);
             deadline = deadline(request.getClaim().getAbsoluteDeadline());
+            selectedProvider = selectWrite(request.getClaim());
         } catch (RuntimeException failure) {
             out.onError(error(failure));
             return;
@@ -142,7 +144,7 @@ final class MetaBackupProviderService {
         run(out, () -> {
             authority.read(MetaBackupAuthorityRequest.newBuilder()
                     .setOriginalPeerCertificateSha256(leaf).setPreflight(request).build(), deadline);
-            var retention = provider.preflightRetention(target(request.getClaim().getTarget()),
+            var retention = selectedProvider.preflightRetention(target(request.getClaim().getTarget()),
                     instant(request.getClaim().getRequiredThrough()), instant(request.getClaim().getAbsoluteDeadline()),
                     deadline);
             var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
@@ -201,6 +203,7 @@ final class MetaBackupProviderService {
         private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
         private volatile ScheduledFuture<?> timeout;
         private MetaBackupStartedClaim started;
+        private MetaBackupObjectProvider selectedProvider;
         private OutputStream staged;
         private Path file;
         private long bytes;
@@ -226,6 +229,7 @@ final class MetaBackupProviderService {
                     }
                     started = frame.getHeader().getStarted();
                     requireClaim(started.getClaim(), leaf);
+                    selectedProvider = selectWrite(started.getClaim());
                     deadline.limit(instant(started.getClaim().getAbsoluteDeadline()));
                     // A bounded spool is also restricted to a current root-authenticated START.
                     // Preview is read-only; fresh root admission is still required after whole bytes.
@@ -233,7 +237,6 @@ final class MetaBackupProviderService {
                     var scheduled = timeout;
                     if (scheduled != null) scheduled.cancel(false);
                     timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
-                    provider.preflight(target(started.getClaim().getTarget()));
                     file = Files.createTempFile(staging, "meta-backup-", ".spool");
                     staged = Files.newOutputStream(file);
                 } else {
@@ -278,7 +281,7 @@ final class MetaBackupProviderService {
                 if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
                 var observation = preview();
                 var current = observation.getPreview();
-                var retention = provider.preflightRetention(target(started.getClaim().getTarget()),
+                var retention = selectedProvider.preflightRetention(target(started.getClaim().getTarget()),
                         instant(started.getClaim().getRequiredThrough()),
                         instant(started.getClaim().getAbsoluteDeadline()), deadline);
                 var request = MetaBackupAdmitPutRequest.newBuilder().setStarted(started)
@@ -288,7 +291,7 @@ final class MetaBackupProviderService {
                 var admitted = authority.admit(request, observation, providerLeaf, deadline);
                 if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
                 try (var input = Files.newInputStream(file)) {
-                    var original = provider.putAdmitted(target(started.getClaim().getTarget()), input,
+                    var original = selectedProvider.putAdmitted(target(started.getClaim().getTarget()), input,
                             retention, deadline);
                     var version = MetaBackupObjectRevision.newBuilder().setTarget(started.getClaim().getTarget())
                             .setVersionId(original.versionId());
@@ -365,6 +368,7 @@ final class MetaBackupProviderService {
         final ByteString leaf;
         final MetaBackupSlotClaim claim;
         final MetaCallDeadline deadline;
+        final MetaBackupObjectProvider selectedProvider;
         try {
             leaf = MetaBackupPeer.originalLeaf();
             claim = request.getStarted().getClaim();
@@ -373,8 +377,14 @@ final class MetaBackupProviderService {
             // The START and admission remain immutable, never relabel or re-PUT the old object.
             if (!request.hasCurrentOwner()) throw new IllegalArgumentException("Missing current verification owner");
             requireOwner(request.getCurrentOwner(), leaf);
-            if (!request.hasRequiredThrough() || !request.getRequiredThrough().equals(claim.getRequiredThrough())) {
-                throw new IllegalArgumentException("Verification horizon differs from frozen original START");
+            // Root backup obligations are frozen. Ordinary terminal receipt/index
+            // protection can advance while a known ACK awaits read-only verification.
+            // The reverse root independently proves the exact currently required max.
+            if (!request.hasRequiredThrough()
+                    || (ordinary(claim)
+                    ? instant(request.getRequiredThrough()).isBefore(instant(claim.getRequiredThrough()))
+                    : !request.getRequiredThrough().equals(claim.getRequiredThrough()))) {
+                throw new IllegalArgumentException("Verification horizon violates frozen original START");
             }
             if (!request.getOriginal().getTarget().equals(claim.getTarget())) {
                 throw new IllegalArgumentException("Original ACK target differs from backup start");
@@ -383,6 +393,8 @@ final class MetaBackupProviderService {
                 throw new IllegalArgumentException("Missing current immutable-ACK verification deadline");
             }
             deadline = deadline(request.getAbsoluteDeadline());
+            selectedProvider = ordinary(claim)
+                    ? captured.selectOrdinaryVerification(revision(request.getOriginal())) : provider;
         } catch (RuntimeException failure) {
             out.onError(error(failure));
             return;
@@ -391,7 +403,7 @@ final class MetaBackupProviderService {
             var proof = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
                     .setVerify(request).build();
             authority.read(proof, deadline);
-            var verified = provider.verifyAcknowledged(revision(request.getOriginal()),
+            var verified = selectedProvider.verifyAcknowledged(revision(request.getOriginal()),
                     hex(claim.getTarget().getContentSha256()), instant(request.getRequiredThrough()), deadline);
             authority.read(proof, deadline);
             deadline.requireLive();
@@ -405,7 +417,7 @@ final class MetaBackupProviderService {
     private void extendCoverage(MetaCoverageExtensionStart start, StreamObserver<MetaCoverageExtensionAck> out) {
         final ByteString leaf;
         final ExactObjectRevision original;
-        final CapturedBackupReadRoutes.CoverageAccess selected;
+        final BackupProviderRoutes.CoverageAccess selected;
         final MetaCallDeadline deadline;
         try {
             leaf = MetaBackupPeer.originalLeaf();
@@ -450,7 +462,7 @@ final class MetaBackupProviderService {
             StreamObserver<MetaCoverageExtensionReconciled> out) {
         final ByteString leaf;
         final ExactObjectRevision original;
-        final CapturedBackupReadRoutes.CoverageAccess selected;
+        final BackupProviderRoutes.CoverageAccess selected;
         final MetaCallDeadline deadline;
         try {
             leaf = MetaBackupPeer.originalLeaf();
@@ -529,7 +541,7 @@ final class MetaBackupProviderService {
     }
 
     private static ExactObjectRevision validateRead(MetaBackupReadClaim request, boolean capturedMethod) {
-        if (request.hasCoverageCurrentWitness()) {
+        if (request.hasCoverageCurrentWitness() || request.hasReceiptIndexPathWitness()) {
             if (!request.getCanonicalSnapshotManifestSha256().isEmpty()) {
                 throw new IllegalArgumentException("Current coverage witness is not a prior snapshot manifest");
             }
@@ -547,6 +559,10 @@ final class MetaBackupProviderService {
             throw new IllegalArgumentException("Invalid exact backup range or retention-only read");
         }
         var original = revision(request.getOriginal());
+        if (request.hasReceiptIndexPathWitness()
+                && (request.getOffset() != 0 || request.getLength() != original.sizeBytes())) {
+            throw new IllegalArgumentException("Receipt index path requires the whole exact index page");
+        }
         if (request.getOffset() > original.sizeBytes()
                 || request.getLength() > original.sizeBytes() - request.getOffset()) {
             throw new IllegalArgumentException("Backup read exceeds its exact immutable object");
@@ -555,7 +571,7 @@ final class MetaBackupProviderService {
     }
 
     private void transfer(MetaBackupReadClaim request, ExactObjectRevision original,
-            CapturedBackupReadRoutes.ReadAccess selected, boolean fixed,
+            BackupProviderRoutes.ReadAccess selected, boolean fixed,
             ServerCallStreamObserver<MetaBackupReadFrame> out, ReadGate gate, MetaCallDeadline deadline,
             Operation requireAuthority) throws IOException {
         gate.requireLive(deadline);
@@ -629,7 +645,7 @@ final class MetaBackupProviderService {
         private final AtomicBoolean released = new AtomicBoolean();
         private MetaBackupCapturedReadHeader header;
         private ExactObjectRevision original;
-        private CapturedBackupReadRoutes.ReadAccess selected;
+        private BackupProviderRoutes.ReadAccess selected;
         private Path file;
         private OutputStream staged;
         private ScheduledFuture<?> timeout;
@@ -679,7 +695,8 @@ final class MetaBackupProviderService {
         private void acceptHeader(MetaBackupCapturedReadHeader supplied) throws IOException {
             if (!supplied.hasClaim() || !supplied.hasWitnessBytes() || supplied.getSerializedSize() > CONTROL_BYTES
                     || supplied.getWitnessBytes() < 0 || supplied.getWitnessBytes() > maxCapturedWitnessBytes
-                    || (supplied.getClaim().hasCapturedWitness() || supplied.getClaim().hasCoverageCurrentWitness())
+                    || (supplied.getClaim().hasCapturedWitness() || supplied.getClaim().hasCoverageCurrentWitness()
+                            || supplied.getClaim().hasReceiptIndexPathWitness())
                             != (supplied.getWitnessBytes() > 0)) {
                 throw new IllegalArgumentException("Invalid exact captured witness length");
             }
@@ -688,6 +705,8 @@ final class MetaBackupProviderService {
             original = validateRead(claim, true);
             if (claim.hasCoverageCurrentWitness()) {
                 requireOwner(claim.getCoverageCurrentWitness().getCurrentOwner(), leaf);
+            } else if (claim.hasReceiptIndexPathWitness()) {
+                requireOwner(claim.getReceiptIndexPathWitness().getCurrentOwner(), leaf);
             }
             selected = captured.select(original);
             deadline.limit(instant(claim.getAbsoluteDeadline()));
@@ -793,7 +812,8 @@ final class MetaBackupProviderService {
 
     private static boolean fixedRetentionOnly(MetaBackupReadClaim request, boolean capturedMethod) {
         if (!capturedMethod) {
-            if (request.hasCapturedWitness() || request.hasCapturedCustody() || request.hasCoverageCurrentWitness()) {
+            if (request.hasCapturedWitness() || request.hasCapturedCustody() || request.hasCoverageCurrentWitness()
+                    || request.hasReceiptIndexPathWitness()) {
                 throw new IllegalArgumentException("Captured archive proof requires its exact bounded method");
             }
             return false;
@@ -814,6 +834,17 @@ final class MetaBackupProviderService {
                 }
                 digest(current.getExpectedProgressSha256());
                 usage = current.getUsage();
+            }
+            case RECEIPT_INDEX_PATH_WITNESS -> {
+                var current = request.getReceiptIndexPathWitness();
+                if (!current.hasScopeRoute() || !current.hasCurrentOwner()
+                        || !current.hasTransferSequence() || current.getTransferSequence() == 0
+                        || current.getArchiveOperationId().isEmpty() || current.getArchiveOperationId().size() > 128
+                        || !current.hasExpectedApplied()) {
+                    throw new IllegalArgumentException("Missing exact receipt index path authority");
+                }
+                digest(current.getRootCommitmentSha256());
+                usage = MetaBackupCapturedReadUse.META_BACKUP_CAPTURED_READ_USE_RANGE;
             }
             case CAPTURED_CUSTODY -> {
                 var custody = request.getCapturedCustody();
@@ -927,15 +958,33 @@ final class MetaBackupProviderService {
         return MetaCallDeadline.start(instant(requested), cap);
     }
 
+    private static boolean ordinary(MetaBackupSlotClaim claim) {
+        return claim.getSlotValue() == 3 || claim.getSlotValue() == 4;
+    }
+
+    private MetaBackupObjectProvider selectWrite(MetaBackupSlotClaim claim) {
+        var requested = target(claim.getTarget());
+        if (ordinary(claim)) return captured.selectOrdinaryWrite(requested);
+        provider.preflight(requested);
+        return provider;
+    }
+
     private static void requireClaim(MetaBackupSlotClaim claim, ByteString leaf) {
         requireClaim(claim);
         requireOwner(claim.getOwner(), leaf);
     }
 
     private static void requireClaim(MetaBackupSlotClaim claim) {
-        if (!claim.hasSequence() || claim.getSequence() == 0 || !claim.hasOwner() || !claim.hasTarget()
+        if (!claim.hasRoute() || !claim.hasSequence() || claim.getSequence() == 0 || !claim.hasOwner()
+                || !claim.hasTarget()
                 || !claim.hasAbsoluteDeadline() || !claim.hasRequiredThrough()) {
             throw new IllegalArgumentException("Missing exact original backup claim");
+        }
+        if (claim.getSlotValue() < 1 || claim.getSlotValue() > 4
+                || ordinary(claim) && (claim.getArchiveOperationId().isEmpty()
+                        || claim.getArchiveOperationId().size() > 128)
+                || !ordinary(claim) && !claim.getArchiveOperationId().isEmpty()) {
+            throw new IllegalArgumentException("Wrong exact archive slot/operation identity");
         }
         target(claim.getTarget());
         if (!instant(claim.getRequiredThrough()).isAfter(instant(claim.getAbsoluteDeadline()))) {

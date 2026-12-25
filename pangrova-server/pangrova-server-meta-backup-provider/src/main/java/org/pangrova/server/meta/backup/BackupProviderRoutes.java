@@ -18,50 +18,57 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
 
-/** One service owner's exact configured read-only routes; no second durable authority or credential fallback. */
-final class CapturedBackupReadRoutes implements AutoCloseable {
+/** One service owner's exact configured original object routes; no second durable authority or credential fallback. */
+final class BackupProviderRoutes implements AutoCloseable {
     record Scope(StorageType provider, String sha256) {}
 
     private final MetaBackupObjectProvider primary;
     private final Map<Scope, MetaBackupObjectProvider> exact;
     private final List<MetaBackupObjectProvider> owned;
     private final Set<Scope> retentionExtensionScopes;
+    private final Set<Scope> receiptIndexWriteScopes;
 
-    static CapturedBackupReadRoutes open(MetaBackupObjectProvider primary, List<ObjectLocation> locations,
-            long maxBytes, ScheduledExecutorService cancellation, Set<Scope> retentionExtensionScopes) {
+    static BackupProviderRoutes open(MetaBackupObjectProvider primary, List<ObjectLocation> locations,
+            long maxBytes, java.time.Duration maximumInitialRetention, ScheduledExecutorService cancellation,
+            Set<Scope> retentionExtensionScopes, Set<Scope> receiptIndexWriteScopes) {
         if (locations.size() > 128) {
             throw new IllegalArgumentException("Too many captured backup routes");
         }
         var providers = new ArrayList<MetaBackupObjectProvider>();
         try {
             for (var location : locations) {
-                providers.add(MetaBackupObjectProvider.openReadOnly(location, maxBytes, cancellation));
+                providers.add(receiptIndexWriteScopes.contains(scope(location))
+                        ? MetaBackupObjectProvider.open(location, maxBytes, maximumInitialRetention, cancellation)
+                        : MetaBackupObjectProvider.openReadOnly(location, maxBytes, cancellation));
             }
-            return new CapturedBackupReadRoutes(primary, providers, retentionExtensionScopes);
+            return new BackupProviderRoutes(primary, providers, retentionExtensionScopes, receiptIndexWriteScopes);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, providers.stream().map(p -> (Runnable) p::close).toArray(Runnable[]::new));
             throw failure;
         }
     }
 
-    CapturedBackupReadRoutes(MetaBackupObjectProvider primary, List<MetaBackupObjectProvider> additional,
-            Set<Scope> retentionExtensionScopes) {
+    BackupProviderRoutes(MetaBackupObjectProvider primary, List<MetaBackupObjectProvider> additional,
+            Set<Scope> retentionExtensionScopes, Set<Scope> receiptIndexWriteScopes) {
         if (primary.readOnly() || additional.size() > 128) {
             throw new IllegalArgumentException("Invalid explicit backup/captured provider roster");
         }
         var routes = new HashMap<Scope, MetaBackupObjectProvider>();
         routes.put(scope(primary), primary);
         for (var provider : additional) {
-            if (!provider.readOnly() || routes.putIfAbsent(scope(provider), provider) != null) {
-                throw new IllegalArgumentException("Duplicate or write-capable captured backup route");
+            if (provider.readOnly() == receiptIndexWriteScopes.contains(scope(provider))
+                    || routes.putIfAbsent(scope(provider), provider) != null) {
+                throw new IllegalArgumentException("Duplicate or mismatched explicit archive write owner route");
             }
         }
         this.primary = primary;
         exact = Map.copyOf(routes);
         owned = List.copyOf(additional);
         this.retentionExtensionScopes = Set.copyOf(retentionExtensionScopes);
-        if (!exact.keySet().containsAll(this.retentionExtensionScopes)) {
-            throw new IllegalArgumentException("Coverage extension must name an existing exact provider route");
+        this.receiptIndexWriteScopes = Set.copyOf(receiptIndexWriteScopes);
+        if (!exact.keySet().containsAll(this.retentionExtensionScopes)
+                || !exact.keySet().containsAll(this.receiptIndexWriteScopes)) {
+            throw new IllegalArgumentException("Archive operation opt-in must name an existing exact provider route");
         }
     }
 
@@ -87,6 +94,33 @@ final class CapturedBackupReadRoutes implements AutoCloseable {
         }
         provider.preflightRead(revision);
         return new ReadAccess(provider);
+    }
+
+    /** Local explicit ordinary receipt/index writer selection; never root admission. */
+    MetaBackupObjectProvider selectOrdinaryWrite(ExactObjectRevision.Target target) {
+        var scope = new Scope(target.provider(), target.scopeSha256());
+        if (!receiptIndexWriteScopes.contains(scope)) {
+            throw Status.PERMISSION_DENIED.withDescription("Exact scope has no configured receipt/index write owner")
+                    .asRuntimeException();
+        }
+        var selected = exact.get(scope);
+        if (selected == null || selected.readOnly()) {
+            throw Status.UNAVAILABLE.withDescription("Exact configured archive writer unavailable")
+                    .asRuntimeException();
+        }
+        selected.preflight(target);
+        return selected;
+    }
+
+    /** Known original ACK verification is read-only and survives local write permission narrowing. */
+    MetaBackupObjectProvider selectOrdinaryVerification(ExactObjectRevision original) {
+        var selected = exact.get(new Scope(original.provider(), original.scopeSha256()));
+        if (selected == null) {
+            throw Status.UNAVAILABLE.withDescription("Exact configured archive verification route unavailable")
+                    .asRuntimeException();
+        }
+        selected.preflightRead(original);
+        return selected;
     }
 
     /** Only the dedicated admitted COMPLIANCE extension, never arbitrary content write. */

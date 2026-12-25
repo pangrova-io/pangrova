@@ -24,7 +24,8 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         Path readinessDirectory, Path stagingDirectory, String bindHost, int port, ObjectLocation location,
         int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, Duration callCap,
         Duration maximumInitialRetention,
-        List<ObjectLocation> capturedLocations, Set<CapturedBackupReadRoutes.Scope> retentionExtensionScopes) {
+        List<ObjectLocation> capturedLocations, Set<BackupProviderRoutes.Scope> retentionExtensionScopes,
+        Set<BackupProviderRoutes.Scope> receiptIndexWriteScopes) {
     MetaBackupProviderSettings {
         if (maximumInitialRetention == null || maximumInitialRetention.isZero()
                 || maximumInitialRetention.isNegative()) {
@@ -32,6 +33,7 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         }
         capturedLocations = List.copyOf(capturedLocations);
         retentionExtensionScopes = Set.copyOf(retentionExtensionScopes);
+        receiptIndexWriteScopes = Set.copyOf(receiptIndexWriteScopes);
     }
     private static final int MAX_PORT = 65_535;
     private static final long MAX_INITIAL_RETENTION_DAYS = 36_500;
@@ -80,10 +82,11 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
             throw new IllegalArgumentException("Configured backup object scope differs from the exact original route");
         }
         var captured = capturedLocations(config, location);
-        var extensions = retentionExtensionScopes(config, location, captured);
+        var extensions = configuredOperationScopes(config, location, captured, "coverage-retention-extension");
+        var archiveWrites = configuredOperationScopes(config, location, captured, "receipt-index-write");
         return new MetaBackupProviderSettings(meta, role, processState, readiness, staging,
                 required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes, witnessBytes,
-                Duration.ofMillis(callMillis), Duration.ofDays(retentionDays), captured, extensions);
+                Duration.ofMillis(callMillis), Duration.ofDays(retentionDays), captured, extensions, archiveWrites);
     }
 
     private static List<String> capturedAliases(PangrovaConfiguration config) {
@@ -128,23 +131,23 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         return List.copyOf(locations);
     }
 
-    private static Set<CapturedBackupReadRoutes.Scope> retentionExtensionScopes(PangrovaConfiguration config,
-            ObjectLocation primary, List<ObjectLocation> captured) {
-        var selected = new HashSet<CapturedBackupReadRoutes.Scope>();
-        if (retentionExtensionEnabled(config, "meta.backup-provider.coverage-retention-extension")) {
-            selected.add(CapturedBackupReadRoutes.scope(primary));
+    private static Set<BackupProviderRoutes.Scope> configuredOperationScopes(PangrovaConfiguration config,
+            ObjectLocation primary, List<ObjectLocation> captured, String operation) {
+        var selected = new HashSet<BackupProviderRoutes.Scope>();
+        if (explicitScopeEnabled(config, "meta.backup-provider." + operation)) {
+            selected.add(BackupProviderRoutes.scope(primary));
         }
         var aliases = capturedAliases(config);
         for (int index = 0; index < aliases.size(); index++) {
-            if (retentionExtensionEnabled(config,
-                    "meta.backup-provider.captured." + aliases.get(index) + ".coverage-retention-extension")) {
-                selected.add(CapturedBackupReadRoutes.scope(captured.get(index)));
+            if (explicitScopeEnabled(config,
+                    "meta.backup-provider.captured." + aliases.get(index) + "." + operation)) {
+                selected.add(BackupProviderRoutes.scope(captured.get(index)));
             }
         }
         return Set.copyOf(selected);
     }
 
-    private static boolean retentionExtensionEnabled(PangrovaConfiguration config, String key) {
+    private static boolean explicitScopeEnabled(PangrovaConfiguration config, String key) {
         String configured = optional(config, key);
         if (configured == null || configured.equals("false")) return false;
         if (configured.equals("true")) return true;

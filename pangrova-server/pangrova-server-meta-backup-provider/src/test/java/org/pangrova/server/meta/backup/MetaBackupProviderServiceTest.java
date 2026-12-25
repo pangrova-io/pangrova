@@ -115,9 +115,13 @@ class MetaBackupProviderServiceTest {
                             : Map.of("path-style-access", "true", "sse-type", "AES256"));
             var location = new ObjectLocation(profile, "root");
             var archiveLocation = new ObjectLocation(profile, "root/archive");
+            var ordinaryLocation = new ObjectLocation(profile, "root/ordinary");
             try (var sdk = storage.provider(location, cancellation);
-                 var capturedRoutes = new CapturedBackupReadRoutes(sdk, List.of(storage.readOnlyProvider(archiveLocation, cancellation)),
-                         java.util.Set.of(CapturedBackupReadRoutes.scope(archiveLocation)));
+                 var capturedRoutes = new BackupProviderRoutes(sdk,
+                         List.of(storage.readOnlyProvider(archiveLocation, cancellation),
+                                 storage.provider(ordinaryLocation, cancellation)),
+                         java.util.Set.of(BackupProviderRoutes.scope(archiveLocation)),
+                         java.util.Set.of(BackupProviderRoutes.scope(ordinaryLocation)));
                  var meta = new MetaClient(new MetaClientConfig("localhost", rootServer.getPort(), new byte[]{1},
                          new byte[]{2}, ca.root(), provider.certificateChain(), provider.privateKey(),
                          HexFormat.of().formatHex(fingerprint(root.certificateChain()).toByteArray())))) {
@@ -278,6 +282,9 @@ class MetaBackupProviderServiceTest {
                     verifyCoverageExtension(blocking, recovery, rootFixture, storage, original, archiveOriginal,
                             start.getClaim().getOwner(), verify.getCurrentOwner(), horizon.plusSeconds(90));
                     assertEquals(2, storage.objectCount());
+                    rootFixture.loseAdmission = false;
+                    verifyOrdinaryArchives(channel, blocking, recovery, rootFixture, storage, location, archiveLocation,
+                            ordinaryLocation, callerLeaf, verify.getCurrentOwner());
                     // Actual timer scheduler rejection before the first frame must release each acquired permit.
                     // More calls than the configured capacity distinguish a leak from repeated unavailability.
                     cancellation.shutdownNow();
@@ -295,7 +302,7 @@ class MetaBackupProviderServiceTest {
                                 assertThrows(java.util.concurrent.ExecutionException.class,
                                         () -> failure.get(5, TimeUnit.SECONDS)).getCause()).getCode());
                     }
-                    assertEquals(2, rootFixture.admitted.size());
+                    assertEquals(5, rootFixture.admitted.size());
                     assertEquals(beforeRejectedProvider, storage.requestCount());
                 } finally {
                     recoveryChannel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
@@ -570,6 +577,114 @@ class MetaBackupProviderServiceTest {
         return result.get(22, TimeUnit.SECONDS);
     }
 
+
+    private static MetaBackupStartedClaim ordinaryStart(ObjectLocation location, ByteString caller, int sequence,
+            int slot) {
+        var original = start(location, caller, sequence);
+        return original.toBuilder().setClaim(original.getClaim().toBuilder()
+                .setRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/test-ordinary-archive/v1")))
+                .setSlotValue(slot).setArchiveOperationId(ByteString.copyFromUtf8("operation-" + sequence))).build();
+    }
+
+    private static void verifyOrdinaryArchives(io.grpc.Channel channel,
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub originalCaller,
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub current, RootFixture root,
+            StorageFixture storage, ObjectLocation primary, ObjectLocation capturedOnly, ObjectLocation ordinary,
+            ByteString callerLeaf, MetaBackupOwner currentOwner) throws Exception {
+        int before = storage.requestCount();
+        int admissions = root.admitted.size();
+        for (var denied : List.of(ordinaryStart(primary, callerLeaf, 20, 3),
+                ordinaryStart(capturedOnly, callerLeaf, 21, 4))) {
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> originalCaller.preflightBackupTarget(MetaBackupPreflightRequest.newBuilder()
+                            .setClaim(denied.getClaim()).setExpectedApplied(log(1)).build())).getStatus().getCode());
+            assertThrows(Exception.class, () -> upload(channel, denied, DATA));
+        }
+        var missingOperation = ordinaryStart(ordinary, callerLeaf, 22, 3);
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> originalCaller.preflightBackupTarget(MetaBackupPreflightRequest.newBuilder()
+                        .setClaim(missingOperation.getClaim().toBuilder().clearArchiveOperationId())
+                        .setExpectedApplied(log(1)).build())).getStatus().getCode());
+        assertEquals(before, storage.requestCount());
+        assertEquals(admissions, root.admitted.size());
+        for (int slot = 3; slot <= 4; slot++) {
+            var started = ordinaryStart(ordinary, callerLeaf, slot + 20, slot);
+            root.expectedOrdinary = started;
+            var preflight = originalCaller.preflightBackupTarget(MetaBackupPreflightRequest.newBuilder()
+                    .setClaim(started.getClaim()).setExpectedApplied(log(1)).build());
+            assertEquals(started.getClaim(), preflight.getClaim());
+            var ack = upload(channel, started, DATA);
+            assertEquals(started, ack.getStarted());
+            assertEquals(started.getClaim().getTarget(), ack.getOriginal().getTarget());
+            assertTrue(storage.historical(ack.getOriginal().getTarget().getObjectKey(), ack.getOriginal().getVersionId()));
+            assertThrows(Exception.class, () -> upload(channel, started, DATA));
+            var verify = MetaBackupVerifyRequest.newBuilder().setStarted(started).setAdmission(ack.getAdmission())
+                    .setAcknowledgedAt(log(5)).setOriginal(ack.getOriginal()).setCurrentOwner(currentOwner)
+                    .setRequiredThrough(started.getClaim().getRequiredThrough())
+                    .setAbsoluteDeadline(at(Instant.now().plusSeconds(15))).build();
+            root.expectedOrdinaryVerifyHorizon = verify.getRequiredThrough();
+            assertEquals(verify, current.verifyReservedBackup(verify).getRequest());
+            var oldRequired = Instant.ofEpochSecond(verify.getRequiredThrough().getEpochSecond(),
+                    verify.getRequiredThrough().getNano());
+            var raised = verify.toBuilder().setRequiredThrough(at(oldRequired.plusSeconds(120)))
+                    .setAbsoluteDeadline(at(Instant.now().plusSeconds(15))).build();
+            root.expectedOrdinaryVerifyHorizon = raised.getRequiredThrough();
+            int priorVerify = storage.requestCount();
+            int priorRoot = root.verifyCalls;
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> current.verifyReservedBackup(verify.toBuilder()
+                            .setRequiredThrough(at(oldRequired.minusSeconds(1))).build())).getStatus().getCode());
+            assertEquals(priorRoot, root.verifyCalls);
+            assertEquals(priorVerify, storage.requestCount());
+            // A still-covering frozen horizon is not the exact newly selected
+            // obligation. Root denies it before any provider read.
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> current.verifyReservedBackup(verify)).getStatus().getCode());
+            assertEquals(priorVerify, storage.requestCount());
+            assertEquals(raised, current.verifyReservedBackup(raised).getRequest());
+            if (slot == 4) {
+                var path = MetaBackupReadClaim.newBuilder().setRoute(WIRE).setOriginal(ack.getOriginal())
+                        .setOffset(0).setLength(DATA.length).setRequiredThrough(started.getClaim().getRequiredThrough())
+                        .setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                        .setReceiptIndexPathWitness(org.pangrova.protocol.meta.v1.MetaReceiptIndexPathWitness.newBuilder()
+                                .setScopeRoute(started.getClaim().getRoute())
+                                .setTransferSequence(started.getClaim().getSequence())
+                                .setArchiveOperationId(started.getClaim().getArchiveOperationId())
+                                .setCurrentOwner(currentOwner).setRootCommitmentSha256(digest(DATA))
+                                .setExpectedApplied(log(6))).build();
+                byte[] witness = new byte[65537];
+                root.expectedCaptured = path;
+                root.expectedWitnessBytes = witness.length;
+                root.expectedWitnessSha = digest(witness);
+                int prior = storage.requestCount();
+                assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> captured(current, path.toBuilder().setLength(1).build(), witness).next())
+                        .getStatus().getCode());
+                assertEquals(prior, storage.requestCount());
+                assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> captured(originalCaller, path, witness).next()).getStatus().getCode());
+                assertEquals(prior, storage.requestCount());
+                assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> current.readExactBackupRange(path).next()).getStatus().getCode());
+                assertEquals(prior, storage.requestCount());
+                var frames = captured(current, path, witness);
+                assertEquals(ByteString.copyFrom(DATA), frames.next().getChunk().getData());
+                assertEquals(digest(DATA), frames.next().getEnd().getRangeSha256());
+                assertTrue(!frames.hasNext());
+            }
+        }
+        assertEquals(admissions + 2, root.admitted.size());
+        assertEquals(4, storage.objectCount());
+        var unknown = ordinaryStart(ordinary, callerLeaf, 25, 3);
+        root.expectedOrdinary = unknown;
+        root.loseAdmission = true;
+        assertThrows(Exception.class, () -> upload(channel, unknown, DATA));
+        assertEquals(admissions + 3, root.admitted.size());
+        assertThrows(Exception.class, () -> upload(channel, unknown, DATA));
+        assertEquals(4, storage.objectCount());
+        root.loseAdmission = false;
+    }
+
     private static MetaBackupStartedClaim start(ObjectLocation location, ByteString caller, int sequence) {
         var target = MetaBackupObjectTarget.newBuilder()
                 .setProvider(location.profile().type() == StorageType.S3
@@ -824,6 +939,8 @@ class MetaBackupProviderServiceTest {
         final ByteString caller;
         final ByteString successor;
         volatile boolean acknowledged;
+        volatile MetaBackupStartedClaim expectedOrdinary;
+        volatile AnchorInstant expectedOrdinaryVerifyHorizon;
         volatile int verifyCalls;
         volatile int capturedCalls;
         volatile MetaBackupReadClaim expectedCaptured;
@@ -870,9 +987,19 @@ class MetaBackupProviderServiceTest {
                     .setProviderLogicalId("provider-id").setProviderProcessIncarnation(wrongProcess
                             ? "00000000-0000-0000-0000-000000000009" : process);
             switch (request.getOperationCase()) {
-                case PREFLIGHT -> response.setExpiresAt(request.getPreflight().getClaim().getAbsoluteDeadline());
+                case PREFLIGHT -> {
+                    var claim = request.getPreflight().getClaim();
+                    if (claim.getSlotValue() >= 3
+                            && (expectedOrdinary == null || !claim.equals(expectedOrdinary.getClaim()))) {
+                        out.onError(Status.PERMISSION_DENIED.asRuntimeException());
+                        return;
+                    }
+                    response.setExpiresAt(claim.getAbsoluteDeadline());
+                }
                 case PREVIEW_PUT -> {
-                    if (admitted.contains(request.getPreviewPut().getClaim().getSequence())) {
+                    if (admitted.contains(request.getPreviewPut().getClaim().getSequence())
+                            || request.getPreviewPut().getClaim().getSlotValue() >= 3
+                            && !request.getPreviewPut().equals(expectedOrdinary)) {
                         out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                         return;
                     }
@@ -883,6 +1010,8 @@ class MetaBackupProviderServiceTest {
                     verifyCalls++;
                     var verify = request.getVerify();
                     if (!acknowledged || !verify.hasAbsoluteDeadline()
+                            || verify.getStarted().getClaim().getSlotValue() >= 3
+                            && !verify.getRequiredThrough().equals(expectedOrdinaryVerifyHorizon)
                             || !verify.getCurrentOwner().getCertificateSha256().equals(successor)
                             || !verify.getStarted().getClaim().getOwner().getCertificateSha256().equals(caller)
                             || !verify.getStarted().equals(exactStarts.get(verify.getStarted().getClaim().getSequence()))) {
@@ -1037,6 +1166,8 @@ class MetaBackupProviderServiceTest {
             if (!MetaBackupPeer.originalLeaf().equals(provider)
                     || !request.getOriginalPeerCertificateSha256().equals(caller)
                     || !request.getClaimId().equals(preview.getClaimId())
+                    || request.getStarted().getClaim().getSlotValue() >= 3
+                    && !request.getStarted().equals(expectedOrdinary)
                     || !admitted.add(request.getStarted().getClaim().getSequence())) {
                 out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                 return;

@@ -63,7 +63,7 @@ public final class PangrovaMetaBackupProviderMain {
         private ScheduledThreadPoolExecutor cancellation;
         private MetaClientDeployment meta;
         private MetaBackupObjectProvider provider;
-        private CapturedBackupReadRoutes captured;
+        private BackupProviderRoutes captured;
         private Server server;
         private boolean closed;
 
@@ -98,8 +98,9 @@ public final class PangrovaMetaBackupProviderMain {
             cancellation.setRemoveOnCancelPolicy(true);
             provider = MetaBackupObjectProvider.open(settings.location(), settings.maxObjectBytes(),
                     settings.maximumInitialRetention(), cancellation);
-            captured = CapturedBackupReadRoutes.open(provider, settings.capturedLocations(),
-                    settings.maxObjectBytes(), cancellation, settings.retentionExtensionScopes());
+            captured = BackupProviderRoutes.open(provider, settings.capturedLocations(),
+                    settings.maxObjectBytes(), settings.maximumInitialRetention(), cancellation,
+                    settings.retentionExtensionScopes(), settings.receiptIndexWriteScopes());
             var service = new MetaBackupProviderService(provider, captured, authority, providerLeaf,
                     settings.stagingDirectory(),
                     settings.callCap(), cap, settings.maxCapturedWitnessBytes(), operations, cancellation);

@@ -90,9 +90,12 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         if (!request.hasRead()
                 || !(request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody()
-                        || request.getRead().hasCoverageCurrentWitness())
+                        || request.getRead().hasCoverageCurrentWitness()
+                        || request.getRead().hasReceiptIndexPathWitness())
                 || witnessBytes < 0 || witnessBytes > MAX_CAPTURED_WITNESS_BYTES
-                || (request.getRead().hasCapturedWitness() || request.getRead().hasCoverageCurrentWitness())
+                || (request.getRead().hasCapturedWitness()
+                        || request.getRead().hasCoverageCurrentWitness()
+                        || request.getRead().hasReceiptIndexPathWitness())
                         != (witnessBytes > 0)) {
             throw new IllegalArgumentException("Invalid exact captured witness framing");
         }
@@ -105,6 +108,19 @@ public final class MetaBackupAuthorityClient {
                     || !current.getCurrentOwner().getCertificateSha256()
                             .equals(request.getOriginalPeerCertificateSha256())) {
                 throw new IllegalArgumentException("Current coverage witness differs from exact original owner");
+            }
+        }
+        if (request.getRead().hasReceiptIndexPathWitness()) {
+            var current = request.getRead().getReceiptIndexPathWitness();
+            requireCoverageScope(current.getScopeRoute());
+            requireDigest(current.getRootCommitmentSha256());
+            requireLog(current.getExpectedApplied());
+            if (!current.hasCurrentOwner() || !current.hasTransferSequence() || current.getTransferSequence() == 0
+                    || current.getArchiveOperationId().isEmpty() || current.getArchiveOperationId().size() > 128
+                    || !request.getRead().getCanonicalSnapshotManifestSha256().isEmpty()
+                    || !current.getCurrentOwner().getCertificateSha256()
+                            .equals(request.getOriginalPeerCertificateSha256())) {
+                throw new IllegalArgumentException("Receipt index path differs from exact original owner");
             }
         }
         Instant absolute = instant(request.getRead().getAbsoluteDeadline());
@@ -165,7 +181,8 @@ public final class MetaBackupAuthorityClient {
 
     private MetaBackupAuthorityObservation readSelected(MetaBackupAuthorityRequest request, MetaCallDeadline deadline) {
         if (request.hasRead() && (request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody()
-                || request.getRead().hasCoverageCurrentWitness())) {
+                || request.getRead().hasCoverageCurrentWitness()
+                        || request.getRead().hasReceiptIndexPathWitness())) {
             throw new IllegalArgumentException("Wrong exact backup authority method");
         }
         requireDigest(request.getOriginalPeerCertificateSha256());
@@ -177,10 +194,14 @@ public final class MetaBackupAuthorityClient {
             }
             case VERIFY -> {
                 requireBackupClaim(request.getVerify().getStarted().getClaim());
-                if (!request.getVerify().hasRequiredThrough()
-                        || !request.getVerify().getRequiredThrough().equals(
-                                request.getVerify().getStarted().getClaim().getRequiredThrough())) {
-                    throw new IllegalArgumentException("Verification differs from frozen original required retention");
+                var verification = request.getVerify();
+                var frozen = verification.getStarted().getClaim();
+                boolean ordinary = frozen.getSlotValue() == 3 || frozen.getSlotValue() == 4;
+                if (!verification.hasRequiredThrough()
+                        || (ordinary
+                        ? instant(verification.getRequiredThrough()).isBefore(instant(frozen.getRequiredThrough()))
+                        : !verification.getRequiredThrough().equals(frozen.getRequiredThrough()))) {
+                    throw new IllegalArgumentException("Verification violates frozen original required retention");
                 }
                 if (!request.getVerify().hasAbsoluteDeadline()) {
                     throw new IllegalArgumentException("Missing current immutable-ACK verification deadline");
@@ -208,7 +229,20 @@ public final class MetaBackupAuthorityClient {
     }
 
     private void requireBackupClaim(MetaBackupSlotClaim claim) {
-        requireRoute(claim.getRoute());
+        int slot = claim.getSlotValue();
+        if (slot == 1 || slot == 2) {
+            if (!claim.getArchiveOperationId().isEmpty()) {
+                throw new IllegalArgumentException("Backup has no receipt/index op");
+            }
+            requireRoute(claim.getRoute());
+        } else if (slot == 3 || slot == 4) {
+            if (claim.getArchiveOperationId().isEmpty() || claim.getArchiveOperationId().size() > 128) {
+                throw new IllegalArgumentException("Missing exact original receipt/index operation");
+            }
+            requireCoverageScope(claim.getRoute());
+        } else {
+            throw new IllegalArgumentException("Unknown exact archive slot");
+        }
         if (!claim.hasAbsoluteDeadline() || !claim.hasRequiredThrough()
                 || !instant(claim.getRequiredThrough()).isAfter(instant(claim.getAbsoluteDeadline()))) {
             throw new IllegalArgumentException("Missing exact frozen original retention horizon");
@@ -227,6 +261,8 @@ public final class MetaBackupAuthorityClient {
             case PREFLIGHT -> request.getPreflight().getExpectedApplied();
             case VERIFY -> request.getVerify().getAcknowledgedAt();
             case PREVIEW_PUT -> request.getPreviewPut().getStartedAt();
+            case READ -> request.getRead().hasReceiptIndexPathWitness()
+                    ? request.getRead().getReceiptIndexPathWitness().getExpectedApplied() : null;
             default -> null;
         };
         if (minimum != null) {
