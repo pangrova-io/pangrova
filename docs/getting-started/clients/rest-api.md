@@ -784,6 +784,25 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
 
+## Java SDK materialization metadata
+
+Use `client.catalogMetadata().listMaterializations(timeout)` to stream the
+existing [`SHOW MATERIALIZATIONS` SQL result](../../architecture/query-optimization.md).
+Its 33 named columns include publication, refresh-attempt, and schedule metadata
+for visible materializations, including unpublished objects. The SDK validates the
+declared SQL types and preserves nulls; listing does not request a refresh or
+observe source freshness.
+
+```java
+try (var rows = client.catalogMetadata().listMaterializations(java.time.Duration.ofSeconds(30))) {
+    while (rows.next()) {
+        var status = rows.row();
+        System.out.println(status.value("name") + ": " + status.value("published_readable"));
+    }
+    rows.awaitDrained();
+}
+```
+
 ## Java SDK Stage import lifecycle
 
 The Java REST SDK exposes the existing public Stage-to-managed-FILE job

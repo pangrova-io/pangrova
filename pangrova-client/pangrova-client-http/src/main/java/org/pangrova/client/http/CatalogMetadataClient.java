@@ -75,6 +75,23 @@ public final class CatalogMetadataClient {
                     bigintField("covered_files"), new CatalogMetadataPlan.Field("coverage_ratio", Types.DOUBLE)))
             .toList();
 
+    private static final List<CatalogMetadataPlan.Field> MATERIALIZATION = List.of(
+            textField("name"), textField("tenant_id"), textField("kind"), textField("state"),
+            bigintField("object_revision"), bigintField("definition_revision"), textField("definer"),
+            textField("security_mode"), textField("requested_refresh_mode"),
+            textField("requested_incremental_strategy"),
+            textField("active_attempt_id"), textField("active_attempt_state"), textField("active_attempt_trigger"),
+            textField("effective_refresh_kind"), bigintField("active_attempt_definition_revision"),
+            bigintField("active_attempt_base_object_revision"),
+            new CatalogMetadataPlan.Field("active_attempt_matches_current_revision", Types.BOOLEAN),
+            textField("published_generation"), bigintField("published_definition_revision"),
+            textField("published_refresh_kind"), textField("published_table"), textField("published_at"),
+            new CatalogMetadataPlan.Field("published_readable", Types.BOOLEAN), textField("source_freshness"),
+            textField("source_observed_at"), textField("schedule_state"), bigintField("schedule_version"),
+            textField("target_lag"), textField("next_due_at"), textField("last_success_at"),
+            new CatalogMetadataPlan.Field("consecutive_failures", Types.INTEGER), textField("created_at"),
+            textField("updated_at"));
+
     private static final List<CatalogMetadataPlan.Field> STAGE_DESCRIPTION = withTimestamps(STAGE);
     private static final List<CatalogMetadataPlan.Field> VOLUME_DESCRIPTION = withTimestamps(VOLUME);
 
@@ -279,6 +296,11 @@ public final class CatalogMetadataClient {
     public CatalogMetadataCursor<CatalogMetadataRow> describeStream(String name, Duration timeout) {
         return fixedMetadata("DESCRIBE STREAM " + identifier(name), STREAM_DESCRIPTION,
                 row -> name.equals(row.value(0)), timeout);
+    }
+
+    /** Tenant-visible, read-only materialization status, including unpublished objects and native SQL nulls. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listMaterializations(Duration timeout) {
+        return fixedMetadata("SHOW MATERIALIZATIONS", MATERIALIZATION, ignored -> true, timeout);
     }
 
     /** Native index descriptors; the generation remains an INTEGER, even for an empty result. */

@@ -450,7 +450,7 @@ class CatalogMetadataClientFlightTest {
         }
     }
 
-    private record Data(List<String> columns, List<List<Object>> rows) {}
+    record Data(List<String> columns, List<List<Object>> rows) {}
 
     private static final class Query {
         final String id = UUID.randomUUID().toString();
@@ -464,16 +464,16 @@ class CatalogMetadataClientFlightTest {
         }
     }
 
-    private static final class Fixture implements AutoCloseable {
+    static final class Fixture implements AutoCloseable {
         private final RootAllocator allocator = new RootAllocator(32L * 1024 * 1024);
         private final ExecutorService writer = Executors.newSingleThreadExecutor();
         private final Map<String, Query> queries = new ConcurrentHashMap<>();
         private final AtomicReference<Query> active = new AtomicReference<>();
         private final CountDownLatch streamCancelled = new CountDownLatch(1);
-        private final List<String> sql = new CopyOnWriteArrayList<>();
-        private final AtomicInteger overlappingSubmissions = new AtomicInteger();
+        final List<String> sql = new CopyOnWriteArrayList<>();
+        final AtomicInteger overlappingSubmissions = new AtomicInteger();
         private final AtomicInteger peakActive = new AtomicInteger();
-        private final AtomicInteger cancellations = new AtomicInteger();
+        final AtomicInteger cancellations = new AtomicInteger();
         private final FlightServer flight;
         private final HttpServer http;
         private volatile boolean leaveOpen;
@@ -481,8 +481,11 @@ class CatalogMetadataClientFlightTest {
         private volatile boolean wrongSchema;
         private volatile boolean emptyFileSpaces;
         private volatile boolean emptyTableControls;
-        private volatile boolean failNativeRelation;
+        volatile boolean failNativeRelation;
         private volatile boolean emptyStreams;
+        volatile boolean emptyMaterializations;
+        volatile boolean wrongMaterializationName;
+        volatile boolean wrongMaterializationRevision;
         private volatile boolean emptyIndexes;
         private volatile boolean wrongIndexStatusSchema;
         private volatile boolean wrongIndexStatusRatio;
@@ -590,6 +593,8 @@ class CatalogMetadataClientFlightTest {
                 case "SHOW PARTITIONS FROM \"lake\".\"raw\".\"items\"" ->
                     new Data(List.of("partition", "record_count"), List.of());
                 case "SHOW TABLE CONTROLS FROM \"lake\".\"raw\"" -> tableControls();
+                case "SHOW MATERIALIZATIONS" -> CatalogMaterializationMetadataFlightTest.materializations(
+                        emptyMaterializations, wrongMaterializationName);
                 case "SHOW STREAMS" -> streams(false);
                 case "DESCRIBE STREAM \"orders-stream\"" -> streams(true);
                 case "SHOW INDEXES FROM \"lake\".\"raw\".\"items\"" -> indexes();
@@ -696,14 +701,18 @@ class CatalogMetadataClientFlightTest {
                 FieldVector[] vectors = query.data.columns().stream().map(name -> switch (name) {
                     case "revision", "snapshot_id", "parent_id", "schema_id", "file_size_in_bytes", "length",
                             "record_count", "metadata_revision", "stats_version", "stats_row_count", "stats_data_size",
-                            "published_source_objects", "current_files", "covered_files"
-                            -> new BigIntVector(name, allocator);
-                    case "partition_spec_id", "generation", "min_snapshots_to_keep", "publication_generation"
-                            -> new IntVector(name, allocator);
+                            "published_source_objects", "current_files", "covered_files", "definition_revision",
+                            "active_attempt_definition_revision", "active_attempt_base_object_revision",
+                            "published_definition_revision", "schedule_version" -> new BigIntVector(name, allocator);
+                    case "object_revision" -> wrongMaterializationRevision
+                            ? new VarCharVector(name, allocator) : new BigIntVector(name, allocator);
+                    case "partition_spec_id", "generation", "min_snapshots_to_keep", "publication_generation",
+                            "consecutive_failures" -> new IntVector(name, allocator);
                     case "coverage_ratio" -> wrongIndexStatusRatio
                             ? new VarCharVector(name, allocator) : new Float8Vector(name, allocator);
                     case "lower_bound" -> new VarBinaryVector(name, allocator);
-                    case "directory_enabled" -> new BitVector(name, allocator);
+                    case "directory_enabled", "active_attempt_matches_current_revision", "published_readable"
+                            -> new BitVector(name, allocator);
                     default -> new VarCharVector(name, allocator);
                 }).toArray(FieldVector[]::new);
                 try (var root = VectorSchemaRoot.of(vectors)) {
@@ -747,7 +756,8 @@ class CatalogMetadataClientFlightTest {
             } else if (vector instanceof VarBinaryVector binary) {
                 binary.setSafe(row, (byte[]) value);
             } else if (vector instanceof BitVector bits) {
-                bits.setSafe(row, (Boolean) value ? 1 : 0);
+                if (value == null) bits.setNull(row);
+                else bits.setSafe(row, (Boolean) value ? 1 : 0);
             } else if (vector instanceof VarCharVector text) {
                 if (value == null) text.setNull(row);
                 else text.setSafe(row, ((String) value).getBytes(StandardCharsets.UTF_8));
