@@ -1,7 +1,7 @@
 //! Dedicated bounded large-page ingress, same actual root mTLS and proposal
 //! owner. No ordinary user endpoints or generic command bytes.
 use std::sync::Arc;
-use meta_protocol::{rpc as wire,command_model::{TypedResponse,MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportPage,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES},source_bootstrap_receipt::SourceBootstrapEvidence,source_publication_model::{SourceAuthorityReceipt,SourceOutcome},source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalSourceRole},root_actor_command::RootActorRejection};
+use meta_protocol::{rpc as wire,command_model::{TypedResponse,MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportPage,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES},source_bootstrap_receipt::SourceBootstrapEvidence,source_publication_model::{SourceAuthorityReceipt,SourceOutcome},source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalReleaseRole},root_actor_command::RootActorRejection};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceBootstrapStatus,CatalogConfigQualificationOriginal,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
 use super::{anchor_service::{required,invalid,route,time,wire_time},peer_service::certificate};
@@ -17,7 +17,7 @@ fn decode(w:wire::SourceBootstrapMutationRequest)->Result<(MetaScopeRoute,Source
 }
 fn decode_qualification(w:wire::InstallCatalogConfigQualificationRequest)->Result<(MetaScopeRoute,CatalogConfigQualificationOriginal),Status>{
  let root=route(required(w.root_route,"root route")?)?;let target=route(required(w.target_route,"pending source route")?)?;
- let intent=InstallCatalogConfigQualification{scope_policy_sha256:hash(w.scope_policy_sha256)?,administrator_certificate_sha256:hash(w.original_admin_certificate_sha256)?,administrator_enrollment_revision:required(w.original_admin_enrollment_revision,"original admin revision")?,evidence:SignedOriginalSourceRole{signer_key:hash(w.signer_public_key)?,body:w.canonical_original_acceptance,signature:w.detached_signature.try_into().map_err(|_|invalid("exact detached signature"))?}};
+ let intent=InstallCatalogConfigQualification{scope_policy_sha256:hash(w.scope_policy_sha256)?,administrator_certificate_sha256:hash(w.original_admin_certificate_sha256)?,administrator_enrollment_revision:required(w.original_admin_enrollment_revision,"original admin revision")?,evidence:SignedOriginalReleaseRole{signer_key:hash(w.signer_public_key)?,body:w.canonical_original_acceptance,signature:w.detached_signature.try_into().map_err(|_|invalid("exact detached signature"))?}};
  let original=CatalogConfigQualificationOriginal{route:target,operation_id:w.operation_id,absolute_deadline:time(required(w.absolute_deadline,"original qualification deadline")?)?,qualification:intent,intent_sha256:hash(w.intent_sha256)?};
  if meta_protocol::state_model::receipt_key(1,&original.route.scope_id,&original.operation_id).is_err(){return Err(invalid("invalid qualifier operation identity"))}Ok((root,original))
 }

@@ -1,0 +1,264 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.frame;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** Sole canonical original compact query journal action body; no accepted actor, clock, or provider I/O. */
+@Internal
+public final class QueryJournalIntentCodec {
+    private static final byte[] OP_DOMAIN = ascii("PANGROVA-META-QUERY-JOURNAL-ACTION-V17\0");
+    private static final byte[] INTENT_DOMAIN = ascii("PANGROVA-META-QUERY-JOURNAL-INTENT-V17\0");
+    private static final byte[] DRAFT_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-DRAFT-V17\0");
+    private static final byte[] TERMINAL_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-TERMINAL-DRAFT-V17\0");
+    private static final byte[] START_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-START-V17\0");
+    private static final long MAX_OBJECT_BYTES = Long.MAX_VALUE;
+    private static final int MAX_QUERY_BYTES = 512;
+    private static final int TERMINAL_COMMIT = 11;
+
+    private QueryJournalIntentCodec() {}
+
+    public record Draft(SourceCatalogIntentCodec.DdlOwner owner, SourceIssuerIntentCodec.Owner subject,
+            String idempotencySha256, String requestFingerprint, String admissionSha256,
+            Optional<String> assignmentStatementSha256, boolean explicitKey, long retentionMillis,
+            UUID eventId, long timestampMillis, String acceptanceSha256, ObjectTarget target) {
+        public Draft {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(subject);
+            Objects.requireNonNull(target);
+            Objects.requireNonNull(assignmentStatementSha256);
+            digestBytes(idempotencySha256);
+            digestBytes(requestFingerprint);
+            digestBytes(admissionSha256);
+            digestBytes(acceptanceSha256);
+            assignmentStatementSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            requireEvent(eventId);
+            if (timestampMillis < 0 || retentionMillis <= 0) throw invalid();
+        }
+        public Selector selector() {
+            return new Selector(owner.anchor().executionId(), eventId, HexFormat.of().formatHex(
+                    hash(DRAFT_DOMAIN, encode(out -> writeDraft(out, this)))));
+        }
+    }
+
+    public enum TerminalState { FINISHED, FAILED, CANCELLED }
+
+    public record TerminalDraft(SourceCatalogIntentCodec.DdlOwner owner, TerminalState state, UUID eventId,
+            long timestampMillis, ObjectTarget target) {
+        public TerminalDraft {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(state);
+            Objects.requireNonNull(target);
+            requireEvent(eventId);
+            if (timestampMillis < 0) throw invalid();
+        }
+        public Selector selector() {
+            return new Selector(owner.anchor().executionId(), eventId, HexFormat.of().formatHex(
+                    hash(TERMINAL_DOMAIN, encode(out -> writeTerminal(out, this)))));
+        }
+    }
+
+    public record Selector(String queryId, UUID eventId, String draftSha256) {
+        public Selector {
+            requireEvent(eventId);
+            digestBytes(draftSha256);
+            requireQuery(queryId);
+        }
+    }
+
+    public record ProviderActor(String certificateSha256, long enrollmentRevision) {
+        public ProviderActor {
+            digestBytes(certificateSha256);
+            if (enrollmentRevision <= 0) throw invalid();
+        }
+    }
+
+    /** The exact original reserve frame binds its selected target and stable draft digest. */
+    static void requireSelectedReserve(Selector selected, boolean terminal, ObjectTarget exactTarget, ByteString body) {
+        byte[] raw = body.toByteArray();
+        byte[] target = ImmutableRootRefCodec.encodeTarget(exactTarget, MAX_OBJECT_BYTES);
+        if (raw.length <= target.length || raw[0] != (terminal ? 7 : 2)
+                || !java.security.MessageDigest.isEqual(target,
+                        java.util.Arrays.copyOfRange(raw, raw.length - target.length, raw.length))
+                || !java.security.MessageDigest.isEqual(digestBytes(selected.draftSha256()),
+                        hash(terminal ? TERMINAL_DOMAIN : DRAFT_DOMAIN,
+                                java.util.Arrays.copyOfRange(raw, 1, raw.length)))) {
+            throw invalid();
+        }
+    }
+
+    /** Original stable mutation identity; live server actor proof is accepted separately. */
+    public record EncodedJournalIntent(int action, ByteString operationId, ByteString canonicalOriginalBody,
+            ByteString intentSha256, Instant originalDeadline, Selector selector) {}
+
+    /** Original initial event reservation, before any provider I/O. */
+    public static EncodedJournalIntent reserve(Draft draft, Instant deadline) {
+        return action(2, draft.selector(), deadline, out -> writeDraft(out, draft));
+    }
+
+    /** Original terminal event reservation, before physical publication. */
+    public static EncodedJournalIntent reserveTerminal(TerminalDraft terminal, Instant deadline) {
+        return action(7, terminal.selector(), deadline, out -> writeTerminal(out, terminal));
+    }
+
+    /** Original one-shot START; only genuine new server admission permits I/O. */
+    public static EncodedJournalIntent start(Selector selector, ProviderActor actor, boolean terminal,
+            Instant deadline) {
+        return action(terminal ? 8 : 3, selector, deadline, out -> {
+            writeSelector(out, selector);
+            writeActor(out, actor);
+        });
+    }
+
+    /** Exact original START semantic commitment bound to selected target and actor. */
+    public static String startCommitment(Selector selector, ProviderActor actor, ObjectTarget target,
+            boolean terminal, Instant originalStartDeadline) {
+        var op = operationId(terminal ? 8 : 3, selector);
+        return HexFormat.of().formatHex(hash(START_DOMAIN, encode(out -> {
+            out.write(digestBytes(selector.draftSha256()));
+            writeActor(out, actor);
+            out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_OBJECT_BYTES));
+            frame(out, op);
+            SourceIssuerIntentCodec.writeInstant(out, originalStartDeadline);
+        })));
+    }
+
+    /** Retains the original immutable version from the actual joined provider ACK. */
+    public static EncodedJournalIntent acknowledge(Selector selector, ProviderActor actor, String startSha256,
+            ObjectTarget target, ObjectRef original, boolean terminal, Instant deadline) {
+        return action(terminal ? 9 : 4, selector, deadline, out -> {
+            writeSelector(out, selector);
+            writeActor(out, actor);
+            writeOriginal(out, startSha256, target, original);
+        });
+    }
+
+    /** Independently verified original canonical event and exact version. */
+    public static EncodedJournalIntent verify(Selector selector, ProviderActor actor, String startSha256,
+            ObjectTarget target, ObjectRef original, String observedDraftSha256, boolean terminal, Instant deadline) {
+        if (!java.security.MessageDigest.isEqual(digestBytes(observedDraftSha256),
+                digestBytes(selector.draftSha256()))) {
+            throw invalid();
+        }
+        return action(terminal ? 10 : 5, selector, deadline, out -> {
+            writeSelector(out, selector);
+            writeActor(out, actor);
+            writeOriginal(out, startSha256, target, original);
+            out.write(digestBytes(observedDraftSha256));
+        });
+    }
+
+    /** Current original Coordinator commits only the selected verified event. */
+    public static EncodedJournalIntent commit(Selector selector, SourceCatalogIntentCodec.DdlOwner owner,
+            boolean terminal, Instant deadline) {
+        if (!owner.anchor().executionId().equals(selector.queryId())) throw invalid();
+        return action(terminal ? TERMINAL_COMMIT : 6, selector, deadline, out -> {
+            writeSelector(out, selector);
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+        });
+    }
+
+    private static EncodedJournalIntent action(int tag, Selector selector, Instant deadline,
+            SourceCatalogIntentCodec.Writer bodyWriter) {
+        byte[] body = encode(out -> {
+            out.writeByte(tag);
+            bodyWriter.write(out);
+        });
+        byte[] operation = operationId(tag, selector);
+        byte[] digest = hash(INTENT_DOMAIN, encode(out -> {
+            frame(out, operation);
+            SourceIssuerIntentCodec.writeInstant(out, deadline);
+            frame(out, body);
+        }));
+        return new EncodedJournalIntent(tag, ByteString.copyFrom(operation), ByteString.copyFrom(body),
+                ByteString.copyFrom(digest), deadline, selector);
+    }
+
+    private static byte[] operationId(int tag, Selector selector) {
+        return hash(OP_DOMAIN, encode(out -> {
+            out.writeByte(tag);
+            text(out, selector.queryId(), MAX_QUERY_BYTES);
+            SourceIssuerIntentCodec.writeUuid(out, selector.eventId());
+        }));
+    }
+
+    private static void writeDraft(DataOutputStream out, Draft value) throws IOException {
+        SourceCatalogIntentCodec.writeOwner(out, value.owner());
+        SourceIssuerIntentCodec.writeOwner(out, value.subject());
+        out.write(digestBytes(value.idempotencySha256()));
+        out.write(digestBytes(value.requestFingerprint()));
+        out.write(digestBytes(value.admissionSha256()));
+        out.writeBoolean(value.assignmentStatementSha256().isPresent());
+        if (value.assignmentStatementSha256().isPresent()) {
+            out.write(digestBytes(value.assignmentStatementSha256().orElseThrow()));
+        }
+        out.writeBoolean(value.explicitKey());
+        out.writeLong(value.retentionMillis());
+        SourceIssuerIntentCodec.writeUuid(out, value.eventId());
+        out.writeLong(value.timestampMillis());
+        out.write(digestBytes(value.acceptanceSha256()));
+        out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
+    }
+
+    private static void writeTerminal(DataOutputStream out, TerminalDraft value) throws IOException {
+        SourceCatalogIntentCodec.writeOwner(out, value.owner());
+        int tag = switch (value.state()) {
+            case FINISHED -> 1;
+            case FAILED -> 2;
+            case CANCELLED -> 3;
+        };
+        out.writeByte(tag);
+        SourceIssuerIntentCodec.writeUuid(out, value.eventId());
+        out.writeLong(value.timestampMillis());
+        out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
+    }
+
+    private static void writeSelector(DataOutputStream out, Selector selector) throws IOException {
+        text(out, selector.queryId(), MAX_QUERY_BYTES);
+        SourceIssuerIntentCodec.writeUuid(out, selector.eventId());
+        out.write(digestBytes(selector.draftSha256()));
+    }
+
+    private static void writeActor(DataOutputStream out, ProviderActor actor) throws IOException {
+        out.write(digestBytes(actor.certificateSha256()));
+        out.writeLong(actor.enrollmentRevision());
+    }
+
+    private static void writeOriginal(DataOutputStream out, String startSha256, ObjectTarget target,
+            ObjectRef original) throws IOException {
+        target.requireMatches(original, MAX_OBJECT_BYTES);
+        out.write(digestBytes(startSha256));
+        ImmutableRootRefCodec.writeObject(out, original);
+    }
+
+    private static void requireQuery(String query) {
+        if (query == null || query.codePointCount(0, query.length()) > 128
+                || "system/root-recovery/v1".equals(query)) throw invalid();
+        encode(out -> text(out, query, MAX_QUERY_BYTES));
+    }
+
+    private static void requireEvent(UUID event) {
+        Objects.requireNonNull(event);
+        if (event.getLeastSignificantBits() == 0 && event.getMostSignificantBits() == 0) throw invalid();
+    }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid original query journal action");
+    }
+}

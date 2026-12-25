@@ -108,7 +108,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
   role:RootActorRole::Administrator,logical_id:"admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,
   root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]},
   directory_budget:DirectoryBudget{max_groups:1,max_scopes:1,max_transfers:1,max_actors:3,max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0},
-  receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:64*1024,used_count:0,used_bytes:0},
+  receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:64*1024,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0},
   max_group_records:512,max_group_bytes:16*1024*1024,unreleased_max_log_entries:128,unreleased_max_log_bytes:256*1024*1024,clock:now,
   archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"actual/root".into()},
   min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:8*1024*1024,max_leaf_bytes:8192};

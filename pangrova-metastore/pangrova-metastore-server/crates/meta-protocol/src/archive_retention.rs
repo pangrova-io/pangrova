@@ -230,7 +230,7 @@ mod tests{
   fn new()->Self{
    let root=ArchiveRoot::empty(SCOPE.to_vec()).unwrap();let policy=ArchiveRetentionPolicy{scope_id:SCOPE.to_vec(),safe_through_revision:8,safe_before:time(101),max_object_bytes:1024*1024,max_leaf_bytes:8192,min_hot_replay_millis:1000,min_archive_protection_millis:60000};
    let receipt=crate::execution_owner_model::fixture_bulk_capacity(OP.to_vec(),[3;32],8,time(100));
-   let raw=receipt.encode(32768).unwrap();let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:2,max_bytes:1024*1024,used_count:1,used_bytes:operation_receipt_storage_bytes(SCOPE,&receipt,32768).unwrap()};
+   let raw=receipt.encode(32768).unwrap();let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:2,max_bytes:1024*1024,used_count:1,used_bytes:operation_receipt_storage_bytes(SCOPE,&receipt,32768).unwrap(),reserved_count:0,reserved_bytes:0};
    let mut chunk=b"prefix".to_vec();chunk.extend(&raw);chunk.extend(b"suffix");
    let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:OP.to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:object(&transfer(0).namespace.key(b"cluster",SCOPE,1,super::super::transfer::SlotKind::Receipt).unwrap(),&chunk),offset:6,length:raw.len() as u64,receipt_sha256:sha(&raw)};
    let limits=policy.limits(&budget).unwrap();let old_path=read_path(&root,&transfer(0),SCOPE,OP,&mut NoProvider,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();

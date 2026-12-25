@@ -716,7 +716,7 @@ mod tests {
    let intent_sha256=intent.digest().unwrap();WorkerCommand{authority:WorkerAdmissionAuthority{certificate_sha256:[1;32],enrollment_revision:1,enrollment_sha256:[2;32],root_authority_epoch:1,registry_authority_epoch:route.authority_epoch,permanent_process_sha256:[3;32]},route,intent,intent_sha256,observed_at:t(at),activation_version:1,archive_evidence:None}
  }
  fn initial()->WorkerCommand{command(1,1,10,WorkerAction::Register{mode:RegisterMode::Initial,expected:None,registration:reg(1),lease_millis:10_000})}
- fn receipt_budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:1,max_receipt_payload:8192,max_count:100,max_bytes:1000000,used_count:0,used_bytes:0}}
+ fn receipt_budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:1,max_receipt_payload:8192,max_count:100,max_bytes:1000000,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0}}
  fn worker_budget(current:Option<&WorkerMember>,retired:Option<&WorkerRetiredIdentity>)->WorkerRegistryBudget{let mut b=WorkerRegistryBudget{max_lease_millis:60000,max_members:100,max_retired_identities:100,max_bytes:1<<30,used_members:0,used_retired_identities:0,used_bytes:0};if let Some(m)=current{b.used_members=1;b.used_bytes=member_storage_bytes(&route().scope_id,m).unwrap();}if let Some(r)=retired{b.used_retired_identities=1;b.used_bytes+=retired_storage_bytes(&route().scope_id,r).unwrap();}b}
  fn run(c:&WorkerCommand,current:Option<&WorkerMember>,receipt:Option<&WorkerReceipt>,retired:Option<&WorkerRetiredIdentity>,revision:u64)->WorkerPlan{
   plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current,receipt,prior_retired_identity:retired,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(current,retired)},c,revision).unwrap()
@@ -786,7 +786,7 @@ mod tests {
  #[test] fn new_worker_scope_provision_rejects_unserviceable_complete_receipt_policy(){
    use crate::{root_scope_model::{RootScopeSpec,RootScopeIntent,RegistryProvisionPolicy},immutable_root_ref::ObjectProvider,receipt_archive_model::transfer::ArchiveNamespace,coordinator_model::CoordinatorRegistryBudget};
    let min=ReceiptBudget{max_roster_anchors:1,max_receipt_payload:MAX_WORKER_MEMBER_RECEIPT_PAYLOAD as u32,
-      max_count:1,max_bytes:MAX_WORKER_MEMBER_RECEIPT_STORAGE,used_count:0,used_bytes:0};
+      max_count:1,max_bytes:MAX_WORKER_MEMBER_RECEIPT_STORAGE,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};
    let mut spec=RootScopeSpec{policy:RegistryProvisionPolicy::Worker{budget:worker_budget(None,None),watch_events:8},
       receipt_budget:min,archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],
       key_prefix:"fixture/worker".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,

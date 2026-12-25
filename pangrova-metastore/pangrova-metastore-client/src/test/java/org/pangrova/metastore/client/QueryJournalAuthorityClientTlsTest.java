@@ -1,0 +1,435 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptanceObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedEvent;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameClaim;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameObservation;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceResponse;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameResponse;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.QueryJournalEntered;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationReceipt;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationResponse;
+import org.pangrova.protocol.meta.v1.QueryJournalProgressOutcome;
+import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferResponse;
+import org.pangrova.protocol.meta.v1.ResolveQueryJournalRequest;
+import org.pangrova.protocol.meta.v1.ResolveQueryJournalResponse;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+/** Actual generated gRPC mutual TLS client fixture; not a claim of linked Rust or cloud provider. */
+final class QueryJournalAuthorityClientTlsTest {
+    @TempDir Path temporary;
+    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
+            ByteString.copyFromUtf8("system/execution-owner/v1").toByteArray(), 1, 1, 1);
+    private static final MetaRoute SOURCE_ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
+            ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final QueryJournalTransferPurpose LIVE =
+            QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER;
+    private static final UUID EVENT = UUID.fromString("08080808-0808-0808-0808-080808080808");
+    private static final String CONTENT = "06".repeat(32);
+    private static final String EVENT_ACCEPTANCE = "0c".repeat(32);
+
+    @Test
+    void exactSelectedStarterAndOriginalDeadlineAllowOnlyOneClaim() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var client = f.client.queryJournalAuthority(ROUTE);
+            var genuine = client.currentProviderActor(deadline, workflow);
+            var actor = client.requireProviderActor(genuine, workflow);
+            var draft = f.service.draft;
+            var selector = draft.selector();
+            var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedTransfer.class,
+                    client.readTransfer(selector, false, LIVE, deadline, workflow));
+            var action = QueryJournalIntentCodec.start(selector, actor, false, deadline);
+            var entered = assertInstanceOf(QueryJournalAuthorityClient.Entered.class, client.mutate(action, workflow));
+            assertEquals(QueryJournalIntentCodec.startCommitment(selector, actor, draft.target(), false, deadline),
+                    entered.claimStart(selector, genuine, selected, false, deadline, workflow));
+            assertThrows(IllegalStateException.class,
+                    () -> entered.claimStart(selector, genuine, selected, false, deadline, workflow));
+            var replay = assertInstanceOf(QueryJournalAuthorityClient.Committed.class,
+                    client.mutate(action, workflow));
+            assertEquals(entered.receipt(), replay.receipt());
+            var resolution = assertInstanceOf(QueryJournalAuthorityClient.Committed.class,
+                    client.resolve(action, deadline, workflow));
+            assertEquals(replay.receipt(), resolution.receipt());
+            assertEquals(2, f.service.mutations.get());
+        }
+    }
+
+    @Test
+    void changedCanonicalReservationAndMalformedEnteredNeverStartProvider() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var client = f.client.queryJournalAuthority(ROUTE);
+            var actor = client.requireProviderActor(client.currentProviderActor(deadline, workflow), workflow);
+            var selector = f.service.draft.selector();
+            f.service.mode = 1;
+            assertThrows(IllegalArgumentException.class,
+                    () -> client.readTransfer(selector, false, LIVE, deadline, workflow));
+            assertEquals(0, f.service.mutations.get());
+            f.service.mode = 2;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutate(QueryJournalIntentCodec.start(selector, actor, false, deadline), workflow))
+                    .getStatus().getCode());
+            assertEquals(1, f.service.mutations.get());
+        }
+    }
+
+    @Test
+    void lateExactAckUsesIndependentCustodyDeadlineAndNeverRestarts() throws Exception {
+        try (var f = new Fixture()) {
+            Instant expired = Instant.now().minusSeconds(1);
+            Instant custody = Instant.now().plusSeconds(20);
+            var workflow = workflow(custody);
+            var client = f.client.queryJournalAuthority(ROUTE);
+            var actor = client.requireProviderActor(client.currentProviderActor(custody, workflow), workflow);
+            var selector = f.service.draft.selector();
+            var target = f.service.draft.target();
+            var start = QueryJournalIntentCodec.start(selector, actor, false, expired);
+            assertThrows(StatusRuntimeException.class, () -> client.mutate(start, workflow));
+            assertEquals(0, f.service.mutations.get());
+            var original = new ObjectRef(target.target().acknowledged("exact-original-version"), CONTENT);
+            var ack = QueryJournalIntentCodec.acknowledge(selector, actor,
+                    QueryJournalIntentCodec.startCommitment(selector, actor, target, false, expired),
+                    target, original, false, custody);
+            f.service.mode = 3;
+            var known = assertInstanceOf(QueryJournalAuthorityClient.Committed.class,
+                    client.mutate(ack, workflow(custody)));
+            assertEquals(at(custody), known.receipt().getOriginalDeadline());
+            assertEquals(1, f.service.mutations.get());
+        }
+    }
+
+    @Test
+    void retainedFrameRequiresBothActualRoleSpecificChannelsAndExactOriginalReceipt() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var journal = f.issuerClient.queryJournalAuthority(ROUTE);
+            var provider = f.client.queryJournalAuthority(ROUTE);
+            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var actualProvider = provider.currentProviderActor(deadline, workflow);
+            var draft = f.service.draft;
+            var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
+                    journal.readAcceptance(SOURCE_ROUTE, draft.subject(), draft.idempotencySha256(),
+                            draft.requestFingerprint(), issuer, provider, actualProvider, deadline, workflow));
+            var verified = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptedFrame.class,
+                    provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            assertEquals(draft.owner().anchor().executionId(), verified.record().owner().queryId());
+            assertEquals("original-accepted", verified.record().accepted().reference().revision().versionId());
+            assertEquals(draft.idempotencySha256(), verified.record().originalKeySha256());
+            f.service.mode = 4;
+            assertThrows(StatusRuntimeException.class,
+                    () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            f.service.mode = 5;
+            assertThrows(StatusRuntimeException.class,
+                    () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            f.service.mode = 6;
+            assertThrows(StatusRuntimeException.class,
+                    () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            f.service.mode = 7;
+            assertThrows(StatusRuntimeException.class,
+                    () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            assertThrows(StatusRuntimeException.class,
+                    () -> journal.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
+            assertEquals(0, f.service.mutations.get());
+        }
+    }
+
+    private static final class FixtureService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
+        private final AtomicInteger mutations = new AtomicInteger();
+        private final QueryJournalIntentCodec.Draft draft = draft();
+        private String certificate;
+        private String issuerCertificate;
+        private int mode;
+
+        @Override
+        public void readCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            Instant now = Instant.now().minusMillis(5);
+            var route = request.getExecutionRoute();
+            var root = route.toBuilder().setScopeId(ByteString.copyFromUtf8("system/root-directory/v1"));
+            var actor = CurrentSourceActorObservation.newBuilder().setRoute(route).setRootRoute(root).setRegistryRoute(route)
+                    .setApplied(log()).setObservedAt(at(now)).setExpiresAt(at(now.plusSeconds(4)))
+                    .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER)
+                    .setCertificateSha256(bytes(certificate)).setEnrollmentRevision(3)
+                    .setEnrollmentSha256(bytes("a1".repeat(32))).setPermanentProcessSha256(bytes("a2".repeat(32)));
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(actor).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readQueryJournalTransfer(ReadQueryJournalTransferRequest request,
+                StreamObserver<ReadQueryJournalTransferResponse> out) {
+            Instant now = Instant.now().minusMillis(5);
+            var reserve = QueryJournalIntentCodec.reserve(draft, now.plusSeconds(30));
+            var policy = QueryJournalProviderPolicyObservation.newBuilder().setProvider(RootScopeArchivePolicy.Provider.S3)
+                    .setProviderScopeSha256(bytes("05".repeat(32))).setExactKeyPrefix("journal")
+                    .setSignerSha256(bytes("09".repeat(32))).setMaximumEventBytes(65536)
+                    .setProviderPolicySha256(bytes("11".repeat(32))).setProviderAcceptanceSha256(bytes("12".repeat(32)));
+            var value = QueryJournalTransferObservation.newBuilder().setExecutionRoute(request.getExecutionRoute())
+                    .setApplied(log()).setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
+                    .setPrimaryRevision(8).setPurpose(request.getPurpose()).setPhaseValue(1)
+                    .setQueryId(request.getQueryId()).setEventId(request.getEventId()).setTerminal(request.getTerminal())
+                    .setOriginalDraftSha256(request.getOriginalDraftSha256()).setProviderPolicy(policy)
+                    .setCanonicalOriginalReserveBody(mode == 1 ? ByteString.copyFromUtf8("changed")
+                            : reserve.canonicalOriginalBody())
+                    .setCanonicalImmutableTarget(ByteString.copyFrom(ImmutableRootRefCodec.encodeTarget(
+                            draft.target(), 65536))).setOriginalEventAcceptanceSha256(bytes(EVENT_ACCEPTANCE))
+                    .setOriginalLiveValidThrough(at(now.plusSeconds(30)));
+            out.onNext(ReadQueryJournalTransferResponse.newBuilder().setObservation(value).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readQueryJournalAcceptance(ReadQueryJournalAcceptanceRequest request,
+                StreamObserver<ReadQueryJournalAcceptanceResponse> out) {
+            Instant now = Instant.now().minusMillis(5);
+            var expires = at(now.plusSeconds(4));
+            var acceptance = acceptedEvent();
+            ByteString body = acceptedBody();
+            var claim = QueryJournalAcceptedFrameClaim.newBuilder().setSourceRoute(request.getSourceRoute())
+                    .setExecutionRoute(request.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
+                    .setExpiresAt(expires).setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                    .setQueryId(draft.owner().anchor().executionId()).setPrimaryRevision(8)
+                    .setOriginalIdempotencyKeySha256(request.getOriginalIdempotencyKeySha256())
+                    .setOriginalScopedRequestSha256(request.getOriginalScopedRequestSha256())
+                    .setOriginalIssuer(actor(request.getSourceRoute(), issuerCertificate,
+                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER, now))
+                    .setIntendedProvider(actor(request.getExecutionRoute(), certificate,
+                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER, now))
+                    .setCanonicalAcceptedBodySha256(bytes(Sha256Digests.sha256Hex(body.toByteArray())))
+                    .setAcceptedRefSha256(bytes(Sha256Digests.sha256Hex(acceptance.getCanonicalImmutableRef().toByteArray())))
+                    .setSealedToken(ByteString.copyFromUtf8("fixture-opaque-token"));
+            var selected = QueryJournalAcceptanceObservation.newBuilder().setSourceRoute(request.getSourceRoute())
+                    .setExecutionRoute(request.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
+                    .setObservationExpiresAt(expires).setPrimaryRevision(8).setTenant(request.getTenant())
+                    .setPrincipal(request.getPrincipal()).setQueryId(draft.owner().anchor().executionId())
+                    .setOriginalIdempotencyKeySha256(request.getOriginalIdempotencyKeySha256())
+                    .setOriginalScopedRequestSha256(request.getOriginalScopedRequestSha256()).setMaximumEventBytes(65536)
+                    .setOriginalRetentionMs(draft.retentionMillis()).setExplicitKey(draft.explicitKey())
+                    .setCanonicalOriginalAcceptedBody(body).setAccepted(acceptance).setFrameClaim(claim);
+            out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(selected).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readQueryJournalAcceptedFrame(ReadQueryJournalAcceptedFrameRequest request,
+                StreamObserver<ReadQueryJournalAcceptedFrameResponse> out) {
+            var claim = request.getOriginalClaim();
+            Instant now = Instant.now().minusMillis(5);
+            var accepted = acceptedEvent();
+            var value = QueryJournalAcceptedFrameObservation.newBuilder().setSourceRoute(claim.getSourceRoute())
+                    .setExecutionRoute(claim.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
+                    .setObservationExpiresAt(claim.getExpiresAt()).setPrimaryRevision(8).setAccepted(accepted)
+                    .setCanonicalOriginalAcceptedBody(acceptedBody())
+                    .setProviderPolicy(QueryJournalProviderPolicyObservation.newBuilder()
+                            .setProvider(RootScopeArchivePolicy.Provider.S3).setProviderScopeSha256(bytes("05".repeat(32)))
+                            .setExactKeyPrefix("journal").setSignerSha256(bytes("09".repeat(32)))
+                            .setMaximumEventBytes(65536).setProviderPolicySha256(bytes("11".repeat(32)))
+                            .setProviderAcceptanceSha256(bytes("12".repeat(32))));
+            if (mode == 5) value.setApplied(log().toBuilder().setTerm(9).setNodeId(9));
+            if (mode == 6) value.setApplied(log().toBuilder().setTerm(0).setIndex(21));
+            if (mode == 7) value.setApplied(log().toBuilder().setNodeId(0).setIndex(21));
+            if (mode == 4) value.setAccepted(accepted.toBuilder().setTimestampMs(99));
+            out.onNext(ReadQueryJournalAcceptedFrameResponse.newBuilder().setObservation(value).build());
+            out.onCompleted();
+        }
+
+        private QueryJournalAcceptedEvent acceptedEvent() {
+            try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
+                ImmutableRootRefCodec.writeObject(out, new ObjectRef(
+                        draft.target().target().acknowledged("original-accepted"), CONTENT));
+                return QueryJournalAcceptedEvent.newBuilder().setEventId(bytes("08".repeat(16)))
+                        .setTimestampMs(draft.timestampMillis()).setCanonicalImmutableRef(ByteString.copyFrom(bytes.toByteArray()))
+                        .setOriginalEventAcceptanceSha256(bytes(EVENT_ACCEPTANCE)).build();
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        private ByteString acceptedBody() {
+            try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
+                SourceCatalogIntentCodec.writeOwner(out, draft.owner());
+                SourceIssuerIntentCodec.writeOwner(out, draft.subject());
+                out.write(HexFormat.of().parseHex(draft.idempotencySha256()));
+                out.write(HexFormat.of().parseHex(draft.requestFingerprint()));
+                out.write(HexFormat.of().parseHex(draft.admissionSha256()));
+                out.writeByte(0);
+                out.writeBoolean(draft.explicitKey());
+                out.writeLong(draft.retentionMillis());
+                SourceIssuerIntentCodec.writeUuid(out, draft.eventId());
+                out.writeLong(draft.timestampMillis());
+                ImmutableRootRefCodec.writeObject(out, new ObjectRef(
+                        draft.target().target().acknowledged("original-accepted"), CONTENT));
+                out.write(HexFormat.of().parseHex(EVENT_ACCEPTANCE));
+                out.writeByte(0);
+                return ByteString.copyFrom(bytes.toByteArray());
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        private static CurrentSourceActorObservation actor(ReadRoute route, String cert, RootEnrollmentRole role,
+                Instant now) {
+            return CurrentSourceActorObservation.newBuilder().setRoute(route)
+                    .setRootRoute(route.toBuilder().setScopeId(ByteString.copyFromUtf8("system/root-directory/v1")))
+                    .setRegistryRoute(route).setApplied(log()).setObservedAt(at(now)).setExpiresAt(at(now.plusSeconds(4)))
+                    .setRole(role).setCertificateSha256(bytes(cert)).setEnrollmentRevision(3)
+                    .setEnrollmentSha256(bytes("a1".repeat(32))).setPermanentProcessSha256(bytes("a2".repeat(32))).build();
+        }
+
+        @Override
+        public void mutateQueryJournal(QueryJournalMutationRequest request,
+                StreamObserver<QueryJournalMutationResponse> out) {
+            int count = mutations.incrementAndGet();
+            var receipt = receipt(request, mode == 3 ? 4 : 3);
+            if (mode == 2) receipt = receipt.toBuilder().setIntentSha256(bytes("44".repeat(32))).build();
+            var response = QueryJournalMutationResponse.newBuilder();
+            if (count == 1 && mode != 3) response.setEntered(QueryJournalEntered.newBuilder().setReceipt(receipt));
+            else response.setReceipt(receipt);
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void resolveQueryJournal(ResolveQueryJournalRequest request,
+                StreamObserver<ResolveQueryJournalResponse> out) {
+            out.onNext(ResolveQueryJournalResponse.newBuilder().setReceipt(receipt(request.getOriginal(), 3)).build());
+            out.onCompleted();
+        }
+
+        private QueryJournalMutationReceipt receipt(QueryJournalMutationRequest request, int action) {
+            return QueryJournalMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
+                    .setAppliedRevision(9).setProgress(QueryJournalProgressOutcome.newBuilder().setActionValue(action)
+                            .setQueryId(draft.owner().anchor().executionId())
+                            .setEventId(bytes("08".repeat(16))).setPrimarySha256(bytes("13".repeat(32)))).build();
+        }
+    }
+
+    private final class Fixture implements AutoCloseable {
+        private final TestTlsAuthority authority;
+        private final io.grpc.Server server;
+        private final MetaClient client;
+        private final MetaClient issuerClient;
+        private final FixtureService service = new FixtureService();
+
+        Fixture() throws Exception {
+            authority = new TestTlsAuthority(temporary);
+            var serverIdentity = authority.issue("meta", "localhost", false);
+            var clientIdentity = authority.issue("journal-provider", "localhost", false);
+            var issuerIdentity = authority.issue("authentication-issuer", "localhost", false);
+            service.issuerCertificate = fingerprint(issuerIdentity.certificateChain());
+            service.certificate = fingerprint(clientIdentity.certificateChain());
+            var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
+                    serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
+                    .clientAuth(ClientAuth.REQUIRE).build();
+            server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                    .sslContext(ssl).addService(service).addService(new SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase() {
+                        @Override
+                        public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
+                                StreamObserver<ReadCurrentSourceActorResponse> out) {
+                            var selected = FixtureService.actor(request.getRoute(), service.issuerCertificate,
+                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
+                                    Instant.now().minusMillis(5));
+                            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(selected).build());
+                            out.onCompleted();
+                        }
+                    }).build().start();
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+                    authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
+                    fingerprint(serverIdentity.certificateChain())));
+            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1},
+                    new byte[]{2}, authority.root(), issuerIdentity.certificateChain(), issuerIdentity.privateKey(),
+                    fingerprint(serverIdentity.certificateChain())));
+        }
+
+        @Override public void close() throws Exception {
+            client.close();
+            issuerClient.close();
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    private static QueryJournalIntentCodec.Draft draft() {
+        var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "coord", "inc", 5,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(100)), "04".repeat(32), 6);
+        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "05".repeat(32),
+                "journal/" + Sha256Digests.sha256Hex("query") + "/"
+                        + EVENT.toString().replace("-", "") + "/" + CONTENT + ".json", 42), CONTENT);
+        return new QueryJournalIntentCodec.Draft(owner, new SourceIssuerIntentCodec.Owner("tenant", "writer"),
+                "07".repeat(32), "09".repeat(32), "0a".repeat(32), Optional.empty(), true, 600_000,
+                EVENT, 11_000, EVENT_ACCEPTANCE, target);
+    }
+
+    private static String fingerprint(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
+        }
+    }
+
+    private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+    private static RaftLogId log() { return RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(20).build(); }
+    private static MetaCallDeadline workflow(Instant deadline) {
+        return MetaCallDeadline.start(deadline, Duration.ofSeconds(10));
+    }
+    private static AnchorInstant at(Instant instant) {
+        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
+    }
+}

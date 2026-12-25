@@ -41,6 +41,16 @@ pub fn stage(view:&ReadView<'_>,g:u64,command:&ScopeRecoveryReleaseCommand,appli
   let verified=match VerifiedSourceBootstrap::qualify(receipt,&pending,&policy,previous,provider){Ok(v)=>v,Err(_)=>return Ok(rejected(Reject::StaleProof))};
   Some(super::source_scope_activation::prepare_source_scope_activation(view,g,previous,now,&policy,&pending,&verified,provider)?)
  }else{None};
+ // The original dedicated journal provider qualification must have
+ // existed in the exact recovered all-voter cut before execution admission.
+ let journal_qualification=if pending.route.scope_id==root_directory_model::EXECUTION_OWNER_SCOPE{
+  let key=meta_protocol::query_journal_provider::query_journal_provider_key(g).map_err(err)?;
+  let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return Ok(rejected(Reject::NotReady))};
+  let(revision,authority)=meta_protocol::query_journal_provider::QueryJournalProviderAuthority::decode(&raw).map_err(err)?;
+  prior(revision,previous.index)?;
+  if revision>proof.backup.applied().index||authority.verify_selected(provider).is_err(){return Ok(rejected(Reject::StaleProof))}
+  Some((key,raw))
+ }else{None};
  let retained_through=proof.backup.minimum_retained_through().min(proof.acks.iter().map(|a|a.retained_through).min().ok_or_else(||err("empty voter recovery proof"))?);
  let authorization_valid_through=roster.roster.minimum_expiry;if authorization_valid_through<=now{return Ok(rejected(Reject::PermissionDenied))}
  let qualification=ScopeRecoveryQualified{route:pending.route.clone(),created:pending.created,activated:applied,floor_applied:proof.backup.applied(),membership:group.membership_log_id,stable_route_sha256:ScopeRecoveryQualified::stable_route_sha256(&scope).map_err(err)?,retained_through,authorization_valid_through,proof_sha256:digest};let qualification_value=qualification.encode().map_err(err)?;
@@ -53,6 +63,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,command:&ScopeRecoveryReleaseCommand,appli
  batch.compare(Family::HardState,ROOT_GENESIS_KEY,Some(&marker_raw)).map_err(err)?;for(k,v)in [(pending_key.as_slice(),pending_raw.as_slice()),(directory_scope_key.as_slice(),directory_scope_raw.as_slice()),(root_key.as_slice(),root_raw.as_slice()),(group_key.as_slice(),group_raw.as_slice()),(rb_key.as_slice(),rb_raw.as_slice()),(sb_key.as_slice(),sb_raw.as_slice()),(clock_key.as_slice(),clock_raw.as_slice()),(directory_key.as_slice(),directory_raw.as_slice()),(policy_key.as_slice(),policy_raw.as_slice()),(backup_key.as_slice(),backup_raw.as_slice()),(transfer_key.as_slice(),transfer_raw.as_slice()),(floor_key.as_slice(),floor_raw.as_slice())]{batch.compare(Family::State,k,Some(v)).map_err(err)?;}
  batch.compare(Family::State,&qualified_key,None).map_err(err)?;
  if let Some(source)=source_activation{source.compare_selected(batch)?;}
+ if let Some((key,raw))=journal_qualification{batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;}
  roster.stage(batch,&qualification)?;
  batch.put(Family::State,&directory_scope_key,&scope_value).map_err(err)?;batch.put(Family::State,&qualified_key,&qualification_value).map_err(err)?;batch.put(Family::State,&floor_key,&floor_value).map_err(err)?;batch.delete(Family::State,&pending_key).map_err(err)?;batch.put(Family::State,&clock_key,&state_model::encode_clock(now,applied.index).map_err(err)?).map_err(err)?;
  Ok(TypedResponse::ControlApplied{applied_revision:applied.index})

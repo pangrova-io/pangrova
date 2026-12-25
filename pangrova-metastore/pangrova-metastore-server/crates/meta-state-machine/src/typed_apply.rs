@@ -64,6 +64,10 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     let revision=applied.index;let previous=previous_id.map(|v|v.index);
     limits.validate()?;
     if let TypedCommand::FloorAdvance(c)=command{return super::floor_advance_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits);}
+    if let TypedCommand::QueryJournal(c)=command{
+      if matches!(&c.intent,meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{..}){return super::source_authority_apply::query_journal_apply::stage_pending_qualification(view,generation,previous_id,applied,c,batch,snapshot_limits,provider)}
+      return super::source_authority_apply::query_journal_apply::stage_query_journal(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);
+    }
     if let TypedCommand::ExecutionOwner(c)=command{return super::execution_owner_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
     if let TypedCommand::RootRecoveryAnchor(c)=command{return super::root_recovery_anchor_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::CoordinatorMembership(c)=command{return super::coordinator_membership_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership,limits.scan_bytes);}

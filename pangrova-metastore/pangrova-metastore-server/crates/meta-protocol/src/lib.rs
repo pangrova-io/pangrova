@@ -84,3 +84,9 @@ pub mod source_bootstrap_command;
 pub mod floor_advance;
 
 pub mod local_scope_roster;
+
+pub mod query_journal_acceptance;
+pub mod query_journal_provider;
+pub mod query_journal_command;
+
+pub mod original_transfer_cuts;

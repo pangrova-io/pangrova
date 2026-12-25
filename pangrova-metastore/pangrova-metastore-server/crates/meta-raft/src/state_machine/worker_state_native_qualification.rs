@@ -87,7 +87,7 @@ impl Fixture{
   let mut root=qualify_initial_root(&db,&mut sm,&self.placement,self.entry.membership,self.apply,self.snapshot).await;
   let spec=RootScopeSpec{policy:RegistryProvisionPolicy::Worker{budget:WorkerRegistryBudget{max_lease_millis:60000,max_members:4,
     max_retired_identities:4,max_bytes:8*1024*1024,used_members:0,used_retired_identities:0,used_bytes:0},watch_events},
-    receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0},
+    receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0},
     archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[19;32],key_prefix:"fixture/worker".into()},
     min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
   let pending=begin_scope(&db,&mut sm,&self.placement,&mut root,spec,b"create-worker-registry".to_vec()).await;

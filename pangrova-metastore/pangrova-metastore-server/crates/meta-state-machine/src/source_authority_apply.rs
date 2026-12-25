@@ -24,6 +24,8 @@ use meta_storage::{ReadView,AtomicBatch,Family};
 use std::{io,collections::{BTreeMap,BTreeSet}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev==0||rev>previous{return Err(err("source authority record revision outside pinned boundary"))}Ok(())}
+#[path="query_journal_apply.rs"]
+pub(crate) mod query_journal_apply;
 struct Selected<'a,'b>{view:&'a ReadView<'b>,generation:u64,previous:u64,raw:BTreeMap<(Family,Vec<u8>),Option<Vec<u8>>>,bytes:usize,max_records:usize,max_bytes:usize,exhausted:bool,membership:meta_protocol::storage_model::PersistedStoredMembership,applied:meta_protocol::storage_model::PersistedLogId}
 impl<'a,'b> Selected<'a,'b>{
  fn at_prior(view:&'a ReadView<'b>,generation:u64,prior:meta_protocol::storage_model::PersistedLogId,
@@ -55,7 +57,8 @@ impl<'a,'b> Selected<'a,'b>{
  }
  fn catalog_record(&mut self,key:Vec<u8>)->io::Result<Option<(u64,CatalogCell)>>{
   let Some(raw)=self.get(key.clone())?else{return Ok(None)};
-  let(rev,v)=CatalogCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected catalog key/body mismatch"))}Ok(Some((rev,v)))
+  let(rev,v)=CatalogCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
+  if let CatalogCell::ConfigTransfer(t)=&v{t.require_at(self.applied).map_err(err)?;}if v.key(self.generation).map_err(err)?!=key{return Err(err("selected catalog key/body mismatch"))}Ok(Some((rev,v)))
  }
  fn session(&mut self,key:Vec<u8>)->io::Result<Option<SqlSessionCell>>{Ok(self.session_record(key)?.map(|(_,cell)|cell))}
  fn session_record(&mut self,key:Vec<u8>)->io::Result<Option<(u64,SqlSessionCell)>>{
@@ -88,7 +91,7 @@ impl<'a,'b> Selected<'a,'b>{
   let expected=RootActorProcess::for_actor(actor).map_err(err)?;
   let Some(raw)=self.get(expected.key(self.generation).map_err(err)?)?else{return Ok(false)};
   let(rev,current)=RootActorProcess::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
-  Ok(rev<=enrollment_revision&&current==expected)
+  Ok(current==expected&&if actor.active{rev==enrollment_revision}else{rev<enrollment_revision})
  }
  fn issuer(&mut self,cert:[u8;32])->io::Result<Option<(RootActorEnrollment,u64,MetaScopeRoute)>>{
   let Some((root,_))=self.active_route(ROOT_DIRECTORY_SCOPE)?else{return Ok(None)};
@@ -115,10 +118,13 @@ impl<'a,'b> Selected<'a,'b>{
   Ok(proof.require_selected(role,&root,&registry,target,&raw,&process,prior_id).is_ok())
  }
  fn ddl_owner(&mut self,expected:&source_publication_model::DdlExecutionOwner,target:&MetaScopeRoute,clock:meta_protocol::command_model::InstantValue)->io::Result<Option<OwnedDdl>>{
-  if !self.coordinator_owner(expected.coordinator_certificate_sha256,expected.coordinator_enrollment_revision,&expected.owner_id,&expected.owner_incarnation,target,clock)?{return Ok(None)}
+  self.ddl_owner_purpose(expected,target,clock,CoordinatorPurpose::ExistingExecutionRead)
+ }
+ fn ddl_owner_purpose(&mut self,expected:&source_publication_model::DdlExecutionOwner,target:&MetaScopeRoute,clock:meta_protocol::command_model::InstantValue,purpose:CoordinatorPurpose)->io::Result<Option<OwnedDdl>>{
+  let Some(member_expires_at)=self.coordinator_owner_purpose(expected.coordinator_certificate_sha256,expected.coordinator_enrollment_revision,&expected.owner_id,&expected.owner_incarnation,target,clock,purpose)?else{return Ok(None)};
   let Some((execution_route,_))=self.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)?else{return Ok(None)};
   let Some(anchor)=self.original_execution_anchor(&expected.execution_id,&expected.owner_id,&expected.owner_incarnation,expected.fence)?else{return Ok(None)};
-  let owned=OwnedDdl{owner:expected.clone(),anchor,execution_route};
+  let owned=OwnedDdl{owner:expected.clone(),anchor,execution_route,member_expires_at};
   if owned.current().require(expected,target,clock).is_err(){return Ok(None)}Ok(Some(owned))
  }
  fn catalog_config_actor(&mut self,expected:&catalog::CatalogConfigActor,target:&MetaScopeRoute)->io::Result<bool>{
@@ -132,24 +138,28 @@ impl<'a,'b> Selected<'a,'b>{
  }
  fn coordinator_owner(&mut self,cert:[u8;32],expected_revision:u64,owner:&str,incarnation:&str,target:&MetaScopeRoute,
     now:meta_protocol::command_model::InstantValue)->io::Result<bool>{
-  let Some((root,_))=self.active_route(ROOT_DIRECTORY_SCOPE)?else{return Ok(false)};
-  let Some((registry,_))=self.active_route(COORDINATOR_REGISTRY_SCOPE)?else{return Ok(false)};
-  if root.group_id!=target.group_id||registry.group_id!=target.group_id{return Ok(false);}
-  let Some(raw)=self.get(root_directory_model::actor_enrollment_key(self.generation,cert).map_err(err)?)?else{return Ok(false)};
+  Ok(self.coordinator_owner_purpose(cert,expected_revision,owner,incarnation,target,now,CoordinatorPurpose::ExistingExecutionRead)?.is_some())
+ }
+ fn coordinator_owner_purpose(&mut self,cert:[u8;32],expected_revision:u64,owner:&str,incarnation:&str,target:&MetaScopeRoute,
+    now:meta_protocol::command_model::InstantValue,purpose:CoordinatorPurpose)->io::Result<Option<meta_protocol::command_model::InstantValue>>{
+  let Some((root,_))=self.active_route(ROOT_DIRECTORY_SCOPE)?else{return Ok(None)};
+  let Some((registry,_))=self.active_route(COORDINATOR_REGISTRY_SCOPE)?else{return Ok(None)};
+  if root.group_id!=target.group_id||registry.group_id!=target.group_id{return Ok(None);}
+  let Some(raw)=self.get(root_directory_model::actor_enrollment_key(self.generation,cert).map_err(err)?)?else{return Ok(None)};
   let(rev,actor)=RootActorEnrollment::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
-  if !self.actor_process(&actor,rev)?||rev!=expected_revision||actor.logical_id!=owner||actor.process_incarnation!=incarnation||!actor.permits_coordinator_read(&root,&registry,target,cert){return Ok(false);}
-  let Some(raw)=self.get(coordinator_model::member_key(self.generation,owner).map_err(err)?)?else{return Ok(false)};
+  if !self.actor_process(&actor,rev)?||rev!=expected_revision||actor.logical_id!=owner||actor.process_incarnation!=incarnation||!actor.permits_coordinator_read(&root,&registry,target,cert){return Ok(None);}
+  let Some(raw)=self.get(coordinator_model::member_key(self.generation,owner).map_err(err)?)?else{return Ok(None)};
   let(rev,member)=CoordinatorMembershipCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
-  let Some(raw)=self.get_family(Family::Auxiliary,coordinator_model::credential_key(self.generation,cert).map_err(err)?)?else{return Ok(false)};
+  let Some(raw)=self.get_family(Family::Auxiliary,coordinator_model::credential_key(self.generation,cert).map_err(err)?)?else{return Ok(None)};
   let(rev,index)=CoordinatorCredentialIndex::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
-  let Some(raw)=self.get(state_model::clock_key(self.generation,COORDINATOR_REGISTRY_SCOPE).map_err(err)?)?else{return Ok(false)};
+  let Some(raw)=self.get(state_model::clock_key(self.generation,COORDINATOR_REGISTRY_SCOPE).map_err(err)?)?else{return Ok(None)};
   let(clock_rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(clock_rev,self.previous)?;
   let identity=&member.member.fence.identity;
   let verified=VerifiedCoordinatorActor{fence:index.fence.clone(),membership_route:registry.clone(),authorized_route:target.clone()};
   if identity.coordinator_id!=owner||identity.incarnation!=incarnation||member.enrollment.enrollment_revision!=expected_revision
     ||now<floor||member.require_clock_floor(floor).is_err()||index.require_current(&member,&registry,cert).is_err()
-    ||coordinator_model::check_actor(&member.member,&verified,&registry,target,now,CoordinatorPurpose::ExistingExecutionRead,None).is_err(){return Ok(false);}
-  Ok(true)
+    ||coordinator_model::check_actor(&member.member,&verified,&registry,target,now,purpose,None).is_err(){return Ok(None);}
+  Ok(Some(member.member.expires_at))
  }
  fn original_execution_anchor(&mut self,execution:&str,owner:&str,incarnation:&str,fence:i64)->io::Result<Option<AnchorState>>{
   if state_model::execution_owner_scope(execution).map_err(err)?!=meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE{return Ok(None)}
@@ -209,7 +219,7 @@ impl<'a,'b> Selected<'a,'b>{
   for ((family,key),raw) in &self.raw{batch.compare(*family,key,raw.as_deref()).map_err(err)?;}Ok(())
  }
 }
-struct OwnedDdl{owner:source_publication_model::DdlExecutionOwner,anchor:AnchorState,execution_route:MetaScopeRoute}
+struct OwnedDdl{owner:source_publication_model::DdlExecutionOwner,anchor:AnchorState,execution_route:MetaScopeRoute,member_expires_at:meta_protocol::command_model::InstantValue}
 impl OwnedDdl{fn current(&self)->source_publication_model::CurrentDdlOwner<'_>{source_publication_model::CurrentDdlOwner{identity:&self.owner,anchor:&self.anchor,execution_route:&self.execution_route}}}
 struct OwnedAcl{tenant:TenantAuthority,membership:TenantMembership,direct_roles:DirectRoleAssignments,grants:Vec<RoleGrants>}
 impl OwnedAcl{
@@ -892,7 +902,33 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let head=match selected.session(sql::sql_head_key(g,session_id).map_err(err)?)?{None=>None,Some(SqlSessionCell::Head(h))=>Some(h),_=>return Err(err("original SQL head kind mismatch"))};
    let selected_revision=match selected.session(sql::sql_revision_key(g,session_id,selected_rev).map_err(err)?)?{None=>None,Some(SqlSessionCell::Revision(r))=>Some(r),_=>return Err(err("original SQL revision kind mismatch"))};
    let Some(SqlSessionCell::TenantRoster(roster))=selected.session(sql::sql_tenant_roster_key(g,&i.actor.owner.tenant).map_err(err)?)?else{deny!()};
-   let current=CurrentSqlMutation{issuer,activation_version:activation,head:head.as_ref(),selected_revision:selected_revision.as_ref(),open_index:open_index.as_ref(),tenant_roster:&roster};
+   // A new SET requires the actual same admitted query journal, not only
+   // the current authenticated session and its provisional frozen admission.
+   // Exact known receipt replay remains independent of new execution authority.
+   let assignment=if old.is_none(){
+    if let SqlSessionMutation::Set{execution_owner,assignment_operation_id,..}=&i.mutation{
+     use meta_protocol::{query_journal_acceptance as journal,query_journal_provider as journal_provider};
+     let Some(owned)=selected.ddl_owner(execution_owner,&route,clock)?else{deny!()};
+     let Some(raw)=selected.get(meta_protocol::execution_owner_model::budget_key(g).map_err(err)?)?else{deny!()};
+     let(budget_rev,budget)=meta_protocol::execution_owner_model::ExecutionOwnerBudget::decode(&raw).map_err(err)?;prior(budget_rev,prev)?;
+     let Some(raw)=selected.get(journal_provider::query_journal_provider_key(g).map_err(err)?)?else{deny!()};
+     let(policy_rev,journal_policy)=journal_provider::QueryJournalProviderAuthority::decode(&raw).map_err(err)?;prior(policy_rev,prev)?;
+     if journal_policy.policy.maximum_event_bytes!=budget.max_journal_event_bytes||
+       journal_policy.verify_selected(provider).is_err(){deny!();}
+     let Some(raw)=selected.get(journal::query_acceptance_key(g,&execution_owner.execution_id).map_err(err)?)?else{deny!()};
+     let(record_rev,record)=journal::QueryJournalRecord::decode(&raw,budget.max_journal_event_bytes).map_err(err)?;prior(record_rev,prev)?;
+     let Some(accepted)=record.active_accepted()else{deny!()};
+     if record.query_id()!=execution_owner.execution_id||accepted.subject!=i.actor.owner{deny!();}
+     let Some(raw)=selected.get_family(Family::Auxiliary,journal::query_idempotency_key(g,&accepted.subject.principal,accepted.idempotency_key_sha256).map_err(err)?)?else{deny!()};
+     let(index_rev,index)=journal::QueryJournalIdempotency::decode(&raw).map_err(err)?;prior(index_rev,prev)?;if index_rev!=record_rev{deny!();}
+     let Some((admission_rev,admission))=selected.admission_record(assignment_operation_id)?else{deny!()};prior(admission_rev,prev)?;
+     Some((record,index,admission,owned,budget.max_journal_event_bytes))
+    }else{None}
+   }else{None};
+   let accepted_assignment=match assignment.as_ref(){None=>None,Some((record,index,admission,owned,max))=>{
+    let Some(accepted)=record.active_accepted()else{deny!()};
+    Some(meta_protocol::query_journal_acceptance::CurrentAcceptedSessionAssignment{accepted,index,admission,current_owner:owned.current(),max_event_bytes:*max})}};
+   let current=CurrentSqlMutation{issuer,activation_version:activation,head:head.as_ref(),selected_revision:selected_revision.as_ref(),open_index:open_index.as_ref(),tenant_roster:&roster,accepted_assignment:accepted_assignment.as_ref()};
    let Ok(plan)=cmd.plan_sql_session(&current,old,revision)else{deny!()};
    // New revision/open index must be absent prior, not merely omitted from
    // selected inputs. Compare exact original cell currently present/absent.
@@ -962,7 +998,7 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
        provider_policy:&scope_policy.catalog_config_provider,provider_acceptance_sha256:config.acceptance_sha256(&scope_policy).map_err(err)?,provider_actor};
    if i.require_subject(&proof,&route).is_err(){deny!();}
    let decision=gate_here!();let old=old_receipt(&decision)?;
-   let Ok((cells,delete,entered_now,receipt))=cmd.plan_catalog(&proof,old,revision,activation)else{deny!()};
+   let Ok((cells,delete,entered_now,receipt))=cmd.plan_catalog(&proof,old,applied,activation)else{deny!()};
    if old.is_none(){
     for cell in &cells{if let CatalogCell::Current(descriptor)=cell{
      if catalog_watch.replace((descriptor.name.clone(),descriptor.incarnation.clone(),descriptor.revision,descriptor.commitment().map_err(err)?)).is_some(){return Err(err("one catalog save changed multiple current descriptors"))}
@@ -1088,7 +1124,7 @@ mod physical_authority_tests {
     parent_id:None,coverage:CoverageRange::SingletonSystem,home_group_id:b"group".to_vec(),owner_epoch:1,directory_revision:1,
     authority_epoch:9,state:RouteState::Active,transfer_id:None};
   let root_scope=scope(ROOT_DIRECTORY_SCOPE);let registry_scope=scope(COORDINATOR_REGISTRY_SCOPE);
-  let target_scope=scope(SECURITY_SOURCE_PUBLICATION_SCOPE);
+  let target_scope=scope(SECURITY_SOURCE_PUBLICATION_SCOPE);let execution_scope=scope(root_directory_model::EXECUTION_OWNER_SCOPE);let execution=execution_scope.binding().unwrap();
   let registry=registry_scope.binding().unwrap();let target=target_scope.binding().unwrap();
   let group=GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),replica_nodes:vec![ReplicaNode{
     placement:GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),node_id:1,storage_generation:1},
@@ -1097,7 +1133,7 @@ mod physical_authority_tests {
   let membership=PersistedStoredMembership{log_id:Some(id),membership:PersistedMembership{configs:vec![vec![1]],nodes:vec![(1,"node:1".into())]}};
   let cert=[3;32];let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cert,
     role:RootActorRole::Coordinator,logical_id:"owner".into(),process_incarnation:"inc".into(),worker_admission_domain_id:None,
-    root_authority_epoch:9,registry_authority_epoch:9,active:true,allowed_scopes:vec![registry.scope_id.clone(),target.scope_id.clone()]};
+    root_authority_epoch:9,registry_authority_epoch:9,active:true,allowed_scopes:vec![registry.scope_id.clone(),execution.scope_id.clone(),target.scope_id.clone()]};
   let process=RootActorProcess::for_actor(&actor).unwrap();
   let registered=coordinator_model::register(&registry,None,None,CoordinatorRegistration{identity:CoordinatorIdentity{
     coordinator_id:"owner".into(),incarnation:"inc".into()},host:"host".into(),http_port:8080,capabilities:None},
@@ -1110,7 +1146,7 @@ mod physical_authority_tests {
   let credential=CoordinatorCredentialIndex{certificate_sha256:cert,fence:member.fence,retired:false};
   let credential_key=coordinator_model::credential_key(1,cert).unwrap();let clock_key=state_model::clock_key(1,COORDINATOR_REGISTRY_SCOPE).unwrap();
   let mut b=AtomicBatch::new(limits);
-  for scope in [root_scope,registry_scope,target_scope]{
+  for scope in [root_scope,registry_scope,target_scope,execution_scope]{
    b.put(Family::State,&root_directory_model::scope_key(1,&scope.stable_scope_id).unwrap(),&scope.encode().unwrap()).unwrap();
    b.put(Family::State,&state_model::route_key(1,&scope.stable_scope_id).unwrap(),&state_model::encode_route(&scope.binding().unwrap(),1,5).unwrap()).unwrap();
    if scope.stable_scope_id!=ROOT_DIRECTORY_SCOPE{
@@ -1155,7 +1191,7 @@ mod physical_authority_tests {
   };
   assert!(!actual_gate(prior_id));
   // A byte-exact hot original receipt must not be disclosed by a future
-  // selected route. Exercise the actual stage entrypoint, then commit only
+  // selected route. Exercise both actual stage entrypoints, then commit only
   // the enclosing test marker and confirm original rows are untouched.
   let root_route=scope(ROOT_DIRECTORY_SCOPE).binding().unwrap();
   let transport=|route:&MetaScopeRoute|meta_protocol::source_transport_model::SourceTransportActor::from_selected(
@@ -1166,19 +1202,34 @@ mod physical_authority_tests {
   command.intent_sha256=command.digest().unwrap();command.validate().unwrap();
   let source_receipt=OperationReceipt::SourceAuthority(SourceAuthorityReceipt{operation_id:command.operation_id.clone(),intent_sha256:command.intent_sha256,applied_revision:6,absolute_deadline:command.absolute_deadline,outcome:SourceOutcome::RevokedInsert{removed_count:1,authorization_revision:2,recorded_at:t(2)}});
   let source_key=state_model::receipt_key(1,&target.scope_id,&command.operation_id).unwrap();let source_raw=source_receipt.encode(32768).unwrap();
-
+  use meta_protocol::{query_journal_acceptance::QueryJournalDraft,query_journal_command::{QueryJournalCommand,QueryJournalIntent,QueryJournalReceipt,QueryJournalOutcome},immutable_root_ref::{ImmutableObjectTarget,ObjectProvider}};
+  let intent=QueryJournalIntent::Reserve(QueryJournalDraft{owner,subject:sql::SqlOwner{tenant:"tenant".into(),principal:"owner".into()},idempotency_key_sha256:[12;32],request_fingerprint:[13;32],sql_admission_sha256:[14;32],assignment_statement_sha256:None,explicit_key:true,retention_ms:1000,event_id:[15;16],timestamp_ms:2000,acceptance_sha256:[16;32],target:ImmutableObjectTarget{provider:ObjectProvider::S3,scope_sha256:[17;32],object_key:"journal/query/event".into(),size_bytes:32,content_sha256:[18;32]}});
+  let journal=QueryJournalCommand{route:execution.clone(),operation_id:intent.operation_id().unwrap(),intent_sha256:QueryJournalCommand::intent_digest(&intent,t(15)).unwrap(),absolute_deadline:t(15),observed_at:t(3),activation_version:5,transport:transport(&execution),archive_evidence:None,intent};
+  journal.validate().unwrap();
+  let journal_receipt=OperationReceipt::QueryJournal(QueryJournalReceipt{operation_id:journal.operation_id.clone(),intent_sha256:journal.intent_sha256,absolute_deadline:journal.absolute_deadline,applied_revision:6,outcome:QueryJournalOutcome::Progress{action:2,query_id:"query".into(),event_id:[15;16],primary_sha256:[19;32]}});
+  let journal_key=state_model::receipt_key(1,&execution.scope_id,&journal.operation_id).unwrap();let journal_raw=journal_receipt.encode(32768).unwrap();
+  let jqkey=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1,&execution.scope_id).unwrap();
+  let original_jq=db.read_view().unwrap().read(Family::State,&jqkey).unwrap().unwrap();
+  let mut future_jq=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&original_jq).unwrap();
+  future_jq.activated=PersistedLogId{term:incoming.term,node_id:incoming.node_id,..future_jq.activated};
   let membership_limits=meta_protocol::storage_model::MembershipLimits{max_configs:2,max_voters_per_config:8,max_nodes:8,max_endpoint_bytes:1024,max_payload_bytes:32768};
   let snapshot_limits=meta_protocol::snapshot_model::SnapshotLimits{membership:membership_limits,supported_features:u64::MAX,max_manifest_bytes:65536,max_records:4096,max_stream_bytes:16*1024*1024,max_key_bytes:4096,max_value_bytes:128*1024};
   let crypto=rustls::crypto::aws_lc_rs::default_provider();
-  let mut b=AtomicBatch::new(limits);b.put(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY,&membership.encode(membership_limits).unwrap()).unwrap();
-  b.put(Family::Auxiliary,&source_key,&source_raw).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  let mut b=AtomicBatch::new(limits);b.put(Family::State,&jqkey,&future_jq.encode().unwrap()).unwrap();b.put(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY,&membership.encode(membership_limits).unwrap()).unwrap();
+  b.put(Family::Auxiliary,&source_key,&source_raw).unwrap();b.put(Family::Auxiliary,&journal_key,&journal_raw).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
   let mut b=AtomicBatch::new(limits);
   {let view=db.read_view().unwrap();let response=stage_source_authority(&view,1,Some(prior_id),incoming,&command,&mut b,selected_limits,snapshot_limits,&crypto).unwrap();
    assert!(matches!(response,TypedResponse::SourceAuthorityRejected{reason:SourceAuthorityRejection::StaleRoute,..}));}
   b.put(Family::HardState,b"source-prior-test-marker",b"applied").unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  let mut b=AtomicBatch::new(limits);
+  {let view=db.read_view().unwrap();let response=query_journal_apply::stage_query_journal(&view,1,Some(prior_id),incoming,&journal,&mut b,selected_limits,snapshot_limits,&crypto).unwrap();
+   assert!(matches!(response,TypedResponse::ArchiveUnavailable{..}));}
+  b.put(Family::HardState,b"journal-prior-test-marker",b"applied").unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
   {let view=db.read_view().unwrap();assert_eq!(view.read(Family::Auxiliary,&source_key).unwrap(),Some(source_raw));
+   assert_eq!(view.read(Family::Auxiliary,&journal_key).unwrap(),Some(journal_raw));
+   assert!(view.read(Family::State,&meta_protocol::query_journal_acceptance::query_acceptance_key(1,"query").unwrap()).unwrap().is_none());
    assert!(view.read(Family::State,&source_domain_budget_key(1).unwrap()).unwrap().is_none());}
-  let mut b=AtomicBatch::new(limits);b.put(Family::State,&qkey,&genuine).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+  let mut b=AtomicBatch::new(limits);b.put(Family::State,&qkey,&genuine).unwrap();b.put(Family::State,&jqkey,&original_jq).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
   assert!(actual_gate(prior_id));assert!(actual_gate(incoming)); // genuine prior survives normal leader change
   assert!(!check(t(1),membership.clone())); // observed before committed registry clock
   let mut wrong=membership.clone();wrong.membership.nodes[0].1="other:1".into();assert!(!check(t(3),wrong));

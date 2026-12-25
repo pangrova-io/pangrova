@@ -88,10 +88,12 @@ public final class SourceIssuerIntentCodec {
     }
 
     public record SetProperty(UUID session, long expectedRevision, String assignmentOperation,
-            Property property) implements SessionAction {
+            SourceCatalogIntentCodec.DdlOwner executionOwner, Property property) implements SessionAction {
         public SetProperty {
             requireSession(session);
+            Objects.requireNonNull(executionOwner);
             Objects.requireNonNull(property);
+            if (!executionOwner.anchor().executionId().equals(assignmentOperation)) throw invalid();
             if (expectedRevision < 0 || expectedRevision >= MAX_REVISION) throw invalid();
         }
 
@@ -232,17 +234,27 @@ public final class SourceIssuerIntentCodec {
 
     /** Verify real selected admission fields against the same original canonical query and properties. */
     public static String admissionCommitment(FreezeQuery query, Instant admittedAt, Instant expiresAt) {
-        if (!admittedAt.isBefore(expiresAt)) throw invalid();
+        return admissionCommitment(query.issuer().owner(), query.query(), query.session(), query.revision(),
+                query.rawRequestSha256(), query.effectiveProperties(), admittedAt, expiresAt);
+    }
+
+    /** The original durable semantic value is independent of the issuing TLS leaf. */
+    public static String admissionCommitment(Owner owner, String query, UUID session, long revision,
+            String rawRequestSha256, List<Property> effectiveProperties, Instant admittedAt, Instant expiresAt) {
+        requireSession(session);
+        if (revision < 0 || revision > MAX_REVISION || !admittedAt.isBefore(expiresAt)) throw invalid();
+        String scoped = Sha256Digests.sha256Hex(("pangrova-sql-session-v1\0" + owner.tenant() + "\0"
+                + session + "\0" + revision + "\0" + rawRequestSha256).getBytes(StandardCharsets.UTF_8));
         return hex(hash(ADMISSION_DOMAIN, encode(out -> {
-            writeOwner(out, query.issuer().owner());
-            frame(out, utf8(query.query(), MAX_ID_BYTES));
-            writeUuid(out, query.session());
-            out.writeLong(query.revision());
+            writeOwner(out, owner);
+            frame(out, utf8(query, MAX_ID_BYTES));
+            writeUuid(out, session);
+            out.writeLong(revision);
             writeInstant(out, admittedAt);
             writeInstant(out, expiresAt);
-            out.write(digestBytes(query.rawRequestSha256()));
-            out.write(digestBytes(scopedRequestCommitment(query)));
-            out.write(digestBytes(propertiesCommitment(query.effectiveProperties())));
+            out.write(digestBytes(rawRequestSha256));
+            out.write(digestBytes(scoped));
+            out.write(digestBytes(propertiesCommitment(effectiveProperties)));
         })));
     }
 
@@ -271,6 +283,14 @@ public final class SourceIssuerIntentCodec {
                 ByteString.copyFrom(digest), deadline);
     }
 
+    /** Exact original parsed SET property/value after genuine selected frozen admission. */
+    public static String assignmentStatementCommitment(String admissionSha256, Property property) {
+        return hex(hash(ascii("PANGROVA-QUERY-JOURNAL-SET-STATEMENT-V17\0"), encode(out -> {
+            out.write(digestBytes(admissionSha256));
+            writeProperty(out, property);
+        })));
+    }
+
     private static void writeSession(DataOutputStream out, SessionAction action, boolean stable) throws IOException {
         out.writeByte(action.tag());
         if (action instanceof OpenSession open) {
@@ -282,6 +302,7 @@ public final class SourceIssuerIntentCodec {
             writeUuid(out, set.session());
             out.writeLong(set.expectedRevision());
             frame(out, utf8(set.assignmentOperation(), MAX_ID_BYTES));
+            SourceCatalogIntentCodec.writeOwner(out, set.executionOwner());
             writeProperty(out, set.property());
         } else {
             writeUuid(out, action.session());
@@ -294,7 +315,7 @@ public final class SourceIssuerIntentCodec {
         out.writeLong(issuer.enrollmentRevision());
     }
 
-    private static void writeOwner(DataOutputStream out, Owner owner) throws IOException {
+    static void writeOwner(DataOutputStream out, Owner owner) throws IOException {
         identity(out, owner.tenant());
         identity(out, owner.principal());
     }
@@ -323,12 +344,12 @@ public final class SourceIssuerIntentCodec {
         text(out, property.value(), MAX_TEXT_BYTES);
     }
 
-    private static void writeInstant(DataOutputStream out, Instant time) throws IOException {
+    static void writeInstant(DataOutputStream out, Instant time) throws IOException {
         out.writeLong(time.getEpochSecond());
         out.writeInt(time.getNano());
     }
 
-    private static void writeUuid(DataOutputStream out, UUID uuid) throws IOException {
+    static void writeUuid(DataOutputStream out, UUID uuid) throws IOException {
         requireSession(uuid);
         out.writeLong(uuid.getMostSignificantBits());
         out.writeLong(uuid.getLeastSignificantBits());

@@ -15,15 +15,15 @@ fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 /// All per-record checks are bounded independently. Global uniqueness and
 /// grant-child index equality are streamed separately by the aggregate below.
 pub struct SourceSnapshotContext<'a,'b>{
- view:&'a ReadView<'b>,generation:u64,applied:u64,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,
+ view:&'a ReadView<'b>,generation:u64,applied:u64,applied_log:meta_protocol::storage_model::PersistedLogId,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,
  remaining_records:usize,remaining_bytes:usize,
  catalog_provider:Option<meta_protocol::source_scope_policy::CatalogConfigProviderPolicy>,
  catalog_acceptance:Option<[u8;32]>,
 }
 impl<'a,'b> SourceSnapshotContext<'a,'b>{
- pub fn new(view:&'a ReadView<'b>,generation:u64,applied:u64,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,records:usize,bytes:usize)->io::Result<Self>{
-  if generation==0||applied==0||records==0||bytes==0{return Err(err("source snapshot proof bounds"))}
-  clock.validate().map_err(err)?;Ok(Self{view,generation,applied,clock,provider,remaining_records:records,remaining_bytes:bytes,catalog_provider:None,catalog_acceptance:None})
+ pub fn new(view:&'a ReadView<'b>,generation:u64,applied:meta_protocol::storage_model::PersistedLogId,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,records:usize,bytes:usize)->io::Result<Self>{
+  if generation==0||applied.index==0||records==0||bytes==0{return Err(err("source snapshot proof bounds"))}
+  clock.validate().map_err(err)?;Ok(Self{view,generation,applied:applied.index,applied_log:applied,clock,provider,remaining_records:records,remaining_bytes:bytes,catalog_provider:None,catalog_acceptance:None})
  }
  fn optional_raw(&mut self,key:&[u8])->io::Result<Option<Vec<u8>>>{
   self.remaining_records=self.remaining_records.checked_sub(1).ok_or_else(||err("source snapshot reference count exhausted"))?;
@@ -157,17 +157,27 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
     let raw=self.raw(&process.key(self.generation).map_err(err)?)?;
     let(process_revision,selected_process)=RootActorProcess::decode(&raw).map_err(err)?;
-    if revision>self.applied||revision<p.owner.coordinator_enrollment_revision||process_revision>revision||process!=selected_process||
+    let live_cut=p.cuts.verified_cut().or(p.cuts.start_cut());
+    let owner_effect=live_cut.map_or(record.revision,|v|v.index);
+    p.require_at(self.applied_log).map_err(err)?;
+    if revision>self.applied||p.owner.coordinator_enrollment_revision>owner_effect||process_revision!=p.owner.coordinator_enrollment_revision||process!=selected_process
+      ||enrollment.active&&revision!=process_revision||!enrollment.active&&revision<=owner_effect||
       enrollment.certificate_sha256!=p.owner.coordinator_certificate_sha256||enrollment.role!=RootActorRole::Coordinator||
       enrollment.logical_id!=p.owner.owner_id||enrollment.process_incarnation!=p.owner.owner_incarnation{
       return Err(err("catalog pending original DDL owner historical custody mismatch"))
     }
-    for actor in [&p.start_actor,&p.verified_actor].into_iter().flatten(){
+    for cut in [p.cuts.start_cut(),live_cut].into_iter().flatten(){
+     meta_protocol::original_transfer_cuts::require_historical_actor(cut,self.applied_log,p.owner.coordinator_enrollment_revision,RootActorRole::Coordinator,p.owner.coordinator_certificate_sha256,revision,&enrollment,process_revision,&selected_process).map_err(err)?;
+    }
+    for (actor,cut) in [(&p.start_actor,p.cuts.start_cut()),(&p.start_actor,p.cuts.ack_cut()),(&p.verified_actor,p.cuts.verified_cut())]{
+     if let Some(cut)=cut{
+      let actor=actor.as_ref().ok_or_else(||err("catalog original phase actor absent"))?;
       let raw=self.raw(&root_directory_model::actor_enrollment_key(self.generation,actor.certificate_sha256).map_err(err)?)?;
       let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(err)?;
-      if revision>self.applied||revision<actor.enrollment_revision||enrollment.certificate_sha256!=actor.certificate_sha256||enrollment.role!=RootActorRole::CatalogConfigProvider{
-        return Err(err("catalog pending original provider actor historical custody mismatch"))
-      }
+      let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
+      let(process_revision,selected_process)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
+      meta_protocol::original_transfer_cuts::require_historical_actor(cut,self.applied_log,actor.enrollment_revision,RootActorRole::CatalogConfigProvider,actor.certificate_sha256,revision,&enrollment,process_revision,&selected_process).map_err(err)?;
+     }
     }
    },
    SourceRelativeValue::Source(SourceCell::Head(h))=>{

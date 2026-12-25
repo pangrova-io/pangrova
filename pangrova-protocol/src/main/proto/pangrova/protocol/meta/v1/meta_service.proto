@@ -405,6 +405,7 @@ enum RootEnrollmentRole {
   ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER = 5;
   ROOT_ENROLLMENT_ROLE_SHUFFLE = 6;
   ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER = 7;
+  ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER = 8;
 }
 message RootEnrollActor {
   bytes certificate_sha256 = 1;
@@ -1249,6 +1250,16 @@ message RootExecutionOwnerScopePolicy {
   optional uint32 max_windows_per_execution = 4;
   optional uint64 max_bytes = 5;
   optional int64 max_lease_millis = 6;
+  optional uint64 max_journal_records = 7;
+  optional uint64 max_journal_bytes = 8;
+  RootQueryJournalProviderPolicy journal_provider = 9;
+}
+message RootQueryJournalProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  bytes signer_sha256 = 4;
+  optional uint64 maximum_event_bytes = 5; // one authoritative cap shared with execution budget
 }
 message RootSourceFramePolicy {
   RootScopeArchivePolicy.Provider provider = 1;
@@ -2150,5 +2161,286 @@ message ReadSourceSqlSessionResponse {
     SourceSqlSessionObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
     SourceSqlSessionRejected rejected = 3;
+  }
+}
+
+// One original execution-scoped query journal and external immutable event
+// owner. Root/admin qualifies the exact pending provider; Coordinator and
+// independently enrolled provider perform original typed actions. The
+// listener must use the bounded exact mTLS actor, not caller actor headers.
+service QueryJournalService {
+  rpc MutateQueryJournal(QueryJournalMutationRequest) returns (QueryJournalMutationResponse);
+  rpc ResolveQueryJournal(ResolveQueryJournalRequest) returns (ResolveQueryJournalResponse);
+  rpc ReadQueryJournalAcceptance(ReadQueryJournalAcceptanceRequest) returns (ReadQueryJournalAcceptanceResponse);
+  rpc ReadQueryJournalTransfer(ReadQueryJournalTransferRequest) returns (ReadQueryJournalTransferResponse);
+  rpc ReadQueryJournalAcceptedFrame(ReadQueryJournalAcceptedFrameRequest) returns (ReadQueryJournalAcceptedFrameResponse);
+  rpc ReadCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest) returns (ReadCurrentSourceActorResponse);
+}
+
+// Canonical original model bodies, individually bounded and checked against
+// the explicit selected action; no accepted clock, route proof, or raw data.
+message JournalQualifyProviderIntent { bytes canonical_original_body = 1; }
+message JournalReserveIntent { bytes canonical_original_body = 1; }
+message JournalStartIntent { bytes canonical_original_body = 1; }
+message JournalAckIntent { bytes canonical_original_body = 1; }
+message JournalVerifyIntent { bytes canonical_original_body = 1; }
+message JournalCommitIntent { bytes canonical_original_body = 1; }
+message JournalReserveTerminalIntent { bytes canonical_original_body = 1; }
+message JournalStartTerminalIntent { bytes canonical_original_body = 1; }
+message JournalAckTerminalIntent { bytes canonical_original_body = 1; }
+message JournalVerifyTerminalIntent { bytes canonical_original_body = 1; }
+message JournalCommitTerminalIntent { bytes canonical_original_body = 1; }
+
+enum QueryJournalAction {
+  QUERY_JOURNAL_ACTION_UNSPECIFIED = 0;
+  QUERY_JOURNAL_ACTION_QUALIFY_PROVIDER = 1;
+  QUERY_JOURNAL_ACTION_RESERVE = 2;
+  QUERY_JOURNAL_ACTION_START = 3;
+  QUERY_JOURNAL_ACTION_ACK = 4;
+  QUERY_JOURNAL_ACTION_VERIFY = 5;
+  QUERY_JOURNAL_ACTION_COMMIT = 6;
+  QUERY_JOURNAL_ACTION_RESERVE_TERMINAL = 7;
+  QUERY_JOURNAL_ACTION_START_TERMINAL = 8;
+  QUERY_JOURNAL_ACTION_ACK_TERMINAL = 9;
+  QUERY_JOURNAL_ACTION_VERIFY_TERMINAL = 10;
+  QUERY_JOURNAL_ACTION_COMMIT_TERMINAL = 11;
+}
+message QueryJournalMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  bytes intent_sha256 = 4;
+  oneof action {
+    JournalQualifyProviderIntent qualify_provider = 10;
+    JournalReserveIntent reserve = 11;
+    JournalStartIntent start = 12;
+    JournalAckIntent ack = 13;
+    JournalVerifyIntent verify = 14;
+    JournalCommitIntent commit = 15;
+    JournalReserveTerminalIntent reserve_terminal = 16;
+    JournalStartTerminalIntent start_terminal = 17;
+    JournalAckTerminalIntent ack_terminal = 18;
+    JournalVerifyTerminalIntent verify_terminal = 19;
+    JournalCommitTerminalIntent commit_terminal = 20;
+  }
+}
+message QueryJournalQualifiedOutcome {
+  bytes scope_policy_sha256 = 1;
+  bytes provider_acceptance_sha256 = 2;
+}
+message QueryJournalProgressOutcome {
+  QueryJournalAction action = 1;
+  string query_id = 2;
+  bytes event_id = 3;
+  bytes primary_sha256 = 4;
+}
+message QueryJournalMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  oneof outcome {
+    QueryJournalQualifiedOutcome qualified = 10;
+    QueryJournalProgressOutcome progress = 11;
+  }
+}
+// Only the first genuinely new START/START_TERMINAL returns this new-entry
+// result. A durable exact replay/status is a receipt, never an I/O token.
+message QueryJournalEntered { QueryJournalMutationReceipt receipt = 1; }
+message QueryJournalMutationResponse {
+  oneof result {
+    QueryJournalMutationReceipt receipt = 1;
+    QueryJournalEntered entered = 2;
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+message ResolveQueryJournalRequest {
+  QueryJournalMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveQueryJournalResponse {
+  oneof result {
+    QueryJournalMutationReceipt receipt = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Original retained principal/key lookup on the current dedicated
+// AuthenticationIssuer transport, independently authorized at selected
+// source+execution routes. It does not renew the old execution owner.
+message ReadQueryJournalAcceptanceRequest {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  string tenant = 3;
+  string principal = 4;
+  bytes original_idempotency_key_sha256 = 5;
+  bytes original_scoped_request_sha256 = 6;
+  AnchorInstant absolute_deadline = 7;
+  bytes expected_journal_provider_certificate_sha256 = 8; // actual selected dedicated role8 TLS leaf
+}
+enum QueryJournalRetainedCondition {
+  QUERY_JOURNAL_RETAINED_CONDITION_UNSPECIFIED = 0;
+  QUERY_JOURNAL_RETAINED_PENDING_HELD = 1;
+  QUERY_JOURNAL_RETAINED_CONFLICT = 2;
+  QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED = 3;
+}
+message QueryJournalAcceptedEvent {
+  bytes event_id = 1;
+  optional uint64 timestamp_ms = 2;
+  bytes canonical_immutable_ref = 3;
+  bytes original_event_acceptance_sha256 = 4;
+}
+enum QueryJournalTerminalState {
+  QUERY_JOURNAL_TERMINAL_STATE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TERMINAL_FINISHED = 1;
+  QUERY_JOURNAL_TERMINAL_FAILED = 2;
+  QUERY_JOURNAL_TERMINAL_CANCELLED = 3;
+}
+message QueryJournalTerminalEvent {
+  QueryJournalTerminalState state = 1;
+  bytes event_id = 2;
+  optional uint64 timestamp_ms = 3;
+  bytes canonical_immutable_ref = 4;
+}
+message QueryJournalAcceptanceObservation {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant observation_expires_at = 5;
+  optional uint64 primary_revision = 6;
+  string tenant = 7;
+  string principal = 8;
+  string query_id = 9;
+  bytes original_idempotency_key_sha256 = 10;
+  bytes original_scoped_request_sha256 = 11;
+  optional uint64 maximum_event_bytes = 12;
+  optional uint64 original_retention_ms = 13;
+  optional bool explicit_key = 14;
+  bytes canonical_original_accepted_body = 15;
+  QueryJournalAcceptedEvent accepted = 16;
+  QueryJournalTerminalEvent terminal = 17; // only exact committed terminal
+  AnchorInstant original_replay_valid_through = 18; // only terminal
+  QueryJournalAcceptedFrameClaim frame_claim = 19;
+}
+message ReadQueryJournalAcceptanceResponse {
+  oneof result {
+    QueryJournalAcceptanceObservation observation = 1;
+    QueryJournalRetainedCondition condition = 2;
+    SourceAuthorityUnavailable unavailable = 3; // missing is not new admission
+  }
+}
+enum QueryJournalTransferPurpose {
+  QUERY_JOURNAL_TRANSFER_PURPOSE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER = 1;
+  QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY = 2;
+}
+enum QueryJournalTransferPhase {
+  QUERY_JOURNAL_TRANSFER_PHASE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TRANSFER_RESERVED = 1;
+  QUERY_JOURNAL_TRANSFER_STARTED = 2;
+  QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED = 3;
+  QUERY_JOURNAL_TRANSFER_VERIFIED = 4;
+}
+message ReadQueryJournalTransferRequest {
+  ReadRoute execution_route = 1;
+  string query_id = 2;
+  bytes event_id = 3;
+  bytes original_draft_sha256 = 4;
+  optional bool terminal = 5;
+  QueryJournalTransferPurpose purpose = 6;
+  AnchorInstant absolute_deadline = 7;
+}
+message QueryJournalProviderPolicyObservation {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  bytes signer_sha256 = 4;
+  optional uint64 maximum_event_bytes = 5;
+  bytes provider_policy_sha256 = 6;
+  bytes provider_acceptance_sha256 = 7;
+}
+message QueryJournalTransferObservation {
+  ReadRoute execution_route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  optional uint64 primary_revision = 5;
+  QueryJournalTransferPurpose purpose = 6;
+  QueryJournalTransferPhase phase = 7;
+  string query_id = 8;
+  bytes event_id = 9;
+  bytes original_draft_sha256 = 10;
+  optional bool terminal = 11;
+  bytes canonical_original_reserve_body = 12;
+  bytes canonical_immutable_target = 13;
+  optional bytes original_start_sha256 = 14;
+  optional bytes original_start_certificate_sha256 = 15;
+  optional uint64 original_start_enrollment_revision = 16;
+  optional bytes canonical_acknowledged_ref = 17;
+  bytes original_event_acceptance_sha256 = 18;
+  QueryJournalProviderPolicyObservation provider_policy = 19;
+  AnchorInstant original_live_valid_through = 20; // live only, never custody authority
+  AnchorInstant original_start_deadline = 21; // only durable started phases, exact stable original bound
+}
+message ReadQueryJournalTransferResponse {
+  oneof result {
+    QueryJournalTransferObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+// Exact self only, role8 fixed by server, reuse the original selected actor
+// observation codec; no user-supplied certificate or alternate membership.
+message ReadCurrentJournalProviderActorRequest {
+  ReadRoute execution_route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+
+// Short-lived process-local provenance of the actual role4 authenticated
+// read, sealed by the existing ReadCursorSeal. It is never authority by
+// itself. The actual role8 mTLS certificate and both current enrollments,
+// source/exec routes, current tenant/retention and exact selected primary
+// and immutable refs must all be selected again. No durable per-read row.
+message QueryJournalAcceptedFrameClaim {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant expires_at = 5;
+  string tenant = 6;
+  string principal = 7;
+  string query_id = 8;
+  bytes original_idempotency_key_sha256 = 9;
+  bytes original_scoped_request_sha256 = 10;
+  optional uint64 primary_revision = 11;
+  CurrentSourceActorObservation original_issuer = 12;
+  CurrentSourceActorObservation intended_provider = 13;
+  bytes canonical_accepted_body_sha256 = 14;
+  bytes accepted_ref_sha256 = 15;
+  optional bytes terminal_ref_sha256 = 16;
+  AnchorInstant original_replay_valid_through = 17;
+  bytes sealed_token = 18;
+}
+message ReadQueryJournalAcceptedFrameRequest {
+  QueryJournalAcceptedFrameClaim original_claim = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message QueryJournalAcceptedFrameObservation {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant observation_expires_at = 5;
+  optional uint64 primary_revision = 6;
+  QueryJournalAcceptedEvent accepted = 7;
+  QueryJournalTerminalEvent terminal = 8;
+  QueryJournalProviderPolicyObservation provider_policy = 9;
+  bytes canonical_original_accepted_body = 10;
+  AnchorInstant original_replay_valid_through = 11;
+}
+message ReadQueryJournalAcceptedFrameResponse {
+  oneof result {
+    QueryJournalAcceptedFrameObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
   }
 }

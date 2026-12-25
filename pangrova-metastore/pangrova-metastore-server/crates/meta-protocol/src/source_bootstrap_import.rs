@@ -279,7 +279,7 @@ mod tests{
   config_body.extend(1u32.to_be_bytes());crate::command_model::framed(&mut config_body,format!("META_CATALOG_CONFIG_V17:{}",crate::source_publication_model::hex(&policy.catalog_config_provider.commitment().unwrap())).as_bytes()).unwrap();
   let config=crate::source_qualification_model::InstallCatalogConfigQualification{scope_policy_sha256:policy.commitment().unwrap(),
     administrator_certificate_sha256:[13;32],administrator_enrollment_revision:2,
-    evidence:crate::source_qualification_model::SignedOriginalSourceRole{signer_key:signer,body:config_body.clone(),signature:[1;64]}};
+    evidence:crate::source_qualification_model::SignedOriginalReleaseRole{signer_key:signer,body:config_body.clone(),signature:[1;64]}};
   config.require_policy(&policy).unwrap();
   println!("IMPORT_CONFIG_BODY={}\nIMPORT_CONFIG_RAW={}",hex(&config_body),hex(&config.encode(3).unwrap()));
   assert_eq!(SourceBootstrapImportPage::decode(&page.encode().unwrap()).unwrap(),page);

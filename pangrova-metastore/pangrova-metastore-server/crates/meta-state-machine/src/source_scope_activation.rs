@@ -123,7 +123,7 @@ fn prepare_initial_roster(
     config.verify(policy,provider).map_err(err)?;
     bytes_remaining=bytes_remaining.checked_sub(config_key.len()).and_then(|n|n.checked_sub(config_raw.len())).ok_or_else(||err("catalog config qualification exceeds compare budget"))?;
     let mut selected=vec![(policy_key,Some(policy_raw)),(receipt_key,receipt_raw.clone()),(progress_key,Some(progress_raw)),(config_key,Some(config_raw))];
-    let mut context=SourceSnapshotContext::new(view,generation,previous.index,clock,provider,limits.reference_records,limits.reference_bytes)?;
+    let mut context=SourceSnapshotContext::new(view,generation,previous,clock,provider,limits.reference_records,limits.reference_bytes)?;
     let mut proof=SourceSnapshotProof::new(limits.primary_records,limits.primary_bytes)?;
     let mut roster=InitialSourceRoster::new();
     let mut authorization_revision=None;

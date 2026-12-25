@@ -106,6 +106,20 @@ MANDATORY=(
     "root_backup_supervisor::continuity_admission::continuity_tests::actual_local_recovery_workflow_overlap_and_cancellation_release_admission",
     "root_emergency_operator::tests::exact_operator_timeout_bound",
     "store_adapter::startup::tests::exact_startup_vote_covers_prior_committed_leader",
+    "original_transfer_cuts::tests::each_phase_has_exact_cuts_and_strict_actual_order",
+    "original_transfer_cuts::tests::later_revocation_preserves_only_historical_evidence",
+    "query_journal_acceptance::tests::accepted_primary_index_and_session_assignment_are_exact",
+    "query_journal_acceptance::tests::exact_initial_pair_reserves_mandatory_terminal_growth_before_admission",
+    "query_journal_acceptance::tests::one_original_journal_reservation_custody_verify_accept_and_terminal_chain",
+    "query_journal_acceptance::tests::terminal_receipt_retains_original_key_but_never_admits_new_assignment",
+    "query_journal_acceptance::tests::terminal_start_cannot_precede_initial_acceptance_commit_even_with_later_terminal_commit",
+    "query_journal_command::tests::actual_ten_original_action_cross_language_golden",
+    "source_qualification_model::tests::signed_original_journal_provider_never_crosses_roles_or_namespace",
+    "state_model::tests::journal_enabled_execution_budget_requires_exact_snapshot_feature",
+    "state_model::tests::mandatory_journal_receipts_survive_exact_ordinary_capacity",
+    "state_machine::execution_domain_native::actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve",
+    "query_journal_service::tests::journal_exact_method_limits_precede_generated_handler",
+    "query_journal_service::tests::journal_claim_seal_cannot_transfer_provider_domain_cut_or_process",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

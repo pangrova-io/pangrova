@@ -27,6 +27,7 @@ pub(crate) use authority_read::{read_authorized_current_anchor,local_root_peer_d
 
 mod authority_snapshot;
 mod execution_owner_snapshot;
+mod query_journal_snapshot;
 mod source_generation_snapshot;
 
 #[cfg(test)]
@@ -85,6 +86,7 @@ pub(crate) mod root_group_read;
 pub use root_group_read::{RootGroupStatus,RootGroupObservation};
 pub(crate) mod source_bootstrap_read;
 pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualificationOriginal};
+pub mod query_journal_read;
 pub(crate) mod source_authority_read;
 pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,OriginalSqlSessionRead,SelectedSqlSessionObservation};
 

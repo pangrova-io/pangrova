@@ -383,7 +383,7 @@ impl SessionActor{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum SqlSessionMutation{
  Open{session_id:[u8;16],open_key_sha256:Hash,properties:SqlProperties,lifetime_ms:u64},
- Set{session_id:[u8;16],expected_revision:u64,assignment_operation_id:Vec<u8>,property:SqlProperty},
+ Set{session_id:[u8;16],expected_revision:u64,assignment_operation_id:Vec<u8>,execution_owner:crate::source_publication_model::DdlExecutionOwner,property:SqlProperty},
  Close{session_id:[u8;16]},
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -396,8 +396,8 @@ impl SqlSessionIntent{
     if *session_id==[0;16]||*lifetime_ms<1000||*lifetime_ms>MAX_LIFETIME_MS{return Err(CodecError::Bounds);}require_hash(open_key_sha256)?;
     p.push(1);p.extend(session_id);p.extend(open_key_sha256);properties.append(p)?;p.extend(lifetime_ms.to_be_bytes());
    }
-   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,property}=>{
-    if *session_id==[0;16]||*expected_revision>=MAX_REVISION{return Err(CodecError::Bounds);}p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());opaque(assignment_operation_id)?;framed(p,assignment_operation_id)?;property.append(p)?;
+   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,execution_owner,property}=>{
+    if *session_id==[0;16]||*expected_revision>=MAX_REVISION{return Err(CodecError::Bounds);}execution_owner.require_query(assignment_operation_id)?;p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());opaque(assignment_operation_id)?;framed(p,assignment_operation_id)?;execution_owner.append(p)?;property.append(p)?;
    }
    SqlSessionMutation::Close{session_id}=>{if *session_id==[0;16]{return Err(CodecError::Bounds);}p.push(3);p.extend(session_id);}
   }Ok(())
@@ -409,7 +409,7 @@ impl SqlSessionIntent{
    SqlSessionMutation::Open{open_key_sha256,properties,lifetime_ms,..}=>{
     self.append(&mut Vec::new())?;self.actor.owner.append(p)?;p.push(1);p.extend(open_key_sha256);properties.append(p)?;p.extend(lifetime_ms.to_be_bytes());Ok(())
    }
-   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,property}=>{self.actor.owner.append(p)?;p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());framed(p,assignment_operation_id)?;property.append(p)}
+   SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,execution_owner,property}=>{execution_owner.require_query(assignment_operation_id)?;self.actor.owner.append(p)?;p.push(2);p.extend(session_id);p.extend(expected_revision.to_be_bytes());framed(p,assignment_operation_id)?;execution_owner.append(p)?;property.append(p)}
    SqlSessionMutation::Close{session_id}=>{self.actor.owner.append(p)?;p.push(3);p.extend(session_id);Ok(())}
   }
  }
@@ -424,7 +424,7 @@ impl SqlSessionIntent{
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let actor=SessionActor::read(r)?;let mutation=match r.u8()?{
    1=>SqlSessionMutation::Open{session_id:id(r)?,open_key_sha256:hash(r)?,properties:SqlProperties::read(r)?,lifetime_ms:r.u64()?},
-   2=>SqlSessionMutation::Set{session_id:id(r)?,expected_revision:r.u64()?,assignment_operation_id:read_frame(r,128)?,property:SqlProperty::read(r)?},
+   2=>SqlSessionMutation::Set{session_id:id(r)?,expected_revision:r.u64()?,assignment_operation_id:read_frame(r,128)?,execution_owner:crate::source_publication_model::DdlExecutionOwner::read(r)?,property:SqlProperty::read(r)?},
    3=>SqlSessionMutation::Close{session_id:id(r)?},_=>return Err(CodecError::Kind)};
   let v=Self{actor,mutation};v.append(&mut Vec::new())?;Ok(v)
  }

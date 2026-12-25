@@ -7,10 +7,11 @@ use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_r
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
-fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,root_route:&MetaScopeRoute,certificate:[u8;32],original_certificate:[u8;32],original_revision:u64,target_route:&MetaScopeRoute,pending_only:bool)->io::Result<Result<(CurrentRootActor,ArchiveRoot,ArchiveLimits,u64),ReadFailure>>{
+pub(super) fn select_pending_domain(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,root_route:&MetaScopeRoute,certificate:[u8;32],original_certificate:[u8;32],original_revision:u64,target_route:&MetaScopeRoute,pending_only:bool,scope:&[u8])->io::Result<Result<(CurrentRootActor,ArchiveRoot,ArchiveLimits,u64),ReadFailure>>{
  let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,root_route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if actor.enrollment_revision!=original_revision||certificate!=original_certificate{return Ok(Err(ReadFailure::PermissionDenied))}
- let g=selected.generation;let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
+ let g=selected.generation;
+ if scope!=SECURITY_SOURCE_PUBLICATION_SCOPE&&scope!=meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
  let marker_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;let Some(raw)=view.read(Family::HardState,marker_key).map_err(err)?else{return inner.corrupt("source bootstrap missing current root marker")};
  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
@@ -37,7 +38,7 @@ fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group
 pub(crate) enum SourceBootstrapPrepared{New{activation:u64,observed:InstantValue,proof:Option<ArchiveAdmissionEvidence>},Known(SourceAuthorityReceipt)}
 pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let(actor,root,limits,_)=match select(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,true)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let(actor,root,limits,_)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,true,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let g=selected.generation;let op=intent.operation_id().map_err(err)?;let digest=intent.digest().map_err(err)?;
   let receipt_key=state_model::receipt_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE,&op).map_err(err)?;
   if let Some(raw)=view.read(Family::Auxiliary,&receipt_key).map_err(err)?{
@@ -71,7 +72,7 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum SourceBootstrapStatus{Receipt(SourceAuthorityReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
 pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let(_,root,limits,_)=match select(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,false)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let(_,root,limits,_)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let operation=intent.operation_id().map_err(err)?;let digest=intent.digest().map_err(err)?;
   let key=state_model::receipt_key(selected.generation,SECURITY_SOURCE_PUBLICATION_SCOPE,&operation).map_err(err)?;
   let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if root.count==0{SourceBootstrapStatus::KnownMissing{applied}}else{SourceBootstrapStatus::Unavailable}))};
@@ -99,7 +100,7 @@ pub(crate) enum CatalogConfigPrepared{Known(SourceAuthorityReceipt),New(SourceAu
 pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeRoute,original:CatalogConfigQualificationOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogConfigPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let q=&original.qualification;
-  let(actor,archive,limits,activation)=match select(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,true)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let(actor,archive,limits,activation)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,true,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let mut cmd=match accepted_qualification(&original,actor,activation,observed,None){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let g=selected.generation;let key=state_model::receipt_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE,&cmd.operation_id).map_err(err)?;
   if let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?{
@@ -121,7 +122,7 @@ pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeR
 pub(crate) async fn resolve_qualification(root:&ActualRaft,root_route:MetaScopeRoute,original:CatalogConfigQualificationOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let q=&original.qualification;
-  let(actor,archive,limits,activation)=match select(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,false)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let(actor,archive,limits,activation)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let cmd=match accepted_qualification(&original,actor,activation,observed,None){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let key=state_model::receipt_key(selected.generation,SECURITY_SOURCE_PUBLICATION_SCOPE,&cmd.operation_id).map_err(err)?;
   let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if archive.count==0{SourceBootstrapStatus::KnownMissing{applied}}else{SourceBootstrapStatus::Unavailable}))};

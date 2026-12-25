@@ -13,6 +13,7 @@ const ORIGINAL_SIGNATURE_DOMAIN:&str="pangrova-independent-role-acceptance-v1";
 const NATIVE_ROLE:&str="LANCE_BLOB_EXTENT_PACK";
 const FRAME_ROLE:&str="META_SOURCE_FRAME_PROVIDER";
 const CONFIG_ROLE:&str="META_CATALOG_CONFIG_PROVIDER";
+const JOURNAL_ROLE:&str="META_QUERY_JOURNAL_PROVIDER";
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn nz(h:&Hash)->Result<(),CodecError>{if h==&[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
 fn ascii(r:&mut Cursor<'_>)->Result<String,CodecError>{
@@ -39,7 +40,7 @@ impl OriginalRoleAcceptance{
   let mut r=Cursor::new(raw);if ascii(&mut r)?!=ORIGINAL_SIGNATURE_DOMAIN{return Err(CodecError::NonCanonical)}
   let role=ascii(&mut r)?;let source_commit=ascii(&mut r)?;let release_tag=ascii(&mut r)?;let classifier=ascii(&mut r)?;
   let ci_run_id=ascii(&mut r)?;let ci_run_attempt=ascii(&mut r)?;
-  if !matches!(role.as_str(),NATIVE_ROLE|FRAME_ROLE|CONFIG_ROLE)||source_commit.len()!=40||
+  if !matches!(role.as_str(),NATIVE_ROLE|FRAME_ROLE|CONFIG_ROLE|JOURNAL_ROLE)||source_commit.len()!=40||
    !source_commit.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||
    !matches!(classifier.as_str(),"linux-x86_64"|"linux-aarch_64"|"linux-aarch64"|"linux-arm64"|"osx-x86_64"|"osx-aarch_64"|"osx-aarch64"|"osx-arm64")||
    [&ci_run_id,&ci_run_attempt].into_iter().any(|s|s.starts_with('0')||!s.bytes().all(|b|b.is_ascii_digit())){return Err(CodecError::NonCanonical)}
@@ -61,24 +62,35 @@ impl OriginalRoleAcceptance{
  }
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct SignedOriginalSourceRole{
+pub struct SignedOriginalReleaseRole{
  pub signer_key:[u8;32],pub body:Vec<u8>,pub signature:[u8;64],
 }
-impl SignedOriginalSourceRole{
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+impl SignedOriginalReleaseRole{
+ pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   nz(&self.signer_key)?;OriginalRoleAcceptance::decode(&self.body)?;
   if self.signature==[0;64]{return Err(CodecError::Inconsistent)}
   p.extend(self.signer_key);framed(p,&self.body)?;p.extend(self.signature);Ok(())
  }
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+ pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let v=Self{signer_key:hash(r)?,body:read_frame(r,MAX_ROLE_BODY)?,signature:r.take(64)?.try_into().map_err(|_|CodecError::Truncated)?};v.append(&mut Vec::new())?;Ok(v)
+ }
+ pub(crate) fn query_journal_claim(&self,policy_sha256:Hash)->Result<Hash,CodecError>{
+  self.append(&mut Vec::new())?;let claim=OriginalRoleAcceptance::decode(&self.body)?;
+  if claim.role!=JOURNAL_ROLE||claim.cohort!=format!("META_QUERY_JOURNAL_V17:{}",crate::source_publication_model::hex(&policy_sha256)){
+   return Err(CodecError::Inconsistent)
+  }Ok(claim.acceptance)
+ }
+ #[cfg(feature="bootstrap-signature")]
+ pub(crate) fn verify_query_journal(&self,policy_sha256:Hash,signer_pin:Hash,provider:&rustls::crypto::CryptoProvider)->Result<Hash,CodecError>{
+  let acceptance=self.query_journal_claim(policy_sha256)?;
+  crate::bootstrap_model::verify_operator_signature(provider,&self.signer_key,signer_pin,&self.body,&self.signature)?;Ok(acceptance)
  }
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct InstallSourceQualification{
  pub source:SourceIdentity,pub physical_schema_sha256:Hash,pub scope_policy_sha256:Hash,
  pub administrator_certificate_sha256:Hash,pub administrator_enrollment_revision:u64,
- pub native_evidence:SignedOriginalSourceRole,pub frame_evidence:SignedOriginalSourceRole,
+ pub native_evidence:SignedOriginalReleaseRole,pub frame_evidence:SignedOriginalReleaseRole,
  pub retirement_attested:bool,
 }
 impl InstallSourceQualification{
@@ -91,7 +103,7 @@ impl InstallSourceQualification{
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let v=Self{source:SourceIdentity::read(r)?,physical_schema_sha256:hash(r)?,scope_policy_sha256:hash(r)?,administrator_certificate_sha256:hash(r)?,
-   administrator_enrollment_revision:r.u64()?,native_evidence:SignedOriginalSourceRole::read(r)?,frame_evidence:SignedOriginalSourceRole::read(r)?,
+   administrator_enrollment_revision:r.u64()?,native_evidence:SignedOriginalReleaseRole::read(r)?,frame_evidence:SignedOriginalReleaseRole::read(r)?,
    retirement_attested:match r.u8()?{1=>true,_=>return Err(CodecError::NonCanonical)}};v.append(&mut Vec::new())?;Ok(v)
  }
  fn exact_claims(&self,policy:&SourceScopePolicy)->Result<(OriginalRoleAcceptance,OriginalRoleAcceptance),CodecError>{
@@ -116,6 +128,8 @@ impl InstallSourceQualification{
   Ok(SignedSourceQualification{stable_scope_sha256:self.source.stable_scope(&self.physical_schema_sha256)?,acceptance_sha256:native.acceptance,inventory_sha256:native.inventory,
    retirement_enabled:true,frame_provider:policy.frame_provider.clone(),frame_authority_sha256:frame.acceptance})
  }
+
+
 }
 /// Positive independent original catalog configuration provider proof.
 /// The private role is not a Native frame, backup, SQL or Coordinator role.
@@ -123,7 +137,7 @@ pub const MAX_CATALOG_CONFIG_QUALIFICATION_BYTES:usize=8192;
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct InstallCatalogConfigQualification{
  pub scope_policy_sha256:Hash,pub administrator_certificate_sha256:Hash,pub administrator_enrollment_revision:u64,
- pub evidence:SignedOriginalSourceRole,
+ pub evidence:SignedOriginalReleaseRole,
 }
 impl InstallCatalogConfigQualification{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
@@ -132,7 +146,7 @@ impl InstallCatalogConfigQualification{
   p.extend(self.scope_policy_sha256);p.extend(self.administrator_certificate_sha256);p.extend(self.administrator_enrollment_revision.to_be_bytes());self.evidence.append(p)
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-  let v=Self{scope_policy_sha256:hash(r)?,administrator_certificate_sha256:hash(r)?,administrator_enrollment_revision:r.u64()?,evidence:SignedOriginalSourceRole::read(r)?};v.append(&mut Vec::new())?;Ok(v)
+  let v=Self{scope_policy_sha256:hash(r)?,administrator_certificate_sha256:hash(r)?,administrator_enrollment_revision:r.u64()?,evidence:SignedOriginalReleaseRole::read(r)?};v.append(&mut Vec::new())?;Ok(v)
  }
  pub fn require_policy(&self,policy:&SourceScopePolicy)->Result<(),CodecError>{self.exact_claim(policy).map(|_|())}
  /// Structural acceptance digest of the exact selected already-qualified persisted proof.
@@ -198,10 +212,41 @@ mod tests{
   table:TableIdentity{tenant:"tenant-a".into(),catalog:"lance".into(),schema:"raw".into(),table:"events".into()},
   table_id:"table-id".into(),dataset_uri:"s3://bucket/table".into(),generation:1,deployment_incarnation:"catalog-incarnation".into(),deployment_revision:1,
   exact_storage_scope_sha256:[11;32]}}
- fn evidence(role:&str,cohort:String,sha:Hash)->SignedOriginalSourceRole{
+ fn evidence(role:&str,cohort:String,sha:Hash)->SignedOriginalReleaseRole{
   let a=OriginalRoleAcceptance{role:role.into(),source_commit:"e".repeat(40),release_tag:"fixture".into(),classifier:"linux-x86_64".into(),
    ci_run_id:"49".into(),ci_run_attempt:"1".into(),coordinator:[1;32],worker:[2;32],native:[3;32],inventory:[4;32],name:"fixture-role".into(),
-   acceptance:sha,cohort};SignedOriginalSourceRole{signer_key:[11;32],body:a.canonical().unwrap(),signature:[12;64]}
+   acceptance:sha,cohort};SignedOriginalReleaseRole{signer_key:[11;32],body:a.canonical().unwrap(),signature:[12;64]}
+ }
+ #[cfg(feature="bootstrap-signature")]
+ #[test]fn signed_original_journal_provider_never_crosses_roles_or_namespace(){
+  use crate::{query_journal_provider::{QueryJournalProviderPolicy,QueryJournalProviderAuthority},immutable_root_ref::{ObjectProvider,ImmutableObjectTarget,ImmutableObjectRef}};
+  use aws_lc_rs::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+  use sha2::{Digest,Sha256};
+  let key=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+  let public:[u8;32]=key.public_key().as_ref().try_into().unwrap();
+  let policy=QueryJournalProviderPolicy{provider:ObjectProvider::S3,scope_sha256:[41;32],key_prefix:"private/query-journal".into(),
+   signer_sha256:Sha256::digest(public).into(),maximum_event_bytes:65536};
+  let pending=QueryJournalProviderAuthority{policy:policy.clone(),scope_policy_sha256:[42;32],evidence:None};
+  let crypto=rustls::crypto::aws_lc_rs::default_provider();
+  let signed=|role:&str,cohort:String|{let mut p=evidence(role,cohort,[43;32]);p.signer_key=public;
+   p.signature=key.sign(&p.body).as_ref().try_into().unwrap();p};
+  let cohort=format!("META_QUERY_JOURNAL_V17:{}",crate::source_publication_model::hex(&policy.commitment().unwrap()));
+  assert!(pending.verify([42;32],&crypto).is_err());
+  assert!(pending.qualify([42;32],signed(CONFIG_ROLE,cohort.clone()),&crypto).is_err());
+  assert!(pending.qualify([42;32],signed(JOURNAL_ROLE,"META_QUERY_JOURNAL_V17:changed".into()),&crypto).is_err());
+  let proof=pending.qualify([42;32],signed(JOURNAL_ROLE,cohort),&crypto).unwrap();
+  assert_eq!(proof.verify([42;32],&crypto).unwrap(),[43;32]);
+  assert!(proof.verify([44;32],&crypto).is_err());
+  assert_eq!(QueryJournalProviderAuthority::decode(&proof.encode(9).unwrap()).unwrap(),(9,proof.clone()));
+  assert!(policy.require_disjoint(ObjectProvider::S3,"private/query-journal/foreign").is_err());
+  assert!(policy.require_disjoint(ObjectProvider::S3,"private/query-journal-others").is_ok());
+  let query=crate::source_publication_model::hex(&Sha256::digest(b"query").into());
+  let target=ImmutableObjectTarget{provider:ObjectProvider::S3,scope_sha256:[41;32],
+   object_key:format!("private/query-journal/{}/{}/{}.json",query,"2d".repeat(16),"2e".repeat(32)),size_bytes:42,content_sha256:[46;32]};
+  let exact=ImmutableObjectRef{provider:target.provider,scope_sha256:target.scope_sha256,object_key:target.object_key.clone(),version_id:"original".into(),size_bytes:42,content_sha256:[46;32]};
+  assert!(policy.require_revision("query",[45;16],&target,&exact).is_ok());
+  assert!(policy.require_revision("other",[45;16],&target,&exact).is_err());
+  let mut wrong=exact.clone();wrong.scope_sha256=[47;32];assert!(policy.require_revision("query",[45;16],&target,&wrong).is_err());
  }
  #[test]fn dedicated_catalog_config_role_is_not_frame_or_native(){
   let p=crate::source_scope_policy::tests::policy();

@@ -15,17 +15,37 @@ fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_p
  let stored_key=source_scope_policy_key(g).map_err(err)?;
  let existing=view.read(Family::State,&stored_key).map_err(err)?;
  let policy=match &spec.policy{
-  RegistryProvisionPolicy::SecuritySourcePublication(p)=>{if existing.is_some(){return Ok(false)}p.clone()},
-  _=>{let Some(raw)=existing else{if view.read(Family::State,&root_directory_model::scope_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?).map_err(err)?.is_some(){return Err(err("source route lacks exact private namespace policy"))}return Ok(true)};let(rev,p)=SourceScopePolicy::decode(&raw).map_err(err)?;prior(rev,previous)?;batch.compare(Family::State,&stored_key,Some(&raw)).map_err(err)?;p}
+  RegistryProvisionPolicy::SecuritySourcePublication(p)=>{if existing.is_some(){return Ok(false)}Some(p.clone())},
+  _=>match existing{
+    Some(raw)=>{let(rev,p)=SourceScopePolicy::decode(&raw).map_err(err)?;prior(rev,previous)?;batch.compare(Family::State,&stored_key,Some(&raw)).map_err(err)?;Some(p)},
+    None=>{if view.read(Family::State,&root_directory_model::scope_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?).map_err(err)?.is_some(){return Err(err("source route lacks exact private namespace policy"))}None}
+  }
  };
+ use meta_protocol::{query_journal_provider::{QueryJournalProviderAuthority,query_journal_provider_key},root_directory_model::EXECUTION_OWNER_SCOPE};
+ let journal_key=query_journal_provider_key(g).map_err(err)?;
+ let journal_existing=view.read(Family::State,&journal_key).map_err(err)?;
+ let journal=match &spec.policy{
+  RegistryProvisionPolicy::ExecutionOwner{journal_provider,..}=>{if journal_existing.is_some(){return Ok(false)}Some(journal_provider.clone())},
+  _=>match journal_existing{
+   Some(raw)=>{let(rev,p)=QueryJournalProviderAuthority::decode(&raw).map_err(err)?;prior(rev,previous)?;batch.compare(Family::State,&journal_key,Some(&raw)).map_err(err)?;Some(p.policy)},
+   None=>{if view.read(Family::State,&root_directory_model::scope_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?).map_err(err)?.is_some(){return Err(err("execution scope lacks exact journal namespace policy"))}None}
+  }
+ };
+ if let (Some(source),Some(journal))=(&policy,&journal){
+  if journal.require_disjoint(source.frame_provider.provider,&source.frame_provider.key_prefix).is_err()
+   ||journal.require_disjoint(source.catalog_config_provider.provider,&source.catalog_config_provider.key_prefix).is_err(){return Ok(false)}
+ }
+ if policy.is_none()&&journal.is_none(){return Ok(true)}
  let disjoint=|namespace:&ArchiveNamespace|->bool{
-  let frame=&policy.frame_provider;let config=&policy.catalog_config_provider;
-  (namespace.provider!=frame.provider||private_prefixes_disjoint(&namespace.key_prefix,&frame.key_prefix))&&(namespace.provider!=config.provider||private_prefixes_disjoint(&namespace.key_prefix,&config.key_prefix))
+  policy.as_ref().is_none_or(|policy|{
+   let frame=&policy.frame_provider;let config=&policy.catalog_config_provider;
+   (namespace.provider!=frame.provider||private_prefixes_disjoint(&namespace.key_prefix,&frame.key_prefix))&&(namespace.provider!=config.provider||private_prefixes_disjoint(&namespace.key_prefix,&config.key_prefix))
+  })&&journal.as_ref().is_none_or(|journal|journal.require_disjoint(namespace.provider,&namespace.key_prefix).is_ok())
  };
  if !disjoint(&spec.archive_namespace){return Ok(false)}
  let(lo,hi)=root_directory_model::scope_range(g).map_err(err)?;
  let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
- let mut count=0usize;let mut source_seen=false;
+ let mut count=0usize;let mut source_seen=false;let mut journal_seen=false;
  loop{
   let page=cursor.next_page(1,64*1024).map_err(err)?;
   if page.records.is_empty()&&page.has_more{return Err(err("root namespace roster scan no progress"))}
@@ -36,6 +56,7 @@ fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_p
    if root_directory_model::scope_key(g,&route.scope_id).map_err(err)?!=row.key||directory.directory_revision>previous{return Err(err("root namespace selected route mismatch"))}
    if route.group_id!=root.group_id||route.cluster_incarnation!=root.cluster_incarnation||directory.state!=RouteState::Active||directory.transfer_id.is_some(){return Ok(false)}
    if route.scope_id==SECURITY_SOURCE_PUBLICATION_SCOPE{source_seen=true}
+   if route.scope_id==EXECUTION_OWNER_SCOPE{journal_seen=true}
    if route.scope_id!=ROOT_DIRECTORY_SCOPE{batch.compare(Family::State,&row.key,Some(&row.value)).map_err(err)?;}
    let policy_key=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let policy_raw=need(view,Family::State,&policy_key)?;
    let(pr,archive_policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;prior(pr,previous)?;
@@ -52,7 +73,8 @@ fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_p
  }
  let(dr,directory_budget)=DirectoryBudget::decode(&need(view,Family::State,&root_directory_model::directory_budget_key(g).map_err(err)?)?).map_err(err)?;prior(dr,previous)?;
  if count==0||u64::try_from(count).map_err(err)?!=directory_budget.scopes{return Err(err("root namespace roster cardinality differs from exact committed directory count"))}
- if !matches!(&spec.policy,RegistryProvisionPolicy::SecuritySourcePublication(_))&&!source_seen{return Err(err("source policy without selected directory route"))}
+ if policy.is_some()&&!matches!(&spec.policy,RegistryProvisionPolicy::SecuritySourcePublication(_))&&!source_seen{return Err(err("source policy without selected directory route"))}
+ if journal.is_some()&&!matches!(&spec.policy,RegistryProvisionPolicy::ExecutionOwner{..})&&!journal_seen{return Err(err("journal policy without selected directory route"))}
  Ok(true)
 }
 
@@ -140,7 +162,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
  let budget=&intent.spec.receipt_budget;apply.require_committed_budget(budget)?;
  let receipt_bound=meta_protocol::storage_model::max_encoded_envelope_bytes(budget.max_receipt_payload as usize).map_err(err)?;
  if (receipt_bound as u64).min(budget.max_bytes)>snapshot.max_value_bytes as u64{return Err(err("physical snapshot value cannot cover committed receipt occupancy"))}
- let domain_value_bound=match &intent.spec.policy{RegistryProvisionPolicy::Coordinator(b)=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::coordinator_model::MAX_COORDINATOR_RECORD_PAYLOAD).map_err(err)? as u64).min(b.max_bytes),RegistryProvisionPolicy::Worker{budget,..}=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(err)? as u64).min(budget.max_bytes),RegistryProvisionPolicy::ExecutionOwner(b)=>{super::require_execution_policy(*b,apply,snapshot,batch.limits())?;super::require_bulk_renewal_policy(*budget,apply,snapshot,batch.limits())?;(state_model::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)},RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
+ let domain_value_bound=match &intent.spec.policy{RegistryProvisionPolicy::Coordinator(b)=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::coordinator_model::MAX_COORDINATOR_RECORD_PAYLOAD).map_err(err)? as u64).min(b.max_bytes),RegistryProvisionPolicy::Worker{budget,..}=>(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(err)? as u64).min(budget.max_bytes),RegistryProvisionPolicy::ExecutionOwner{budget:b,..}=>{super::require_execution_policy(*b,apply,snapshot,batch.limits())?;super::require_bulk_renewal_policy(*budget,apply,snapshot,batch.limits())?;(state_model::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)},RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
   require_source_policy(p,apply,snapshot,batch.limits(),entry_limits,*budget,intent.spec.max_leaf_bytes as usize)?;(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(err)? as u64).min(p.maximum_bytes)
  }};
  // Canonical owner/member and retired identity keys contain bounded UTF-8
@@ -177,7 +199,14 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
    count=count.checked_add(budget.max_members.checked_mul(2).ok_or_else(||err("worker scope count overflow"))?).and_then(|v|v.checked_add(budget.max_retired_identities)).and_then(|v|v.checked_add(wm.max_events)).ok_or_else(||err("worker scope count overflow"))?;
    bytes=bytes.checked_add(budget.max_bytes).and_then(|v|v.checked_add(wm.max_bytes)).ok_or_else(||err("worker scope bytes overflow"))?;
   }
-  RegistryProvisionPolicy::ExecutionOwner(b)=>{rows.push((meta_protocol::execution_owner_model::budget_key(g).map_err(err)?,b.encode(revision).map_err(err)?,None));count=count.checked_add(b.future_records().map_err(err)?).ok_or_else(||err("execution owner scope record capacity overflow"))?;bytes=bytes.checked_add(b.max_bytes).ok_or_else(||err("execution owner scope byte capacity overflow"))?;}
+  RegistryProvisionPolicy::ExecutionOwner{budget:b,journal_provider}=>{
+   rows.push((meta_protocol::execution_owner_model::budget_key(g).map_err(err)?,b.encode(revision).map_err(err)?,None));
+   let policy=meta_protocol::query_journal_provider::QueryJournalProviderAuthority{policy:journal_provider.clone(),scope_policy_sha256:intent.spec.commitment().map_err(err)?,evidence:None};
+   let maximum=meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::query_journal_provider::MAX_JOURNAL_PROVIDER_POLICY_BYTES).map_err(err)?;
+   rows.push((meta_protocol::query_journal_provider::query_journal_provider_key(g).map_err(err)?,policy.encode(revision).map_err(err)?,Some(maximum)));
+   count=count.checked_add(b.future_records().map_err(err)?).ok_or_else(||err("execution owner scope record capacity overflow"))?;
+   bytes=bytes.checked_add(b.future_bytes().map_err(err)?).ok_or_else(||err("execution owner scope byte capacity overflow"))?;
+  }
   RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
    let domain=p.domain_budget().map_err(err)?;let wm=p.initial_watch().map_err(err)?;
    let policy_key=meta_protocol::source_scope_policy::source_scope_policy_key(g).map_err(err)?;

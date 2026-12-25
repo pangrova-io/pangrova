@@ -160,18 +160,19 @@ pub fn decode_receipt(b:&[u8],max:usize,max_anchors:usize)->Result<PersistedRene
 /// One operation receipt roster and key domain, with an explicit persisted type.
 /// No alternate decoder on errors and no opaque generic value admission.
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum OperationReceipt{SourceAuthority(crate::source_publication_model::SourceAuthorityReceipt),RootEmergency(crate::root_emergency::RootEmergencyReceipt),RootGroup(crate::group_provision_model::RootGroupReceipt),Worker(crate::worker_model::WorkerReceipt),RootActor(crate::root_actor_command::RootActorReceipt),RootScope(crate::root_scope_model::RootScopeReceipt),CoordinatorMembership(crate::coordinator_model::CoordinatorMembershipReceipt),RootRecoveryAnchor(crate::root_recovery_anchor::RootRecoveryAnchorReceipt),ExecutionOwner(crate::execution_owner_model::ExecutionOwnerReceipt)}
+pub enum OperationReceipt{QueryJournal(crate::query_journal_command::QueryJournalReceipt),SourceAuthority(crate::source_publication_model::SourceAuthorityReceipt),RootEmergency(crate::root_emergency::RootEmergencyReceipt),RootGroup(crate::group_provision_model::RootGroupReceipt),Worker(crate::worker_model::WorkerReceipt),RootActor(crate::root_actor_command::RootActorReceipt),RootScope(crate::root_scope_model::RootScopeReceipt),CoordinatorMembership(crate::coordinator_model::CoordinatorMembershipReceipt),RootRecoveryAnchor(crate::root_recovery_anchor::RootRecoveryAnchorReceipt),ExecutionOwner(crate::execution_owner_model::ExecutionOwnerReceipt)}
 impl OperationReceipt{
- pub fn operation_id(&self)->Result<&[u8],CodecError>{match self{Self::SourceAuthority(r)=>Ok(&r.operation_id),Self::RootEmergency(r)=>Ok(&r.operation_id),Self::RootGroup(r)=>Ok(&r.operation_id),Self::Worker(r)=>Ok(&r.operation_id),Self::RootActor(r)=>Ok(&r.operation_id),Self::RootScope(r)=>Ok(&r.operation_id),Self::CoordinatorMembership(r)=>Ok(&r.operation_id),Self::RootRecoveryAnchor(r)=>Ok(&r.operation_id),Self::ExecutionOwner(r)=>Ok(&r.operation_id)}}
- pub fn intent_sha256(&self)->Result<[u8;32],CodecError>{match self{Self::SourceAuthority(r)=>Ok(r.intent_sha256),Self::RootEmergency(r)=>Ok(r.intent_sha256),Self::RootGroup(r)=>Ok(r.intent_sha256),Self::Worker(r)=>Ok(r.intent_sha256),Self::RootActor(r)=>Ok(r.intent_sha256),Self::RootScope(r)=>Ok(r.intent_sha256),Self::CoordinatorMembership(r)=>Ok(r.intent_sha256),Self::RootRecoveryAnchor(r)=>Ok(r.intent_sha256),Self::ExecutionOwner(r)=>Ok(r.intent_sha256)}}
- pub fn applied_revision(&self)->Result<u64,CodecError>{match self{Self::SourceAuthority(r)=>Ok(r.applied_revision),Self::RootEmergency(r)=>Ok(r.applied_revision),Self::RootGroup(r)=>Ok(r.changed.index),Self::Worker(r)=>Ok(r.applied_revision),Self::RootActor(r)=>Ok(r.applied_revision),Self::RootScope(r)=>Ok(r.applied_revision),Self::CoordinatorMembership(r)=>Ok(r.applied_revision),Self::RootRecoveryAnchor(r)=>Ok(r.applied_revision),Self::ExecutionOwner(r)=>Ok(r.applied_revision)}}
- pub fn absolute_deadline(&self)->Result<InstantValue,CodecError>{let t=match self{Self::SourceAuthority(r)=>r.absolute_deadline,Self::RootEmergency(r)=>r.absolute_deadline,Self::RootGroup(r)=>r.absolute_deadline,Self::Worker(r)=>r.absolute_deadline,Self::RootActor(r)=>r.absolute_deadline,Self::RootScope(r)=>r.absolute_deadline,Self::CoordinatorMembership(r)=>r.absolute_deadline,Self::RootRecoveryAnchor(r)=>r.absolute_deadline,Self::ExecutionOwner(r)=>r.absolute_deadline};t.validate()?;Ok(t)}
- pub fn required_features(&self)->u64{match self{Self::SourceAuthority(_)=>crate::source_acl_model::FEATURE_SOURCE_PUBLICATION,Self::RootEmergency(_)|Self::RootGroup(_)=>crate::root_directory_model::FEATURE_ROOT_DIRECTORY,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY,Self::RootActor(_)|Self::RootScope(_)|Self::RootRecoveryAnchor(_)=>crate::root_directory_model::FEATURE_ROOT_DIRECTORY,Self::CoordinatorMembership(_)=>crate::coordinator_model::FEATURE_COORDINATOR,Self::ExecutionOwner(_)=>crate::execution_owner_model::EXECUTION_OWNER_FEATURE}}
- pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{match self{Self::SourceAuthority(r)=>r.encode(max),Self::RootEmergency(r)=>r.encode(max),Self::RootGroup(r)=>r.encode(max),Self::Worker(r)=>r.encode(max),Self::RootActor(r)=>r.encode(max),Self::RootScope(r)=>r.encode(max),Self::CoordinatorMembership(r)=>r.encode(max),Self::RootRecoveryAnchor(r)=>r.encode(max),Self::ExecutionOwner(r)=>r.encode(max)}}
+ pub fn operation_id(&self)->Result<&[u8],CodecError>{match self{Self::QueryJournal(r)=>Ok(&r.operation_id),Self::SourceAuthority(r)=>Ok(&r.operation_id),Self::RootEmergency(r)=>Ok(&r.operation_id),Self::RootGroup(r)=>Ok(&r.operation_id),Self::Worker(r)=>Ok(&r.operation_id),Self::RootActor(r)=>Ok(&r.operation_id),Self::RootScope(r)=>Ok(&r.operation_id),Self::CoordinatorMembership(r)=>Ok(&r.operation_id),Self::RootRecoveryAnchor(r)=>Ok(&r.operation_id),Self::ExecutionOwner(r)=>Ok(&r.operation_id)}}
+ pub fn intent_sha256(&self)->Result<[u8;32],CodecError>{match self{Self::QueryJournal(r)=>Ok(r.intent_sha256),Self::SourceAuthority(r)=>Ok(r.intent_sha256),Self::RootEmergency(r)=>Ok(r.intent_sha256),Self::RootGroup(r)=>Ok(r.intent_sha256),Self::Worker(r)=>Ok(r.intent_sha256),Self::RootActor(r)=>Ok(r.intent_sha256),Self::RootScope(r)=>Ok(r.intent_sha256),Self::CoordinatorMembership(r)=>Ok(r.intent_sha256),Self::RootRecoveryAnchor(r)=>Ok(r.intent_sha256),Self::ExecutionOwner(r)=>Ok(r.intent_sha256)}}
+ pub fn applied_revision(&self)->Result<u64,CodecError>{match self{Self::QueryJournal(r)=>Ok(r.applied_revision),Self::SourceAuthority(r)=>Ok(r.applied_revision),Self::RootEmergency(r)=>Ok(r.applied_revision),Self::RootGroup(r)=>Ok(r.changed.index),Self::Worker(r)=>Ok(r.applied_revision),Self::RootActor(r)=>Ok(r.applied_revision),Self::RootScope(r)=>Ok(r.applied_revision),Self::CoordinatorMembership(r)=>Ok(r.applied_revision),Self::RootRecoveryAnchor(r)=>Ok(r.applied_revision),Self::ExecutionOwner(r)=>Ok(r.applied_revision)}}
+ pub fn absolute_deadline(&self)->Result<InstantValue,CodecError>{let t=match self{Self::QueryJournal(r)=>r.absolute_deadline,Self::SourceAuthority(r)=>r.absolute_deadline,Self::RootEmergency(r)=>r.absolute_deadline,Self::RootGroup(r)=>r.absolute_deadline,Self::Worker(r)=>r.absolute_deadline,Self::RootActor(r)=>r.absolute_deadline,Self::RootScope(r)=>r.absolute_deadline,Self::CoordinatorMembership(r)=>r.absolute_deadline,Self::RootRecoveryAnchor(r)=>r.absolute_deadline,Self::ExecutionOwner(r)=>r.absolute_deadline};t.validate()?;Ok(t)}
+ pub fn required_features(&self)->u64{match self{Self::QueryJournal(_)=>crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL,Self::SourceAuthority(_)=>crate::source_acl_model::FEATURE_SOURCE_PUBLICATION,Self::RootEmergency(_)|Self::RootGroup(_)=>crate::root_directory_model::FEATURE_ROOT_DIRECTORY,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY,Self::RootActor(_)|Self::RootScope(_)|Self::RootRecoveryAnchor(_)=>crate::root_directory_model::FEATURE_ROOT_DIRECTORY,Self::CoordinatorMembership(_)=>crate::coordinator_model::FEATURE_COORDINATOR,Self::ExecutionOwner(_)=>crate::execution_owner_model::EXECUTION_OWNER_FEATURE}}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{match self{Self::QueryJournal(r)=>r.encode(max),Self::SourceAuthority(r)=>r.encode(max),Self::RootEmergency(r)=>r.encode(max),Self::RootGroup(r)=>r.encode(max),Self::Worker(r)=>r.encode(max),Self::RootActor(r)=>r.encode(max),Self::RootScope(r)=>r.encode(max),Self::CoordinatorMembership(r)=>r.encode(max),Self::RootRecoveryAnchor(r)=>r.encode(max),Self::ExecutionOwner(r)=>r.encode(max)}}
 }
 pub fn decode_operation_receipt(bytes:&[u8],max_receipt_payload:usize,max_anchors:usize)->Result<OperationReceipt,CodecError>{
  let mut c=Cursor::new(bytes);let kind=c.u16()?;
- if kind==Kind::SourceAuthorityReceipt as u16{Ok(OperationReceipt::SourceAuthority(crate::source_publication_model::SourceAuthorityReceipt::decode(bytes,max_receipt_payload)?))}
+ if kind==Kind::QueryJournalReceipt as u16{Ok(OperationReceipt::QueryJournal(crate::query_journal_command::QueryJournalReceipt::decode(bytes,max_receipt_payload)?))}
+ else if kind==Kind::SourceAuthorityReceipt as u16{Ok(OperationReceipt::SourceAuthority(crate::source_publication_model::SourceAuthorityReceipt::decode(bytes,max_receipt_payload)?))}
  else if kind==Kind::RootEmergencyReceipt as u16{Ok(OperationReceipt::RootEmergency(crate::root_emergency::RootEmergencyReceipt::decode(bytes,max_receipt_payload)?))}
  else if kind==Kind::RootGroupReceipt as u16{Ok(OperationReceipt::RootGroup(crate::group_provision_model::RootGroupReceipt::decode(bytes,max_receipt_payload)?))}
  else if kind==Kind::WorkerReceipt as u16{Ok(OperationReceipt::Worker(crate::worker_model::WorkerReceipt::decode(bytes,max_receipt_payload)?))}
@@ -190,29 +191,51 @@ pub fn operation_receipt_storage_bytes(scope:&[u8],receipt:&OperationReceipt,max
 /// Durable effective policy and exact occupancy, not local memory limits.
 /// Physical admission must guarantee enough capacity for these committed bounds.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub struct ReceiptBudget{pub max_roster_anchors:u32,pub max_receipt_payload:u32,pub max_count:u64,pub max_bytes:u64,pub used_count:u64,pub used_bytes:u64}
+pub struct ReceiptBudget{pub max_roster_anchors:u32,pub max_receipt_payload:u32,pub max_count:u64,pub max_bytes:u64,pub used_count:u64,pub used_bytes:u64,pub reserved_count:u64,pub reserved_bytes:u64}
 impl ReceiptBudget{
  pub fn validate(self)->Result<(),CodecError>{
-    // Minimum payload for any rejection with maximum operation ID, digest and deadline.
-    if self.max_roster_anchors==0||self.max_receipt_payload<176||self.max_count==0||self.max_bytes==0||self.used_count>self.max_count||self.used_bytes>self.max_bytes||(self.used_count==0)!=(self.used_bytes==0){return Err(CodecError::Bounds)}Ok(())
+    if self.max_roster_anchors==0||self.max_receipt_payload<176||self.max_count==0||self.max_bytes==0||
+       self.used_count.checked_add(self.reserved_count).is_none_or(|v|v>self.max_count)||
+       self.used_bytes.checked_add(self.reserved_bytes).is_none_or(|v|v>self.max_bytes)||
+       (self.used_count==0)!=(self.used_bytes==0)||(self.reserved_count==0)!=(self.reserved_bytes==0){return Err(CodecError::Bounds)}Ok(())
  }
- pub fn encode(self,rev:u64)->Result<Vec<u8>,CodecError>{self.validate()?;let mut p=Vec::new();p.extend(self.max_roster_anchors.to_be_bytes());p.extend(self.max_receipt_payload.to_be_bytes());for v in [self.max_count,self.max_bytes,self.used_count,self.used_bytes]{p.extend(v.to_be_bytes())}encode(Kind::ReceiptBudget,rev,0,&p,40)}
+ pub fn encode(self,rev:u64)->Result<Vec<u8>,CodecError>{self.validate()?;
+    if rev==0&&(self.used_count!=0||self.reserved_count!=0){return Err(CodecError::Inconsistent)}
+    let mut p=Vec::new();p.extend(self.max_roster_anchors.to_be_bytes());p.extend(self.max_receipt_payload.to_be_bytes());for v in [self.max_count,self.max_bytes,self.used_count,self.used_bytes,self.reserved_count,self.reserved_bytes]{p.extend(v.to_be_bytes())}encode(Kind::ReceiptBudget,rev,0,&p,56)}
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
-    let(rev,_,p)=decode(Kind::ReceiptBudget,bytes,0,40)?;
-    let mut c=Cursor::new(p);let v=Self{max_roster_anchors:c.u32()?,max_receipt_payload:c.u32()?,max_count:c.u64()?,max_bytes:c.u64()?,used_count:c.u64()?,used_bytes:c.u64()?};c.finish()?;v.validate()?;Ok((rev,v))
+    let(rev,_,p)=decode(Kind::ReceiptBudget,bytes,0,56)?;
+    let mut c=Cursor::new(p);let v=Self{max_roster_anchors:c.u32()?,max_receipt_payload:c.u32()?,max_count:c.u64()?,max_bytes:c.u64()?,used_count:c.u64()?,used_bytes:c.u64()?,reserved_count:c.u64()?,reserved_bytes:c.u64()?};c.finish()?;v.validate()?;
+    if rev==0&&(v.used_count!=0||v.reserved_count!=0){return Err(CodecError::Inconsistent)}Ok((rev,v))
  }
  #[cfg(test)]
  pub fn admit(self,scope:&[u8],receipt:&PersistedRenewalReceipt)->Result<Option<Self>,CodecError>{
     self.validate()?;let bytes=receipt_storage_bytes(scope,receipt,self.max_receipt_payload as usize)?;
     self.admit_encoded_bytes(bytes)
  }
- /// Caller supplies exact canonical full key + envelope length; no direct authority.
+ /// Ordinary receipts cannot spend future mandatory custody capacity.
  pub fn admit_encoded_bytes(self,bytes:u64)->Result<Option<Self>,CodecError>{
-    self.validate()?;if bytes==0{return Err(CodecError::Bounds)}
-    let Some(count)=self.used_count.checked_add(1) else{return Ok(None)};
-    let Some(total)=self.used_bytes.checked_add(bytes) else{return Ok(None)};
-    if count>self.max_count||total>self.max_bytes{return Ok(None)}
-    Ok(Some(Self{used_count:count,used_bytes:total,..self}))
+    self.reserve_and_admit_encoded_bytes(bytes,0,0)
+ }
+ /// Atomically admit the initial receipt and reserve the exact bounded future
+ /// action roster. No separate ledger, clock expiry, or inferred release.
+ pub fn reserve_and_admit_encoded_bytes(self,bytes:u64,future_count:u64,future_bytes:u64)->Result<Option<Self>,CodecError>{
+    self.validate()?;if bytes==0||(future_count==0)!=(future_bytes==0){return Err(CodecError::Bounds)}
+    let Some(used_count)=self.used_count.checked_add(1)else{return Ok(None)};
+    let Some(used_bytes)=self.used_bytes.checked_add(bytes)else{return Ok(None)};
+    let Some(reserved_count)=self.reserved_count.checked_add(future_count)else{return Ok(None)};
+    let Some(reserved_bytes)=self.reserved_bytes.checked_add(future_bytes)else{return Ok(None)};
+    let next=Self{used_count,used_bytes,reserved_count,reserved_bytes,..self};
+    if next.validate().is_err(){return Ok(None)}Ok(Some(next))
+ }
+ /// The selected domain must first prove that this exact current phase
+ /// consumes one reserved action. A receipt cannot exceed its reserved slot.
+ pub fn admit_reserved_encoded_bytes(self,bytes:u64,slot_bytes:u64)->Result<Self,CodecError>{
+    self.validate()?;if bytes==0||slot_bytes==0||bytes>slot_bytes{return Err(CodecError::Inconsistent)}
+    let next=Self{used_count:self.used_count.checked_add(1).ok_or(CodecError::Bounds)?,
+      used_bytes:self.used_bytes.checked_add(bytes).ok_or(CodecError::Bounds)?,
+      reserved_count:self.reserved_count.checked_sub(1).ok_or(CodecError::Inconsistent)?,
+      reserved_bytes:self.reserved_bytes.checked_sub(slot_bytes).ok_or(CodecError::Inconsistent)?,..self};
+    next.validate()?;Ok(next)
  }
 }
 /// Exact portable occupancy includes full key, including fixed generation
@@ -276,6 +299,7 @@ pub fn plan_renew_owned(input:RenewalInput<'_>,cmd:&RenewOwnedCommand,revision:u
 /// clock and typed checkpoint) are additionally checked over the full roster.
 #[derive(Debug)]
 pub enum RelativeValue {
+    QueryJournal(crate::query_journal_acceptance::JournalRelativeRecord),
     Route{binding:MetaScopeRoute,activation_version:u64}, Anchor(AnchorState),
     OwnerIndex{owner_id:String,owner_incarnation:String,execution_id:String,index:OwnerIndex},
     Receipt(OperationReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),Worker(crate::worker_model::WorkerRelativeRecord),
@@ -286,9 +310,12 @@ pub enum RelativeValue {
 #[derive(Debug)]
 pub struct ValidatedRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub required_features:u64,pub value:RelativeValue}
 pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:usize,max_anchors:usize)->Result<ValidatedRelativeRecord,CodecError>{
+    if matches!(k.first(),Some(58..=60)){let record=crate::query_journal_acceptance::validate_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),revision:record.revision,required_features:crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL,value:RelativeValue::QueryJournal(record)})}
     if matches!(k.first(),Some(30..=33|35..=38|41)){let record=crate::source_publication_model::validate_source_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:crate::source_acl_model::FEATURE_SOURCE_PUBLICATION,value:RelativeValue::SourceAuthority(record)})}
     if k.first()==Some(&51){let record=crate::source_scope_policy::validate_source_scope_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),revision:record.revision,required_features:crate::source_acl_model::FEATURE_SOURCE_PUBLICATION,value:RelativeValue::SourceScope(record)})}
-    if matches!(k.first(),Some(45..=49|53)){let record=crate::execution_owner_model::validate_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:crate::execution_owner_model::EXECUTION_OWNER_FEATURE,value:RelativeValue::ExecutionOwner(record)})}
+    if matches!(k.first(),Some(45..=49|53)){let record=crate::execution_owner_model::validate_relative_record(auxiliary,k,value)?;
+     let features=crate::execution_owner_model::EXECUTION_OWNER_FEATURE|if matches!(&record.value,crate::execution_owner_model::ExecutionRelativeValue::Budget(_)){crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL}else{0};
+     return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:features,value:RelativeValue::ExecutionOwner(record)})}
     if k.first()==Some(&43){let(revision,value)=crate::receipt_archive_model::root_backup::validate_relative(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:crate::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec(),revision,required_features:crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,value:RelativeValue::RootBackup(value)})}
     if matches!(k.first(),Some(17..=20)){let record=crate::coordinator_model::validate_coordinator_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:crate::coordinator_model::FEATURE_COORDINATOR,value:RelativeValue::Coordinator(record)})}
     if k.first()==Some(&29){let v=crate::snapshot_admin_role::validate_relative(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:v.current.as_ref().or(v.pending.as_ref()).or(v.ordinary.as_ref()).ok_or(CodecError::Inconsistent)?.record.route.scope_id.clone(),revision:v.revision.index,required_features:crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,value:RelativeValue::SnapshotArchiveAdminRole(v)})}
@@ -323,7 +350,34 @@ mod tests{
     let a=AnchorState{anchor:AnchorReceipt{execution_id:id.into(),owner_id:c.intent.owner_id.clone(),owner_incarnation:c.intent.owner_incarnation.clone(),fencing_token:5,acquired_at:instant(1),expires_at:instant(expiry)},version:3,recovery_drain_state:2,coordinator_work_token:Some(4),coordinator_work_identity:Some(("domain".into(),"incarnation".into())),coordinator_work_exited:true,quality_parent:Some(("parent".into(),4))};
     (a,OwnerIndex{token:5,version:3})
  }
- fn budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:10,max_receipt_payload:32768,max_count:10,max_bytes:1_000_000,used_count:0,used_bytes:0}}
+ #[test]
+ fn journal_enabled_execution_budget_requires_exact_snapshot_feature(){
+  use crate::execution_owner_model::{ExecutionOwnerBudget,budget_key,EXECUTION_OWNER_FEATURE};
+  let b=ExecutionOwnerBudget{max_anchors:2,max_protections:2,max_windows:2,max_windows_per_execution:1,max_bytes:65536,max_lease_millis:10000,
+   anchors:0,protections:0,windows:0,bytes:0,max_journal_records:2,max_journal_bytes:crate::query_journal_acceptance::maximum_journal_pair_bytes().unwrap(),
+   max_journal_event_bytes:1024,journal_records:0,journal_bytes:0,journal_reserved_bytes:0};
+  let raw=b.encode(3).unwrap();let key=budget_key(1).unwrap();
+  let value=validate_relative_record(false,&key[9..],&raw,32768,8).unwrap();
+  assert_eq!(value.required_features,EXECUTION_OWNER_FEATURE|crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL);
+ }
+ fn budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:10,max_receipt_payload:32768,max_count:10,max_bytes:1_000_000,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0}}
+ #[test]fn mandatory_journal_receipts_survive_exact_ordinary_capacity(){
+  let b=ReceiptBudget{max_count:10,max_bytes:1000,..budget()};
+  let reserved=b.reserve_and_admit_encoded_bytes(100,9,900).unwrap().unwrap();
+  assert_eq!((reserved.used_count,reserved.reserved_count),(1,9));
+  assert!(reserved.admit_encoded_bytes(1).unwrap().is_none());
+  assert!(ReceiptBudget{max_count:9,..b}.reserve_and_admit_encoded_bytes(100,9,900).unwrap().is_none());
+  assert!(ReceiptBudget{max_bytes:999,..b}.reserve_and_admit_encoded_bytes(100,9,900).unwrap().is_none());
+  assert!(reserved.admit_reserved_encoded_bytes(101,100).is_err());
+  let mut current=reserved;
+  for n in 1..=9{current=current.admit_reserved_encoded_bytes(100,100).unwrap();
+   assert_eq!((current.used_count,current.reserved_count),(1+n,9-n));
+   assert!(current.admit_encoded_bytes(1).unwrap().is_none());
+   assert_eq!(ReceiptBudget::decode(&current.encode(n+1).unwrap()).unwrap(),(n+1,current));
+  }
+  assert!(current.admit_reserved_encoded_bytes(100,100).is_err());
+  assert!(reserved.encode(0).is_err());
+ }
  fn run(c:&RenewOwnedCommand,roster:&[(AnchorState,OwnerIndex)],receipt:Option<&PersistedRenewalReceipt>,r:u64)->Result<RenewalPlan,CodecError>{plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(99),roster,existing_receipt:receipt,receipt_budget:&budget()},c,r)}
  #[test]fn exact_all_original_fields_and_receipt_replay(){
    let c=command();let old=vec![anchor(&c,"a",99),anchor(&c,"b",100),anchor(&c,"c",101),anchor(&c,"d",102)];

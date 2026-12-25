@@ -487,6 +487,7 @@ impl SnapshotOwner {
         let mut future_records=0u64;let mut future_bytes=0u64;let mut future_hot=0u64;
         let mut authority=super::authority_snapshot::Accounting::load(view,generation)?;
         let mut execution=super::execution_owner_snapshot::ExecutionAccounting::load(view,generation)?;
+        let mut journal=if let Some(applied)=manifest.last_applied.filter(|id|id.index>0){super::query_journal_snapshot::QueryJournalSnapshot::load(view,generation,applied,self.crypto.as_ref(),allow_partial_reopen,apply.scan_records,apply.scan_bytes)?}else{None};
         let mut source=super::source_generation_snapshot::SourceGeneration::load(view,generation,manifest,self.crypto.as_ref(),allow_partial_reopen)?;
         if source.is_some()!=catalog_watch.is_some(){return Err(err("source scope and original catalog watch watermark cardinality mismatch"))}
 
@@ -524,13 +525,14 @@ impl SnapshotOwner {
                     }
                     let authority_owned=authority.record(generation,&rec.value,row.key.len(),row.value.len())?;
                     execution.record(view,generation,manifest,&rec,row.key.len(),row.value.len(),apply.scan_records,apply.scan_bytes)?;
+                    if let RelativeValue::QueryJournal(record)=&rec.value{journal.as_mut().ok_or_else(||err("journal row without selected original scope"))?.observe(record)?;}
                     if let RelativeValue::SourceAuthority(record)=&rec.value{
                         source.as_mut().ok_or_else(||err("source authority row without selected original scope"))?.observe(record,&key,&row.value,catalog_watch.as_mut().ok_or_else(||err("source watch absent"))?)?;
                     }
                     if let RelativeValue::SourceScope(_)=&rec.value{if source.is_none(){return Err(err("source scope row without selected policy"))}}
                     let execution_owned=rec.scope_id==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE&&(matches!(&rec.value,RelativeValue::Anchor(_)|RelativeValue::OwnerIndex{..})||matches!(&rec.value,RelativeValue::ExecutionOwner(r) if !matches!(r.value,meta_protocol::execution_owner_model::ExecutionRelativeValue::Budget(_))));
 
-                    if !authority_owned && !execution_owned && !super::source_generation_snapshot::owns(&rec) && !matches!(&rec.value,RelativeValue::Receipt(_))
+                    if !authority_owned && !execution_owned && !super::source_generation_snapshot::owns(&rec) && !matches!(&rec.value,RelativeValue::Receipt(_)|RelativeValue::QueryJournal(meta_protocol::query_journal_acceptance::JournalRelativeRecord{value:meta_protocol::query_journal_acceptance::JournalRelativeValue::Primary(_)|meta_protocol::query_journal_acceptance::JournalRelativeValue::Idempotency(_),..}))
                         && !matches!(&rec.value,RelativeValue::SnapshotInstallGrant(_)|RelativeValue::SnapshotArchiveAdminRole(_))
                         && !matches!(&rec.value,RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::ScopeRecoveryQualified(_)))
                         && !matches!(&rec.value,RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Event(_)))
@@ -538,6 +540,7 @@ impl SnapshotOwner {
                         future_records=future_records.checked_add(1).ok_or_else(||err("snapshot future record count overflow"))?;
                         let value_bound=match &rec.value{
                             RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::GenesisHistory(_))=>match &row.value{meta_protocol::root_directory_model::DirectoryRelativeValue::GenesisHistory(history)=>history.max_encoded_bytes().map_err(ioerr)?,_=>unreachable!()},
+                            RelativeValue::QueryJournal(_)=>max_encoded_envelope_bytes(meta_protocol::query_journal_provider::MAX_JOURNAL_PROVIDER_POLICY_BYTES).map_err(ioerr)?,
                             RelativeValue::ArchiveRoot(_)=>max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(ioerr)?,
                             RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
                             RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
@@ -652,7 +655,10 @@ impl SnapshotOwner {
         if future_records>self.limits.max_records||future_bytes>self.limits.max_stream_bytes{
             return Err(err("local snapshot capability cannot cover complete committed scope receipt budgets"))
         }
-        for(_, (budget,count,bytes))in budgets{
+        let journal_reserved=journal.map(|v|v.finish()).transpose()?.unwrap_or_default();
+        for(scope, (budget,count,bytes))in budgets{
+            let expected=if scope==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE{journal_reserved}else{super::query_journal_snapshot::QueryJournalReservedReceipts::default()};
+            if budget.reserved_count!=expected.count||budget.reserved_bytes!=expected.bytes{return Err(err("snapshot scope receipt future reserve differs from exact records"))}
             if budget.used_count!=count||budget.used_bytes!=bytes{return Err(err("snapshot scope receipt counter differs from exact records"))}
         }
         writer.finish()

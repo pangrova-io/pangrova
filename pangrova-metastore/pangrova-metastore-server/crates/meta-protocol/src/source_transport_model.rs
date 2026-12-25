@@ -12,6 +12,7 @@ pub fn registry_scope(role:&RootActorRole)->Result<&'static [u8],CodecError>{mat
  RootActorRole::Coordinator=>Ok(crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE),
  RootActorRole::Worker=>Ok(crate::worker_model::WORKER_REGISTRY_SCOPE),
  RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider=>Ok(SECURITY_SOURCE_PUBLICATION_SCOPE),
+ RootActorRole::QueryJournalProvider=>Ok(crate::root_directory_model::EXECUTION_OWNER_SCOPE),
  _=>Err(bad())
 }}
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -30,14 +31,19 @@ impl SourceTransportActor{
  }
  pub fn require_selected(&self,role:&RootActorRole,root:&MetaScopeRoute,registry:&MetaScopeRoute,target:&MetaScopeRoute,actor_raw:&[u8],process_raw:&[u8],prior:PersistedLogId)->Result<RootActorEnrollment,CodecError>{
   self.append(&mut Vec::new())?;target.validate()?;
-  if &self.root_route!=root||&self.registry_route!=registry||registry.scope_id!=registry_scope(role)?||target.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE||target.cluster_incarnation!=root.cluster_incarnation||target.group_id!=root.group_id{return Err(bad())}
+  if &self.root_route!=root||&self.registry_route!=registry||registry.scope_id!=registry_scope(role)?||!match role{
+   RootActorRole::Coordinator|RootActorRole::Administrator=>target.scope_id==SECURITY_SOURCE_PUBLICATION_SCOPE||target.scope_id==crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+   RootActorRole::QueryJournalProvider=>target.scope_id==crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+   _=>target.scope_id==SECURITY_SOURCE_PUBLICATION_SCOPE,
+  }||target.cluster_incarnation!=root.cluster_incarnation||target.group_id!=root.group_id{return Err(bad())}
   let(revision,actor)=RootActorEnrollment::decode(actor_raw)?;let(process_revision,process)=RootActorProcess::decode(process_raw)?;
-  if revision!=self.enrollment_revision||revision>prior.index||process_revision>revision||actor.certificate_sha256!=self.certificate_sha256||!actor.active||&actor.role!=role||actor.cluster_incarnation!=root.cluster_incarnation||actor.root_authority_epoch!=root.authority_epoch||actor.registry_authority_epoch!=registry.authority_epoch||RootActorProcess::for_actor(&actor)?!=process||self.enrollment_sha256!=<[u8;32]>::from(Sha256::digest(actor_raw))||self.permanent_process_sha256!=<[u8;32]>::from(Sha256::digest(process_raw)){return Err(bad())}
+  if revision!=self.enrollment_revision||revision>prior.index||process_revision!=revision||actor.certificate_sha256!=self.certificate_sha256||!actor.active||&actor.role!=role||actor.cluster_incarnation!=root.cluster_incarnation||actor.root_authority_epoch!=root.authority_epoch||actor.registry_authority_epoch!=registry.authority_epoch||RootActorProcess::for_actor(&actor)?!=process||self.enrollment_sha256!=<[u8;32]>::from(Sha256::digest(actor_raw))||self.permanent_process_sha256!=<[u8;32]>::from(Sha256::digest(process_raw)){return Err(bad())}
   let allowed=match role{
    RootActorRole::Coordinator=>actor.permits_coordinator_read(root,registry,target,self.certificate_sha256),
    RootActorRole::Administrator=>actor.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_ok(),
    RootActorRole::Worker=>actor.allowed_scopes.as_slice()==[crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()],
    RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider=>actor.allowed_scopes.as_slice()==[SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()],
+   RootActorRole::QueryJournalProvider=>actor.allowed_scopes.as_slice()==[crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()],
    _=>false};
   if !allowed{return Err(bad())}Ok(actor)
  }

@@ -257,7 +257,7 @@ public final class SourceCatalogIntentCodec {
         };
     }
 
-    private static void writeOwner(DataOutputStream out, DdlOwner owner) throws IOException {
+    static void writeOwner(DataOutputStream out, DdlOwner owner) throws IOException {
         var anchor = owner.anchor();
         text(out, anchor.executionId(), MAX_OWNER_TEXT);
         text(out, anchor.ownerId(), MAX_OWNER_TEXT);

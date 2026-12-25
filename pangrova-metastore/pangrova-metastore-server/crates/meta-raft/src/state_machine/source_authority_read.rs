@@ -25,8 +25,13 @@ fn selected_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u
  let(revision,physical,activation)=state_model::decode_route(&raw).map_err(err)?;if revision>applied.index||physical!=route{return inner.corrupt("source transport selected route mismatch")}
  Ok(Ok((route,activation)))
 }
-fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
- if expected_route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+pub(super) fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
+ let target_scope=expected_route.scope_id.as_slice();
+ if target_scope!=SECURITY_SOURCE_PUBLICATION_SCOPE
+  &&!(target_scope==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
+      &&matches!(role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider)){
+  return Ok(Err(ReadFailure::StaleRoute))
+ }
  if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
  let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("source actor root marker missing")};
@@ -41,7 +46,7 @@ fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8]
  if actor.certificate_sha256!=certificate||actor.role!=*role||!actor.active||actor.cluster_incarnation!=cluster||actor.root_authority_epoch!=root.authority_epoch||expected_revision.is_some_and(|r|r!=revision){return Ok(Err(ReadFailure::PermissionDenied))}
  let process=RootActorProcess::for_actor(&actor).map_err(err)?;
  let Some(process_raw)=view.read(Family::State,&process.key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source transport actual root actor process missing")};
- let(target,activation)=match selected_route(inner,view,selected,cluster,group,applied,observed,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let(target,activation)=match selected_route(inner,view,selected,cluster,group,applied,observed,target_scope)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if &target!=expected_route{return Ok(Err(ReadFailure::StaleRoute))}
  let registry_id=registry_scope(role).map_err(err)?;
  let(registry,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,registry_id)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
@@ -49,6 +54,7 @@ fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8]
  Ok(Ok((target,activation,transport_actor)))
 }
 fn select_transport(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<SourceAuthorityCommand,ReadFailure>>{
+ if original.route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
  let(role,expected_certificate,expected_revision)=original.intent.transport_subject();
  if certificate!=expected_certificate{return Ok(Err(ReadFailure::PermissionDenied))}
  let(target,activation,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&original.route,&role,certificate,expected_revision)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};

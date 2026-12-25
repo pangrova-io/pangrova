@@ -53,12 +53,21 @@ pub fn token_key(g:u64)->Result<Vec<u8>,CodecError>{key(g,45,ROOT_DIRECTORY_SCOP
 pub struct ExecutionOwnerBudget{
  pub max_anchors:u64,pub max_protections:u64,pub max_windows:u64,pub max_windows_per_execution:u32,pub max_bytes:u64,pub max_lease_millis:i64,
  pub anchors:u64,pub protections:u64,pub windows:u64,pub bytes:u64,
+ // Original journal pending/accepted/terminal primary and exact idempotency
+ // index survive a released anchor. Their occupancy is independent and bounded.
+ pub max_journal_records:u64,pub max_journal_bytes:u64,pub max_journal_event_bytes:u64,
+ pub journal_records:u64,pub journal_bytes:u64,pub journal_reserved_bytes:u64,
 }
 impl ExecutionOwnerBudget{
- pub fn validate(self)->Result<(),CodecError>{if self.max_anchors==0||self.max_protections<self.max_anchors||self.max_windows==0||self.max_windows_per_execution==0||u64::from(self.max_windows_per_execution)>self.max_windows||self.max_bytes==0||self.max_lease_millis<=0||self.anchors>self.max_anchors||self.protections>self.max_protections||self.windows>self.max_windows||self.bytes>self.max_bytes||self.protections<self.anchors||(self.protections==0)!=(self.bytes==0)||self.windows>0&&self.protections==0{return Err(bad())}Ok(())}
- pub fn future_records(self)->Result<u64,CodecError>{self.validate()?;self.max_anchors.checked_mul(3).and_then(|v|v.checked_add(self.max_protections)).and_then(|v|v.checked_add(self.max_windows.checked_mul(2)?)).ok_or(CodecError::Bounds)}
- pub fn encode(self,revision:u64)->Result<Vec<u8>,CodecError>{self.validate()?;let mut p=Vec::new();for v in [self.max_anchors,self.max_protections,self.max_windows,u64::from(self.max_windows_per_execution),self.max_bytes,self.max_lease_millis as u64,self.anchors,self.protections,self.windows,self.bytes]{p.extend(v.to_be_bytes())}encode(Kind::ExecutionOwnerBudget,revision,EXECUTION_OWNER_FEATURE,&p,80)}
- pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionOwnerBudget,raw,EXECUTION_OWNER_FEATURE,80)?;if features!=EXECUTION_OWNER_FEATURE{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{max_anchors:c.u64()?,max_protections:c.u64()?,max_windows:c.u64()?,max_windows_per_execution:u32::try_from(c.u64()?).map_err(|_|CodecError::Bounds)?,max_bytes:c.u64()?,max_lease_millis:c.u64()? as i64,anchors:c.u64()?,protections:c.u64()?,windows:c.u64()?,bytes:c.u64()?};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
+ pub fn validate(self)->Result<(),CodecError>{if self.max_anchors==0||self.max_protections<self.max_anchors||self.max_windows==0||self.max_windows_per_execution==0||u64::from(self.max_windows_per_execution)>self.max_windows||self.max_bytes==0||self.max_lease_millis<=0||self.anchors>self.max_anchors||self.protections>self.max_protections||self.windows>self.max_windows||self.bytes>self.max_bytes||self.protections<self.anchors||(self.protections==0)!=(self.bytes==0)||self.windows>0&&self.protections==0||
+ self.max_journal_records<2||self.max_journal_records%2!=0||self.max_journal_bytes<crate::query_journal_acceptance::maximum_journal_pair_bytes()?||
+ self.max_journal_event_bytes==0||self.max_journal_event_bytes>crate::query_journal_provider::MAX_JOURNAL_EVENT_BYTES||
+ self.journal_records%2!=0||self.journal_records>self.max_journal_records||self.journal_bytes.checked_add(self.journal_reserved_bytes).is_none_or(|n|n>self.max_journal_bytes)||
+ (self.journal_records==0)!=(self.journal_bytes==0)||self.journal_records==0&&self.journal_reserved_bytes!=0{return Err(bad())}Ok(())}
+ pub fn future_records(self)->Result<u64,CodecError>{self.validate()?;self.max_anchors.checked_mul(3).and_then(|v|v.checked_add(self.max_protections)).and_then(|v|v.checked_add(self.max_windows.checked_mul(2)?)).and_then(|v|v.checked_add(self.max_journal_records)).ok_or(CodecError::Bounds)}
+ pub fn future_bytes(self)->Result<u64,CodecError>{self.validate()?;self.max_bytes.checked_add(self.max_journal_bytes).ok_or(CodecError::Bounds)}
+ pub fn encode(self,revision:u64)->Result<Vec<u8>,CodecError>{self.validate()?;let mut p=Vec::new();for v in [self.max_anchors,self.max_protections,self.max_windows,u64::from(self.max_windows_per_execution),self.max_bytes,self.max_lease_millis as u64,self.anchors,self.protections,self.windows,self.bytes,self.max_journal_records,self.max_journal_bytes,self.max_journal_event_bytes,self.journal_records,self.journal_bytes,self.journal_reserved_bytes]{p.extend(v.to_be_bytes())}encode(Kind::ExecutionOwnerBudget,revision,EXECUTION_OWNER_FEATURE|crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL,&p,128)}
+ pub fn decode(raw:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::ExecutionOwnerBudget,raw,EXECUTION_OWNER_FEATURE|crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL,128)?;if features!=(EXECUTION_OWNER_FEATURE|crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL){return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{max_anchors:c.u64()?,max_protections:c.u64()?,max_windows:c.u64()?,max_windows_per_execution:u32::try_from(c.u64()?).map_err(|_|CodecError::Bounds)?,max_bytes:c.u64()?,max_lease_millis:c.u64()? as i64,anchors:c.u64()?,protections:c.u64()?,windows:c.u64()?,bytes:c.u64()?,max_journal_records:c.u64()?,max_journal_bytes:c.u64()?,max_journal_event_bytes:c.u64()?,journal_records:c.u64()?,journal_bytes:c.u64()?,journal_reserved_bytes:c.u64()?};c.finish()?;if v.encode(rev)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))}
  pub fn replace_occupancy(self,old_bytes:u64,new_bytes:u64,add_anchor:bool,add_protection:bool)->Result<Option<Self>,CodecError>{
   self.validate()?;let next=Self{anchors:self.anchors.checked_add(u64::from(add_anchor)).ok_or(CodecError::Bounds)?,protections:self.protections.checked_add(u64::from(add_protection)).ok_or(CodecError::Bounds)?,bytes:self.bytes.checked_sub(old_bytes).ok_or_else(bad)?.checked_add(new_bytes).ok_or(CodecError::Bounds)?,..self};
   if next.anchors>next.max_anchors||next.protections>next.max_protections||next.bytes>next.max_bytes{return Ok(None)}next.validate()?;Ok(Some(next))
@@ -68,6 +77,21 @@ impl ExecutionOwnerBudget{
   let bytes=self.bytes.checked_sub(old_bytes).ok_or_else(bad)?.checked_add(new_bytes).ok_or(CodecError::Bounds)?;
   if windows>self.max_windows||bytes>self.max_bytes{return Ok(None)}let next=Self{windows,bytes,..self};next.validate()?;Ok(Some(next))
  }
+ /// Paired current original primary/index occupancy; exact old/new bytes
+ /// are derived from the same selected physical key+value preimages.
+ pub fn replace_journal_pair(self,old:Option<crate::query_journal_acceptance::JournalPairOccupancy>,
+  new:Option<crate::query_journal_acceptance::JournalPairOccupancy>)->Result<Option<Self>,CodecError>{
+  self.validate()?;
+  let records=self.journal_records.checked_sub(if old.is_some(){2}else{0}).ok_or_else(bad)?
+   .checked_add(if new.is_some(){2}else{0}).ok_or(CodecError::Bounds)?;
+  let bytes=self.journal_bytes.checked_sub(old.map_or(0,|v|v.bytes())).ok_or_else(bad)?
+   .checked_add(new.map_or(0,|v|v.bytes())).ok_or(CodecError::Bounds)?;
+  let reserved=self.journal_reserved_bytes.checked_sub(old.map_or(0,|v|v.reserved())).ok_or_else(bad)?
+   .checked_add(new.map_or(0,|v|v.reserved())).ok_or(CodecError::Bounds)?;
+  if records>self.max_journal_records||bytes.checked_add(reserved).is_none_or(|n|n>self.max_journal_bytes){return Ok(None)}
+  let next=Self{journal_records:records,journal_bytes:bytes,journal_reserved_bytes:reserved,..self};next.validate()?;Ok(Some(next))
+ }
+
 
 }
 pub fn budget_key(g:u64)->Result<Vec<u8>,CodecError>{key(g,46,EXECUTION_OWNER_SCOPE,&[])}
@@ -267,7 +291,7 @@ pub fn validate_relative_record(auxiliary:bool,relative:&[u8],value:&[u8])->Resu
 #[cfg(test)]mod tests{
  use super::*;
  fn t(v:i64)->InstantValue{InstantValue{epoch_second:v,nano:0}}
- fn budget()->ExecutionOwnerBudget{ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:32,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:10000,anchors:0,protections:0,windows:0,bytes:0}}
+ fn budget()->ExecutionOwnerBudget{ExecutionOwnerBudget{max_journal_records:8,max_journal_bytes:262144,max_journal_event_bytes:1048576,journal_records:0,journal_bytes:0,journal_reserved_bytes:0,max_anchors:8,max_protections:16,max_windows:32,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:10000,anchors:0,protections:0,windows:0,bytes:0}}
  fn intent(owner:&str,action:ExecutionAction)->ExecutionOwnerIntent{ExecutionOwnerIntent{operation_id:b"op".to_vec(),execution_id:"execution".into(),owner:CoordinatorFence{identity:coordinator_model::CoordinatorIdentity{coordinator_id:owner.into(),incarnation:"inc".into()},generation:1,token:1},absolute_deadline:t(100),action}}
  #[test]fn original_execution_intent_cross_language_goldens(){
   let old=ExpectedExecution{owner_id:"previous".into(),owner_incarnation:"old".into(),token:7,version:3};let own=ExpectedExecution{owner_id:"coordinator".into(),owner_incarnation:"one".into(),token:7,version:3};
@@ -283,7 +307,7 @@ pub fn validate_relative_record(auxiliary:bool,relative:&[u8],value:&[u8])->Resu
  #[test]fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival(){
   let mut cmd=intent("owner",ExecutionAction::RenewOwned{lease_millis:3000});cmd.execution_id.clear();let route=MetaScopeRoute{cluster_incarnation:b"c".to_vec(),group_id:b"g".to_vec(),scope_id:EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let wire=ExecutionOwnerCommand::from_intent(&cmd,route,[7;32],1,t(10),1,None).unwrap();let encoded=wire.encode_payload(65536).unwrap();assert_eq!(ExecutionOwnerCommand::decode_payload(&encoded,1,65536).unwrap(),wire);let mut wrong=cmd.clone();wrong.execution_id="foreign".into();assert!(wrong.digest().is_err());
-  let mut policy=budget();policy.anchors=3;policy.protections=3;policy.bytes=300;let rb=state_model::ReceiptBudget{max_roster_anchors:3,max_receipt_payload:32768,max_count:4,max_bytes:65536,used_count:0,used_bytes:0};
+  let mut policy=budget();policy.anchors=3;policy.protections=3;policy.bytes=300;let rb=state_model::ReceiptBudget{max_roster_anchors:3,max_receipt_payload:32768,max_count:4,max_bytes:65536,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};
   let anchor=|name:&str,token:i64,expiry:i64|AnchorState{anchor:AnchorReceipt{execution_id:name.into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:token,acquired_at:t(1),expires_at:t(expiry)},version:7,recovery_drain_state:1,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
   let mut roster=vec![(anchor("a",1,11),OwnerIndex{token:1,version:7}),(anchor("b",2,10),OwnerIndex{token:2,version:7}),(anchor("c",3,20),OwnerIndex{token:3,version:7})];
   let h=ExecutionTokenHighwater{last_issued:3};let planned=plan_owned_leases(&cmd,t(10),8,&roster,h,policy,rb).unwrap();assert_eq!(planned.changed.len(),2);assert_eq!(planned.changed[0].anchor.expires_at,t(13));assert_eq!(planned.changed[0].version,8);assert_eq!(planned.changed[0].recovery_drain_state,1);assert_eq!(planned.changed[1].anchor.execution_id,"c");assert!(matches!(&planned.receipt.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.len()==2&&anchors[0].execution_id=="a"));let raw=planned.receipt.encode(32768).unwrap();assert_eq!(ExecutionOwnerReceipt::decode(&raw,32768,3).unwrap(),planned.receipt);assert!(ExecutionOwnerReceipt::decode(&raw,32768,1).is_err());

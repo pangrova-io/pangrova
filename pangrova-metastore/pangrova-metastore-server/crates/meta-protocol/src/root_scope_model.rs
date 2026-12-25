@@ -26,23 +26,25 @@ impl ScopeRecoveryPending {
 }
 pub fn scope_recovery_pending_key(generation:u64)->Result<Vec<u8>,CodecError>{let mut k=crate::state_model::generation_prefix(generation)?;k.extend([42,1]);framed(&mut k,ROOT_DIRECTORY_SCOPE)?;Ok(k)}
 #[derive(Clone,Debug)]
-pub enum RegistryProvisionPolicy{Coordinator(CoordinatorRegistryBudget),Worker{budget:WorkerRegistryBudget,watch_events:u64},ExecutionOwner(crate::execution_owner_model::ExecutionOwnerBudget),SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy)}
+pub enum RegistryProvisionPolicy{Coordinator(CoordinatorRegistryBudget),Worker{budget:WorkerRegistryBudget,watch_events:u64},ExecutionOwner{budget:crate::execution_owner_model::ExecutionOwnerBudget,journal_provider:crate::query_journal_provider::QueryJournalProviderPolicy},SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy)}
 impl RegistryProvisionPolicy{
- pub fn scope_id(&self)->&'static[u8]{match self{Self::Coordinator(_)=>COORDINATOR_REGISTRY_SCOPE,Self::Worker{..}=>WORKER_REGISTRY_SCOPE,Self::ExecutionOwner(_)=>crate::root_directory_model::EXECUTION_OWNER_SCOPE,Self::SecuritySourcePublication(_)=>crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE}}
- pub fn feature_set(&self)->u64{FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|match self{Self::Coordinator(_)=>FEATURE_COORDINATOR,Self::Worker{..}=>FEATURE_WORKER_REGISTRY|FEATURE_WATCH_JOURNAL,Self::ExecutionOwner(_)=>crate::command_model::FEATURE_RENEW_OWNED|FEATURE_COORDINATOR,Self::SecuritySourcePublication(_)=>crate::source_publication_model::REQUIRED_FEATURES}}
+ pub fn scope_id(&self)->&'static[u8]{match self{Self::Coordinator(_)=>COORDINATOR_REGISTRY_SCOPE,Self::Worker{..}=>WORKER_REGISTRY_SCOPE,Self::ExecutionOwner{..}=>crate::root_directory_model::EXECUTION_OWNER_SCOPE,Self::SecuritySourcePublication(_)=>crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE}}
+ pub fn feature_set(&self)->u64{FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|match self{Self::Coordinator(_)=>FEATURE_COORDINATOR,Self::Worker{..}=>FEATURE_WORKER_REGISTRY|FEATURE_WATCH_JOURNAL,Self::ExecutionOwner{..}=>crate::command_model::FEATURE_RENEW_OWNED|FEATURE_COORDINATOR|crate::query_journal_acceptance::FEATURE_QUERY_JOURNAL,Self::SecuritySourcePublication(_)=>crate::source_publication_model::REQUIRED_FEATURES}}
  fn encode(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
   Self::Coordinator(b)=>{if b.members!=0||b.retired!=0||b.credentials!=0||b.bytes!=0{return Err(CodecError::Inconsistent)}p.push(1);framed(p,&b.encode(0)?)?;}
   Self::Worker{budget,watch_events}=>{if budget.used_members!=0||budget.used_retired_identities!=0||budget.used_bytes!=0{return Err(CodecError::Inconsistent)}p.push(2);framed(p,&budget.encode(0)?)?;WatchWatermark::initial(*watch_events)?;p.extend(watch_events.to_be_bytes());}
-  Self::ExecutionOwner(b)=>{if b.anchors!=0||b.protections!=0||b.windows!=0||b.bytes!=0{return Err(CodecError::Inconsistent)}p.push(3);framed(p,&b.encode(0)?)?;}
+  Self::ExecutionOwner{budget:b,journal_provider}=>{if b.anchors!=0||b.protections!=0||b.windows!=0||b.bytes!=0||b.journal_records!=0||b.journal_bytes!=0||b.journal_reserved_bytes!=0||
+   b.max_journal_event_bytes!=journal_provider.maximum_event_bytes{return Err(CodecError::Inconsistent)}p.push(3);framed(p,&b.encode(0)?)?;journal_provider.append(p)?;}
   Self::SecuritySourcePublication(policy)=>{p.push(4);policy.append(p)?;}
  }Ok(())}
  fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{match c.u8()?{
   1=>{let(rev,b)=CoordinatorRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Coordinator(b))},
-  2=>{let(rev,budget)=WorkerRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Worker{budget,watch_events:c.u64()?})},3=>{let(rev,budget)=crate::execution_owner_model::ExecutionOwnerBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::ExecutionOwner(budget))},4=>Ok(Self::SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy::read(c)?)),_=>Err(CodecError::Kind)}}
+  2=>{let(rev,budget)=WorkerRegistryBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}Ok(Self::Worker{budget,watch_events:c.u64()?})},3=>{let(rev,budget)=crate::execution_owner_model::ExecutionOwnerBudget::decode(&read_frame(c,256)?)?;if rev!=0{return Err(CodecError::NonCanonical)}let journal_provider=crate::query_journal_provider::QueryJournalProviderPolicy::read(c)?;Ok(Self::ExecutionOwner{budget,journal_provider})},4=>Ok(Self::SecuritySourcePublication(crate::source_scope_policy::SourceScopePolicy::read(c)?)),_=>Err(CodecError::Kind)}}
 }
 #[derive(Clone,Debug)]
 pub struct RootScopeSpec{pub policy:RegistryProvisionPolicy,pub receipt_budget:ReceiptBudget,pub archive_namespace:ArchiveNamespace,pub min_hot_replay_millis:u64,pub min_archive_protection_millis:u64,pub max_object_bytes:u64,pub max_leaf_bytes:u32}
 impl RootScopeSpec{
+ pub fn commitment(&self)->Result<[u8;32],CodecError>{let mut p=b"PANGROVA-META-ORIGINAL-ROOT-SCOPE-POLICY-V17\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(&p).into())}
  pub fn archive(&self,cluster:&[u8],clock:InstantValue)->Result<ArchiveGenesis,CodecError>{ArchiveGenesis::new(cluster.to_vec(),self.policy.scope_id().to_vec(),self.archive_namespace.clone(),clock,self.min_hot_replay_millis,self.min_archive_protection_millis,self.max_object_bytes,self.max_leaf_bytes)}
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.policy.encode(p)?;
@@ -53,7 +55,17 @@ impl RootScopeSpec{
     if a==b||a.starts_with(&format!("{b}/"))||b.starts_with(&format!("{a}/")){return Err(CodecError::Inconsistent)}
    }
   }
-  if self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<256||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+  if let RegistryProvisionPolicy::ExecutionOwner{journal_provider,..}=&self.policy{
+   journal_provider.require_disjoint(self.archive_namespace.provider,&self.archive_namespace.key_prefix)?;
+   // Independent finite receipt capacity must be able to complete one
+   // worst-size initial+terminal accepted workflow after qualification.
+   let slot=crate::query_journal_command::QueryJournalReceipt::progress_storage_bytes(&"𐀀".repeat(128),self.receipt_budget.max_receipt_payload as usize)?;
+   let qualified=crate::query_journal_command::QueryJournalReceipt{operation_id:vec![1;32],intent_sha256:[2;32],absolute_deadline:InstantValue{epoch_second:1,nano:0},applied_revision:1,outcome:crate::query_journal_command::QueryJournalOutcome::Qualified{policy_sha256:[3;32],acceptance_sha256:[4;32]}};
+   let qualified_bytes=crate::state_model::operation_receipt_storage_bytes(crate::root_directory_model::EXECUTION_OWNER_SCOPE,&crate::state_model::OperationReceipt::QueryJournal(qualified),self.receipt_budget.max_receipt_payload as usize)?;
+   if self.receipt_budget.max_count<11||self.receipt_budget.max_bytes<slot.checked_mul(10).and_then(|v|v.checked_add(qualified_bytes)).ok_or(CodecError::Bounds)?{return Err(CodecError::Bounds)}
+
+  }
+  if self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.reserved_count!=0||self.receipt_budget.reserved_bytes!=0||self.receipt_budget.max_receipt_payload<256||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
   self.archive(b"structure-only",InstantValue{epoch_second:0,nano:0})?.retention.limits(&self.receipt_budget)?;
   framed(p,&self.receipt_budget.encode(0)?)?;p.push(self.archive_namespace.provider as u8);p.extend(self.archive_namespace.scope_sha256);framed(p,self.archive_namespace.key_prefix.as_bytes())?;
   p.extend(self.min_hot_replay_millis.to_be_bytes());p.extend(self.min_archive_protection_millis.to_be_bytes());p.extend(self.max_object_bytes.to_be_bytes());p.extend(self.max_leaf_bytes.to_be_bytes());Ok(())
@@ -88,7 +100,7 @@ impl RootScopeReceipt{
 mod tests {
  use super::*;
  fn coordinator()->CoordinatorRegistryBudget{CoordinatorRegistryBudget{max_lease_ms:60000,max_members:8,max_retired:16,max_credentials:24,max_bytes:262144,members:0,retired:0,credentials:0,bytes:0}}
- fn intent()->RootScopeIntent{RootScopeIntent{operation_id:b"create-coordinator".to_vec(),administrator_certificate:[3;32],administrator_revision:4,absolute_deadline:InstantValue{epoch_second:200,nano:0},spec:RootScopeSpec{policy:RegistryProvisionPolicy::Coordinator(coordinator()),receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:4096,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[4;32],key_prefix:"registry/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}}}
+ fn intent()->RootScopeIntent{RootScopeIntent{operation_id:b"create-coordinator".to_vec(),administrator_certificate:[3;32],administrator_revision:4,absolute_deadline:InstantValue{epoch_second:200,nano:0},spec:RootScopeSpec{policy:RegistryProvisionPolicy::Coordinator(coordinator()),receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:4096,max_count:8,max_bytes:65536,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[4;32],key_prefix:"registry/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}}}
  fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"root".to_vec(),scope_id:ROOT_DIRECTORY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1}}
  #[test]fn group_capacity_is_committed_and_never_overcommits(){let start=GroupScopeCapacity{max_records:200,max_bytes:20000,reserved_records:20,reserved_bytes:1000,reserved_hot_receipts:1};let next=start.admit(180,19000,1).unwrap().unwrap();assert_eq!(GroupScopeCapacity::decode(&next.encode(5).unwrap()).unwrap(),(5,next));assert_eq!(next.admit(1,1,0).unwrap(),None);assert_eq!(start.admit(1,1,crate::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS).unwrap(),None);assert!(start.admit(0,1,1).is_err());}
  #[test]fn registry_provision_strict_scope_features_and_exact_intent(){let i=intent();let now=InstantValue{epoch_second:100,nano:0};let c=RootScopeCommand::from_intent(&i,route(),now,1,None).unwrap();let payload=c.encode_payload(65536).unwrap();assert_eq!(RootScopeCommand::decode_payload(&payload,1,c.features,65536).unwrap(),c);assert!(RootScopeCommand::decode_payload(&payload,1,FEATURE_ROOT_DIRECTORY,65536).is_err());let mut invalid=c.clone();invalid.route.scope_id=b"foreign".to_vec();assert!(invalid.intent().is_err());let mut invalid=c.clone();invalid.observed_at=i.absolute_deadline;assert!(invalid.intent().is_err());let mut invalid=c.clone();invalid.intent_sha256[0]^=1;assert!(invalid.intent().is_err());let mut occupied=i.clone();if let RegistryProvisionPolicy::Coordinator(b)=&mut occupied.spec.policy{b.members=1;b.credentials=1;b.bytes=1;}assert!(occupied.digest().is_err());}

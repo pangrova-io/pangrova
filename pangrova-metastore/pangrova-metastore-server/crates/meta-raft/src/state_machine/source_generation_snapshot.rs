@@ -76,7 +76,7 @@ impl<'a,'b> SourceGeneration<'a,'b>{
    let a=policy.activation_bounds().map_err(err)?;
    let refs=n.checked_mul(source_scope_policy::MAX_SOURCE_SELECTED_RECORDS).ok_or_else(||err("source reference count bound overflow"))?.max(a.reference_records);
    let ref_bytes=n.checked_mul(source_scope_policy::MAX_SOURCE_SELECTED_BYTES).ok_or_else(||err("source reference byte bound overflow"))?.max(a.reference_bytes);
-   Some((SourceSnapshotContext::new(view,g,id.index,clock,provider,refs,ref_bytes)?,SourceSnapshotProof::new(n,b)?))
+   Some((SourceSnapshotContext::new(view,g,id,clock,provider,refs,ref_bytes)?,SourceSnapshotProof::new(n,b)?))
   }else{None};
   let prefix=pending.as_ref().map(|_|PendingSourceImportProof::new());
   Ok(Some(Self{policy,budget,pending,progress,receipt,full,prefix,baseline_through,allow_partial_reopen}))

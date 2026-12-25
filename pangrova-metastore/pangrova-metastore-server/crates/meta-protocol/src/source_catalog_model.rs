@@ -1,6 +1,7 @@
 //! One original current catalog descriptor owner in the same security-source
 //! authority scope. Native provider and immutable config payload remain
 //! independently owned. A current directory route is NOT a business catalog.
+use crate::original_transfer_cuts::{OriginalTransferCuts,OriginalTransferPhase};
 use crate::{authenticated_index::Hash,command_model::{framed,read_frame,text,opaque},immutable_root_ref::ImmutableObjectRef,
     root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,source_acl_model::{FEATURE_SOURCE_PUBLICATION,TableIdentity,CurrentAcl},source_subject_model::{SourceSubjectAttestation,CurrentSubjectIssuer},
     storage_model::{self,CodecError,Cursor,Kind}};
@@ -143,11 +144,18 @@ pub struct CatalogConfigTransfer{
  pub query_operation_id:Vec<u8>,pub owner:crate::source_publication_model::DdlExecutionOwner,pub subject_sha256:Hash,pub expected_previous_sha256:Option<Hash>,pub draft:CatalogDraft,
  pub provider_policy_sha256:Hash,pub provider_acceptance_sha256:Hash,
  pub phase:crate::source_input_frame::FrameTransferPhase,pub start_actor:Option<CatalogConfigActor>,
- pub verified_actor:Option<CatalogConfigActor>,
+ pub verified_actor:Option<CatalogConfigActor>,pub cuts:OriginalTransferCuts,
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum CatalogConfigReadPurpose{LiveOriginalDdl,OriginalStartedCustody}
 impl CatalogConfigTransfer{
+ fn cut_phase(&self)->OriginalTransferPhase{use crate::source_input_frame::FrameTransferPhase::*;
+  match self.phase{Reserved=>OriginalTransferPhase::Reserved,Started{..}=>OriginalTransferPhase::Started,Acknowledged{..}=>OriginalTransferPhase::Acknowledged,Verified{..}=>OriginalTransferPhase::Verified}
+ }
+ pub fn require_at(&self,applied:crate::storage_model::PersistedLogId)->Result<(),CodecError>{self.append(&mut Vec::new())?;self.cuts.require_at(applied)}
+ pub fn require_revision(&self,revision:u64)->Result<(),CodecError>{
+  if self.cuts.verified_cut().or(self.cuts.ack_cut()).or(self.cuts.start_cut()).is_some_and(|cut|cut.index!=revision){return Err(CodecError::Inconsistent)}Ok(())
+ }
  pub fn require_original(&self,intent:&CatalogMutationIntent,policy:Hash,acceptance:Hash)->Result<(),CodecError>{
   let draft=intent.action.draft().ok_or(CodecError::Kind)?;
   if self.query_operation_id!=intent.query_operation_id||self.owner!=intent.owner||self.subject_sha256!=intent.subject_attestation_sha256||
@@ -169,7 +177,7 @@ impl CatalogConfigTransfer{
   opaque(&self.query_operation_id)?;self.owner.require_query(&self.query_operation_id)?;framed(p,&self.query_operation_id)?;self.owner.append(p)?;
   for h in [&self.subject_sha256,&self.provider_policy_sha256,&self.provider_acceptance_sha256]{if *h==[0;32]{return Err(CodecError::Inconsistent)}p.extend(h);}
   match self.expected_previous_sha256{None=>p.push(0),Some(h)=>{if h==[0;32]{return Err(CodecError::Inconsistent)}p.push(1);p.extend(h);}}
-  self.draft.append(p)?;self.phase.append(p,&self.draft.target,4*1024*1024)?;
+  self.draft.append(p)?;self.phase.append(p,&self.draft.target,4*1024*1024)?;self.cuts.append(self.cut_phase(),p)?;
   match (&self.phase,&self.start_actor){
    (crate::source_input_frame::FrameTransferPhase::Reserved,None)=>p.push(0),
    (crate::source_input_frame::FrameTransferPhase::Reserved,_)|(_,None)=>return Err(CodecError::Inconsistent),
@@ -200,9 +208,13 @@ impl CatalogConfigTransfer{
   let query_operation_id=read_frame(r,128)?;let owner=crate::source_publication_model::DdlExecutionOwner::read(r)?;let subject_sha256=hash(r)?;let provider_policy_sha256=hash(r)?;let provider_acceptance_sha256=hash(r)?;
   let expected_previous_sha256=match r.u8()?{0=>None,1=>Some(hash(r)?),_=>return Err(CodecError::NonCanonical)};
   let draft=CatalogDraft::read(r)?;let phase=crate::source_input_frame::FrameTransferPhase::read(r,4*1024*1024)?;
+  let cuts=OriginalTransferCuts::read(match &phase{crate::source_input_frame::FrameTransferPhase::Reserved=>OriginalTransferPhase::Reserved,
+   crate::source_input_frame::FrameTransferPhase::Started{..}=>OriginalTransferPhase::Started,
+   crate::source_input_frame::FrameTransferPhase::Acknowledged{..}=>OriginalTransferPhase::Acknowledged,
+   crate::source_input_frame::FrameTransferPhase::Verified{..}=>OriginalTransferPhase::Verified},r)?;
   let start_actor=match r.u8()?{0=>None,1=>Some(CatalogConfigActor::read(r)?),_=>return Err(CodecError::NonCanonical)};
   let verified_actor=match r.u8()?{0=>None,1=>Some(CatalogConfigActor::read(r)?),_=>return Err(CodecError::NonCanonical)};
-  let v=Self{query_operation_id,owner,subject_sha256,expected_previous_sha256,draft,provider_policy_sha256,provider_acceptance_sha256,phase,start_actor,verified_actor};v.append(&mut Vec::new())?;Ok(v)
+  let v=Self{query_operation_id,owner,subject_sha256,expected_previous_sha256,draft,provider_policy_sha256,provider_acceptance_sha256,phase,start_actor,verified_actor,cuts};v.append(&mut Vec::new())?;Ok(v)
  }
  pub fn canonical_target_bytes(&self)->Result<Vec<u8>,CodecError>{
   self.append(&mut Vec::new())?;let mut p=Vec::new();self.draft.target.append(&mut p,4*1024*1024)?;Ok(p)
@@ -230,7 +242,7 @@ impl CatalogConfigTransfer{
 pub enum CatalogCell{Current(CatalogDescriptor),Revision(CatalogDescriptor),ConfigTransfer(CatalogConfigTransfer)}
 impl CatalogCell{
     pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
-        if revision==0{return Err(CodecError::Bounds);}let mut p=Vec::new();match self{Self::Current(v)=>{p.push(1);v.append(&mut p)?;},Self::Revision(v)=>{p.push(2);v.append(&mut p)?;},Self::ConfigTransfer(v)=>{p.push(4);v.append(&mut p)?;}}
+        if revision==0{return Err(CodecError::Bounds);}let mut p=Vec::new();match self{Self::Current(v)=>{p.push(1);v.append(&mut p)?;},Self::Revision(v)=>{p.push(2);v.append(&mut p)?;},Self::ConfigTransfer(v)=>{v.require_revision(revision)?;p.push(4);v.append(&mut p)?;}}
         storage_model::encode(Kind::SourceCatalogDescriptor,revision,FEATURE_SOURCE_PUBLICATION,&p,MAX)
     }
     pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
@@ -338,7 +350,7 @@ impl CatalogMutationIntent{
   if self.action.actor()!=current.provider_actor{return Err(CodecError::Inconsistent)}
   Ok(())
  }
- pub fn plan(&self,current:&CurrentCatalogProof<'_>,route:&crate::command_model::MetaScopeRoute,operation:&[u8])->Result<CatalogMutationPlan,CodecError>{
+ pub fn plan(&self,current:&CurrentCatalogProof<'_>,route:&crate::command_model::MetaScopeRoute,operation:&[u8],applied:crate::storage_model::PersistedLogId)->Result<CatalogMutationPlan,CodecError>{
   use crate::source_input_frame::FrameTransferPhase;
   self.require_subject(current,route)?;if operation!=self.operation_id()?{return Err(CodecError::Inconsistent)}
   let draft=self.action.draft().ok_or(CodecError::Kind)?;if !matches!(self.action,CatalogMutation::Ack{..}){draft.require_predecessor(current.current,self.expected_previous_sha256)?;}
@@ -347,23 +359,24 @@ impl CatalogMutationIntent{
   let t=match &self.action{
    CatalogMutation::Reserve(_)=>{
     if current.transfer.is_some(){return Err(CodecError::Inconsistent)}
-    CatalogConfigTransfer{query_operation_id:self.query_operation_id.clone(),owner:self.owner.clone(),subject_sha256:self.subject_attestation_sha256,expected_previous_sha256:self.expected_previous_sha256,draft:draft.clone(),provider_policy_sha256,provider_acceptance_sha256:current.provider_acceptance_sha256,phase:FrameTransferPhase::Reserved,start_actor:None,verified_actor:None}
+    CatalogConfigTransfer{query_operation_id:self.query_operation_id.clone(),owner:self.owner.clone(),subject_sha256:self.subject_attestation_sha256,expected_previous_sha256:self.expected_previous_sha256,draft:draft.clone(),provider_policy_sha256,provider_acceptance_sha256:current.provider_acceptance_sha256,phase:FrameTransferPhase::Reserved,start_actor:None,verified_actor:None,cuts:OriginalTransferCuts::reserved()}
    },
    _=>{
     let t=current.transfer.ok_or(CodecError::Inconsistent)?;
     t.require_original(self,provider_policy_sha256,current.provider_acceptance_sha256)?;
     match &self.action{
      CatalogMutation::Start{actor,..}=>{
-      CatalogConfigTransfer{phase:t.phase.start(t.start_digest(actor)?)?,start_actor:Some(actor.clone()),..t.clone()}
+      CatalogConfigTransfer{phase:t.phase.start(t.start_digest(actor)?)?,start_actor:Some(actor.clone()),cuts:t.cuts.started(applied)?,..t.clone()}
      },
-     CatalogMutation::Ack{start,revision,actor,..}=>{if t.start_actor.as_ref()!=Some(actor){return Err(CodecError::Inconsistent)}draft.target.require_matches(revision,4*1024*1024)?;CatalogConfigTransfer{phase:t.phase.ack(*start,revision.clone())?,..t.clone()}},
+     CatalogMutation::Ack{start,revision,actor,..}=>{if t.start_actor.as_ref()!=Some(actor){return Err(CodecError::Inconsistent)}draft.target.require_matches(revision,4*1024*1024)?;CatalogConfigTransfer{phase:t.phase.ack(*start,revision.clone())?,cuts:t.cuts.acknowledged(applied)?,..t.clone()}},
      CatalogMutation::Verify{start,revision,observed_projection,observed_fingerprint,actor,..}=>{
       draft.target.require_matches(revision,4*1024*1024)?;
       if observed_projection!=&draft.projection||*observed_fingerprint!=draft.configuration_fingerprint_sha256{return Err(CodecError::Inconsistent)}
-      CatalogConfigTransfer{phase:t.phase.verify(*start,revision)?,verified_actor:Some(actor.clone()),..t.clone()}
+      CatalogConfigTransfer{phase:t.phase.verify(*start,revision)?,verified_actor:Some(actor.clone()),cuts:t.cuts.verified(applied)?,..t.clone()}
      },
      CatalogMutation::Save(_)=>{
-      if !current.candidate_revision_absent{return Err(CodecError::Inconsistent)}
+      let verified=t.cuts.verified_cut().ok_or(CodecError::Inconsistent)?;
+      if !current.candidate_revision_absent||verified.index>=applied.index||!verified.at_or_before(applied){return Err(CodecError::Inconsistent)}
       let d=t.descriptor()?;let commitment=d.commitment()?;
       return Ok(CatalogMutationPlan{changes:vec![CatalogCell::Current(d.clone()),CatalogCell::Revision(d)],delete_transfer:true,descriptor_sha256:Some(commitment),revision:r,entered_now:false,phase:5,transfer_sha256:None})
      },

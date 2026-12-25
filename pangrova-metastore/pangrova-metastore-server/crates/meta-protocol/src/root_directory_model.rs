@@ -337,7 +337,7 @@ impl DirectoryBudget{
 /// Explicit current role enrollment by verified TLS leaf. No claimant-supplied
 /// authority: this stored root record is checked against the registry cell.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum RootActorRole{Coordinator,Worker,Administrator,AuthenticationIssuer,BackupProvider,Shuffle,CatalogConfigProvider}
+pub enum RootActorRole{Coordinator,Worker,Administrator,AuthenticationIssuer,BackupProvider,Shuffle,CatalogConfigProvider,QueryJournalProvider}
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct RootActorEnrollment{
  pub cluster_incarnation:Vec<u8>,pub certificate_sha256:[u8;32],pub role:RootActorRole,
@@ -353,13 +353,14 @@ impl RootActorEnrollment{
   if self.role==RootActorRole::Worker&&self.allowed_scopes.as_slice()!=[crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if self.role==RootActorRole::AuthenticationIssuer&&self.allowed_scopes.as_slice()!=[SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if self.role==RootActorRole::Coordinator&&self.allowed_scopes.binary_search(&crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec()).is_err(){return Err(CodecError::Inconsistent)}
+  if self.role==RootActorRole::QueryJournalProvider&&self.allowed_scopes.as_slice()!=[EXECUTION_OWNER_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if self.role==RootActorRole::CatalogConfigProvider&&self.allowed_scopes.as_slice()!=[SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if self.role==RootActorRole::Shuffle&&self.allowed_scopes.as_slice()!=[SHUFFLE_CUSTODY_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if rev==0||self.root_authority_epoch==0||self.registry_authority_epoch==0||self.allowed_scopes.len()>64||self.allowed_scopes.windows(2).any(|w|w[0]>=w[1])||self.active&&self.allowed_scopes.is_empty(){return Err(CodecError::Inconsistent)}
   validate_qualified_worker_pool_id(self.qualified_worker_pool_id.as_deref())?;
   if self.role!=RootActorRole::Worker&&self.qualified_worker_pool_id.is_some(){return Err(CodecError::Inconsistent)}
   let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;p.extend(self.certificate_sha256);
-  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7});
+  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7,RootActorRole::QueryJournalProvider=>8});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;match &self.worker_admission_domain_id{None=>p.push(0),Some(id)=>{p.push(1);framed(&mut p,id.as_bytes())?}}put_u64(&mut p,self.root_authority_epoch);put_u64(&mut p,self.registry_authority_epoch);p.push(u8::from(self.active));p.push(self.allowed_scopes.len() as u8);
   for scope in &self.allowed_scopes{exact_id(scope)?;framed(&mut p,scope)?;}
   match &self.qualified_worker_pool_id{None=>p.push(0),Some(pool)=>{p.push(1);framed(&mut p,pool.as_bytes())?;}}
@@ -368,7 +369,7 @@ impl RootActorEnrollment{
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
   let(rev,features,p)=decode(Kind::RootActorEnrollment,bytes,FEATURE_ROOT_DIRECTORY,16384)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
   let mut c=Cursor::new(p);let cluster_incarnation=read_id(&mut c)?;let certificate_sha256=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
-  let role=match c.u8()?{1=>RootActorRole::Coordinator,2=>RootActorRole::Worker,3=>RootActorRole::Administrator,4=>RootActorRole::AuthenticationIssuer,5=>RootActorRole::BackupProvider,6=>RootActorRole::Shuffle,7=>RootActorRole::CatalogConfigProvider,_=>return Err(CodecError::NonCanonical)};
+  let role=match c.u8()?{1=>RootActorRole::Coordinator,2=>RootActorRole::Worker,3=>RootActorRole::Administrator,4=>RootActorRole::AuthenticationIssuer,5=>RootActorRole::BackupProvider,6=>RootActorRole::Shuffle,7=>RootActorRole::CatalogConfigProvider,8=>RootActorRole::QueryJournalProvider,_=>return Err(CodecError::NonCanonical)};
   let logical_id=read_text(&mut c)?;let process_incarnation=read_text(&mut c)?;let worker_admission_domain_id=if read_flag(&mut c)?{Some(read_text(&mut c)?)}else{None};let root_authority_epoch=c.u64()?;let registry_authority_epoch=c.u64()?;let active=read_flag(&mut c)?;
   let count=c.u8()?;if count>64{return Err(CodecError::Bounds)}let mut allowed_scopes=Vec::with_capacity(count as usize);for _ in 0..count{allowed_scopes.push(read_id(&mut c)?)}let qualified_worker_pool_id=if read_flag(&mut c)?{Some(String::from_utf8(read_frame(&mut c,1020)?).map_err(|_|CodecError::Utf8)?)}else{None};c.finish()?;
   let v=Self{cluster_incarnation,certificate_sha256,role,logical_id,process_incarnation,worker_admission_domain_id,root_authority_epoch,registry_authority_epoch,active,allowed_scopes,qualified_worker_pool_id};
@@ -389,7 +390,7 @@ impl RootActorEnrollment{
   self.encode(1)?;
   if self.role==RootActorRole::Worker{return RootActorProcess::worker_identity(&crate::worker_model::WorkerIdentity{worker_id:self.logical_id.clone(),incarnation_id:self.process_incarnation.clone(),admission_domain_id:self.worker_admission_domain_id.clone().ok_or(CodecError::Inconsistent)?})}
   let mut p=Vec::new();
-  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7});
+  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7,RootActorRole::QueryJournalProvider=>8});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;
   match &self.worker_admission_domain_id{None=>p.push(0),Some(id)=>{p.push(1);framed(&mut p,id.as_bytes())?}}
   Ok(p)
@@ -408,7 +409,7 @@ impl RootActorProcess{
   nonzero(&self.certificate_sha256)?;let mut c=Cursor::new(&self.identity);let role=c.u8()?;let logical=read_text(&mut c)?;let process=read_text(&mut c)?;
   if logical.chars().count()>128||process.chars().count()>64||logical.contains('\0')||process.contains('\0'){return Err(CodecError::Bounds)}
   let admission=if read_flag(&mut c)?{Some(read_text(&mut c)?)}else{None};c.finish()?;
-  match (role,admission){(2,Some(id)) if canonical_uuid(&id)&&canonical_uuid(&process)=>Ok(()),(1|3|4|5|6|7,None)=>Ok(()),_=>Err(CodecError::Inconsistent)}
+  match (role,admission){(2,Some(id)) if canonical_uuid(&id)&&canonical_uuid(&process)=>Ok(()),(1|3|4|5|6|7|8,None)=>Ok(()),_=>Err(CodecError::Inconsistent)}
  }
  pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{self.validate()?;if revision==0{return Err(CodecError::Bounds)}let mut p=self.certificate_sha256.to_vec();framed(&mut p,&self.identity)?;encode(Kind::RootActorProcess,revision,FEATURE_ROOT_DIRECTORY,&p,1024)}
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::RootActorProcess,bytes,FEATURE_ROOT_DIRECTORY,1024)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,identity:read_frame(&mut c,1024)?};c.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,v))}
@@ -546,7 +547,7 @@ mod scoped_role_process_tests{
    assert!(actor.encode(1).is_ok());actor.allowed_scopes.push(b"wildcard".to_vec());actor.allowed_scopes.sort();assert!(actor.encode(1).is_err());
   }
 
-  for (role,scope) in [(RootActorRole::Shuffle,SHUFFLE_CUSTODY_SCOPE),(RootActorRole::CatalogConfigProvider,SECURITY_SOURCE_PUBLICATION_SCOPE)]{
+  for (role,scope) in [(RootActorRole::Shuffle,SHUFFLE_CUSTODY_SCOPE),(RootActorRole::CatalogConfigProvider,SECURITY_SOURCE_PUBLICATION_SCOPE),(RootActorRole::QueryJournalProvider,EXECUTION_OWNER_SCOPE)]{
    let original=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[13;32],role,
     logical_id:"same-id".into(),process_incarnation:"same-process".into(),worker_admission_domain_id:None,
     root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![scope.to_vec()]};

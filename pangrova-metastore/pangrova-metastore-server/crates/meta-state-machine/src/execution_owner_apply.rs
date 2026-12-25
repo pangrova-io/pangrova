@@ -84,8 +84,8 @@ fn windows(view:&ReadView<'_>,g:u64,execution:&str,previous:u64,protection:Optio
 /// fixed current actor/anchor/receipt and outer progress compares. This is a
 /// local qualification failure, never a differing replicated business result.
 pub fn require_execution_policy(budget:ExecutionOwnerBudget,apply:super::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
- if budget.future_records().map_err(err)?>snapshot.max_records||budget.max_bytes>snapshot.max_stream_bytes{return Err(err("execution committed policy exceeds actual local snapshot capability"))}
- let key=state_model::max_state_key_bytes().max(model::max_window_key_bytes());
+ if budget.future_records().map_err(err)?>snapshot.max_records||budget.future_bytes().map_err(err)?>snapshot.max_stream_bytes{return Err(err("execution committed policy exceeds actual local snapshot capability"))}
+ let key=state_model::max_state_key_bytes().max(model::max_window_key_bytes()).max(meta_protocol::query_journal_acceptance::max_journal_key_bytes());
  let fixed=meta_protocol::root_directory_model::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes)
   .max(state_model::max_state_value_bytes().map_err(err)?).max(meta_protocol::storage_model::max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(err)?)
   .max(meta_protocol::storage_model::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?);

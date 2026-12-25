@@ -544,6 +544,7 @@ pub struct CurrentSourceRevoke<'a>{
 pub struct CurrentSqlMutation<'a>{
     pub issuer:CurrentSessionIssuer<'a>,pub activation_version:u64,pub head:Option<&'a SqlSessionHead>,
     pub selected_revision:Option<&'a SqlSessionRevision>,pub open_index:Option<&'a SqlOpenIndex>,pub tenant_roster:&'a SqlTenantRoster,
+    pub accepted_assignment:Option<&'a crate::query_journal_acceptance::CurrentAcceptedSessionAssignment<'a>>,
 }
 pub struct CurrentQueryFreeze<'a>{
     pub issuer:CurrentSessionIssuer<'a>,pub activation_version:u64,pub head:&'a SqlSessionHead,
@@ -751,7 +752,7 @@ impl SourceAuthorityCommand{
             outcome:SourceOutcome::TaskProgress{action:i.tag(),state_sha256:proof.finalize().into()}};
         receipt.encode(MAX_CELL)?;Ok((plan,receipt))
     }
-    pub fn plan_catalog(&self,current:&CurrentCatalogProof<'_>,existing:Option<&SourceAuthorityReceipt>,applied_revision:u64,activation:u64)
+    pub fn plan_catalog(&self,current:&CurrentCatalogProof<'_>,existing:Option<&SourceAuthorityReceipt>,applied:crate::storage_model::PersistedLogId,activation:u64)
         ->Result<(Vec<CatalogCell>,bool,bool,SourceAuthorityReceipt),CodecError>{
         exact_current(self,current.route,current.observed_at,activation)?;
         let SourceIntent::Catalog(i)=&self.intent else{return Err(CodecError::Kind)};
@@ -767,7 +768,8 @@ impl SourceAuthorityCommand{
          };
          if !compatible{return Err(CodecError::Inconsistent)}return Ok((Vec::new(),false,false,r.clone()))
         }
-        let plan=i.plan(current,&self.route,&self.operation_id)?;
+        let plan=i.plan(current,&self.route,&self.operation_id,applied)?;
+        let applied_revision=applied.index;
         let outcome=if let Some(transfer_sha256)=plan.transfer_sha256{SourceOutcome::CatalogConfigProgress{action:i.action.number(),phase:plan.phase,transfer_sha256}}
          else{SourceOutcome::CatalogChanged{descriptor_sha256:plan.descriptor_sha256,revision:plan.revision}};
         let receipt=SourceAuthorityReceipt{operation_id:self.operation_id.clone(),intent_sha256:self.intent_sha256,applied_revision,absolute_deadline:self.absolute_deadline,outcome};
@@ -808,7 +810,9 @@ impl SourceAuthorityCommand{
                 changes.push(SqlSessionCell::OpenIndex(SqlOpenIndex{owner:i.actor.owner.clone(),key_sha256:*open_key_sha256,session_id:*session_id}));
                 changes.push(SqlSessionCell::TenantRoster(roster));changes.push(SqlSessionCell::Revision(r.clone()));(h,r,false)
             }
-            SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,property}=>{
+            SqlSessionMutation::Set{session_id,expected_revision,assignment_operation_id,execution_owner,property}=>{
+                current.accepted_assignment.ok_or(CodecError::Inconsistent)?.require(execution_owner,current.issuer.route,
+                    *session_id,*expected_revision,assignment_operation_id,property,&i.actor.owner,now)?;
                 let(h,r)=sessions::plan_set(current.head.ok_or(CodecError::Inconsistent)?,current.selected_revision.ok_or(CodecError::Inconsistent)?,
                     &i.actor.owner,*session_id,*expected_revision,assignment_operation_id,property.clone(),now)?;
                 changes.push(SqlSessionCell::Revision(r.clone()));(h,r,false)
@@ -1051,7 +1055,7 @@ mod tests{
        let revoked=matches!(i.action,CatalogMutation::Ack{..});
        let c=CurrentCatalogProof{route:&route,observed_at:at(10),ddl_owner:(!revoked).then_some(CurrentDdlOwner{identity:&owner,anchor:&anchor,execution_route:&execution}),acl:(!revoked).then(||sec.writer_acl(&roles)),subject:&sub,issuer:(!revoked).then(||issuer(&route,&sub,&enrolled,&root)),current:None,transfer,
         candidate_revision_absent:true,provider_policy:&policy,provider_acceptance_sha256:[26;32],provider_actor};
-       let op=i.operation_id().unwrap();let cmd=command(SourceIntent::Catalog(i.clone()),&op);cmd.plan_catalog(&c,old,10,1)
+       let op=i.operation_id().unwrap();let cmd=command(SourceIntent::Catalog(i.clone()),&op);cmd.plan_catalog(&c,old,crate::storage_model::PersistedLogId{term:1,node_id:1,index:9+u64::from(i.action.number())},1)
       };
       let canonical=SourceIntent::Catalog(i.clone());let body=canonical.encode_body().unwrap();
       assert_eq!(SourceIntent::decode_body(27,&body).unwrap(),canonical);
@@ -1322,7 +1326,7 @@ mod tests{
         let op=original.shared_operation_id().unwrap();let open=command(SourceIntent::SqlSession(original.clone()),&op);
         emit("OPEN",&open);
         let verified=||CurrentSessionIssuer{root:&root,route:&route,enrollment:&enrolled,enrollment_revision:1,certificate_sha256:enrolled.certificate_sha256,authenticated_owner:&owner,effective_at:at(10)};
-        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:None,selected_revision:None,open_index:None,tenant_roster:&roster};
+        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:None,selected_revision:None,open_index:None,tenant_roster:&roster,accepted_assignment:None};
         let opened=open.plan_sql_session(&current,None,1).unwrap();
         let mut head=None;let mut zero=None;let mut index=None;
         for cell in opened.session_changes{let bytes=cell.encode(1).unwrap();assert_eq!(SqlSessionCell::decode(&bytes).unwrap().1,cell);
@@ -1331,7 +1335,7 @@ mod tests{
         assert_eq!(head.expires_at,at(11));
         let mut different=original.clone();if let SqlSessionMutation::Open{session_id,..}=&mut different.mutation{*session_id=[9;16];}
         let retry=command(SourceIntent::SqlSession(different),&op);assert_eq!(retry.intent_sha256,open.intent_sha256);
-        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&zero),open_index:Some(&index),tenant_roster:&roster};
+        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&zero),open_index:Some(&index),tenant_roster:&roster,accepted_assignment:None};
         assert_eq!(retry.plan_sql_session(&current,Some(&opened.receipt),2).unwrap().receipt,opened.receipt);
         let freeze=FreezeQueryIntent{actor:actor.clone(),query_operation_id:b"revoke".to_vec(),session_id:head.session_id,expected_revision:0,raw_request_fingerprint:[8;32],
             effective_properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())])};
@@ -1346,17 +1350,35 @@ mod tests{
         let mut foreign=freeze.clone();foreign.actor.owner.principal="foreign".into();assert!(admission.require_live_intent(&foreign,at(10)).is_err());
         let mut wrong=freeze.clone();wrong.raw_request_fingerprint=[99;32];assert!(admission.require_live_intent(&wrong,at(10)).is_err());
         println!("ISSUER_ADMISSION_SHA={}\nISSUER_PROPERTIES_SHA={}",hex(&admission.commitment().unwrap()),hex(&admission.effective_properties_sha256));
-        let set=SqlSessionIntent{actor:actor.clone(),mutation:SqlSessionMutation::Set{session_id:head.session_id,expected_revision:0,assignment_operation_id:b"set".to_vec(),property:SqlProperty::Schema("raw".into())}};
+        let set_owner=ddl_owner("set");let set_anchor=ddl_anchor(&set_owner);let set_route=execution_route();
+        let set_freeze=FreezeQueryIntent{query_operation_id:b"set".to_vec(),raw_request_fingerprint:[9;32],..freeze.clone()};
+        let set_freeze_cmd=command(SourceIntent::FreezeQuery(set_freeze.clone()),&set_freeze.shared_operation_id().unwrap());
+        let(set_admission,_)=set_freeze_cmd.plan_freeze_query(&freeze_current,None,2).unwrap();let set_admission=set_admission.unwrap();
+        let property=SqlProperty::Schema("raw".into());
+        use crate::query_journal_acceptance::{QueryJournalAcceptance,QueryJournalIdempotency,AcceptedQueryEvent,CurrentAcceptedSessionAssignment,session_assignment_statement_sha256};
+        let accepted=QueryJournalAcceptance{original_owner:set_owner.clone(),subject:owner.clone(),idempotency_key_sha256:[31;32],
+            request_fingerprint:set_admission.scoped_request_fingerprint,sql_admission_sha256:set_admission.commitment().unwrap(),
+            assignment_statement_sha256:Some(session_assignment_statement_sha256(&set_admission,&property).unwrap()),explicit_key:true,retention_ms:600_000,
+            accepted:AcceptedQueryEvent{event_id:[32;16],timestamp_ms:10_000,frame:crate::immutable_root_ref::ImmutableObjectRef{
+             provider:crate::immutable_root_ref::ObjectProvider::S3,scope_sha256:[33;32],object_key:"journal/set/queued".into(),
+             version_id:"version".into(),size_bytes:42,content_sha256:[34;32]},acceptance_sha256:[35;32]},terminal:None};
+        let accepted_index=QueryJournalIdempotency::for_acceptance(&accepted,1024).unwrap();
+        let accepted_assignment=CurrentAcceptedSessionAssignment{accepted:&accepted,index:&accepted_index,admission:&set_admission,
+            current_owner:CurrentDdlOwner{identity:&set_owner,anchor:&set_anchor,execution_route:&set_route},max_event_bytes:1024};
+        let set=SqlSessionIntent{actor:actor.clone(),mutation:SqlSessionMutation::Set{session_id:head.session_id,expected_revision:0,
+            assignment_operation_id:b"set".to_vec(),execution_owner:set_owner.clone(),property}};
         let set=command(SourceIntent::SqlSession(set.clone()),&set.shared_operation_id().unwrap());
         emit("SET",&set);
-        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&zero),open_index:None,tenant_roster:&roster};
+        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&zero),open_index:None,tenant_roster:&roster,accepted_assignment:None};
+        assert!(set.plan_sql_session(&current,None,3).is_err()); // frozen query/issuer alone never owns a SET.
+        let current=CurrentSqlMutation{accepted_assignment:Some(&accepted_assignment),..current};
         let changes=set.plan_sql_session(&current,None,3).unwrap();let mut next_revision=None;
         for cell in changes.session_changes{match cell{SqlSessionCell::Head(h)=>head=h,SqlSessionCell::Revision(r)=>next_revision=Some(r),_=>panic!()}}
         let next=next_revision.unwrap();assert_eq!(head.current_revision,1);
         let close=SqlSessionIntent{actor,mutation:SqlSessionMutation::Close{session_id:head.session_id}};
         let close=command(SourceIntent::SqlSession(close.clone()),&close.shared_operation_id().unwrap());
         emit("CLOSE",&close);
-        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&next),open_index:None,tenant_roster:&roster};
+        let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&next),open_index:None,tenant_roster:&roster,accepted_assignment:None};
         for cell in close.plan_sql_session(&current,None,4).unwrap().session_changes{match cell{SqlSessionCell::Head(h)=>head=h,SqlSessionCell::TenantRoster(r)=>roster=r,_=>panic!()}}
         assert!(roster.active.is_empty());assert!(head.closed_at.is_some());
         let replay=CurrentQueryFreeze{issuer:verified(),activation_version:1,head:&head,selected_revision:&zero,existing_admission:Some(&admission)};

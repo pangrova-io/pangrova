@@ -180,6 +180,12 @@ public final class MetaClient implements AutoCloseable {
         return executionOwner;
     }
 
+    /** Original bounded query journal actions on this same authenticated channel. */
+    public QueryJournalAuthorityClient queryJournalAuthority(MetaRoute executionRoute) {
+        requireRoute(executionRoute);
+        return new QueryJournalAuthorityClient(channel, executionRoute);
+    }
+
     /** Sole original source catalog authority through this authenticated channel. */
     public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);

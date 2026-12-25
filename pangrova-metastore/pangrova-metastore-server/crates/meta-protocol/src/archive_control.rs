@@ -153,7 +153,7 @@ mod tests{
  #[test]fn one_canonical_control_and_normal_archive_sidecar_outside_stable_intent(){
   let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let genesis=ArchiveGenesis::new(route.cluster_incarnation.clone(),route.scope_id.clone(),super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/original".into()},t(100),1000,60000,1024*1024,8192).unwrap();
-  let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};let limits=genesis.retention.limits(&budget).unwrap();
+  let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};let limits=genesis.retention.limits(&budget).unwrap();
   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
   let command=TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(101),genesis.root.commitment(limits).unwrap(),sha(&genesis.retention.encode(0).unwrap()),&actor,&ArchiveAction::AdvanceWatermark,limits).unwrap());
   let raw=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&raw,command.required_features(),1,32768).unwrap(),command);

@@ -239,7 +239,7 @@ mod tests{
   let mut reader=Reader::default();
   let ns=ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".to_owned()};
   let mut genesis=ArchiveGenesis::new(CLUSTER.to_vec(),SCOPE.to_vec(),ns.clone(),t(100),1000,60000,1024*1024,8192).unwrap();
-  let mut budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
+  let mut budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};
   let lim=genesis.retention.limits(&budget).unwrap();
   if archived{
    let receipt=receipt(b"archived");let raw=receipt.encode(lim.max_receipt_payload).unwrap();

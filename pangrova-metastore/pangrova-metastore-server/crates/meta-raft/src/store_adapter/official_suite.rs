@@ -516,7 +516,7 @@ mod concrete {
         async fn read_state(&self,state:&mut StateMachine)->io::Result<Self::State>{state.qualification_records().await}
     }
     fn application_config()->Config{
-        let mut c=config();let features=1|4|8|32|64|128|256;
+        let mut c=config();let features=1|4|8|32|64|128|256|1024;
         c.log=StoreLimits{batch:BatchLimits::new(4096,16384,5*1024*1024,128*1024*1024).unwrap(),max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
         c.entry.max_entry_payload_bytes=4*1024*1024+256;c.entry.max_command_bytes=4*1024*1024;c.entry.supported_features=features;
         c.apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};

@@ -727,6 +727,7 @@ mod execution_owner;
 mod root_group;
 mod source_bootstrap;
 mod source_authority;
+mod query_journal_node;
 
 mod directory_route;
 

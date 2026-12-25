@@ -57,6 +57,18 @@ public final class SourceAuthorityActorClient {
             workflow.requireLive();
         }
 
+        void requireSameActor(CurrentSourceActorObservation other) {
+            if (!selected.getRoute().equals(other.getRoute()) || !selected.getRootRoute().equals(other.getRootRoute())
+                    || !selected.getRegistryRoute().equals(other.getRegistryRoute())
+                    || selected.getRole() != other.getRole()
+                    || !selected.getCertificateSha256().equals(other.getCertificateSha256())
+                    || selected.getEnrollmentRevision() != other.getEnrollmentRevision()
+                    || !selected.getEnrollmentSha256().equals(other.getEnrollmentSha256())
+                    || !selected.getPermanentProcessSha256().equals(other.getPermanentProcessSha256())) {
+                throw SourceAuthorityChecks.invalid("Changed original selected actor");
+            }
+        }
+
         String certificate() { return certificate; }
         long enrollmentRevision() { return selected.getEnrollmentRevision(); }
     }
@@ -75,13 +87,11 @@ public final class SourceAuthorityActorClient {
             throw Status.PERMISSION_DENIED.withDescription("Current source actor is not admitted")
                     .asRuntimeException();
         }
-        return verify(channel, request, response.getObservation(), deadline, workflow, started);
+        return verifyCurrentObservation(channel, route, role, response.getObservation(), deadline, workflow, started);
     }
 
-    private static VerifiedCurrentActor verify(Channel channel, ReadCurrentSourceActorRequest request,
+    static VerifiedCurrentActor verifyCurrentObservation(Channel channel, ReadRoute route, RootEnrollmentRole role,
             CurrentSourceActorObservation selected, Instant deadline, MetaCallDeadline workflow, long started) {
-        var route = request.getRoute();
-        var role = request.getExpectedRole();
         if (!selected.hasRoute() || !selected.hasRootRoute() || !selected.hasRegistryRoute()
                 || !selected.hasApplied() || !selected.hasObservedAt() || !selected.hasExpiresAt()
                 || selected.getRole() != role || !selected.getRegistryRoute().equals(route)

@@ -53,14 +53,14 @@ impl RenewalCase{
   rows.insert((SnapshotFamily::Auxiliary,owner_key),OwnerIndex{token:who.fencing_token,version:final_anchor.version}.encode(next+3).map_err(err)?);
   let budget_key=relative(state_model::receipt_budget_key(1,scope).map_err(err)?);
   let(_,mut budget)=ReceiptBudget::decode(rows.get(&(SnapshotFamily::State,budget_key.clone())).ok_or_else(||err("original receipt budget absent"))?).map_err(err)?;
-  assert_eq!((budget.max_count,budget.used_count),(3,1));
+  assert_eq!(budget.max_count-budget.used_count-budget.reserved_count,2);
   for r in [r1,r2]{
    let op=r.operation_id.clone();let record=OperationReceipt::ExecutionOwner(r);let raw=record.encode(budget.max_receipt_payload as usize).map_err(err)?;
    let exact=state_model::operation_receipt_storage_bytes(scope,&record,budget.max_receipt_payload as usize).map_err(err)?;
    budget.used_count+=1;budget.used_bytes=budget.used_bytes.checked_add(exact).ok_or_else(||err("receipt bytes overflow"))?;
    assert!(rows.insert((SnapshotFamily::Auxiliary,relative(state_model::receipt_key(1,scope,&op).map_err(err)?)),raw).is_none());
   }
-  assert_eq!(budget.used_count,budget.max_count);
+  assert_eq!(budget.used_count+budget.reserved_count,budget.max_count);
   rows.insert((SnapshotFamily::State,budget_key),budget.encode(next+3).map_err(err)?);
   // Exact replay and conflict don't advance clock; a fresh over-capacity
   // operation has no receipt or business mutation but advances the clock.

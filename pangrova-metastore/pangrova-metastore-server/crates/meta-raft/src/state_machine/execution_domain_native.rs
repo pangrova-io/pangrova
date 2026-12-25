@@ -24,7 +24,8 @@ use meta_protocol::{
  source_bootstrap_receipt::SourceBootstrapEvidence,
  source_bootstrap_command::{SourceBootstrapIntent,SourceBootstrapCommand},
  source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceOutcome},
- source_qualification_model::InstallCatalogConfigQualification,
+ source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalReleaseRole},
+ query_journal_provider::QueryJournalProviderPolicy,query_journal_command::{QueryJournalCommand,QueryJournalIntent,QueryJournalOutcome},
 };
 use std::{sync::Arc,path::PathBuf,fs};
 use openraft::storage::RaftStateMachine;
@@ -44,7 +45,7 @@ pub(crate) fn empty_evidence(db:&GroupDb,scope:&[u8])->ArchiveAdmissionEvidence{
 /// capacity + signed source policy lower bound is checked before provision.
 pub(crate) const FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES:u64=64*1024*1024;
 fn spec(policy:RegistryProvisionPolicy,prefix:&str,scope_hash:u8)->RootScopeSpec{
- RootScopeSpec{policy,receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:32,max_bytes:1024*1024,used_count:0,used_bytes:0},
+ RootScopeSpec{policy,receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:32,max_bytes:1024*1024,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0},
  archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[scope_hash;32],key_prefix:prefix.into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}
 }
 /// Same genuine initial signed source policy used by the complete source
@@ -69,6 +70,43 @@ pub(crate) fn fixture_sign(provider:&rustls::crypto::CryptoProvider,bytes:&[u8])
  let key=rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(raw));
  let signer=provider.key_provider.load_private_key(key).unwrap().choose_scheme(&[rustls::SignatureScheme::ED25519]).unwrap();
  signer.sign(bytes).unwrap().try_into().unwrap()
+}
+/// Same original signed role body accepted by the production canonical parser,
+/// independently signed via the configured actual AWS-LC fixture provider.
+fn journal_provider_fixture(provider:&rustls::crypto::CryptoProvider)->(QueryJournalProviderPolicy,SignedOriginalReleaseRole){
+ use sha2::{Sha256,Digest};
+ let signer:[u8;32]=hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").try_into().unwrap();
+ let policy=QueryJournalProviderPolicy{provider:ObjectProvider::S3,scope_sha256:[41;32],
+  key_prefix:"fixture/query-journal".into(),signer_sha256:Sha256::digest(signer).into(),maximum_event_bytes:65536};
+ let commitment=policy.commitment().unwrap().iter().map(|b|format!("{b:02x}")).collect::<String>();
+ let source_commit="e".repeat(40);let coordinator="01".repeat(32);let worker="02".repeat(32);let native="03".repeat(32);let inventory="04".repeat(32);let acceptance="09".repeat(32);
+ let cohort=format!("META_QUERY_JOURNAL_V17:{commitment}");
+ let mut body=Vec::new();let frame=|out:&mut Vec<u8>,s:&str|{out.extend((s.len() as u16).to_be_bytes());out.extend(s.as_bytes())};
+ for v in ["pangrova-independent-role-acceptance-v1","META_QUERY_JOURNAL_PROVIDER",&source_commit,"fixture","linux-x86_64",
+  "49","1",&coordinator,&worker,&native,&inventory,"fixture-role",&acceptance]{frame(&mut body,v);}
+ body.extend(1u32.to_be_bytes());frame(&mut body,&cohort);
+ let evidence=SignedOriginalReleaseRole{signer_key:signer,signature:fixture_sign(provider,&body),body};
+ (policy,evidence)
+}
+#[allow(clippy::too_many_arguments)]
+async fn qualify_journal_provider_pending(db:&GroupDb,sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],
+ entries:&mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,root:&mut QualifiedRootFixture,
+ pending:&meta_protocol::root_scope_model::ScopeRecoveryPending,policy_sha256:[u8;32],evidence:SignedOriginalReleaseRole){
+ let g=generation(db);
+ let actor_raw=value(db,Family::State,&meta_protocol::root_directory_model::actor_enrollment_key(g,[7;32]).unwrap());
+ let(_,actor)=RootActorEnrollment::decode(&actor_raw).unwrap();
+ let process=meta_protocol::root_directory_model::RootActorProcess::for_actor(&actor).unwrap();
+ let process_raw=value(db,Family::State,&process.key(g).unwrap());
+ let transport=meta_protocol::source_transport_model::SourceTransportActor::from_selected(&RootActorRole::Administrator,
+  root.route.clone(),root.route.clone(),&pending.route,[7;32],&actor_raw,&process_raw,id(root.next_index-1)).unwrap();
+ let intent=QueryJournalIntent::QualifyProvider{scope_policy_sha256:policy_sha256,created:pending.created,
+  administrator_certificate:[7;32],administrator_revision:1,evidence};
+ let deadline=time(root,200);
+ let cmd=QueryJournalCommand{route:pending.route.clone(),operation_id:intent.operation_id().unwrap(),
+  intent_sha256:QueryJournalCommand::intent_digest(&intent,deadline).unwrap(),intent,absolute_deadline:deadline,
+  observed_at:time(root,4),activation_version:1,transport,archive_evidence:Some(empty_evidence(db,EXECUTION_OWNER_SCOPE))};
+ assert!(matches!(apply_replicated(sm,copies,entries,root,TypedCommand::QueryJournal(cmd)).await,
+  TypedResponse::QueryJournal(r) if matches!(r.outcome,QueryJournalOutcome::Qualified{..})));
 }
 pub(crate) struct QualifiedExecutionFixture{pub root:QualifiedRootFixture,pub route:MetaScopeRoute,pub coordinator:CoordinatorFence,pub certificate:[u8;32],pub enrollment_revision:u64}
 impl QualifiedExecutionFixture{
@@ -133,8 +171,14 @@ pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a,'b:'a>(db:&'a
  let source=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,spec(RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60_000,max_members:4,max_retired:8,max_credentials:12,max_bytes:256*1024,members:0,retired:0,credentials:0,bytes:0}),"fixture/coord-archive",31),b"create-coordinator".to_vec()).await;
  let registry=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
- let mut execution_spec=spec(RegistryProvisionPolicy::ExecutionOwner(ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:16,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:60_000,anchors:0,protections:0,windows:0,bytes:0}),"fixture/execution-archive",32);execution_spec.receipt_budget.max_count=receipt_count;
+ let(journal_provider,journal_evidence)=journal_provider_fixture(provider);
+ let budget=ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:16,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:60_000,anchors:0,protections:0,windows:0,bytes:0,
+  max_journal_records:16,max_journal_bytes:512*1024,max_journal_event_bytes:journal_provider.maximum_event_bytes,journal_records:0,journal_bytes:0,journal_reserved_bytes:0};
+ let mut execution_spec=spec(RegistryProvisionPolicy::ExecutionOwner{budget,journal_provider},"fixture/execution-archive",32);
+ execution_spec.receipt_budget.max_count=receipt_count.max(13);
+ let policy_sha256=execution_spec.commitment().unwrap();
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,execution_spec,b"create-execution".to_vec()).await;
+ qualify_journal_provider_pending(db,sm,copies,entries,&mut root,&pending,policy_sha256,journal_evidence).await;
  let route=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let cert=[13;32];let identity=CoordinatorIdentity{coordinator_id:"execution-coordinator".into(),incarnation:"execution-inc".into()};
  let mut scopes=vec![registry.scope_id.clone(),source.scope_id.clone(),route.scope_id.clone()];scopes.sort();
@@ -157,7 +201,23 @@ pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a,'b:'a>(db:&'a
  let ready=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,other=>panic!("actual qualified Coordinator {other:?}")};
  assert_eq!(ready.lifecycle,CoordinatorLifecycle::Ready);
  for(_,copy)in copies.iter(){assert_eq!(copy.qualification_records().await.unwrap(),sm.qualification_records().await.unwrap());}
- QualifiedExecutionFixture{root,route,coordinator:ready.fence,certificate:cert,enrollment_revision:enroll.applied_revision}
+ let mut result=QualifiedExecutionFixture{root,route,coordinator:ready.fence,certificate:cert,enrollment_revision:enroll.applied_revision};
+ if receipt_count<13{
+  // Original official workload expects two ordinary renew slots after
+  // initial acquisition. Provision valid real policy (not old min3), then
+  // consume only genuine typed empty-roster operations, leaving original
+  // acquire and two ordinary renewals (the later S27 charged acquire
+  // introduces its own reserve and must enlarge this setup accordingly).
+  let g=generation(db);let(_,budget)=ReceiptBudget::decode(&value(db,Family::State,&state_model::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).unwrap())).unwrap();
+  let desired=receipt_count;
+  let fill=budget.max_count.checked_sub(budget.used_count+budget.reserved_count+desired).unwrap();
+  for n in 0..fill{
+   let operation=format!("original-capacity-setup-{n}");
+   let response=result.operation_replicated(db,sm,copies,entries,operation.as_bytes(),"",ExecutionAction::RenewOwned{lease_millis:7000},4,50).await;
+   assert!(matches!(response,TypedResponse::ExecutionOwner(r) if matches!(&r.outcome,ExecutionOwnerOutcome::RenewedOwned{anchors} if anchors.is_empty())));
+  }
+ }
+ result
 })}
 struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
 #[tokio::test]
@@ -166,7 +226,7 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-execution-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
- let features=1|4|8|32|64|128|256;
+ let features=1|4|8|32|64|128|256|1024;
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
@@ -197,4 +257,162 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let denied=match sm.fixture_snapshot(Some(next),before.1.clone(),forged).await{Ok(s)=>sm.install_snapshot(&s.meta,s.snapshot).await.unwrap_err(),Err(e)=>e};
  assert!(denied.to_string().contains("snapshot duplicate globally issued execution fencing token"),"{denied}");assert_eq!(sm.applied_state().await.unwrap(),before);assert_eq!(sm.qualification_records().await.unwrap(),original);
  drop(sm);drop(db);
+}
+
+async fn enroll_fixture_role(sm:&StateMachine,f:&mut QualifiedExecutionFixture,scope:&MetaScopeRoute,role:RootActorRole,cert:[u8;32],name:&str)->u64{
+ let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:scope.cluster_incarnation.clone(),certificate_sha256:cert,
+  role,logical_id:name.into(),process_incarnation:format!("{name}-inc"),worker_admission_domain_id:None,
+  root_authority_epoch:f.root.route.authority_epoch,registry_authority_epoch:scope.authority_epoch,active:true,allowed_scopes:vec![scope.scope_id.clone()]};
+ let intent=RootActorIntent{operation_id:name.as_bytes().to_vec(),administrator_certificate:[7;32],administrator_revision:1,
+  absolute_deadline:time(&f.root,200),change:RootActorChange::Enroll(enrollment)};
+ let cmd=RootActorCommand{route:f.root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:time(&f.root,4),activation_version:1,archive_evidence:Some(f.root.evidence.clone())};
+ match apply(sm,&mut f.root,TypedCommand::RootActor(cmd)).await{TypedResponse::RootActor(r)=>r.applied_revision,other=>panic!("actual journal fixture role enrollment {other:?}")}
+}
+fn transport_for_fixture(db:&GroupDb,f:&QualifiedExecutionFixture,role:RootActorRole,scope:&MetaScopeRoute,certificate:[u8;32])->meta_protocol::source_transport_model::SourceTransportActor{
+ let g=generation(db);let actor_raw=value(db,Family::State,&meta_protocol::root_directory_model::actor_enrollment_key(g,certificate).unwrap());
+ let(_,actor)=RootActorEnrollment::decode(&actor_raw).unwrap();
+ let process=meta_protocol::root_directory_model::RootActorProcess::for_actor(&actor).unwrap();
+ let process_raw=value(db,Family::State,&process.key(g).unwrap());
+ let registry_scope=meta_protocol::source_transport_model::registry_scope(&role).unwrap();
+ let(_,registry,_)=state_model::decode_route(&value(db,Family::State,&state_model::route_key(g,registry_scope).unwrap())).unwrap();
+ meta_protocol::source_transport_model::SourceTransportActor::from_selected(&role,f.root.route.clone(),registry,scope,
+  certificate,&actor_raw,&process_raw,id(f.root.next_index-1)).unwrap()
+}
+async fn source_fixture_command(db:&GroupDb,sm:&StateMachine,f:&mut QualifiedExecutionFixture,scope:&MetaScopeRoute,
+ issuer:[u8;32],intent:SourceIntent,operation_id:Vec<u8>,at:i64)->TypedResponse{
+ let transport_actor=transport_for_fixture(db,f,RootActorRole::AuthenticationIssuer,scope,issuer);
+ let mut cmd=SourceAuthorityCommand{transport_actor,route:scope.clone(),operation_id,absolute_deadline:time(&f.root,200),
+  intent,intent_sha256:[0;32],observed_at:time(&f.root,at),activation_version:1,archive_evidence:Some(empty_evidence(db,SECURITY_SOURCE_PUBLICATION_SCOPE))};
+ cmd.intent_sha256=cmd.digest().unwrap();apply(sm,&mut f.root,TypedCommand::SourceAuthority(cmd)).await
+}
+fn journal_fixture_command(db:&GroupDb,f:&QualifiedExecutionFixture,intent:QueryJournalIntent,at:i64,deadline:i64)->QueryJournalCommand{
+ use meta_protocol::query_journal_command::JournalTransportRole;
+ let(role,certificate,_)=intent.transport_subject();
+ let role=match role{JournalTransportRole::Coordinator=>RootActorRole::Coordinator,JournalTransportRole::JournalProvider=>RootActorRole::QueryJournalProvider,_=>panic!("ordinary journal fixture")};
+ let transport=transport_for_fixture(db,f,role,&f.route,certificate);let absolute_deadline=time(&f.root,deadline);
+ QueryJournalCommand{route:f.route.clone(),operation_id:intent.operation_id().unwrap(),
+  intent_sha256:QueryJournalCommand::intent_digest(&intent,absolute_deadline).unwrap(),intent,absolute_deadline,
+  observed_at:time(&f.root,at),activation_version:1,transport,archive_evidence:Some(empty_evidence(db,EXECUTION_OWNER_SCOPE))}
+}
+#[tokio::test]
+async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve(){
+ use meta_protocol::{source_sql_session_model::{self as sql,SqlOwner,SessionActor,SqlSessionIntent,SqlSessionMutation,SqlProperty,SqlProperties,FreezeQueryIntent,OriginalQueryAdmission},
+  source_publication_model::DdlExecutionOwner,query_journal_acceptance::{self as journal,QueryJournalDraft,QueryJournalRecord,QueryJournalTerminalDraft,JournalProviderActor,TerminalQueryState},
+  query_journal_command::{JournalEventSelector,QueryJournalReceipt},query_journal_provider::{QueryJournalProviderAuthority,query_journal_provider_key},
+  source_input_frame::FrameTransferPhase,immutable_root_ref::{ImmutableObjectTarget,ImmutableObjectRef}};
+ use sha2::{Digest,Sha256};
+ let folder=std::env::temp_dir().join(format!("meta-v17-query-journal-native-{}",std::process::id()));let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&folder).unwrap();let temp=Temp(fs::canonicalize(folder).unwrap());
+ let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+ let place=GroupPlacementIdentity{cluster_incarnation:b"actual-query-journal-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+ let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+ let features=1|4|8|32|64|128|256|1024;
+ let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
+ let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
+ let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:64,scan_bytes:8*1024*1024};
+ let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
+ let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
+ let initial=root::qualify_initial_root(&db,&mut sm,&place,member,apply_limits,snapshot).await;
+ let mut f=qualify_execution_domain(&db,&mut sm,&place,initial,member,snapshot,apply_limits,&provider).await;
+ let g=generation(&db);
+ let(_,source,_)=state_model::decode_route(&value(&db,Family::State,&state_model::route_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap();
+ let execution_route=f.route.clone();let issuer_cert=[61;32];let journal_cert=[62;32];
+ let issuer_rev=enroll_fixture_role(&sm,&mut f,&source,RootActorRole::AuthenticationIssuer,issuer_cert,"original-test-issuer").await;
+ let journal_rev=enroll_fixture_role(&sm,&mut f,&execution_route,RootActorRole::QueryJournalProvider,journal_cert,"original-test-journal-provider").await;
+ let subject=SqlOwner{tenant:"tenant-a".into(),principal:"alice".into()};
+ let issuer=SessionActor{owner:subject.clone(),issuer_certificate_sha256:issuer_cert,enrollment_revision:issuer_rev};
+ let session=[23;16];let props=SqlProperties(vec![SqlProperty::Catalog("lake".into())]);
+ let open=SqlSessionIntent{actor:issuer.clone(),mutation:SqlSessionMutation::Open{session_id:session,open_key_sha256:[24;32],properties:props.clone(),lifetime_ms:60_000}};
+ let response=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(open.clone()),open.shared_operation_id().unwrap(),4).await;
+ assert!(matches!(response,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{session_id,revision:0,..} if session_id==session)));
+ let query="actual-set";
+ let freeze=FreezeQueryIntent{actor:issuer.clone(),query_operation_id:query.as_bytes().to_vec(),session_id:session,expected_revision:0,
+  raw_request_fingerprint:[25;32],effective_properties:props};
+ let response=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::FreezeQuery(freeze.clone()),freeze.shared_operation_id().unwrap(),4).await;
+ assert!(matches!(response,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::QueryFrozen{..})));
+ let(_,admission)=OriginalQueryAdmission::decode(&value(&db,Family::State,&sql::sql_query_admission_key(g,query.as_bytes()).unwrap())).unwrap();
+ // This controlled current fixture acquires the actual original execution
+ // owner. The final charged-query producer uses this same frozen admission.
+ let acquire=match f.operation(&db,&sm,b"acquire-original-journal",query,ExecutionAction::AcquireFresh{lease_millis:20_000},4,30).await{TypedResponse::ExecutionOwner(r)=>r,other=>panic!("actual journal owner acquisition {other:?}")};
+ let ExecutionOwnerOutcome::Anchor{anchor,..}=acquire.outcome else{panic!("actual original journal owner")};
+ let owner=DdlExecutionOwner{execution_id:anchor.execution_id.clone(),owner_id:anchor.owner_id.clone(),owner_incarnation:anchor.owner_incarnation.clone(),fence:anchor.fencing_token,
+  coordinator_certificate_sha256:f.certificate,coordinator_enrollment_revision:f.enrollment_revision};
+ let(_,authority)=QueryJournalProviderAuthority::decode(&value(&db,Family::State,&query_journal_provider_key(g).unwrap())).unwrap();
+ let policy=authority.policy;
+ let hex_sha=|raw:&[u8]|raw.iter().map(|b|format!("{b:02x}")).collect::<String>();
+ let target_for=|event:[u8;16],digest:[u8;32]|ImmutableObjectTarget{provider:policy.provider,scope_sha256:policy.scope_sha256,
+  object_key:format!("{}/{}/{}/{}.json",policy.key_prefix,hex_sha(&Sha256::digest(query.as_bytes())),hex_sha(&event),hex_sha(&digest)),
+  size_bytes:42,content_sha256:digest};
+ let property=SqlProperty::Schema("raw".into());let event=[26;16];let target=target_for(event,[27;32]);
+ let timestamp=time(&f.root,4).epoch_second as u64*1000;
+ let draft=QueryJournalDraft{owner:owner.clone(),subject:subject.clone(),idempotency_key_sha256:[28;32],request_fingerprint:admission.scoped_request_fingerprint,
+  sql_admission_sha256:admission.commitment().unwrap(),assignment_statement_sha256:Some(journal::session_assignment_statement_sha256(&admission,&property).unwrap()),
+  explicit_key:true,retention_ms:600_000,event_id:event,timestamp_ms:timestamp,acceptance_sha256:[29;32],target:target.clone()};
+ let selector=JournalEventSelector{query_id:query.into(),event_id:event,draft_sha256:draft.commitment(65536).unwrap()};
+ let actor=JournalProviderActor{certificate_sha256:journal_cert,enrollment_revision:journal_rev};
+ let selected_key=journal::query_acceptance_key(g,query).unwrap();
+ let selected_budget=||ReceiptBudget::decode(&value(&db,Family::State,&state_model::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).unwrap())).unwrap().1;
+ let initial_reserved=selected_budget().reserved_count;
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Reserve(draft),4,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ assert_eq!(selected_budget().reserved_count,initial_reserved+9);
+ // Same original START cannot authorize physical I/O past selected execution/member/admission/floor.
+ let overlong=journal_fixture_command(&db,&f,QueryJournalIntent::Start{selector:selector.clone(),actor:actor.clone(),terminal:false},4,50);
+ assert!(!matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(overlong)).await,TypedResponse::QueryJournalEntered{..}|TypedResponse::QueryJournal(_)));
+ assert_eq!(selected_budget().reserved_count,initial_reserved+9);
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Start{selector:selector.clone(),actor:actor.clone(),terminal:false},4,15);
+ let entered=apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd.clone())).await;
+ let TypedResponse::QueryJournalEntered{receipt}=entered else{panic!("first actual journal START must enter")};
+ assert_eq!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(receipt));
+ let(_,pending)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+ let transfer=pending.selected_transfer_observation(false,65536).unwrap();let start_sha=transfer.start_sha256().unwrap();
+ assert!(matches!(transfer.phase,FrameTransferPhase::Started{..}));assert_eq!(selected_budget().reserved_count,initial_reserved+8);
+ let revision=ImmutableObjectRef{provider:target.provider,scope_sha256:target.scope_sha256,object_key:target.object_key.clone(),
+  version_id:"original-initial-version".into(),size_bytes:target.size_bytes,content_sha256:target.content_sha256};
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Ack{selector:selector.clone(),actor:actor.clone(),start_sha256:start_sha,revision:revision.clone(),terminal:false},5,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let wrong=SqlSessionIntent{actor:issuer.clone(),mutation:SqlSessionMutation::Set{session_id:session,expected_revision:0,
+  assignment_operation_id:query.as_bytes().to_vec(),execution_owner:owner.clone(),property:property.clone()}};
+ let denied=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(wrong.clone()),wrong.shared_operation_id().unwrap(),5).await;
+ assert!(!matches!(denied,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{revision:1,..})));
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Verify{selector:selector.clone(),actor:actor.clone(),start_sha256:start_sha,
+  revision,observed_draft_sha256:selector.draft_sha256,terminal:false},5,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Commit{selector:selector.clone(),owner:owner.clone(),terminal:false},5,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ assert_eq!(selected_budget().reserved_count,initial_reserved+5);
+ let mut changed=wrong.clone();if let SqlSessionMutation::Set{property,..}=&mut changed.mutation{*property=SqlProperty::Schema("wrong".into());}
+ let denied=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(changed.clone()),changed.shared_operation_id().unwrap(),6).await;
+ assert!(!matches!(denied,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{revision:1,..})));
+ let applied=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(wrong.clone()),wrong.shared_operation_id().unwrap(),6).await;
+ assert!(matches!(applied,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{revision:1,..})));
+ let event=[30;16];let target=target_for(event,[31;32]);let terminal=QueryJournalTerminalDraft{owner:owner.clone(),state:TerminalQueryState::Finished,event_id:event,
+  timestamp_ms:time(&f.root,7).epoch_second as u64*1000,target:target.clone()};
+ let selector=JournalEventSelector{query_id:query.into(),event_id:event,draft_sha256:terminal.commitment(65536).unwrap()};
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::ReserveTerminal(terminal),7,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Start{selector:selector.clone(),actor:actor.clone(),terminal:true},7,15);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournalEntered{..}));
+ let(_,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+ let start_sha=record.selected_transfer_observation(true,65536).unwrap().start_sha256().unwrap();
+ let revision=ImmutableObjectRef{provider:target.provider,scope_sha256:target.scope_sha256,object_key:target.object_key.clone(),version_id:"terminal-version".into(),size_bytes:target.size_bytes,content_sha256:target.content_sha256};
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Ack{selector:selector.clone(),actor:actor.clone(),start_sha256:start_sha,revision:revision.clone(),terminal:true},7,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Verify{selector:selector.clone(),actor,start_sha256:start_sha,revision,
+  observed_draft_sha256:selector.draft_sha256,terminal:true},7,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Commit{selector,owner,terminal:true},7,50);
+ assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
+ let(_,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+ assert!(record.terminal());assert_eq!(selected_budget().reserved_count,initial_reserved);
+ assert_eq!(QueryJournalReceipt::future_receipt_reserve(&record,32768).unwrap(),(0,0));
+ // True selected physical store retained receipt and original index join.
+ let applied_log=id(f.root.next_index-1);let actor=transport_for_fixture(&db,&f,RootActorRole::AuthenticationIssuer,&source,issuer_cert);
+ let membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&value(&db,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY),member).unwrap();
+ let intent=meta_state_machine::QueryJournalAcceptanceReadIntent{source_route:source,execution_route,owner:subject,
+  original_idempotency_key_sha256:[28;32],original_scoped_request_sha256:admission.scoped_request_fingerprint};
+ let view=db.read_view().unwrap();
+ let observed=meta_state_machine::read_query_journal_acceptance(&view,g,applied_log,&intent,&actor,time(&f.root,8),membership,apply_limits,&provider).unwrap();
+ assert!(matches!(observed,meta_state_machine::SelectedQueryJournalAcceptance::Accepted(v) if v.acceptance==record.accepted().unwrap().clone()));
+ drop(view);drop(sm);drop(db);
 }
