@@ -251,7 +251,31 @@ class PangrovaCoordinatorMainTest {
         Path ca = Files.createFile(directory.resolve("ca.pem"));
         Path cert = Files.createFile(directory.resolve("cert.pem"));
         Path key = Files.createFile(directory.resolve("key.pem"));
+        Path issuerCert = Files.createFile(directory.resolve("issuer-cert.pem"));
+        Path issuerKey = Files.createFile(directory.resolve("issuer-key.pem"));
+        Path journalCert = Files.createFile(directory.resolve("journal-cert.pem"));
+        Path journalKey = Files.createFile(directory.resolve("journal-key.pem"));
+        var missingIssuer = new java.util.HashMap<>(metaConfig(ca, cert, key,
+                java.util.HexFormat.of().formatHex("system/root-directory/v1".getBytes(
+                        java.nio.charset.StandardCharsets.US_ASCII))));
+        missingIssuer.remove("meta.client.authentication-issuer.private-key");
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(
+                PangrovaConfiguration.fromYaml(missingIssuer),
+                PangrovaCoordinatorMain.buildBootstrapConfig(
+                        PangrovaConfiguration.fromYaml(missingIssuer))))
+                .hasMessageContaining("meta.client.authentication-issuer.private-key");
+        var missingJournalRoute = new java.util.HashMap<>(metaConfig(ca, cert, key,
+                issuerCert, issuerKey, journalCert, journalKey,
+                java.util.HexFormat.of().formatHex("system/root-directory/v1".getBytes(
+                        java.nio.charset.StandardCharsets.US_ASCII))));
+        missingJournalRoute.remove("meta.query-journal-provider.storage.provider");
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(
+                PangrovaConfiguration.fromYaml(missingJournalRoute),
+                PangrovaCoordinatorMain.buildBootstrapConfig(
+                        PangrovaConfiguration.fromYaml(missingJournalRoute))))
+                .hasMessageContaining("meta.query-journal-provider.storage.provider");
         var wrongScope = PangrovaConfiguration.fromYaml(metaConfig(ca, cert, key,
+                issuerCert, issuerKey, journalCert, journalKey,
                 java.util.HexFormat.of().formatHex("system/not-root/v1".getBytes(
                         java.nio.charset.StandardCharsets.US_ASCII))));
         assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(wrongScope,
@@ -260,6 +284,7 @@ class PangrovaCoordinatorMainTest {
                 .hasMessageContaining("exact selected initial root route");
 
         var valid = PangrovaConfiguration.fromYaml(metaConfig(ca, cert, key,
+                issuerCert, issuerKey, journalCert, journalKey,
                 java.util.HexFormat.of().formatHex("system/root-directory/v1".getBytes(
                         java.nio.charset.StandardCharsets.US_ASCII))));
         var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(valid,
@@ -269,7 +294,13 @@ class PangrovaCoordinatorMainTest {
     }
 
     private static Map<String, String> metaConfig(Path ca, Path cert, Path key, String scopeHex) {
-        return Map.ofEntries(Map.entry("meta.client.host", "localhost"),
+        return metaConfig(ca, cert, key, cert, key, cert, key, scopeHex);
+    }
+
+    private static Map<String, String> metaConfig(Path ca, Path cert, Path key, Path issuerCert,
+            Path issuerKey, Path journalCert, Path journalKey, String scopeHex) {
+        var values = new java.util.HashMap<String, String>(Map.ofEntries(
+                Map.entry("meta.client.host", "localhost"),
                 Map.entry("meta.client.port", "9876"),
                 Map.entry("meta.client.cluster-incarnation", "0102"),
                 Map.entry("meta.client.group-id", "03"),
@@ -280,6 +311,21 @@ class PangrovaCoordinatorMainTest {
                 Map.entry("meta.client.root-ca", ca.toString()),
                 Map.entry("meta.client.certificate-chain", cert.toString()),
                 Map.entry("meta.client.private-key", key.toString()),
-                Map.entry("meta.client.peer-certificate-sha256", "ab".repeat(32)));
+                Map.entry("meta.client.peer-certificate-sha256", "ab".repeat(32)),
+                Map.entry("meta.client.authentication-issuer.certificate-chain", issuerCert.toString()),
+                Map.entry("meta.client.authentication-issuer.private-key", issuerKey.toString()),
+                Map.entry("meta.client.query-journal-provider.certificate-chain", journalCert.toString()),
+                Map.entry("meta.client.query-journal-provider.private-key", journalKey.toString()),
+                Map.entry("meta.query-journal-provider.storage.provider", "S3"),
+                Map.entry("meta.query-journal-provider.storage.scope-name", "query-journal"),
+                Map.entry("meta.query-journal-provider.storage.root-uri", "s3://bucket/private/query-journal"),
+                Map.entry("meta.query-journal-provider.storage.endpoint", "https://storage.example"),
+                Map.entry("meta.query-journal-provider.storage.region", "us-east-1"),
+                Map.entry("meta.query-journal-provider.storage.path-style-access", "true"),
+                Map.entry("meta.query-journal-provider.storage.sse-type", "AES256"),
+                Map.entry("meta.query-journal-provider.storage.expected-owner", "123456789012"),
+                Map.entry("meta.query-journal-provider.storage.access-key-id", "fixture-key"),
+                Map.entry("meta.query-journal-provider.storage.secret-access-key", "fixture-secret")));
+        return Map.copyOf(values);
     }
 }

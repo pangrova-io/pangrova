@@ -30,6 +30,7 @@ public final class QueryJournalIntentCodec {
     private static final byte[] START_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-START-V17\0");
     private static final long MAX_OBJECT_BYTES = Long.MAX_VALUE;
     private static final int MAX_QUERY_BYTES = 512;
+    private static final int MAX_KEY_PREFIX_BYTES = 800;
     private static final int TERMINAL_COMMIT = 11;
 
     private QueryJournalIntentCodec() {}
@@ -80,6 +81,89 @@ public final class QueryJournalIntentCodec {
             digestBytes(draftSha256);
             requireQuery(queryId);
         }
+    }
+
+    /**
+     * Canonical provider event bytes before the immutable target is chosen.
+     * The target's content digest is the SHA-256 of these exact bytes, so the
+     * body cannot contain the target without a circular digest.
+     */
+    public record EventFields(SourceCatalogIntentCodec.DdlOwner owner, SourceIssuerIntentCodec.Owner subject,
+            String idempotencySha256, String requestFingerprint, String admissionSha256,
+            Optional<String> assignmentStatementSha256, boolean explicitKey, long retentionMillis,
+            UUID eventId, long timestampMillis, String acceptanceSha256) {
+        public EventFields {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(subject);
+            digestBytes(idempotencySha256);
+            digestBytes(requestFingerprint);
+            digestBytes(admissionSha256);
+            Objects.requireNonNull(assignmentStatementSha256);
+            assignmentStatementSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            requireEvent(eventId);
+            if (timestampMillis < 0 || retentionMillis <= 0) throw invalid();
+            digestBytes(acceptanceSha256);
+        }
+
+        /** Exact canonical body stored by the dedicated journal provider, never a target or credential. */
+        public byte[] canonicalBytes() {
+            return encode(out -> {
+                SourceCatalogIntentCodec.writeOwner(out, owner);
+                SourceIssuerIntentCodec.writeOwner(out, subject);
+                out.write(digestBytes(idempotencySha256));
+                out.write(digestBytes(requestFingerprint));
+                out.write(digestBytes(admissionSha256));
+                out.writeBoolean(assignmentStatementSha256.isPresent());
+                if (assignmentStatementSha256.isPresent()) {
+                    out.write(digestBytes(assignmentStatementSha256.orElseThrow()));
+                }
+                out.writeBoolean(explicitKey);
+                out.writeLong(retentionMillis);
+                SourceIssuerIntentCodec.writeUuid(out, eventId);
+                out.writeLong(timestampMillis);
+                out.write(digestBytes(acceptanceSha256));
+            });
+        }
+
+        public Draft withTarget(ObjectTarget target) {
+            return new Draft(owner, subject, idempotencySha256, requestFingerprint, admissionSha256,
+                    assignmentStatementSha256, explicitKey, retentionMillis, eventId, timestampMillis,
+                    acceptanceSha256, target);
+        }
+    }
+
+    /** Deterministic accepted-event semantic digest; nonzero and bound to its original admission event. */
+    public static String eventAcceptanceSha256(String admissionSha256, UUID eventId) {
+        digestBytes(admissionSha256);
+        requireEvent(eventId);
+        return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-QUERY-JOURNAL-ACCEPTED-EVENT-V17\0"), encode(out -> {
+            out.write(digestBytes(admissionSha256));
+            SourceIssuerIntentCodec.writeUuid(out, eventId);
+        })));
+    }
+
+    /** Exact query journal provider object target for one canonical event body. */
+    public static ObjectTarget providerTarget(String keyPrefix, String scopeSha256,
+            org.pangrova.common.enums.StorageType provider, String queryId, UUID eventId,
+            byte[] content) {
+        Objects.requireNonNull(content);
+        requireQuery(queryId);
+        requireEvent(eventId);
+        digestBytes(scopeSha256);
+        Objects.requireNonNull(provider);
+        if (keyPrefix == null || keyPrefix.isEmpty() || keyPrefix.length() > MAX_KEY_PREFIX_BYTES
+                || java.util.Arrays.stream(keyPrefix.split("/", -1))
+                    .anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))
+                || !keyPrefix.matches("[A-Za-z0-9/_.=-]+")) {
+            throw invalid();
+        }
+        String contentDigest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(content);
+        String queryDigest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String event = eventId.toString().replace("-", "");
+        String objectKey = keyPrefix + "/" + queryDigest + "/" + event + "/" + contentDigest + ".json";
+        return new ObjectTarget(new org.pangrova.common.file.ExactObjectRevision.Target(
+                provider, scopeSha256, objectKey, content.length), contentDigest);
     }
 
     public record ProviderActor(String certificateSha256, long enrollmentRevision) {

@@ -61,8 +61,11 @@ final class CoordinatorMetaTopologySelectionTest {
         assertThat(factory.createWorkerRegistry()).isSameAs(metaRegistry);
 
         SqlSessionStore metaStore = new StubSqlSessionStore();
-        assertThat(QueryRuntimeFactory.selectSqlSessionStore(Optional.empty(), Optional.of(metaRegistry),
-                new org.postgresql.ds.PGSimpleDataSource())).isNull();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                QueryRuntimeFactory.selectSqlSessionStore(Optional.empty(), Optional.of(metaRegistry),
+                        new org.postgresql.ds.PGSimpleDataSource()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MetaSqlSessionStore");
         assertThat(QueryRuntimeFactory.selectSqlSessionStore(Optional.of(metaStore), Optional.of(metaRegistry),
                 null)).isSameAs(metaStore);
     }

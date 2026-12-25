@@ -43,23 +43,44 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetaWorkerRegistry.class);
 
-    private final RegistryDiscovery discovery;
+    private RegistryDiscovery discovery;
     private final WorkerShuffleDeployment shuffleDeployment;
     @javax.annotation.concurrent.GuardedBy("this")
     private List<CachedWorker> active = List.of();
     @javax.annotation.concurrent.GuardedBy("this")
     private Instant activeUntil;
 
+    /** Binds the installed shuffle policy before the selected Worker route is resolved after Ready. */
+    MetaWorkerRegistry(WorkerShuffleDeployment shuffleDeployment) {
+        this.shuffleDeployment = Objects.requireNonNull(shuffleDeployment, "shuffleDeployment");
+    }
+
     /** Binds one selected Meta discovery stream to the Coordinator's installed shuffle policy. */
     MetaWorkerRegistry(RegistryDiscovery discovery, WorkerShuffleDeployment shuffleDeployment) {
-        this.discovery = Objects.requireNonNull(discovery, "discovery");
-        this.shuffleDeployment = shuffleDeployment;
+        this(shuffleDeployment);
+        install(discovery);
+    }
+
+    /** Installs the sole selected discovery only after the current Ready membership can resolve its route. */
+    synchronized void install(RegistryDiscovery selected) {
+        Objects.requireNonNull(selected, "discovery");
+        if (discovery != null) {
+            throw new IllegalStateException("Coordinator Meta Worker discovery is already installed");
+        }
+        discovery = selected;
     }
 
     /** Replaces the cached roster only after a complete fixed-cut Meta List; failure clears it. */
     void refresh(Instant deadline) {
+        RegistryDiscovery selected;
+        synchronized (this) {
+            selected = discovery;
+        }
+        if (selected == null) {
+            throw new IllegalStateException("Coordinator Meta Worker discovery is not installed");
+        }
         try {
-            Snapshot snapshot = discovery.resync(Objects.requireNonNull(deadline, "deadline"));
+            Snapshot snapshot = selected.resync(Objects.requireNonNull(deadline, "deadline"));
             Instant now = Instant.now();
             // Advisory telemetry reads use at most half of the remaining
             // selected view lifetime so a slow read cannot consume the

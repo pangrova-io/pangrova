@@ -306,6 +306,17 @@ public final class PangrovaCoordinatorMain {
             return;
         }
         bootstrap.configureMetaDeployment(MetaDeploymentSettings.from(configuration));
+        bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
+        var journalLocation = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);
+        var journalAccessor = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(
+                journalLocation.profile());
+        try {
+            bootstrap.configureMetaQueryJournalProvider(journalLocation, journalAccessor);
+        } catch (RuntimeException failure) {
+            journalAccessor.close();
+            throw failure;
+        }
         boolean catalogConfigRoute = configuration.toMap().keySet().stream()
                 .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
         if (catalogConfigRoute) {

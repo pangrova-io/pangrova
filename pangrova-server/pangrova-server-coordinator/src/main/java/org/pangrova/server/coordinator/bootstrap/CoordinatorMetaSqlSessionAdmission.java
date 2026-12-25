@@ -41,6 +41,9 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
+    /** Exact original query owner and frozen SourceAuthority admission for one session revision. */
+    record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission) {}
+
     /** Fresh process authority, never a cached identity. */
     interface ProcessAuthority {
         CoordinatorProcessFence currentProcessFence();
@@ -132,6 +135,24 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 .filter(candidate -> candidate.executionId().equals(queryId))
                 .filter(candidate -> candidate.expiresAt().isAfter(now))
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
+        Instant deadline = now.plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
+        return admitted(process, issuer, session, anchor, queryId, selection, owner,
+                admitted.rawRequestFingerprint(), admitted.effectiveProperties(), deadline).ddlOwner();
+    }
+
+    /** Freezes one exact query/session revision with the original execution anchor and issuer channel. */
+    static Admitted admitted(ProcessAuthority process, QueryAdmissionIssuer issuer, QuerySession session,
+            ExecutionAnchor anchor, String queryId, SqlSessionState.Selection selection,
+            SqlSessionState.Owner owner, String rawRequestFingerprint,
+            java.util.Map<String, String> effectiveProperties, Instant deadline) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(anchor, "anchor");
+        Objects.requireNonNull(selection, "selection");
+        Objects.requireNonNull(owner, "owner");
+        Instant now = Instant.now();
+        if (!anchor.executionId().equals(queryId) || !anchor.expiresAt().isAfter(now)) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
         var fence = process.currentProcessFence();
         var identity = fence.getIdentity();
         if (anchor.fencingToken() <= 0
@@ -139,7 +160,6 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 || !anchor.ownerIncarnation().equals(identity.getIncarnation())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-        Instant deadline = now.plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
         var enrollment = process.readEnrollment(deadline);
         if (!enrollment.hasIdentity() || !enrollment.hasEnrollmentRevision()
                 || enrollment.getEnrollmentRevision() <= 0
@@ -151,11 +171,11 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         var ddlOwner = new SourceCatalogIntentCodec.DdlOwner(anchor, certificate,
                 enrollment.getEnrollmentRevision());
         var queryOwner = new Owner(owner.tenantId(), owner.principal());
-        var properties = properties(admitted.effectiveProperties());
+        var properties = properties(effectiveProperties);
         FrozenAdmission frozen;
         try {
             frozen = issuer.freeze(queryOwner, queryId, selection.sessionId(), selection.revision(),
-                    admitted.rawRequestFingerprint(), properties, deadline);
+                    rawRequestFingerprint, properties, deadline);
         } catch (SqlSessionException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -166,16 +186,16 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 || !original.query().equals(queryId)
                 || !original.session().equals(selection.sessionId())
                 || original.revision() != selection.revision()
-                || !original.rawRequestSha256().equals(admitted.rawRequestFingerprint())
+                || !original.rawRequestSha256().equals(rawRequestFingerprint)
                 || !original.effectiveProperties().equals(properties)
                 || !frozen.admittedAt().isBefore(frozen.expiresAt())
                 || !frozen.expiresAt().isAfter(Instant.now())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-        return ddlOwner;
+        return new Admitted(ddlOwner, frozen);
     }
 
-    private static List<Property> properties(java.util.Map<String, String> effectiveProperties) {
+    static List<Property> properties(java.util.Map<String, String> effectiveProperties) {
         var ordered = new ArrayList<Property>(PropertyName.values().length);
         for (PropertyName name : PropertyName.values()) {
             String key = switch (name) {

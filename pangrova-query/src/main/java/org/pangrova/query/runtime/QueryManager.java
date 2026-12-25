@@ -509,7 +509,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             enriched = session.withTenantId(tenantId);
             if (sqlSession != null) {
                 if (tenant == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession, foregroundProof);
+                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession, foregroundProof,
+                        sql);
                 if (admitted.replay().isPresent()) {
                     return replayAcceptance(queryId, sm, admitted.replay().orElseThrow());
                 }

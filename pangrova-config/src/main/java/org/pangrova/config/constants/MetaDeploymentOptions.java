@@ -29,6 +29,18 @@ public final class MetaDeploymentOptions {
             "Original enrolled service PEM private key file");
     public static final ConfigOption<String> PEER_CERTIFICATE_SHA256 = required("meta.client.peer-certificate-sha256",
             "Exact operator-selected Meta endpoint leaf SHA-256 in lowercase hexadecimal");
+    public static final ConfigOption<String> AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN = required(
+            "meta.client.authentication-issuer.certificate-chain",
+            "Enrolled AuthenticationIssuer PEM leaf and certificate chain for SourceAuthority SQL session admission");
+    public static final ConfigOption<String> AUTHENTICATION_ISSUER_PRIVATE_KEY = required(
+            "meta.client.authentication-issuer.private-key",
+            "Enrolled AuthenticationIssuer PEM private key for SourceAuthority SQL session admission");
+    public static final ConfigOption<String> QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN = required(
+            "meta.client.query-journal-provider.certificate-chain",
+            "Enrolled QueryJournalProvider PEM leaf and certificate chain for accepted query assignments");
+    public static final ConfigOption<String> QUERY_JOURNAL_PROVIDER_PRIVATE_KEY = required(
+            "meta.client.query-journal-provider.private-key",
+            "Enrolled QueryJournalProvider PEM private key for accepted query assignments");
 
     private static ConfigOption<String> required(String key, String description) {
         return ConfigOptions.key(key).stringType().withDescription(description).build();

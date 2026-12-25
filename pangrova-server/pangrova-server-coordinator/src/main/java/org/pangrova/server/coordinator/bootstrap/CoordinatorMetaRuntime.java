@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -12,8 +13,10 @@ import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
 import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
 import org.pangrova.metastore.client.VerifiedCoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
@@ -71,12 +74,13 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaDeploymentSettings deploymentSettings;
     private final MetaClientDeployment deployment;
     private final MetaClient client;
+    private final MetaClient issuerClient;
+    private final MetaClient providerClient;
     private final MetaRoute rootRoute;
     private final MetaRoute coordinatorRegistryRoute;
-    private final MetaRoute workerRegistryRoute;
     private final MetaRoute sourceRoute;
     private final MetaRoute executionRoute;
-    private final RegistryDiscovery discovery;
+    private volatile RegistryDiscovery discovery;
     private final MetaWorkerRegistry workerRegistry;
     private final ScheduledExecutorService scheduler;
     private CoordinatorMembershipSession session;
@@ -94,11 +98,23 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Opens the sole configured channel and resolves both exact current selected routes. */
     public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
             String host, WorkerShuffleDeployment shuffleDeployment) {
-        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults());
+        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), null);
+    }
+
+    /** Production Meta runtime with dedicated AuthenticationIssuer and QueryJournalProvider channels. */
+    public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
+            String host, WorkerShuffleDeployment shuffleDeployment, MetaSqlSessionSettings sqlSessionSettings) {
+        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), sqlSessionSettings);
     }
 
     CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
             String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning) {
+        this(settings, coordinatorId, incarnation, host, shuffleDeployment, tuning, null);
+    }
+
+    CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
+            String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning,
+            MetaSqlSessionSettings sqlSessionSettings) {
         Objects.requireNonNull(settings, "settings");
         this.coordinatorId = requiredText(coordinatorId, "coordinatorId");
         this.incarnation = requiredText(incarnation, "incarnation");
@@ -107,37 +123,55 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         this.tuning = Objects.requireNonNull(tuning, "tuning");
         this.deploymentSettings = settings;
         MetaClientDeployment opened = new MetaClientDeployment(settings);
-        RegistryDiscovery openedDiscovery = null;
+        MetaClient openedIssuer = null;
+        MetaClient openedProvider = null;
         ScheduledExecutorService createdScheduler = null;
         try {
             MetaRoute selectedRoot = opened.route();
             this.rootRoute = selectedRoot;
+            if (sqlSessionSettings != null) {
+                openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
+                        sqlSessionSettings.authenticationIssuerPrivateKey());
+                openedProvider = dedicated(settings,
+                        sqlSessionSettings.queryJournalProviderCertificateChain(),
+                        sqlSessionSettings.queryJournalProviderPrivateKey());
+            }
+            this.issuerClient = openedIssuer;
+            this.providerClient = openedProvider;
             this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
                     COORDINATOR_REGISTRY_SCOPE, deadline(tuning.callBudget()));
-            this.workerRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
-                    WORKER_REGISTRY_SCOPE, deadline(tuning.callBudget()));
-            this.sourceRoute = opened.client().resolveScopeRoute(selectedRoot,
-                    SOURCE_SCOPE, deadline(tuning.callBudget()));
-            this.executionRoute = opened.client().resolveScopeRoute(selectedRoot,
-                    EXECUTION_SCOPE, deadline(tuning.callBudget()));
+            this.sourceRoute = openedIssuer == null
+                    ? opened.client().resolveScopeRoute(selectedRoot, SOURCE_SCOPE, deadline(tuning.callBudget()))
+                    : openedIssuer.resolveScopeRoute(selectedRoot, SOURCE_SCOPE, deadline(tuning.callBudget()));
+            this.executionRoute = openedProvider == null
+                    ? opened.client().resolveScopeRoute(selectedRoot, EXECUTION_SCOPE, deadline(tuning.callBudget()))
+                    : openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
+                            deadline(tuning.callBudget()));
             this.deployment = opened;
             this.client = opened.client();
-            openedDiscovery = client.registryDiscovery(workerRegistryRoute, WORKER_PAGE_MEMBERS,
-                    WORKER_PAGE_BYTES, WORKER_MAX_ROSTER, WORKER_MAX_STATIC_BYTES, WORKER_MAX_VIEW_LIFETIME);
-            this.discovery = openedDiscovery;
-            this.workerRegistry = new MetaWorkerRegistry(openedDiscovery, shuffleDeployment);
+            this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment);
             createdScheduler = ManagedExecutorFactory.newScheduledThreadPool("coordinator-meta", 2);
             this.scheduler = createdScheduler;
         } catch (RuntimeException | Error failure) {
             if (createdScheduler != null) {
                 createdScheduler.shutdownNow();
             }
-            if (openedDiscovery != null) {
-                openedDiscovery.close();
+            if (openedProvider != null) {
+                openedProvider.close();
+            }
+            if (openedIssuer != null) {
+                openedIssuer.close();
             }
             opened.close();
             throw failure;
         }
+    }
+
+    private static MetaClient dedicated(MetaDeploymentSettings settings, java.nio.file.Path certificateChain,
+            java.nio.file.Path privateKey) {
+        return new MetaClient(new MetaClientConfig(settings.host(), settings.port(),
+                settings.clusterIncarnation(), settings.groupId(), settings.rootCa(),
+                certificateChain, privateKey, settings.peerCertificateSha256()));
     }
 
     /** Registers the exact process, reads the complete fixed catalog baseline proof, then marks Ready. */
@@ -177,6 +211,12 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 || !session.readyLeaseLive()) {
             throw new IllegalStateException("Coordinator Meta readiness not committed");
         }
+        MetaRoute selectedWorkerRoute = client.resolveScopeRoute(rootRoute, WORKER_REGISTRY_SCOPE,
+                deadline(tuning.callBudget()));
+        RegistryDiscovery installedDiscovery = client.registryDiscovery(selectedWorkerRoute, WORKER_PAGE_MEMBERS,
+                WORKER_PAGE_BYTES, WORKER_MAX_ROSTER, WORKER_MAX_STATIC_BYTES, WORKER_MAX_VIEW_LIFETIME);
+        discovery = installedDiscovery;
+        workerRegistry.install(installedDiscovery);
         workerRegistry.refresh(deadline(tuning.workerListDeadline()));
         synchronizeWorkers();
         started = true;
@@ -268,6 +308,47 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
         return client.queryJournalAuthority(executionRoute);
+    }
+
+    /** Coordinator-role query-journal client on the selected channel. */
+    synchronized QueryJournalAuthorityClient coordinatorQueryJournalAuthority() {
+        return queryJournalAuthority();
+    }
+
+    /** Dedicated AuthenticationIssuer source channel for exact SQL session authorship. */
+    synchronized SourceIssuerAuthorityClient sourceIssuerAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        if (issuerClient == null) {
+            throw new IllegalStateException(
+                    "Dedicated Meta AuthenticationIssuer channel is not configured");
+        }
+        return issuerClient.sourceIssuerAuthority(sourceRoute);
+    }
+
+    /** Dedicated AuthenticationIssuer channel used to reopen retained query-journal acceptance. */
+    synchronized QueryJournalAuthorityClient issuerQueryJournalAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        if (issuerClient == null) {
+            throw new IllegalStateException(
+                    "Dedicated Meta AuthenticationIssuer channel is not configured");
+        }
+        return issuerClient.queryJournalAuthority(executionRoute);
+    }
+
+    /** Dedicated QueryJournalProvider channel for original event START/ACK/VERIFY. */
+    synchronized QueryJournalAuthorityClient queryJournalProviderAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        if (providerClient == null) {
+            throw new IllegalStateException(
+                    "Dedicated Meta QueryJournalProvider channel is not configured");
+        }
+        return providerClient.queryJournalAuthority(executionRoute);
     }
 
     /** Original selected source publication/task client on the same authenticated channel. */
@@ -481,9 +562,24 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (refresh != null) {
             refresh.cancel(false);
         }
+        RegistryDiscovery selectedDiscovery = discovery;
         ResourceCloser.closeAll(null,
                 scheduler::shutdownNow,
-                discovery::close,
+                () -> {
+                    if (selectedDiscovery != null) {
+                        selectedDiscovery.close();
+                    }
+                },
+                () -> {
+                    if (providerClient != null) {
+                        providerClient.close();
+                    }
+                },
+                () -> {
+                    if (issuerClient != null) {
+                        issuerClient.close();
+                    }
+                },
                 deployment::close);
     }
 

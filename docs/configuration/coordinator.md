@@ -102,13 +102,33 @@ send HTTP registration or heartbeat traffic.
 
 Meta mode requires a durable `coordinator.admission.state-directory` and the
 operator-provisioned enrolled Coordinator identity and catalog baseline on the
-selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode.
-The SQL session endpoint stays disabled until the production Coordinator is
-configured with a dedicated AuthenticationIssuer channel for SourceAuthority
-`FreezeQuery` admission and a QueryJournal accepted-assignment provider for
-`SET`; enabling only the session store would leave a guaranteed-failing
-assignment path. Tenant-limited and quality-read execution-anchor admission
-remains unavailable in Meta mode and fails closed because the Meta
+selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode:
+the Coordinator installs `MetaSqlSessionStore` as the sole SQL session authority
+for `/v1/sql-sessions` and requires authenticated tenancy, an active tenant
+resolver and quota owner, durable statement ownership and a durable query journal
+owner. Explicit Meta mode also always requires the dedicated AuthenticationIssuer
+TLS channel (`meta.client.authentication-issuer.certificate-chain` and
+`meta.client.authentication-issuer.private-key`), the dedicated
+QueryJournalProvider TLS channel
+(`meta.client.query-journal-provider.certificate-chain` and
+`meta.client.query-journal-provider.private-key`), and the exact versioned
+immutable object route under `meta.query-journal-provider.storage.*`. Missing,
+partial or malformed values for these required Meta mode settings fail startup;
+the endpoint is never silently disabled or backed by PostgreSQL.
+
+For an explicitly admitted SQL session query, query acceptance first commits an
+`OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
+then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
+chronology using the dedicated QueryJournalProvider channel and that configured
+object route. `SET` through `MetaSqlSessionStore` requires the same original
+query execution anchor, Coordinator enrollment/Ready lease, `FreezeQuery`
+admission, accepted query journal record bound to its idempotency index and the
+qualified journal provider policy; any missing or unavailable prerequisite fails
+closed. An explicit idempotency-key retry replays the retained Meta acceptance
+identity even after the session head advanced or the local projection was lost
+across restart; changed SQL, key or session revision is rejected as a conflict
+without executing again. Tenant-limited and quality-read execution-anchor
+admission remains unavailable in Meta mode and fails closed because the Meta
 execution-owner protocol does not model PostgreSQL tenant slots or parent links.
 
 Meta Worker task dispatch uses the production original SourceAuthority task
@@ -150,6 +170,11 @@ synthetic record or fallback provider is used.
 | `meta.client.certificate-chain` | path | — | Enrolled Coordinator service PEM leaf and chain |
 | `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
 | `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
+| `meta.client.authentication-issuer.certificate-chain` | path | — | Enrolled AuthenticationIssuer service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for SQL session admission |
+| `meta.client.authentication-issuer.private-key` | path | — | Enrolled AuthenticationIssuer PEM private key; required in Meta mode for SQL session admission |
+| `meta.client.query-journal-provider.certificate-chain` | path | — | Enrolled QueryJournalProvider service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for accepted query assignments |
+| `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
+| `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used by the QueryJournalProvider channel to store and verify immutable accepted query journal events; required in Meta mode |
 | `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
 | `meta.source-frame-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to upload immutable original SourceAuthority logical/request task frames; required before original task dispatch |
 

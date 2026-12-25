@@ -50,7 +50,14 @@ import java.lang.reflect.Proxy;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import io.grpc.Context;
+import io.grpc.Contexts;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -59,10 +66,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.rest.config.WriteConfig;
@@ -74,6 +83,12 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselinePage;
@@ -122,12 +137,14 @@ import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.ByteArrayOutputStream;
+import javax.net.ssl.SSLSession;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
@@ -153,6 +170,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             Duration.ofSeconds(5), Duration.ofMillis(200), Duration.ofMillis(100),
             Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(5),
             new CoordinatorCatalogBaselineClient.Limits(128, 1_048_576, 1024, 16L * 1024 * 1024));
+    private static final Context.Key<String> CLIENT_LEAF = Context.key("runtime-test-client-leaf");
 
     @TempDir Path temporary;
 
@@ -612,6 +630,37 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean unavailable;
 
         @Override
+        public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (!"authentication-issuer".equals(CLIENT_LEAF.get())
+                    || request.getExpectedRole()
+                    != org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                        .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER) {
+                out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance());
+                out.onCompleted();
+                return;
+            }
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(
+                    CurrentSourceActorObservation.newBuilder()
+                            .setRoute(request.getRoute())
+                            .setRootRoute(request.getRoute().toBuilder().setScopeId(
+                                    ByteString.copyFromUtf8("system/root-directory/v1")))
+                            .setRegistryRoute(request.getRoute()).setApplied(log(100))
+                            .setObservedAt(at(now.minusMillis(10))).setExpiresAt(at(now.plusSeconds(2)))
+                            .setRole(org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                                    .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER)
+                            .setCertificateSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex("11".repeat(32))))
+                            .setEnrollmentRevision(7)
+                            .setEnrollmentSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex("22".repeat(32))))
+                            .setPermanentProcessSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex("33".repeat(32)))).build()).build());
+            out.onCompleted();
+        }
+
+        @Override
         public void registerOriginalSourceTask(RegisterOriginalSourceTaskRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
             registrations.incrementAndGet();
@@ -642,6 +691,60 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .setStateSha256(ByteString.copyFromUtf8("a".repeat(32)))).build();
             out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
             out.onCompleted();
+        }
+    }
+
+    private static final class JournalService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
+        private final String providerLeaf;
+        JournalService(String providerLeaf) { this.providerLeaf = providerLeaf; }
+
+        @Override
+        public void readCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (!"query-journal-provider".equals(CLIENT_LEAF.get())) {
+                out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance());
+                out.onCompleted();
+                return;
+            }
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(
+                    CurrentSourceActorObservation.newBuilder()
+                            .setRoute(request.getExecutionRoute())
+                            .setRootRoute(request.getExecutionRoute().toBuilder().setScopeId(
+                                    ByteString.copyFromUtf8("system/root-directory/v1")))
+                            .setRegistryRoute(request.getExecutionRoute()).setApplied(log(100))
+                            .setObservedAt(at(now.minusMillis(10))).setExpiresAt(at(now.plusSeconds(2)))
+                            .setRole(org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                                    .ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER)
+                            .setCertificateSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex(providerLeaf)))
+                            .setEnrollmentRevision(9)
+                            .setEnrollmentSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex("44".repeat(32))))
+                            .setPermanentProcessSha256(ByteString.copyFrom(
+                                    HexFormat.of().parseHex("55".repeat(32)))).build()).build());
+            out.onCompleted();
+        }
+    }
+
+    private static final class LeafInterceptor implements ServerInterceptor {
+        @Override
+        public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+                Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            String label = "";
+            SSLSession session = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
+            try {
+                Certificate peer = session == null ? null : session.getPeerCertificates()[0];
+                if (peer instanceof java.security.cert.X509Certificate x509) {
+                    label = x509.getSubjectX500Principal().getName().contains("authentication-issuer")
+                            ? "authentication-issuer"
+                            : x509.getSubjectX500Principal().getName().contains("query-journal-provider")
+                                ? "query-journal-provider" : "other";
+                }
+            } catch (Exception ignored) {
+                label = "invalid";
+            }
+            return Contexts.interceptCall(Context.current().withValue(CLIENT_LEAF, label), call, headers, next);
         }
     }
 
@@ -680,6 +783,27 @@ final class CoordinatorMetaRuntimeTlsTest {
                 .setWorkerExecutionIdentity(worker.workerExecutionIdentity().toProto())
                 .build();
         return SubmitTaskRequest.from(raw.toBuilder().setAttempt(attempt).build());
+    }
+
+    @Test
+    void dedicatedIssuerAndJournalProviderChannelsUseSelectedMtls() throws Exception {
+        try (var fixture = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+            var issuerActor = fixture.runtime.sourceIssuerAuthority().currentIssuerActor(deadline,
+                    MetaCallDeadline.start(deadline, Duration.ofSeconds(10)));
+            assertThat(issuerActor).isNotNull();
+            var providerActor = fixture.runtime.queryJournalProviderAuthority().currentProviderActor(deadline,
+                    MetaCallDeadline.start(deadline, Duration.ofSeconds(10)));
+            assertThat(providerActor).isNotNull();
+            assertThatThrownBy(() -> fixture.runtime.coordinatorQueryJournalAuthority()
+                    .currentProviderActor(deadline, MetaCallDeadline.start(deadline, Duration.ofSeconds(10))))
+                    .isInstanceOf(io.grpc.StatusRuntimeException.class);
+            var missing = new CoordinatorBootstrap(CoordinatorBootstrapConfig.withDefaults("meta-no-sql", 0));
+            missing.configureMetaDeployment(fixture.settings);
+            assertThatThrownBy(missing::start)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("meta.client.authentication-issuer");
+        }
     }
 
     @Test
@@ -754,7 +878,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         final TestTlsAuthority authority;
         final TestTlsAuthority.Identity serverIdentity;
         final TestTlsAuthority.Identity clientIdentity;
+        final TestTlsAuthority.Identity issuerIdentity;
+        final TestTlsAuthority.Identity providerIdentity;
         final ByteString clientLeaf;
+        final MetaSqlSessionSettings sqlSessionSettings;
         final RootService root = new RootService();
         final CoordinatorService coordinator;
         final WorkerService workers = new WorkerService();
@@ -768,6 +895,11 @@ final class CoordinatorMetaRuntimeTlsTest {
             authority = new TestTlsAuthority(temporary);
             serverIdentity = authority.issue("meta", "localhost", false);
             clientIdentity = authority.issue("coordinator", "localhost", false);
+            issuerIdentity = authority.issue("authentication-issuer", "localhost", false);
+            providerIdentity = authority.issue("query-journal-provider", "localhost", false);
+            sqlSessionSettings = new MetaSqlSessionSettings(issuerIdentity.certificateChain(),
+                    issuerIdentity.privateKey(), providerIdentity.certificateChain(),
+                    providerIdentity.privateKey());
             clientLeaf = ByteString.copyFrom(HexFormat.of().parseHex(
                     fingerprint(clientIdentity.certificateChain())));
             coordinator = new CoordinatorService(clientLeaf);
@@ -775,7 +907,10 @@ final class CoordinatorMetaRuntimeTlsTest {
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).addService(root).addService(coordinator).addService(workers).addService(sourceAuthority)
+                    .sslContext(ssl).intercept(new LeafInterceptor())
+                    .addService(root).addService(coordinator).addService(workers)
+                    .addService(sourceAuthority)
+                    .addService(new JournalService(fingerprint(providerIdentity.certificateChain())))
                     .build().start();
             port = server.getPort();
             settings = new MetaDeploymentSettings("localhost", port, CLUSTER, GROUP,
@@ -783,7 +918,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
             runtime = new CoordinatorMetaRuntime(settings, COORDINATOR_ID, INCARNATION,
-                    "coordinator.example", NATIVE, TUNING);
+                    "coordinator.example", NATIVE, TUNING, sqlSessionSettings);
         }
 
         @Override

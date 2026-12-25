@@ -115,6 +115,35 @@ final class QueryJournalIntentCodecTest {
                 false, DEADLINE)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void canonicalProviderEventIsPrefixOfOriginalReserveAndTargetIdentity() {
+        var event = UUID.fromString("08080808-0808-0808-0808-080808080808");
+        var fields = new QueryJournalIntentCodec.EventFields(OWNER,
+                new SourceIssuerIntentCodec.Owner("tenant", "writer"), "07".repeat(32), "09".repeat(32),
+                "0a".repeat(32), Optional.of("0b".repeat(32)), true, 600_000, event, 11_000,
+                QueryJournalIntentCodec.eventAcceptanceSha256("0a".repeat(32), event));
+        byte[] content = fields.canonicalBytes();
+        assertThat(content).isEqualTo(new QueryJournalIntentCodec.EventFields(OWNER,
+                new SourceIssuerIntentCodec.Owner("tenant", "writer"), "07".repeat(32), "09".repeat(32),
+                "0a".repeat(32), Optional.of("0b".repeat(32)), true, 600_000, event, 11_000,
+                fields.acceptanceSha256()).canonicalBytes());
+        assertThat(QueryJournalIntentCodec.eventAcceptanceSha256("0a".repeat(32), event))
+                .matches("[0-9a-f]{64}").isNotEqualTo("0".repeat(64));
+        var target = QueryJournalIntentCodec.providerTarget("journal", "05".repeat(32), StorageType.S3,
+                "query", event, content);
+        assertThat(target.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(content));
+        assertThat(target.target().objectKey()).isEqualTo("journal/"
+                + Sha256Digests.sha256Hex("query".getBytes(StandardCharsets.UTF_8)) + "/"
+                + event.toString().replace("-", "") + "/" + Sha256Digests.sha256Hex(content) + ".json");
+        var draft = fields.withTarget(target);
+        var reserve = QueryJournalIntentCodec.reserve(draft, DEADLINE);
+        byte[] body = reserve.canonicalOriginalBody().toByteArray();
+        assertThat(body[0]).isEqualTo((byte) 2);
+        assertThat(java.util.Arrays.copyOfRange(body, 1, 1 + content.length)).isEqualTo(content);
+        assertThat(body.length).isGreaterThan(1 + content.length);
+        assertThat(draft.selector().draftSha256()).matches("[0-9a-f]{64}");
+    }
+
     private static ObjectTarget target(UUID event, String sha) {
         String key = "journal/" + Sha256Digests.sha256Hex("query".getBytes(StandardCharsets.UTF_8)) + "/"
                 + event.toString().replace("-", "") + "/" + sha + ".json";

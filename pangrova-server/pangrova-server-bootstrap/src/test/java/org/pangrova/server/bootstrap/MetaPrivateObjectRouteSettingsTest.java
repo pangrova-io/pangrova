@@ -15,6 +15,7 @@ class MetaPrivateObjectRouteSettingsTest {
     private static final String BACKUP = "meta.backup-provider.storage.";
     private static final String CATALOG = "meta.catalog-config-provider.storage.";
     private static final String SOURCE_FRAME = "meta.source-frame-provider.storage.";
+    private static final String QUERY_JOURNAL = "meta.query-journal-provider.storage.";
 
     @Test
     void privateRoleRoutesAreExplicitDisjointAndPreserveOriginalProviderProfile() {
@@ -54,6 +55,16 @@ class MetaPrivateObjectRouteSettingsTest {
         values.remove(SOURCE_FRAME + "root-uri");
         assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
                 PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER));
+        // The accepted query journal provider has its own disjoint private route.
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER));
+        values.putAll(route(QUERY_JOURNAL, "S3", "s3://bucket/query-journal"));
+        var journal = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);
+        assertEquals(StorageType.S3, journal.profile().type());
+        assertEquals("query-journal", journal.baseKey());
+        assertNotEquals(backup.revisionScopeSha256(), journal.revisionScopeSha256());
+        assertNotEquals(frames.revisionScopeSha256(), journal.revisionScopeSha256());
     }
 
     private static Map<String, String> route(String prefix, String provider, String root) {

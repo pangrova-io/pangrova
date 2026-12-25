@@ -11,6 +11,7 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.session.SqlSessionStore;
 import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -86,13 +87,29 @@ final class QueryRuntimeFactory {
     SqlSessionStore createSqlSessionStore(QueryStateJournal journal, boolean durableStatementOwner) {
         var config = dependencies.config();
         var modules = dependencies.moduleBootstrap();
-        // A SQL session is not an authentication session and cannot be installed
-        // for the process-local compatibility or NOOP deployment.
-        if (!durableStatementOwner
-                || !config.securityEnabled() || !config.tenantEnabled() || config.securityConfig() == null
-                || !config.securityConfig().authenticatesClients() || config.securityConfig().queryPeerKey() == null
-                || modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null
-                || journal.durableRetirement().isEmpty()) {
+        boolean metaMode = dependencies.metaSqlSessionStore().isPresent()
+                || dependencies.metaWorkerRegistry().isPresent();
+        boolean eligible = durableStatementOwner
+                && config.securityEnabled() && config.tenantEnabled() && config.securityConfig() != null
+                && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null
+                && modules != null && modules.getTenantResolver() != null && modules.getQuotaChecker() != null
+                && !journal.durableRetirement().isEmpty();
+        if (metaMode) {
+            if (!eligible) {
+                throw new IllegalStateException(
+                        "Meta SQL session endpoint requires durable statement ownership, authenticated "
+                                + "tenancy, an active tenant resolver/quota owner and the durable query journal");
+            }
+            if (dependencies.metaQueryJournal().isEmpty()
+                    || dependencies.metaSqlSessionStore().isEmpty()) {
+                throw new IllegalStateException(
+                        "Meta SQL session endpoint requires the Meta SQL session store and "
+                                + "QueryJournal accepted-assignment provider");
+            }
+            return selectSqlSessionStore(dependencies.metaSqlSessionStore(),
+                    dependencies.metaWorkerRegistry(), dependencies.metadataDataSource());
+        }
+        if (!eligible) {
             return null;
         }
         return selectSqlSessionStore(dependencies.metaSqlSessionStore(), dependencies.metaWorkerRegistry(),
@@ -107,8 +124,8 @@ final class QueryRuntimeFactory {
             return metaStore.orElseThrow();
         }
         if (metaRegistry.isPresent()) {
-            LOG.warn("event=sql_session_store_selected type=none reason=meta_admission_chain_unavailable");
-            return null;
+            throw new IllegalStateException(
+                    "Meta mode requires MetaSqlSessionStore; no SQL session authority may be silently disabled");
         }
         if (metadataDataSource == null) {
             return null;
@@ -158,14 +175,17 @@ final class QueryRuntimeFactory {
                     dependencies.moduleBootstrap().getLineageEmitter(),
                     queryDispatcher, queryEvents, stateJournal.commitsLineageFacts(),
                     dependencies.operatorStats());
+            QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
+                    .journal(stateJournal, audit);
+            if (dependencies.metaQueryJournal().isPresent()) {
+                journal = new MetaQueryJournalLifecycle(journal, dependencies.metaQueryJournal().orElseThrow());
+            }
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
                             dependencies.moduleBootstrap().getTenantResolver(),
                             dependencies.moduleBootstrap().getQuotaChecker()),
-                    admission, audit,
-                    org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
-                            stateJournal, audit),
+                    admission, audit, journal,
                     null, asyncConfig, asyncExecutor, submitDeadlines,
                     new OtelExecutionTraceContextFactory(), sqlSessions);
             LOG.info("event=async_submit_wired enabled={} submitTimeoutMs={}",
@@ -206,10 +226,27 @@ final class QueryRuntimeFactory {
             QueryAuditService queryAuditService,
             OperatorStatsSource operatorStats,
             java.util.Optional<SqlSessionStore> metaSqlSessionStore,
-            java.util.Optional<WorkerRegistry> metaWorkerRegistry) {
+            java.util.Optional<WorkerRegistry> metaWorkerRegistry,
+            java.util.Optional<CoordinatorMetaQueryJournalAcceptedAssignments> metaQueryJournal) {
         Dependencies {
             java.util.Objects.requireNonNull(metaSqlSessionStore, "metaSqlSessionStore");
             java.util.Objects.requireNonNull(metaWorkerRegistry, "metaWorkerRegistry");
+            java.util.Objects.requireNonNull(metaQueryJournal, "metaQueryJournal");
+        }
+
+        Dependencies(
+                CoordinatorBootstrapConfig config,
+                TracingProvider tracingProvider,
+                MetricsProvider metricsProvider,
+                ModuleIntegrationBootstrap moduleBootstrap,
+                DataSource metadataDataSource,
+                QueryAuditService queryAuditService,
+                OperatorStatsSource operatorStats,
+                java.util.Optional<SqlSessionStore> metaSqlSessionStore,
+                java.util.Optional<WorkerRegistry> metaWorkerRegistry) {
+            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
+                    queryAuditService, operatorStats, metaSqlSessionStore, metaWorkerRegistry,
+                    java.util.Optional.empty());
         }
 
         Dependencies(

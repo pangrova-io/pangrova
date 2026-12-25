@@ -28,6 +28,7 @@ import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
@@ -104,6 +105,9 @@ public final class CoordinatorBootstrap {
     private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
     private ObjectLocation metaSourceFrameLocation;
     private ObjectStoreAccessorProvider metaSourceFrameAccessor;
+    private MetaSqlSessionSettings metaSqlSessionSettings;
+    private ObjectLocation metaQueryJournalLocation;
+    private ObjectStoreAccessorProvider metaQueryJournalAccessor;
     private CoordinatorMetaRuntime metaRuntime;
     private SecretResolver secretResolver;
     private ObservabilityBootstrap observability;
@@ -187,6 +191,34 @@ public final class CoordinatorBootstrap {
         }
         metaDeployment = settings;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
+    }
+
+    /** Installs the dedicated Meta SQL session role credentials; explicit Meta mode requires them. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void configureMetaSqlSession(MetaSqlSessionSettings settings) {
+        if (!lifecycle.canConfigureStartup() || metaDeployment == null || metaSqlSessionSettings != null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta SQL session credentials must be configured once before Meta startup");
+        }
+        metaSqlSessionSettings = java.util.Objects.requireNonNull(settings, "settings");
+    }
+
+    /** Installs the sole configured exact versioned query journal provider route. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void configureMetaQueryJournalProvider(ObjectLocation location,
+            ObjectStoreAccessorProvider accessorOwner) {
+        if (!lifecycle.canConfigureStartup() || metaDeployment == null || metaQueryJournalLocation != null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta query journal provider must be configured once before Meta startup");
+        }
+        java.util.Objects.requireNonNull(location, "location");
+        java.util.Objects.requireNonNull(accessorOwner, "accessorOwner");
+        if (accessorOwner.storageType() != location.profile().type()) {
+            throw new IllegalArgumentException(
+                    "Query journal accessor differs from its configured provider route");
+        }
+        metaQueryJournalLocation = location;
+        metaQueryJournalAccessor = accessorOwner;
     }
 
     /** Installs the sole configured exact versioned catalog config provider route for verified baselines. */
@@ -365,6 +397,7 @@ public final class CoordinatorBootstrap {
     private void startOwned(IcebergEqualityReadQualification equalityRead,
             org.pangrova.protocol.catalog.IcebergMixedReadQualification mixedRead) {
         config.requireAuthenticatedTenancy();
+        requireMetaSqlSessionConfiguration();
         LOG.info("event=coordinator_bootstrap_start coordinatorId={} role={}",
                 config.coordinatorId(), config.role());
         initSecretResolver();
@@ -426,6 +459,11 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
+            var anchors = (java.util.function.Function<String,
+                    java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>>) executionId ->
+                    executionAuthority.backend().current(executionId);
+            query.configureMetaSqlSessionStore(metaSqlSessionStore(metaRuntime, anchors));
+            query.configureMetaQueryJournal(metaQueryJournalAccepted(metaRuntime));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
                             query.taskTracker(), query.writeCommitTracker()));
@@ -711,6 +749,11 @@ public final class CoordinatorBootstrap {
             metaSourceFrameAccessor = null;
             if (frameAccessor != null) {
                 frameAccessor.close();
+            }
+            ObjectStoreAccessorProvider journalAccessor = metaQueryJournalAccessor;
+            metaQueryJournalAccessor = null;
+            if (journalAccessor != null) {
+                journalAccessor.close();
             }
         }
     }
@@ -1058,10 +1101,43 @@ public final class CoordinatorBootstrap {
                         taskTracker, writeTracker));
     }
 
+    private void requireMetaSqlSessionConfiguration() {
+        if (metaDeployment == null) {
+            return;
+        }
+        if (metaSqlSessionSettings == null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta mode requires explicit dedicated AuthenticationIssuer and "
+                            + "QueryJournalProvider credentials (meta.client.authentication-issuer.*, "
+                            + "meta.client.query-journal-provider.*)");
+        }
+        if (metaQueryJournalLocation == null || metaQueryJournalAccessor == null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta mode requires meta.query-journal-provider.storage.* provider route");
+        }
+    }
+
+    private static MetaSqlSessionStore metaSqlSessionStore(CoordinatorMetaRuntime runtime,
+            java.util.function.Function<String,
+                    java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>> anchors) {
+        var issuer = runtime.sourceIssuerAuthority();
+        var admission = new CoordinatorMetaSqlSessionAdmission(
+                CoordinatorMetaSqlSessionAdmission.processAuthority(runtime), anchors,
+                CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
+        return new MetaSqlSessionStore(issuer, ignored -> java.util.Optional.empty(), admission);
+    }
+
+    private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournalAccepted(
+            CoordinatorMetaRuntime runtime) {
+        return new CoordinatorMetaQueryJournalAcceptedAssignments(runtime,
+                metaQueryJournalLocation, metaQueryJournalAccessor);
+    }
+
     private CoordinatorMetaRuntime openMetaRuntime() {
         if (metaDeployment == null) {
             return null;
         }
+        requireMetaSqlSessionConfiguration();
         if (processStore == null) {
             throw new IllegalStateException("Coordinator Meta membership requires durable process identity");
         }
@@ -1070,7 +1146,8 @@ public final class CoordinatorBootstrap {
                 new org.pangrova.coordination.api.membership.WorkerShuffleDeployment(
                         config.shuffleMode().name(),
                         config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
-                                ? config.featureFlags().shuffleProvider() : null));
+                                ? config.featureFlags().shuffleProvider() : null),
+                metaSqlSessionSettings);
         if (metadataBootstrap != null) {
             runtime.configureCatalogBaselineInstaller(new MetaCatalogBaselineInstaller(
                     java.util.Objects.requireNonNull(metaCatalogProjection, "Meta catalog projection"),

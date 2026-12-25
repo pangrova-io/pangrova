@@ -17,7 +17,8 @@ public final class MetaPrivateObjectRouteSettings {
     public enum Purpose {
         BACKUP_PROVIDER("meta.backup-provider.storage."),
         CATALOG_CONFIG_PROVIDER("meta.catalog-config-provider.storage."),
-        SOURCE_FRAME_PROVIDER("meta.source-frame-provider.storage.");
+        SOURCE_FRAME_PROVIDER("meta.source-frame-provider.storage."),
+        QUERY_JOURNAL_PROVIDER("meta.query-journal-provider.storage.");
 
         private final String prefix;
 

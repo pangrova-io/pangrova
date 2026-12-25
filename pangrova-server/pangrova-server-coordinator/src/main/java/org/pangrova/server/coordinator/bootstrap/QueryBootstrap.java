@@ -134,6 +134,7 @@ final class QueryBootstrap {
 
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
+    private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
@@ -143,6 +144,14 @@ final class QueryBootstrap {
             throw new IllegalStateException("Meta SQL session store must be bound before query startup");
         }
         metaSqlSessionStore = java.util.Objects.requireNonNull(store, "metaSqlSessionStore");
+    }
+
+    /** Selects the Meta QueryJournal accepted-assignment authority before query startup. */
+    void configureMetaQueryJournal(CoordinatorMetaQueryJournalAcceptedAssignments provider) {
+        if (metaQueryJournal != null || queryManager != null) {
+            throw new IllegalStateException("Meta QueryJournal provider must be bound before query startup");
+        }
+        metaQueryJournal = java.util.Objects.requireNonNull(provider, "metaQueryJournal");
     }
 
     /** Selects the Meta execution-route control epoch and exact task-selection emission before dispatch. */
@@ -613,7 +622,8 @@ final class QueryBootstrap {
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry(),
                 java.util.Optional.ofNullable(metaSqlSessionStore),
-                java.util.Optional.ofNullable(metaWorkerRegistry)));
+                java.util.Optional.ofNullable(metaWorkerRegistry),
+                java.util.Optional.ofNullable(metaQueryJournal)));
         workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,
