@@ -163,6 +163,75 @@ class IcebergPuffinStatisticsTest {
         }
     }
 
+    @Test
+    void zeroEmbeddedNdvIsKnownWithoutOpeningPuffin() throws Exception {
+        try (var fixture = new Fixture()) {
+            // A genuine DataSketches v3 empty compact image is eight bytes long.
+            fixture.store(List.of(
+                    embedded(fixture.selected, 1, "01030300001ecc93", "0"),
+                    embedded(fixture.selected, 2, NDV_FOUR, "4")), Function.identity());
+            var planning = IcebergPuffinStatistics.read(fixture.observedTable(), fixture.selected, false);
+            var detailed = fixture.statistics();
+            assertAll(
+                    () -> assertEquals(Map.of(1, 0L, 2, 4L), planning),
+                    () -> assertEquals(0, detailed.get("a").ndv()),
+                    () -> assertEquals(4, detailed.get("b").ndv()),
+                    () -> assertEquals(0, fixture.io.streams.get()));
+        }
+    }
+
+    @Test
+    void acceptsDecimalLeadingZerosAndSignedLongBoundary() throws Exception {
+        try (var fixture = new Fixture()) {
+            // Exercise the declared property representation boundaries, not cardinality of data rows.
+            fixture.store(List.of(
+                    embedded(fixture.selected, 1, NDV_FOUR, "0004"),
+                    embedded(fixture.selected, 2, NDV_FOUR, Long.toString(Long.MAX_VALUE))),
+                    Function.identity());
+            assertEquals(Map.of(1, 4L, 2, Long.MAX_VALUE),
+                    IcebergPuffinStatistics.read(fixture.observedTable(), fixture.selected, false));
+            assertEquals(0, fixture.io.streams.get());
+        }
+    }
+
+    @Test
+    void nonDecimalAndOverflowPropertiesRemainUnknown() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.store(List.of(
+                    embedded(fixture.selected, 1, NDV_FOUR, "+4"),
+                    embedded(fixture.selected, 2, NDV_FOUR, "\uFF14"),
+                    embedded(fixture.selected, 3, NDV_FOUR, "9223372036854775808")), Function.identity());
+            assertMalformedPropertiesAreUnknown(fixture);
+        }
+    }
+
+    @Test
+    void negativeBlankAndWhitespacePropertiesRemainUnknown() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.store(List.of(
+                    embedded(fixture.selected, 1, NDV_FOUR, "-1"),
+                    embedded(fixture.selected, 2, NDV_FOUR, ""),
+                    embedded(fixture.selected, 3, NDV_FOUR, " 4 ")), Function.identity());
+            assertMalformedPropertiesAreUnknown(fixture);
+        }
+    }
+
+    private static void assertMalformedPropertiesAreUnknown(Fixture fixture) {
+        var planning = IcebergPuffinStatistics.read(fixture.observedTable(), fixture.selected, false);
+        var detailed = fixture.statistics();
+        assertAll(
+                () -> assertEquals(Map.of(), planning),
+                () -> assertEquals(-1, detailed.get("a").ndv()),
+                () -> assertEquals(-1, detailed.get("b").ndv()),
+                () -> assertEquals(-1, detailed.get("c").ndv()),
+                () -> assertEquals(0, fixture.io.streams.get()));
+    }
+
+    private static Blob embedded(Snapshot snapshot, int field, String sketchBytes, String property) {
+        return new Blob(THETA, List.of(field), snapshot.snapshotId(), snapshot.sequenceNumber(),
+                sketch(sketchBytes), null, Map.of("ndv", property));
+    }
+
     private static ByteBuffer sketch(String encoded) {
         return ByteBuffer.wrap(HexFormat.of().parseHex(encoded));
     }

@@ -32,11 +32,15 @@ final class IcebergPuffinStatistics {
         Map<Integer, Long> ndvByField = new HashMap<>();
         Map<Integer, BlobMetadata> pending = new HashMap<>();
         for (var entry : declarations.entrySet()) {
-            long ndv = extractNdvFromBlobProperties(entry.getValue());
-            if (ndv > 0) {
-                ndvByField.put(entry.getKey(), ndv);
+            var declaration = entry.getValue();
+            var properties = declaration.properties();
+            String embedded = properties == null ? null : properties.get(NDV_PROPERTY);
+            if (embedded != null) {
+                long ndv = parseEmbeddedNdv(embedded);
+                if (ndv >= 0) ndvByField.put(entry.getKey(), ndv);
+                // An explicitly malformed declaration is unknown, not permission to infer another value.
             } else if (readSketches) {
-                pending.put(entry.getKey(), entry.getValue());
+                pending.put(entry.getKey(), declaration);
             }
         }
         if (!pending.isEmpty()) readFile(table, selected, pending, ndvByField);
@@ -138,19 +142,18 @@ final class IcebergPuffinStatistics {
      * Fast path: extract NDV from blob properties without reading the Puffin file.
      * Some writers (Spark, Trino) store the NDV estimate as a property.
      */
-    private static long extractNdvFromBlobProperties(BlobMetadata blob) {
-        Map<String, String> props = blob.properties();
-        if (props == null) {
-            return -1;
-        }
-        String ndvStr = props.get(NDV_PROPERTY);
-        if (ndvStr == null) {
-            return -1;
+    private static long parseEmbeddedNdv(String ndv) {
+        // Puffin requires non-negative decimal digits without surrounding whitespace.
+        if (ndv.isEmpty()) return -1;
+        for (int i = 0; i < ndv.length(); i++) {
+            char digit = ndv.charAt(i);
+            if (digit < '0' || digit > '9') return -1;
         }
         try {
-            return Long.parseLong(ndvStr);
-        } catch (NumberFormatException e) {
-            LOG.debug("event=puffin_ndv_parse_failed value={}", ndvStr);
+            return Long.parseLong(ndv);
+        } catch (NumberFormatException unavailable) {
+            // A decimal estimate outside the signed-long statistics contract is unknown.
+            LOG.debug("event=puffin_ndv_out_of_range");
             return -1;
         }
     }
