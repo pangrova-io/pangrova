@@ -1081,6 +1081,10 @@ mod tests{
       i.action=CatalogMutation::Start{draft:draft.clone(),actor:actor.clone()};print_wire("START",&i);
       let (cells,_,entered,start_receipt)=plan(&i,Some(reserved),Some(&actor),None).unwrap();assert!(entered);
       let CatalogCell::ConfigTransfer(started)=&cells[0] else{panic!()};
+      assert_eq!(started.reserved_at,reserved.reserved_at);
+      assert!(reserved.reserved_at.index<started.cuts.start_cut().unwrap().index);
+      let mut forged=started.clone();forged.reserved_at=started.cuts.start_cut().unwrap();assert!(CatalogCell::ConfigTransfer(forged).encode(11).is_err());
+      let mut future_leader=started.clone();future_leader.reserved_at.term+=1;assert!(CatalogCell::ConfigTransfer(future_leader).encode(11).is_err());
       assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],LiveOriginalDdl).is_ok());
       assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_err());
       assert!(started.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_ok());

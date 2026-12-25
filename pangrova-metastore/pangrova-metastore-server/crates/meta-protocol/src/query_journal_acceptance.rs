@@ -216,7 +216,7 @@ impl JournalProviderActor{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct JournalTransfer{
  pub starter:Option<JournalProviderActor>,pub started_deadline:Option<InstantValue>,pub phase:FrameTransferPhase,
- pub cuts:OriginalTransferCuts,pub verified_actor:Option<JournalProviderActor>,
+ pub reserved_at:PersistedLogId,pub cuts:OriginalTransferCuts,pub verified_actor:Option<JournalProviderActor>,
 }
 fn transfer_phase(phase:&FrameTransferPhase)->OriginalTransferPhase{match phase{
  FrameTransferPhase::Reserved=>OriginalTransferPhase::Reserved,FrameTransferPhase::Started{..}=>OriginalTransferPhase::Started,
@@ -227,19 +227,19 @@ fn transfer_phase(phase:&FrameTransferPhase)->OriginalTransferPhase{match phase{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CommittedJournalTransfer{
  pub starter:JournalProviderActor,pub verifier:JournalProviderActor,pub started_deadline:InstantValue,
- pub start_sha256:Hash,pub cuts:OriginalTransferCuts,pub committed_at:PersistedLogId,
+ pub start_sha256:Hash,pub reserved_at:PersistedLogId,pub cuts:OriginalTransferCuts,pub committed_at:PersistedLogId,
 }
 impl CommittedJournalTransfer{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.starter.append(p)?;self.verifier.append(p)?;self.started_deadline.validate()?;self.started_deadline.append(p);
-  nonzero(&self.start_sha256)?;p.extend(self.start_sha256);self.cuts.append(OriginalTransferPhase::Verified,p)?;
+  nonzero(&self.start_sha256)?;p.extend(self.start_sha256);self.cuts.require_reservation(self.reserved_at,self.committed_at)?;self.reserved_at.append_payload(p);self.cuts.append(OriginalTransferPhase::Verified,p)?;
   let verified=self.cuts.verified_cut().ok_or(CodecError::Inconsistent)?;
   if verified.index>=self.committed_at.index||!verified.at_or_before(self.committed_at){return Err(CodecError::Inconsistent)}
   self.committed_at.append_payload(p);Ok(())
  }
  fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let v=Self{starter:JournalProviderActor::read(r)?,verifier:JournalProviderActor::read(r)?,started_deadline:InstantValue::read(r)?,
-   start_sha256:hash(r)?,cuts:OriginalTransferCuts::read(OriginalTransferPhase::Verified,r)?,committed_at:PersistedLogId::read_payload(r)?};
+   start_sha256:hash(r)?,reserved_at:PersistedLogId::read_payload(r)?,cuts:OriginalTransferCuts::read(OriginalTransferPhase::Verified,r)?,committed_at:PersistedLogId::read_payload(r)?};
   v.append(&mut Vec::new())?;Ok(v)
  }
  fn require_original(&self,query:&str,event_id:[u8;16],draft_sha256:Hash,terminal:bool,target:&ImmutableObjectTarget,max:u64)->Result<(),CodecError>{
@@ -249,19 +249,19 @@ impl CommittedJournalTransfer{
   if JournalTransfer::start_commitment(draft_sha256,&operation,&self.starter,target,self.started_deadline,max)?!=self.start_sha256{return Err(CodecError::Inconsistent)}
   self.append(&mut Vec::new())
  }
- pub fn require_at(&self,boundary:PersistedLogId)->Result<(),CodecError>{self.append(&mut Vec::new())?;self.cuts.require_at(boundary)?;
+ pub fn require_at(&self,boundary:PersistedLogId)->Result<(),CodecError>{self.append(&mut Vec::new())?;self.cuts.require_reservation(self.reserved_at,boundary)?;
   if !self.committed_at.at_or_before(boundary){return Err(CodecError::Inconsistent)}Ok(())
  }
 }
 
 impl JournalTransfer{
- fn reserved()->Self{Self{starter:None,started_deadline:None,phase:FrameTransferPhase::Reserved,cuts:OriginalTransferCuts::reserved(),verified_actor:None}}
+ fn reserved(reserved_at:PersistedLogId)->Self{Self{starter:None,started_deadline:None,phase:FrameTransferPhase::Reserved,reserved_at,cuts:OriginalTransferCuts::reserved(),verified_actor:None}}
  fn append(&self,p:&mut Vec<u8>,target:&ImmutableObjectTarget,max:u64)->Result<(),CodecError>{
   match (&self.starter,self.started_deadline){
    (None,None) if self.phase==FrameTransferPhase::Reserved=>p.push(0),
    (Some(a),Some(deadline)) if self.phase!=FrameTransferPhase::Reserved=>{deadline.validate()?;p.push(1);a.append(p)?;deadline.append(p);},_=>return Err(CodecError::Inconsistent)
   }
-  self.phase.append(p,target,max)?;self.cuts.append(transfer_phase(&self.phase),p)?;
+  self.phase.append(p,target,max)?;self.cuts.require_reservation(self.reserved_at,self.latest_cut())?;self.reserved_at.append_payload(p);self.cuts.append(transfer_phase(&self.phase),p)?;
   match (&self.phase,&self.verified_actor){
    (FrameTransferPhase::Verified{..},Some(actor))=>actor.append(p),
    (FrameTransferPhase::Verified{..},None)|(_,Some(_))=>Err(CodecError::Inconsistent),
@@ -270,14 +270,14 @@ impl JournalTransfer{
  }
  fn read(r:&mut Cursor<'_>,target:&ImmutableObjectTarget,max:u64)->Result<Self,CodecError>{
   let(starter,started_deadline)=match r.u8()?{0=>(None,None),1=>(Some(JournalProviderActor::read(r)?),Some(InstantValue::read(r)?)),_=>return Err(CodecError::NonCanonical)};
-  let phase=FrameTransferPhase::read(r,max)?;let cuts=OriginalTransferCuts::read(transfer_phase(&phase),r)?;
+  let phase=FrameTransferPhase::read(r,max)?;let reserved_at=PersistedLogId::read_payload(r)?;let cuts=OriginalTransferCuts::read(transfer_phase(&phase),r)?;
   let verified_actor=if matches!(phase,FrameTransferPhase::Verified{..}){Some(JournalProviderActor::read(r)?)}else{None};
-  let v=Self{starter,started_deadline,phase,cuts,verified_actor};v.append(&mut Vec::new(),target,max)?;Ok(v)
+  let v=Self{starter,started_deadline,phase,reserved_at,cuts,verified_actor};v.append(&mut Vec::new(),target,max)?;Ok(v)
  }
  fn start(&self,draft_sha:Hash,operation:&[u8],actor:JournalProviderActor,target:&ImmutableObjectTarget,deadline:InstantValue,max:u64,applied:PersistedLogId)->Result<Self,CodecError>{
   self.append(&mut Vec::new(),target,max)?;
   let commitment=Self::start_commitment(draft_sha,operation,&actor,target,deadline,max)?;
-  let next=Self{starter:Some(actor),started_deadline:Some(deadline),phase:self.phase.start(commitment)?,cuts:self.cuts.started(applied)?,verified_actor:None};next.append(&mut Vec::new(),target,max)?;Ok(next)
+  let next=Self{starter:Some(actor),started_deadline:Some(deadline),phase:self.phase.start(commitment)?,reserved_at:self.reserved_at,cuts:self.cuts.started(applied)?,verified_actor:None};next.append(&mut Vec::new(),target,max)?;Ok(next)
  }
  pub fn start_commitment(draft_sha:Hash,operation:&[u8],actor:&JournalProviderActor,target:&ImmutableObjectTarget,deadline:InstantValue,max:u64)->Result<Hash,CodecError>{
   crate::command_model::opaque(operation)?;nonzero(&draft_sha)?;
@@ -293,9 +293,11 @@ impl JournalTransfer{
   target.require_matches(revision,max)?;
   let next=Self{phase:self.phase.verify(start,revision)?,cuts:self.cuts.verified(applied)?,verified_actor:Some(actor),..self.clone()};next.append(&mut Vec::new(),target,max)?;Ok(next)
  }
+ fn latest_cut(&self)->PersistedLogId{self.cuts.verified_cut().or(self.cuts.ack_cut()).or(self.cuts.start_cut()).unwrap_or(self.reserved_at)}
  fn require_original(&self,query:&str,event_id:[u8;16],draft_sha256:Hash,terminal:bool,target:&ImmutableObjectTarget,max:u64,revision:u64)->Result<(),CodecError>{
   use crate::query_journal_command::{JournalEventSelector,QueryJournalIntent};
   self.append(&mut Vec::new(),target,max)?;
+  if self.latest_cut().index!=revision{return Err(CodecError::Inconsistent)}
   if let Some(actor)=&self.starter{
    let selector=JournalEventSelector{query_id:query.into(),event_id,draft_sha256};
    let operation=QueryJournalIntent::Start{selector,actor:actor.clone(),terminal}.operation_id()?;
@@ -309,7 +311,7 @@ impl JournalTransfer{
  fn committed(&self,applied:PersistedLogId)->Result<CommittedJournalTransfer,CodecError>{
   let FrameTransferPhase::Verified{start_sha256,..}=&self.phase else{return Err(CodecError::Inconsistent)};
   let v=CommittedJournalTransfer{starter:self.starter.clone().ok_or(CodecError::Inconsistent)?,verifier:self.verified_actor.clone().ok_or(CodecError::Inconsistent)?,
-   started_deadline:self.started_deadline.ok_or(CodecError::Inconsistent)?,start_sha256:*start_sha256,cuts:self.cuts,committed_at:applied};
+   started_deadline:self.started_deadline.ok_or(CodecError::Inconsistent)?,start_sha256:*start_sha256,reserved_at:self.reserved_at,cuts:self.cuts,committed_at:applied};
   v.append(&mut Vec::new())?;Ok(v)
  }
  fn verified(&self)->Result<ImmutableObjectRef,CodecError>{
@@ -367,15 +369,13 @@ impl QueryJournalRecord{
  /// No future-leader phase witness in an earlier selected physical preimage.
  pub fn require_at(&self,applied:PersistedLogId)->Result<(),CodecError>{
   match self{
-   Self::Pending(v)=>v.transfer.cuts.require_at(applied)?,
+   Self::Pending(v)=>v.transfer.cuts.require_reservation(v.transfer.reserved_at,applied)?,
    Self::Accepted{accepted_transfer,terminal_proof,terminal_transfer,..}=>{
     accepted_transfer.require_at(applied)?;
     if let Some(v)=terminal_proof{v.require_at(applied)?;}
     if let Some(v)=terminal_transfer{
-     v.transfer.cuts.require_at(applied)?;
-     if let Some(start)=v.transfer.cuts.start_cut(){
-      if accepted_transfer.committed_at.index>=start.index||!accepted_transfer.committed_at.at_or_before(start){return Err(CodecError::Inconsistent)}
-     }
+     v.transfer.cuts.require_reservation(v.transfer.reserved_at,applied)?;
+     if accepted_transfer.committed_at.index>=v.transfer.reserved_at.index||!accepted_transfer.committed_at.at_or_before(v.transfer.reserved_at){return Err(CodecError::Inconsistent)}
     }
    }
   }Ok(())
@@ -390,12 +390,12 @@ impl QueryJournalRecord{
     p.push(2);value.append(&mut p,max)?;accepted_transfer.append(&mut p)?;
     if accepted_transfer.committed_at.index>revision{return Err(CodecError::Inconsistent)}
     match (&value.terminal,terminal_proof){
-      (Some(_),Some(proof))=>{let draft=value.terminal_draft()?;proof.require_original(self.query_id(),draft.event_id,draft.commitment(max)?,true,&draft.target,max)?;proof.append(&mut p)?;let start=proof.cuts.start_cut().ok_or(CodecError::Inconsistent)?;if accepted_transfer.committed_at.index>=start.index||!accepted_transfer.committed_at.at_or_before(start)||proof.committed_at.index>revision{return Err(CodecError::Inconsistent)}},
+      (Some(_),Some(proof))=>{let draft=value.terminal_draft()?;proof.require_original(self.query_id(),draft.event_id,draft.commitment(max)?,true,&draft.target,max)?;proof.append(&mut p)?;if accepted_transfer.committed_at.index>=proof.reserved_at.index||!accepted_transfer.committed_at.at_or_before(proof.reserved_at)||proof.committed_at.index>revision{return Err(CodecError::Inconsistent)}},
       (None,None)=>(),_=>return Err(CodecError::Inconsistent),
     }
     match terminal_transfer{None=>p.push(0),Some(t)=>{if value.terminal.is_some()||t.draft.owner!=value.original_owner{return Err(CodecError::Inconsistent)}
      t.transfer.require_original(self.query_id(),t.draft.event_id,t.draft.commitment(max)?,true,&t.draft.target,max,revision)?;
-     if t.transfer.cuts.start_cut().is_some_and(|start|accepted_transfer.committed_at.index>=start.index||!accepted_transfer.committed_at.at_or_before(start)){return Err(CodecError::Inconsistent)}
+     if accepted_transfer.committed_at.index>=t.transfer.reserved_at.index||!accepted_transfer.committed_at.at_or_before(t.transfer.reserved_at){return Err(CodecError::Inconsistent)}
      p.push(1);t.draft.append(&mut p,max)?;t.transfer.append(&mut p,&t.draft.target,max)?;}}
    }
   }
@@ -415,15 +415,16 @@ impl QueryJournalRecord{
   };c.finish()?;if v.encode(rev,max)?!=raw{return Err(CodecError::NonCanonical)}Ok((rev,v))
  }
  pub fn reserve(draft:QueryJournalDraft,policy:&QueryJournalProviderPolicy,admission:&OriginalQueryAdmission,
-  current:&CurrentDdlOwner<'_>,route:&MetaScopeRoute,clock:InstantValue)->Result<Self,CodecError>{
-  draft.require_current(policy,admission,current,route,clock)?;
-  Ok(Self::Pending(PendingJournalAcceptance{draft,transfer:JournalTransfer::reserved()}))
+  current:&CurrentDdlOwner<'_>,route:&MetaScopeRoute,clock:InstantValue,reserved_at:PersistedLogId)->Result<Self,CodecError>{
+  draft.require_current(policy,admission,current,route,clock)?;OriginalTransferCuts::reserved().require_reservation(reserved_at,reserved_at)?;
+  Ok(Self::Pending(PendingJournalAcceptance{draft,transfer:JournalTransfer::reserved(reserved_at)}))
  }
  pub fn reserve_terminal(&self,draft:QueryJournalTerminalDraft,policy:&QueryJournalProviderPolicy,
-  current:&CurrentDdlOwner<'_>,route:&MetaScopeRoute,clock:InstantValue)->Result<Self,CodecError>{
+  current:&CurrentDdlOwner<'_>,route:&MetaScopeRoute,clock:InstantValue,reserved_at:PersistedLogId)->Result<Self,CodecError>{
   let Self::Accepted{value,accepted_transfer,terminal_proof,terminal_transfer:None}=self else{return Err(CodecError::Inconsistent)};
   draft.require_current(value,policy,current,route,clock)?;
-  Ok(Self::Accepted{value:value.clone(),accepted_transfer:accepted_transfer.clone(),terminal_proof:terminal_proof.clone(),terminal_transfer:Some(PendingJournalTerminal{draft,transfer:JournalTransfer::reserved()})})
+  if accepted_transfer.committed_at.index>=reserved_at.index||!accepted_transfer.committed_at.at_or_before(reserved_at){return Err(CodecError::Inconsistent)}
+  Ok(Self::Accepted{value:value.clone(),accepted_transfer:accepted_transfer.clone(),terminal_proof:terminal_proof.clone(),terminal_transfer:Some(PendingJournalTerminal{draft,transfer:JournalTransfer::reserved(reserved_at)})})
  }
  fn transfer_change(&self,terminal:bool,max:u64,change:impl FnOnce(&JournalTransfer,Hash,&ImmutableObjectTarget)->Result<JournalTransfer,CodecError>)->Result<Self,CodecError>{
   match self{
@@ -639,10 +640,10 @@ fn fixture_committed_record(value:&QueryJournalAcceptance,max:u64)->Result<Query
   let started_deadline=InstantValue{epoch_second:30,nano:0};
   let start_sha256=JournalTransfer::start_commitment(draft_sha256,&operation,&actor,target,started_deadline,max)?;
   let cuts=OriginalTransferCuts::reserved().started(id(start_index))?.acknowledged(id(start_index+1))?.verified(id(start_index+2))?;
-  Ok(CommittedJournalTransfer{starter:actor.clone(),verifier:actor,started_deadline,start_sha256,cuts,committed_at:id(start_index+3)})
+  Ok(CommittedJournalTransfer{starter:actor.clone(),verifier:actor,started_deadline,start_sha256,reserved_at:id(start_index-1),cuts,committed_at:id(start_index+3)})
  };
  let d=value.accepted_draft();let accepted_transfer=make(d.event_id,d.commitment(max)?,&d.target,false,2)?;
- let terminal_proof=if value.terminal.is_some(){let d=value.terminal_draft()?;Some(make(d.event_id,d.commitment(max)?,&d.target,true,6)?)}else{None};
+ let terminal_proof=if value.terminal.is_some(){let d=value.terminal_draft()?;Some(make(d.event_id,d.commitment(max)?,&d.target,true,7)?)}else{None};
  Ok(QueryJournalRecord::Accepted{value:value.clone(),accepted_transfer,terminal_proof,terminal_transfer:None})
 }
 #[cfg(test)]
@@ -728,7 +729,7 @@ mod tests{
   let mut record=fixture_committed_record(&a,1024).unwrap();assert!(record.encode(14,1024).is_ok());
   let QueryJournalRecord::Accepted{terminal_proof:Some(proof),..}=&mut record else{panic!("expected terminal proof")};
   let id=|index|PersistedLogId{term:1,node_id:1,index};
-  proof.cuts=OriginalTransferCuts::reserved().started(id(4)).unwrap().acknowledged(id(6)).unwrap().verified(id(8)).unwrap();
+  proof.reserved_at=id(3);proof.cuts=OriginalTransferCuts::reserved().started(id(4)).unwrap().acknowledged(id(6)).unwrap().verified(id(8)).unwrap();
   assert!(proof.require_at(id(14)).is_ok());assert!(record.encode(14,1024).is_err());
  }
  #[test]
@@ -743,7 +744,7 @@ mod tests{
    request_fingerprint:a.request_fingerprint,sql_admission_sha256:a.sql_admission_sha256,assignment_statement_sha256:a.assignment_statement_sha256,
    explicit_key:true,retention_ms:a.retention_ms,event_id:event,timestamp_ms:11_000,acceptance_sha256:a.accepted.acceptance_sha256,target:target.clone()};
   let owner=&a.original_owner;let current=CurrentDdlOwner{identity:owner,anchor:&anchor,execution_route:&route};
-  let pending=QueryJournalRecord::reserve(draft.clone(),&policy,&q,&current,&route,at(15)).unwrap();
+  let pending=QueryJournalRecord::reserve(draft.clone(),&policy,&q,&current,&route,at(15),PersistedLogId{term:1,node_id:1,index:1}).unwrap();
   let pi=QueryJournalIdempotency::for_record(&pending,4096).unwrap();assert!(pi.pending);assert!(pending.accepted().is_none());
   use crate::query_journal_command::{QueryJournalCommand,QueryJournalIntent,QueryJournalReceipt};
   let (count,bytes)=QueryJournalReceipt::future_receipt_reserve(&pending,32768).unwrap();
@@ -801,7 +802,7 @@ mod tests{
    content_sha256:[37;32],..target};
   let terminal_draft=QueryJournalTerminalDraft{owner:owner.clone(),state:TerminalQueryState::Finished,event_id:[36;16],
    timestamp_ms:20_000,target:terminal_target.clone()};
-  let pending=accepted.reserve_terminal(terminal_draft.clone(),&policy,&current,&route,at(20)).unwrap();
+  let pending=accepted.reserve_terminal(terminal_draft.clone(),&policy,&current,&route,at(20),log(6)).unwrap();
   assert_eq!(pending.future_receipt_count(),4);
   let selector=crate::query_journal_command::JournalEventSelector{query_id:terminal_draft.owner.execution_id.clone(),event_id:terminal_draft.event_id,draft_sha256:terminal_draft.commitment(4096).unwrap()};
   let terminal_op=crate::query_journal_command::QueryJournalIntent::Start{selector,actor:actor.clone(),terminal:true}.operation_id().unwrap();

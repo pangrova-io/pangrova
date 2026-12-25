@@ -153,12 +153,12 @@ pub fn stage_query_journal(view:&ReadView<'_>,g:u64,previous:Option<PersistedLog
  let next=match &cmd.intent{
   QueryJournalIntent::Reserve(draft)=>{
    if old.is_some()||index.is_some(){deny!();}
-   QueryJournalRecord::reserve(draft.clone(),policy,admission.as_ref().ok_or_else(||err("missing selected query admission"))?,&live()?,&route,cmd.observed_at)
+   QueryJournalRecord::reserve(draft.clone(),policy,admission.as_ref().ok_or_else(||err("missing selected query admission"))?,&live()?,&route,cmd.observed_at,applied)
   }
   other=>{
    let Some((_,record))=&old else{deny!()};
    match other{
-    QueryJournalIntent::ReserveTerminal(draft)=>record.reserve_terminal(draft.clone(),policy,&live()?,&route,cmd.observed_at),
+    QueryJournalIntent::ReserveTerminal(draft)=>record.reserve_terminal(draft.clone(),policy,&live()?,&route,cmd.observed_at,applied),
     QueryJournalIntent::Start{selector,actor,terminal}=>{
      if selector.require(record,*terminal,max).is_err(){deny!();}
      record.start(*terminal,&cmd.operation_id,actor.clone(),policy,admission.as_ref(),&live()?,&route,cmd.observed_at,cmd.absolute_deadline,applied)

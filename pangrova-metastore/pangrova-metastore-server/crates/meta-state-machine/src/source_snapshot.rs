@@ -119,7 +119,10 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
        ||h.closed_at.is_some_and(|closed|closed<a.admitted_at){return Err(err("query admission original selected session mismatch"))}
    },
    SourceRelativeValue::Subject(s)=>{
-    let SourceRelativeValue::Admission(a)=self.related(sql::sql_query_admission_key(self.generation,&s.query_operation_id).map_err(err)?)?else{return Err(err("subject missing original query admission"))};
+    let admission_key=sql::sql_query_admission_key(self.generation,&s.query_operation_id).map_err(err)?;
+    let admission_raw=self.raw(&admission_key)?;let admission=source::validate_source_relative_record(false,&admission_key[9..],&admission_raw).map_err(err)?;
+    if admission.revision>=record.revision{return Err(err("subject predates original query admission"))}
+    let SourceRelativeValue::Admission(a)=admission.value else{return Err(err("subject missing original query admission"))};
     let original=a.evidence().map_err(err)?;
     let raw=self.raw(&root_directory_model::actor_enrollment_key(self.generation,s.issuer_certificate_sha256).map_err(err)?)?;
     let(revision,issuer)=RootActorEnrollment::decode(&raw).map_err(err)?;
@@ -127,7 +130,7 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     let(pr,index)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
     // Historical admitted subject remains valid evidence when the original
     // issuer is revoked; current use still rechecks the active issuer.
-    if revision>self.applied||revision<s.issuer_enrollment_revision||pr>revision||index!=process
+    if revision>self.applied||revision<s.issuer_enrollment_revision||pr!=s.issuer_enrollment_revision||pr>=record.revision||index!=process||(if issuer.active {revision!=pr}else{revision<=record.revision})
       ||issuer.certificate_sha256!=s.issuer_certificate_sha256||issuer.role!=RootActorRole::AuthenticationIssuer
       ||original.tenant!=s.tenant||original.principal!=s.principal||original.session_id!=s.session_id||original.session_revision!=s.session_revision
       ||original.admitted_at!=s.admitted_at||s.expires_at>original.expires_at||s.original_query_admission_sha256!=original.original_query_admission_sha256{
@@ -147,7 +150,10 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     if current_policy.commitment().map_err(err)?!=p.provider_policy_sha256||self.catalog_acceptance!=Some(p.provider_acceptance_sha256){
       return Err(err("catalog pending original provider qualification mismatch"))
     }
-    let SourceRelativeValue::Subject(s)=self.related(meta_protocol::source_subject_model::source_subject_key(self.generation,&p.query_operation_id).map_err(err)?)?else{return Err(err("catalog preparation missing original subject"))};
+    let subject_key=meta_protocol::source_subject_model::source_subject_key(self.generation,&p.query_operation_id).map_err(err)?;
+    let subject_raw=self.raw(&subject_key)?;let subject=source::validate_source_relative_record(false,&subject_key[9..],&subject_raw).map_err(err)?;
+    if subject.revision>=p.reserved_at.index||p.owner.coordinator_enrollment_revision>=p.reserved_at.index{return Err(err("catalog reserve before original subject or owner"))}
+    let SourceRelativeValue::Subject(s)=subject.value else{return Err(err("catalog preparation missing original subject"))};
     let draft_intent=catalog::CatalogMutationIntent{query_operation_id:p.query_operation_id.clone(),owner:p.owner.clone(),tenant:s.tenant.clone(),actor_principal:s.principal.clone(),
       subject_attestation_sha256:p.subject_sha256,expected_previous_sha256:p.expected_previous_sha256,action:catalog::CatalogMutation::Reserve(p.draft.clone())};
     if s.commitment().map_err(err)?!=p.subject_sha256||s.statement_sha256!=draft_intent.statement_sha256(&p.query_operation_id).map_err(err)?{return Err(err("catalog preparation subject mismatch"))}

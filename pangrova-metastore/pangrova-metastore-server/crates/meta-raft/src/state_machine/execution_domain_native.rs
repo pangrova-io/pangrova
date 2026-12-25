@@ -403,7 +403,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
  let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Commit{selector,owner,terminal:true},7,50);
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
- let(_,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+ let(record_revision,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
  assert!(record.terminal());assert_eq!(selected_budget().reserved_count,initial_reserved);
  assert_eq!(QueryJournalReceipt::future_receipt_reserve(&record,32768).unwrap(),(0,0));
  // True selected physical store retained receipt and original index join.
@@ -414,5 +414,16 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let view=db.read_view().unwrap();
  let observed=meta_state_machine::read_query_journal_acceptance(&view,g,applied_log,&intent,&actor,time(&f.root,8),membership,apply_limits,&provider).unwrap();
  assert!(matches!(observed,meta_state_machine::SelectedQueryJournalAcceptance::Accepted(v) if v.acceptance==record.accepted().unwrap().clone()));
- drop(view);drop(sm);drop(db);
+ // Actual selected snapshot proof accepts the genuine original chronology.
+ // A checksum-valid alternative with the same exact original semantic event
+ // and index cannot transplant a Reserve before original admission.
+ let mut closure=super::query_journal_snapshot::QueryJournalSnapshot::load(&view,g,applied_log,&provider,false,apply_limits.scan_records,apply_limits.scan_bytes).unwrap().unwrap();
+ let genuine=journal::validate_relative_record(false,&selected_key[9..],&record.encode(record_revision,65536).unwrap()).unwrap();
+ closure.observe(&genuine).unwrap();drop(closure);
+ let mut forged=record.clone();let QueryJournalRecord::Accepted{accepted_transfer,..}=&mut forged else{unreachable!()};
+ accepted_transfer.reserved_at=id(1);
+ let forged=journal::validate_relative_record(false,&selected_key[9..],&forged.encode(record_revision,65536).unwrap()).unwrap();
+ let mut closure=super::query_journal_snapshot::QueryJournalSnapshot::load(&view,g,applied_log,&provider,false,apply_limits.scan_records,apply_limits.scan_bytes).unwrap().unwrap();
+ let rejected=closure.observe(&forged).unwrap_err();assert!(rejected.to_string().contains("historical original query admission mismatch"),"{rejected}");
+ drop(closure);drop(view);drop(sm);drop(db);
 }

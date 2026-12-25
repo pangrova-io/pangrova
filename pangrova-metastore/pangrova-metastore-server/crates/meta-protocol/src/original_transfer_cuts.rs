@@ -65,6 +65,13 @@ impl OriginalTransferCuts {
         if [self.start,self.ack,self.verify].into_iter().flatten().any(|id|!id.at_or_before(boundary)){return Err(CodecError::Inconsistent)}
         Ok(())
     }
+    /// The exact original reservation was produced by the selected prior
+    /// admission, before any physical START. No missing/synthetic creation.
+    pub fn require_reservation(self,reserved:PersistedLogId,boundary:PersistedLogId)->Result<(),CodecError>{
+        self.require_at(boundary)?;
+        if reserved.index==0||!reserved.at_or_before(boundary)||self.start.is_some_and(|start|reserved.index>=start.index||!reserved.at_or_before(start)){return Err(CodecError::Inconsistent)}
+        Ok(())
+    }
     /// A domain-specific provider admission is strictly after START and strictly
     /// before ACK, where a durable ACK exists. It is not another START.
     pub fn require_admission(self,admitted:PersistedLogId,boundary:PersistedLogId)->Result<(),CodecError>{
@@ -113,6 +120,7 @@ mod tests{
         assert!(OriginalTransferCuts::new(Verified,Some(s),Some(s),Some(v)).is_err());
         assert!(OriginalTransferCuts::new(Verified,Some(a),Some(id(1,2,9)),Some(v)).is_err());
         let c=OriginalTransferCuts::new(Verified,Some(s),Some(a),Some(v)).unwrap();
+        assert!(c.require_reservation(id(1,2,4),v).is_ok());assert!(c.require_reservation(s,v).is_err());assert!(c.require_reservation(id(2,3,4),v).is_err());
         assert!(c.require_at(v).is_ok());assert!(c.require_at(id(3,5,10)).is_err());
         assert!(c.require_at(a).is_err());assert!(c.require_admission(id(1,2,6),v).is_ok());
         assert!(c.require_admission(a,v).is_err());

@@ -137,14 +137,14 @@ impl<'a,'b> QueryJournalSnapshot<'a,'b>{
   Ok(())
  }
  fn require_original(&mut self,record:&QueryJournalRecord,revision:u64)->io::Result<()>{
-  let(owner,subject,admission_sha,fingerprint,accepted_ms)=match record{
-   QueryJournalRecord::Pending(v)=>(&v.draft.owner,&v.draft.subject,v.draft.sql_admission_sha256,v.draft.request_fingerprint,v.draft.timestamp_ms),
-   QueryJournalRecord::Accepted{value,..}=>(&value.original_owner,&value.subject,value.sql_admission_sha256,value.request_fingerprint,value.accepted.timestamp_ms),
+  let(owner,subject,admission_sha,fingerprint,accepted_ms,reserved)=match record{
+   QueryJournalRecord::Pending(v)=>(&v.draft.owner,&v.draft.subject,v.draft.sql_admission_sha256,v.draft.request_fingerprint,v.draft.timestamp_ms,v.transfer.reserved_at),
+   QueryJournalRecord::Accepted{value,accepted_transfer,..}=>(&value.original_owner,&value.subject,value.sql_admission_sha256,value.request_fingerprint,value.accepted.timestamp_ms,accepted_transfer.reserved_at),
   };
   owner.require_query(record.query_id().as_bytes()).map_err(err)?;self.token.require_issued(owner.fence).map_err(err)?;
   let key=source_sql_session_model::sql_query_admission_key(self.g,record.query_id().as_bytes()).map_err(err)?;
   let(ar,original)=OriginalQueryAdmission::decode(&self.need(Family::State,&key)?).map_err(err)?;prior(ar,self.applied)?;
-  if ar>revision||original.owner!=*subject||original.query_operation_id!=record.query_id().as_bytes()||original.commitment().map_err(err)?!=admission_sha
+  if ar>=reserved.index||owner.coordinator_enrollment_revision>=reserved.index||!reserved.at_or_before(self.applied)||ar>revision||original.owner!=*subject||original.query_operation_id!=record.query_id().as_bytes()||original.commitment().map_err(err)?!=admission_sha
    ||original.scoped_request_fingerprint!=fingerprint||accepted_ms<millis(original.admitted_at)?||accepted_ms>millis(original.expires_at)?{
    return Err(err("journal historical original query admission mismatch"))
   }
