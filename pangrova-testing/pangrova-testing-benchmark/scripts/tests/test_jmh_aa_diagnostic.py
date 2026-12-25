@@ -76,6 +76,14 @@ class DiagnosticTest(unittest.TestCase):
     def test_directional_regression_not_reinterpreted(self):
         self.report["cases"][1]["directional_regression"] = True
         self.report.update(regressions=1, outcome="REGRESSION")
+        chosen, _ = self.select()
+        self.assertEqual([c["ordinal"] for c in chosen], [6, 12, 0])
+        self.assertTrue(chosen[0]["directional_regression"])
+        self.assertEqual(self.report["outcome"], "REGRESSION")
+        # A qualified directional regression needs code analysis, not a
+        # measurement-instability diagnosis.
+        self.report["cases"][1]["qualification"] = "PASS"
+        self.report["unqualified"] = 1
         self.assertEqual([c["ordinal"] for c in self.select()[0]], [12, 0])
 
     def test_capped_explicit_omitted_roster(self):
@@ -165,6 +173,8 @@ class DiagnosticTest(unittest.TestCase):
         self.assertEqual(argv.count("-prof"), 2)
         self.assertIn("gc", argv)
         self.assertIn("comp", argv)
+        self.assertIn("-XX:+LogCompilation", argv[argv.index("-jvmArgsAppend") + 1])
+        self.assertIn(".jit-%p.xml", argv[argv.index("-jvmArgsAppend") + 1])
         case["params"] = {"z": "2", "a": "1"}
         argv = DIAG.command("java", self.base, 2, case, 2, self.dir / "result.json")
         self.assertEqual(argv[-4:], ["-p", "a=1", "-p", "z=2"])
@@ -174,7 +184,7 @@ class DiagnosticTest(unittest.TestCase):
         case = self.select()[0][2]
         row = {"benchmark": case["benchmark"], "params": case["params"], "forks": 2, "threads": 1,
                "jmhVersion": "1.37", "mode": "thrpt",
-               "jvmArgs": ["--add-opens=java.base/java.nio=ALL-UNNAMED", "-Xms512m", "-Xmx512m"],
+               "jvmArgs": DIAG.expected_jvm_args(result),
                "warmupIterations": 2, "measurementIterations": 3, "warmupTime": "2 s", "measurementTime": "3 s",
                "primaryMetric": {"scoreUnit": "ops/ms", "rawData": [[1, 2, 3], [1, 2, 3]]},
                "secondaryMetrics": {"gc.alloc.rate.norm": {"scoreUnit": "B/op", "rawData": [[3, 2, 1], [3, 4, 5]]},
@@ -190,6 +200,49 @@ class DiagnosticTest(unittest.TestCase):
         result.write_text(json.dumps([row]))
         with self.assertRaisesRegex(ValueError, "metrics absent"):
             DIAG.check_result(result, case, 2)
+
+    def test_jit_receipts_exact_two_independent_fork_logs(self):
+        result = self.dir / "result.json"
+        def fixture(pid, body):
+            file = self.dir / f"result.jit-pid{pid}.xml"
+            file.write_text(body)
+            return file
+        first = fixture(101, '<hotspot_log process="101"><nmethod/><task><eliminate_allocation/></task></hotspot_log>')
+        with self.assertRaisesRegex(ValueError, "one complete compilation log"):
+            DIAG.jit_receipts(result, require_complete=True)
+        second = fixture(102, '<hotspot_log process="102"><nmethod/><task/><uncommon_trap/></hotspot_log>')
+        parsed = DIAG.jit_receipts(result, require_complete=True)
+        self.assertEqual([x["pid"] for x in parsed], ["101", "102"])
+        self.assertEqual(parsed[0]["sha256"], DIAG.digest(first))
+        self.assertEqual(parsed[0]["events"]["eliminate_allocation"], 1)
+        self.assertEqual(parsed[1]["events"]["uncommon_trap"], 1)
+        second.write_text('<hotspot_log process="101"><nmethod/><task/></hotspot_log>')
+        with self.assertRaisesRegex(ValueError, "selected fork PID"):
+            DIAG.jit_receipts(result, require_complete=True)
+        second.write_text('<hotspot_log process="102"><nmethod/>')
+        with self.assertRaisesRegex(ValueError, "incomplete JIT compilation log"):
+            DIAG.jit_receipts(result, require_complete=True)
+        self.assertEqual(len(DIAG.jit_receipts(result, require_complete=False)), 2)
+
+    def test_actual_jit_log_bound_kills_failed_diagnostic(self):
+        result = self.dir / "result.json"
+        log = self.dir / "result.jit-pid100.xml"
+        log.write_bytes(b"12345")
+        class Proc:
+            args = ["java"]
+            def wait(self, timeout):
+                raise subprocess.TimeoutExpired(self.args, timeout)
+        with patch.object(DIAG, "MAX_JIT_LOG_BYTES", 4), patch.object(DIAG, "kill_group") as kill:
+            proc = Proc()
+            self.assertEqual(DIAG.wait_with_jit_bound(proc, result, 5), 125)
+            kill.assert_called_once_with(proc)
+            self.assertTrue(DIAG.jit_receipts(result, require_complete=False)[0]["oversized"])
+        for pid in (101, 102):
+            (self.dir / f"result.jit-pid{pid}.xml").write_text("partial")
+        with patch.object(DIAG, "kill_group") as kill:
+            proc = Proc()
+            self.assertEqual(DIAG.wait_with_jit_bound(proc, result, 5), 125)
+            kill.assert_called_once_with(proc)
 
     def test_actual_sigterm_cancels_live_group_and_preserves_partial_evidence(self):
         import threading

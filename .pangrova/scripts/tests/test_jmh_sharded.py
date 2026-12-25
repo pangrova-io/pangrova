@@ -11,6 +11,8 @@ p = serial_fixture.p
 
 
 class Shards(unittest.TestCase):
+    SHARD_COUNT = 6
+
     def setUp(self):
         # Reuse the existing original 144-fork fixture, not synthetic subset scores.
         self.serial = serial_fixture.PairedCampaign()
@@ -19,7 +21,7 @@ class Shards(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.shard_count = 6
+        self.shard_count = self.SHARD_COUNT
         src = self.serial.directory
         for name in ("harness-sha256.txt", "base.cases.txt", "candidate.cases.txt"):
             shutil.copyfile(src / name, self.root / name)
@@ -121,7 +123,7 @@ class Shards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.validate()
 
-    def test_diagnostic_shard_pools_exact_six_rows_not_global_default(self):
+    def test_diagnostic_shard_pools_exact_local_rows_not_global_default(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("qualification_shard_test", p.SCRIPT / "jmh-fork-qualification.py")
         qualification = importlib.util.module_from_spec(spec)
@@ -145,10 +147,11 @@ class Shards(unittest.TestCase):
         self.assertEqual(report["shard"], 0)
         self.assertEqual(report["schedule_sha256"], p.digest(directory / "paired-schedule.json"))
         self.assertEqual(report["jdk_file_sha256"], self.identity["jdk"])
-        self.assertEqual(report["compared"], 6)
+        count = 36 // self.shard_count
+        self.assertEqual(report["compared"], count)
         self.assertEqual(report["purpose"], "diagnostic_only")
-        self.assertEqual(len(p.read_json(base)), 6)
-        self.assertEqual(len(p.read_json(candidate)), 6)
+        self.assertEqual(len(p.read_json(base)), count)
+        self.assertEqual(len(p.read_json(candidate)), count)
 
     def test_changed_jdk_and_duplicate_guest_runner_rejected(self):
         receipt = self.shard(1) / "shard-receipt.json"
@@ -171,9 +174,13 @@ class Shards(unittest.TestCase):
                 p.partition(self.serial.entries, count, 0)
         for n in range(self.shard_count):
             entries = p.partition(self.serial.entries, self.shard_count, n)
-            self.assertEqual(len(entries), 24)
+            self.assertEqual(len(entries), 144 // self.shard_count)
             for i in range(0, len(entries), 4):
                 self.assertEqual(len({x["case"] for x in entries[i:i+4]}), 1)
+
+class TwelveShards(Shards):
+    SHARD_COUNT = 12
+
 
 if __name__ == "__main__":
     unittest.main()

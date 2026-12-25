@@ -1183,7 +1183,7 @@ jobs:
           (cd "$executables" && sha256sum base.jar candidate.jar) > "$executables/harness-sha256.txt"
           python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
             --prepare-campaign --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-            --java-home "$JAVA_HOME" --shards 6 --evidence-dir "$executables" \
+            --java-home "$JAVA_HOME" --shards 12 --evidence-dir "$executables" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --candidate-sha "$GITHUB_SHA" --base-sha "$BASE_SHA" \
             --event-base-sha "$EVENT_BASE_SHA" --event-head-sha "$EVENT_HEAD_SHA"
@@ -1219,7 +1219,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        # Three complete original cases per guest. Never distribute the four
+        # paired slots of any case between guests or drop a case.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1268,7 +1270,7 @@ jobs:
           evidence="target/jmh/shard-$SHARD"
           mkdir -p "$evidence"
           printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen global case index\n' "$cpu" > "$evidence/sampling.txt"
-          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["shards"] == 6' "$executables/campaign.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["shards"] == 12' "$executables/campaign.json"
           python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
             --campaign-dir "$executables" --shard-index "$SHARD" \
             --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
@@ -1375,8 +1377,8 @@ jobs:
           executables="$RUNNER_TEMP/jmh-executables"
           mkdir -p target/jmh/shards
           cp "$executables/"{campaign.json,harness-sha256.txt,base.cases.txt,candidate.cases.txt,raw-harness-sha256.txt} target/jmh/
-          python3 -c 'import json; assert json.load(open("target/jmh/campaign.json"))["shards"] == 6'
-          for i in {0..5}; do
+          python3 -c 'import json; assert json.load(open("target/jmh/campaign.json"))["shards"] == 12'
+          for i in {0..11}; do
             mv "$RUNNER_TEMP/jmh-shards/jmh-shard-$GITHUB_RUN_ATTEMPT-$i" "target/jmh/shards/shard-$i"
           done
           [[ -z "$(ls -A "$RUNNER_TEMP/jmh-shards")" ]]

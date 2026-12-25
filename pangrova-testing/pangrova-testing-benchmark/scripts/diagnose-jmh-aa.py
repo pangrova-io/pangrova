@@ -18,12 +18,14 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 QUALIFICATION = "MEASUREMENT_UNQUALIFIED"
 REVIEW = "MEASUREMENT_REVIEW_REQUIRED"
 MAX_CASES = 4
 TIMEOUT_SECONDS = 100
 TOTAL_SECONDS = 650
+MAX_JIT_LOG_BYTES = 64 * 1024 * 1024
 
 
 def digest(path):
@@ -90,24 +92,101 @@ def selected(report, base, candidate, schedule, schedule_sha):
     if (regressions != report.get("regressions") or outcome != report.get("outcome")
             or qualification != report.get("qualification")):
         raise ValueError("original outcome differs")
-    # A true regression is never reinterpreted, even when its case is unstable.
+    # An unstable directional regression also needs diagnosis. Its original
+    # failure is immutable; no diagnostic score may reinterpret it as a pass.
+    # Qualified directional regressions are not a measurement-instability case.
     candidates = []
     for flag in (QUALIFICATION, REVIEW):
         for ordinal, key in enumerate(keys):
             row = flags.get(key)
-            if row and row["qualification"] == flag and not row["directional_regression"]:
+            if row and row["qualification"] == flag:
                 unit = row["unit"]
                 if not isinstance(unit, str) or not re.fullmatch(r"ops/(?:ns|us|ms|s|min|hr)", unit):
                     raise ValueError("invalid original throughput unit")
-                candidates.append({**rows[ordinal], "ordinal": ordinal, "qualification": flag, "unit": unit})
+                candidates.append({**rows[ordinal], "ordinal": ordinal, "qualification": flag, "unit": unit,
+                                   "directional_regression": row["directional_regression"]})
     return candidates[:MAX_CASES], candidates[MAX_CASES:]
+
+
+def jit_file_pattern(result):
+    pattern = str(result.resolve().with_suffix(".jit-%p.xml"))
+    if any(char.isspace() for char in pattern):
+        raise ValueError("JIT evidence path must not contain whitespace")
+    return pattern
+
+
+def expected_jvm_args(result):
+    return ["--add-opens=java.base/java.nio=ALL-UNNAMED", "-Xms512m", "-Xmx512m",
+            "-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=" + jit_file_pattern(result)]
+
+
+def jit_receipts(result, *, require_complete):
+    prefix = result.stem + ".jit-pid"
+    files = sorted(result.parent.glob(prefix + "*.xml"))
+    receipts = []
+    for file in files:
+        if file.is_symlink() or not file.is_file() or not re.fullmatch(re.escape(prefix) + r"[1-9][0-9]*\.xml", file.name):
+            if require_complete:
+                raise ValueError("unexpected JIT evidence path")
+            receipts.append({"file": file.name, "invalid_path": True})
+            continue
+        size = file.stat().st_size
+        receipt = {"file": file.name, "bytes": size}
+        if size > MAX_JIT_LOG_BYTES:
+            if require_complete:
+                raise ValueError("JIT evidence exceeds per-fork bound")
+            receipt["oversized"] = True
+            receipts.append(receipt)
+            continue
+        receipt["sha256"] = digest(file)
+        if require_complete:
+            pid = file.name[len(prefix):-4]
+            counts = {"nmethod": 0, "task": 0, "eliminate_allocation": 0, "uncommon_trap": 0}
+            try:
+                context = ET.iterparse(file, events=("start", "end"))
+                first_event, root = next(context)
+                if first_event != "start" or root.tag != "hotspot_log" or root.get("process") != pid:
+                    raise ValueError("JIT evidence is not from the selected fork PID")
+                for event, element in context:
+                    if event == "end":
+                        if element.tag in counts:
+                            counts[element.tag] += 1
+                        element.clear()
+            except (ET.ParseError, StopIteration) as exc:
+                raise ValueError("incomplete JIT compilation log") from exc
+            if not counts["nmethod"] or not counts["task"]:
+                raise ValueError("JIT compilation evidence is missing")
+            receipt.update(pid=pid, events=counts)
+        receipts.append(receipt)
+    if require_complete and len(receipts) != 2:
+        raise ValueError("expected one complete compilation log per independent fork")
+    return receipts
+
+
+def wait_with_jit_bound(proc, result, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        try:
+            return proc.wait(timeout=min(1.0, remaining))
+        except subprocess.TimeoutExpired:
+            files = list(result.parent.glob(result.stem + ".jit-pid*.xml"))
+            if len(files) > 2:
+                kill_group(proc)
+                return 125
+            for file in files:
+                if file.is_symlink() or not file.is_file() or file.stat().st_size > MAX_JIT_LOG_BYTES:
+                    kill_group(proc)
+                    return 125
 
 
 def command(java, jar, cpu, case, warmup, result):
     argv = ["taskset", "-c", str(cpu), java, "--add-opens=java.base/java.nio=ALL-UNNAMED",
             "-jar", str(jar), "-f", "2", "-wi", str(warmup), "-w", "2s",
             "-i", "3", "-r", "3s", "-t", "1", "-foe", "true",
-            "-jvmArgsAppend", "-Xms512m -Xmx512m", "-prof", "gc", "-prof", "comp",
+            "-jvmArgsAppend", " ".join(expected_jvm_args(result)[1:]), "-prof", "gc", "-prof", "comp",
             "-rf", "json", "-rff", str(result), "^" + re.escape(case["benchmark"]) + "$"]
     for name, value in sorted(case["params"].items()):
         argv.extend(("-p", name + "=" + value))
@@ -124,7 +203,7 @@ def check_result(result, case, warmup):
             or row.get("warmupIterations") != warmup or row.get("measurementIterations") != 3
             or row.get("warmupTime") != "2 s" or row.get("measurementTime") != "3 s"
             or row.get("jmhVersion") != "1.37" or row.get("mode") != "thrpt"
-            or row.get("jvmArgs") != ["--add-opens=java.base/java.nio=ALL-UNNAMED", "-Xms512m", "-Xmx512m"]):
+            or row.get("jvmArgs") != expected_jvm_args(result)):
         raise ValueError("diagnostic did not execute the frozen settings")
     data = row["primaryMetric"]["rawData"]
     if (row["primaryMetric"].get("scoreUnit") != case["unit"] or len(data) != 2
@@ -194,14 +273,16 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
                 plan.append({**case, "harness": role, "jar_sha256": jar_hashes[role],
                              "warmup_iterations": warm})
     output.mkdir(parents=True)
-    write_json(output / "plan.json", {"purpose": "diagnostic_only", "gate_report_sha256": before,
+    write_json(output / "plan.json", {"purpose": "diagnostic_only", "jit_instrumented": True, "gate_report_sha256": before,
                                       "schedule_sha256": schedule_hash, "identity_sha256": identity_hash,
                                       "campaign_sha256": schedule["campaign_sha256"], "shard": schedule["shard"],
                                       "jar_sha256": jar_hashes, "cpu": cpu, "jdk_files": original_jdk,
                                       "java_version": java_version, "plan": plan, "omitted": omitted,
                                       "max_cases": MAX_CASES, "total_seconds": TOTAL_SECONDS,
-                                      "excluded_directional_regressions": [row for row in report["cases"]
-                                                                         if row["directional_regression"]]})
+                                      "directional_regressions_held": [row for row in report["cases"]
+                                                                       if row["directional_regression"]],
+                                      "excluded_qualified_directional_regressions": [row for row in report["cases"]
+                                        if row["directional_regression"] and row["qualification"] == "PASS"]})
     entries = []
     start = time.monotonic()
 
@@ -235,7 +316,7 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
                 try:
                     proc = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
                     signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-                    status = proc.wait(timeout=min(TIMEOUT_SECONDS, remaining))
+                    status = wait_with_jit_bound(proc, result, min(TIMEOUT_SECONDS, remaining))
                     if status:
                         # A failed launcher may leave a live fork in its own
                         # group even though the launcher itself was reaped.
@@ -253,6 +334,7 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
             if status == 0:
                 try:
                     check_result(result, item, warm)
+                    entry["jit_logs"] = jit_receipts(result, require_complete=True)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     entry.update(status=1, error=str(exc))
                     raise
@@ -267,9 +349,10 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
                     file = output / (stem + (".log" if kind == "log" else ".json"))
                     if file.is_file():
                         entry["partial_" + kind + "_sha256"] = digest(file)
+                entry["partial_jit_logs"] = jit_receipts(output / (stem + ".json"), require_complete=False)
         preserved = unchanged()
         write_json(output / "diagnostic-summary.json",
-                   {"purpose": "diagnostic_only", "gate_unchanged": preserved,
+                   {"purpose": "diagnostic_only", "jit_instrumented": True, "gate_unchanged": preserved,
                     "complete": preserved and not omitted and len(entries) == len(plan)
                     and all(e["status"] == 0 for e in entries),
                     "scheduled_complete": preserved and len(entries) == len(plan)
