@@ -93,6 +93,9 @@ public final class CatalogMetadataClient {
             new CatalogMetadataPlan.Field("consecutive_failures", Types.INTEGER), textField("created_at"),
             textField("updated_at"));
 
+    private static final List<CatalogMetadataPlan.Field> STORAGE_PROFILE = List.of(
+            textField("name"), textField("type"), textField("bucket"), textField("region"), textField("endpoint"));
+
     private static final List<CatalogMetadataPlan.Field> STAGE_DESCRIPTION = withTimestamps(STAGE);
     private static final List<CatalogMetadataPlan.Field> VOLUME_DESCRIPTION = withTimestamps(VOLUME);
 
@@ -297,6 +300,11 @@ public final class CatalogMetadataClient {
     public CatalogMetadataCursor<CatalogMetadataRow> describeStream(String name, Duration timeout) {
         return fixedMetadata("DESCRIBE STREAM " + identifier(name), STREAM_DESCRIPTION,
                 row -> name.equals(row.value(0)), timeout);
+    }
+
+    /** Visible storage profile metadata from the existing SQL listing, including native SQL nulls. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listStorageProfiles(Duration timeout) {
+        return fixedMetadata("SHOW STORAGE PROFILES", STORAGE_PROFILE, ignored -> true, timeout);
     }
 
     /** Tenant-visible, read-only materialization status, including unpublished objects and native SQL nulls. */

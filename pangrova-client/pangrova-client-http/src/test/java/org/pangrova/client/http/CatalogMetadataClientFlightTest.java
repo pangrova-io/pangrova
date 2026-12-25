@@ -480,6 +480,8 @@ class CatalogMetadataClientFlightTest {
         private volatile boolean failAfterStream;
         private volatile boolean wrongSchema;
         volatile Data extendedDescribeOverride;
+        volatile Data storageProfilesOverride;
+        volatile boolean wrongStorageProfileRegionType;
         private volatile boolean emptyFileSpaces;
         private volatile boolean emptyTableControls;
         volatile boolean failNativeRelation;
@@ -595,6 +597,7 @@ class CatalogMetadataClientFlightTest {
                 case "SHOW PARTITIONS FROM \"lake\".\"raw\".\"items\"" ->
                     new Data(List.of("partition", "record_count"), List.of());
                 case "SHOW TABLE CONTROLS FROM \"lake\".\"raw\"" -> tableControls();
+                case "SHOW STORAGE PROFILES" -> java.util.Objects.requireNonNull(storageProfilesOverride);
                 case "SHOW MATERIALIZATIONS" -> CatalogMaterializationMetadataFlightTest.materializations(
                         emptyMaterializations, wrongMaterializationName);
                 case "SHOW STREAMS" -> streams(false);
@@ -712,6 +715,8 @@ class CatalogMetadataClientFlightTest {
                             "consecutive_failures" -> new IntVector(name, allocator);
                     case "coverage_ratio" -> wrongIndexStatusRatio
                             ? new VarCharVector(name, allocator) : new Float8Vector(name, allocator);
+                    case "region" -> wrongStorageProfileRegionType
+                            ? new IntVector(name, allocator) : new VarCharVector(name, allocator);
                     case "lower_bound" -> new VarBinaryVector(name, allocator);
                     case "directory_enabled", "active_attempt_matches_current_revision", "published_readable"
                             -> new BitVector(name, allocator);
