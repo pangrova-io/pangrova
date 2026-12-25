@@ -6,6 +6,7 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
@@ -173,7 +174,15 @@ public final class QueryJournalAuthorityClient {
     public MutationResult mutate(EncodedJournalIntent original, MetaCallDeadline workflow) {
         workflow.limit(original.originalDeadline());
         var request = request(original);
-        var result = unary(MUTATE, request, workflow);
+        QueryJournalMutationResponse result;
+        try {
+            result = unary(MUTATE, request, workflow);
+        } catch (StatusRuntimeException uncertain) {
+            if (uncertain.getStatus().getCode() != Status.Code.UNAVAILABLE || !receiptOnly(original)) {
+                throw uncertain;
+            }
+            return knownOriginal(original, workflow).orElseThrow(() -> uncertain);
+        }
         return switch (result.getResultCase()) {
             case RECEIPT -> new Committed(receipt(original, result.getReceipt()));
             case ENTERED -> {
@@ -183,9 +192,29 @@ public final class QueryJournalAuthorityClient {
                 yield new Entered(channel, route, receipt(original, result.getEntered().getReceipt()),
                         original, workflow);
             }
-            case UNAVAILABLE -> unavailable(result.getUnavailable());
+            case UNAVAILABLE -> {
+                var unavailable = unavailable(result.getUnavailable());
+                if (unavailable.reason() == SourceAuthorityUnavailable.Reason.UNAVAILABLE && receiptOnly(original)) {
+                    yield knownOriginal(original, workflow).orElse(unavailable);
+                }
+                yield unavailable;
+            }
             default -> throw invalid();
         };
+    }
+
+    private static boolean receiptOnly(EncodedJournalIntent original) {
+        // Initial/terminal ACK and COMMIT can only return a receipt, never a new START token.
+        return switch (original.action()) {
+            case 4, 6, 9, 11 -> true;
+            default -> false;
+        };
+    }
+
+    private java.util.Optional<MutationResult> knownOriginal(EncodedJournalIntent original, MetaCallDeadline workflow) {
+        workflow.requireLive();
+        var result = resolve(original, original.originalDeadline(), workflow);
+        return result instanceof Committed known ? java.util.Optional.of(known) : java.util.Optional.empty();
     }
 
     /** Separate current status deadline never changes the original immutable mutation. No automatic retry. */

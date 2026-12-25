@@ -28,6 +28,7 @@ import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameRequest;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameResponse;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.QueryJournalEntered;
 import org.pangrova.protocol.meta.v1.QueryJournalMutationReceipt;
@@ -190,8 +191,64 @@ final class QueryJournalAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void ambiguousAckAndCommitResolveOnlyTheOriginalReceiptAndNeverRecoverStartPermission() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.queryJournalAuthority(ROUTE);
+            var draft = f.service.draft;
+            var actor = new QueryJournalIntentCodec.ProviderActor(f.service.certificate, 3);
+            var deadline = Instant.now().plusSeconds(40);
+            var target = draft.target();
+            var exact = new ObjectRef(target.target().acknowledged("exact-original-version"), CONTENT);
+            for (boolean terminal : new boolean[] {false, true}) {
+                var start = QueryJournalIntentCodec.startCommitment(
+                        draft.selector(), actor, target, terminal, deadline);
+                for (var original : java.util.List.of(
+                        QueryJournalIntentCodec.acknowledge(draft.selector(), actor, start, target, exact, terminal,
+                                deadline),
+                        QueryJournalIntentCodec.commit(draft.selector(), draft.owner(), terminal, deadline))) {
+                    for (int mode : new int[] {8, 9}) {
+                        f.service.mode = mode;
+                        int writes = f.service.mutations.get();
+                        int reads = f.service.resolutions.get();
+                        var known = assertInstanceOf(QueryJournalAuthorityClient.Committed.class,
+                                client.mutate(original, workflow(deadline)));
+                        assertEquals(original.intentSha256(), known.receipt().getIntentSha256());
+                        assertEquals(original.operationId(), known.receipt().getOperationId());
+                        assertEquals(at(original.originalDeadline()), known.receipt().getOriginalDeadline());
+                        assertEquals(writes + 1, f.service.mutations.get());
+                        assertEquals(reads + 1, f.service.resolutions.get());
+                    }
+                }
+            }
+            var start = QueryJournalIntentCodec.start(draft.selector(), actor, false, deadline);
+            int reads = f.service.resolutions.get();
+            f.service.mode = 8;
+            assertInstanceOf(QueryJournalAuthorityClient.Unavailable.class, client.mutate(start, workflow(deadline)));
+            f.service.mode = 9;
+            assertEquals(Status.Code.UNAVAILABLE,
+                    assertThrows(StatusRuntimeException.class, () -> client.mutate(start, workflow(deadline)))
+                            .getStatus().getCode());
+            var commit = QueryJournalIntentCodec.commit(draft.selector(), draft.owner(), false, deadline);
+            f.service.mode = 10;
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, assertInstanceOf(
+                    QueryJournalAuthorityClient.Unavailable.class, client.mutate(commit, workflow(deadline))).reason());
+            assertEquals(reads, f.service.resolutions.get());
+            f.service.mode = 11;
+            assertInstanceOf(QueryJournalAuthorityClient.Unavailable.class, client.mutate(commit, workflow(deadline)));
+            f.service.mode = 12;
+            assertEquals(Status.Code.DATA_LOSS,
+                    assertThrows(StatusRuntimeException.class, () -> client.mutate(commit, workflow(deadline)))
+                            .getStatus().getCode());
+            assertEquals(reads + 2, f.service.resolutions.get());
+            assertEquals(13, f.service.mutations.get());
+        }
+    }
+
     private static final class FixtureService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
         private final AtomicInteger mutations = new AtomicInteger();
+        private final AtomicInteger resolutions = new AtomicInteger();
+        private QueryJournalMutationRequest lastMutation;
         private final QueryJournalIntentCodec.Draft draft = draft();
         private String certificate;
         private String issuerCertificate;
@@ -337,6 +394,19 @@ final class QueryJournalAuthorityClientTlsTest {
         public void mutateQueryJournal(QueryJournalMutationRequest request,
                 StreamObserver<QueryJournalMutationResponse> out) {
             int count = mutations.incrementAndGet();
+            lastMutation = request;
+            if (mode >= 8) {
+                if (mode == 9) {
+                    out.onError(Status.UNAVAILABLE.asRuntimeException());
+                    return;
+                }
+                var reason = mode == 10 ? SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
+                        : SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+                out.onNext(QueryJournalMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder().setReason(reason)).build());
+                out.onCompleted();
+                return;
+            }
             var receipt = receipt(request, mode == 3 ? 4 : 3);
             if (mode == 2) receipt = receipt.toBuilder().setIntentSha256(bytes("44".repeat(32))).build();
             var response = QueryJournalMutationResponse.newBuilder();
@@ -349,7 +419,31 @@ final class QueryJournalAuthorityClientTlsTest {
         @Override
         public void resolveQueryJournal(ResolveQueryJournalRequest request,
                 StreamObserver<ResolveQueryJournalResponse> out) {
-            out.onNext(ResolveQueryJournalResponse.newBuilder().setReceipt(receipt(request.getOriginal(), 3)).build());
+            resolutions.incrementAndGet();
+            if (mode >= 8) {
+                assertEquals(lastMutation, request.getOriginal());
+                assertEquals(lastMutation.getAbsoluteDeadline(), request.getStatusDeadline());
+                var response = ResolveQueryJournalResponse.newBuilder();
+                if (mode == 11) {
+                    response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                            .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+                } else {
+                    int action = switch (request.getOriginal().getActionCase()) {
+                        case ACK -> 4;
+                        case COMMIT -> 6;
+                        case ACK_TERMINAL -> 9;
+                        case COMMIT_TERMINAL -> 11;
+                        default -> throw new AssertionError("Not a receipt-only action");
+                    };
+                    var known = receipt(request.getOriginal(), action).toBuilder();
+                    if (mode == 12) known.setIntentSha256(bytes("44".repeat(32)));
+                    response.setReceipt(known);
+                }
+                out.onNext(response.build());
+            } else {
+                out.onNext(ResolveQueryJournalResponse.newBuilder()
+                        .setReceipt(receipt(request.getOriginal(), 3)).build());
+            }
             out.onCompleted();
         }
 
