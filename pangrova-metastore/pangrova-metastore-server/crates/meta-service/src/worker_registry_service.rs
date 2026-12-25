@@ -10,7 +10,7 @@ use super::{anchor_service::{required,invalid,route,time},worker_registry_codec 
 const WIRE_MAX:usize=8*1024*1024;
 const WIRE_OVERHEAD:usize=16*1024;
 struct SavedList{session:WorkerListSession,certificate:[u8;32],requested_deadline:InstantValue,max_members:usize,max_bytes:usize}
-pub struct WorkerRegistryService{root:Arc<RunningGroup>,groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_slots:Arc<Semaphore>,lists:Arc<Mutex<BTreeMap<[u8;32],SavedList>>>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>}
+pub struct WorkerRegistryService{root:Arc<RunningGroup>,groups:Arc<BTreeMap<Vec<u8>,Arc<RunningGroup>>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_slots:Arc<Semaphore>,lists:Arc<Mutex<BTreeMap<[u8;32],SavedList>>>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>}
 impl WorkerRegistryService{
  pub fn new(root:Arc<RunningGroup>,groups:Vec<Arc<RunningGroup>>,max_groups:usize,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>)->io::Result<Self>{
   if groups.is_empty()||groups.len()>max_groups||list_max==0||list_max>1024||scan_bytes==0||admission.is_closed(){return Err(io::Error::other("invalid Worker service capacity"))}
@@ -18,7 +18,7 @@ impl WorkerRegistryService{
   if group_map.get(&root.placement().group_id).is_none_or(|g|!Arc::ptr_eq(g,&root)){return Err(io::Error::other("Worker root is not exact actual host owner"))}
   let lists=Arc::new(Mutex::new(BTreeMap::<[u8;32],SavedList>::new()));let weak=Arc::downgrade(&lists);let trusted=clock.clone();
   let _reaper=tokio::runtime::Handle::try_current().map_err(|_|io::Error::other("Worker session reaper runtime unavailable"))?.spawn(async move{let mut interval=tokio::time::interval(std::time::Duration::from_millis(250));loop{interval.tick().await;let Some(active)=weak.upgrade()else{break};if let Ok(mut m)=active.lock(){match trusted.now(){Err(_)=>m.clear(),Ok(now)=>m.retain(|_,v|v.session.cursor_deadline().check(now,None).is_ok())}};}});
-  Ok(Self{root,groups:group_map,clock,admission,list_slots:Arc::new(Semaphore::new(list_max)),lists,list_max,scan_bytes,seal})
+  Ok(Self{root,groups:Arc::new(group_map),clock,admission,list_slots:Arc::new(Semaphore::new(list_max)),lists,list_max,scan_bytes,seal})
  }
  fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.clock.now().map_err(|_|ReadFailure::Unavailable)?,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
  fn target(&self,r:&MetaScopeRoute)->Result<Arc<RunningGroup>,ReadFailure>{if r.scope_id!=WORKER_REGISTRY_SCOPE||r.cluster_incarnation!=self.root.placement().cluster_incarnation{return Err(ReadFailure::StaleRoute)}self.groups.get(&r.group_id).cloned().ok_or(ReadFailure::StaleRoute)}
@@ -96,7 +96,8 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
   let(tx,rx)=mpsc::channel(1);
   let prepared=async{let permit=self.admission.clone().try_acquire_owned().map_err(|_|ReadFailure::Unavailable)?;let d=self.deadline(absolute)?;let target=self.target(&r)?;Ok((permit,d,target))}.await;
   let(permit,d,target)=match prepared{Ok(v)=>v,Err(e)=>{tx.try_send(Ok(watch_error(e))).map_err(|_|Status::unavailable("watch response capacity"))?;return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(rx)))}};
-  let root=self.root.clone();let groups=self.groups.clone();let clock=self.clock.clone();let seal=self.seal.clone();
+  // Watch tasks share the immutable host roster; each page still resolves the current coordinator route.
+  let root=self.root.clone();let groups=Arc::clone(&self.groups);let clock=self.clock.clone();let seal=self.seal.clone();
   tokio::spawn(async move{
    let _permit=permit;let mut current=original;let mut parsed=cursor;
    loop{
