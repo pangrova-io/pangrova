@@ -11,12 +11,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import com.google.protobuf.CodedOutputStream;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
+import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
+import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
@@ -34,6 +38,7 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -181,6 +186,84 @@ final class SourcePublicationAuthorityClientTlsTest {
     }
 
     @Test
+    void originalTaskRegistrationValidatesExactRequestFramesAndReceiptAndSurfacesUnavailable() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var registration = registration(deadline);
+            var first = assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    api.registerOriginalTask(registration, workflow(deadline)));
+            assertEquals(5, first.receipt().getTaskProgress().getAction());
+            assertEquals(1, f.service.registrations.get());
+            assertEquals(32, f.service.last.getTaskRequest().size());
+            assertEquals(32, f.service.last.getAdmissionSeal().size());
+            assertEquals(32, f.service.last.getOriginalWriteBinding().size());
+            assertEquals(32, f.service.last.getAuthorizationReceiptSha256().size());
+            assertEquals(1, f.service.last.getWriteBindingFrame().getProvider());
+            assertEquals(2, f.service.last.getRequestFrame().getProvider());
+            assertEquals(registration.writeBindingFrame().revision().objectKey(),
+                    f.service.last.getWriteBindingFrame().getObjectKey());
+            assertEquals(registration.requestFrame().revision().versionId(),
+                    f.service.last.getRequestFrame().getVersionId());
+            assertEquals(2, f.service.last.getPartitionsCount());
+            assertEquals(0, f.service.last.getPartitions(0).getStage());
+            assertEquals(0, f.service.last.getPartitions(0).getPartition());
+            assertEquals(1, f.service.last.getPartitions(1).getStage());
+            assertEquals(2, f.service.last.getPartitions(1).getPartition());
+            assertEquals(deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS).getEpochSecond(),
+                    f.service.last.getAbsoluteDeadline().getEpochSecond());
+            assertEquals(deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS).getNano(),
+                    f.service.last.getAbsoluteDeadline().getNano());
+
+            f.service.mode = 1;
+            assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                    api.registerOriginalTask(registration, workflow(deadline)));
+            f.service.mode = 2;
+            var unavailable = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                    api.registerOriginalTask(registration, workflow(deadline)));
+            assertEquals(org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.NO_QUORUM,
+                    unavailable.reason());
+            f.service.mode = 3;
+            assertEquals(Status.Code.DATA_LOSS,
+                    assertThrows(StatusRuntimeException.class,
+                            () -> api.registerOriginalTask(registration, workflow(deadline)))
+                            .getStatus().getCode());
+            f.service.mode = 4;
+            assertEquals(Status.Code.DATA_LOSS,
+                    assertThrows(StatusRuntimeException.class,
+                            () -> api.registerOriginalTask(registration, workflow(deadline)))
+                            .getStatus().getCode());
+            f.service.mode = 5;
+            assertEquals(Status.Code.UNAVAILABLE,
+                    assertThrows(StatusRuntimeException.class,
+                            () -> api.registerOriginalTask(registration, workflow(deadline)))
+                            .getStatus().getCode());
+            f.service.mode = 0;
+            var replayed = assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    api.registerOriginalTask(registration, workflow(deadline)));
+            assertEquals(first.receipt(), replayed.receipt());
+            assertEquals(7, f.service.registrations.get());
+        }
+    }
+
+    private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(Instant deadline) {
+        var writeRef = new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+                "private/source-frames/" + "22".repeat(32) + "/1/logical/" + "33".repeat(32) + ".pb",
+                "write-version", 32), "33".repeat(32));
+        var requestRef = new ObjectRef(new ExactObjectRevision(StorageType.OSS, "44".repeat(32),
+                "private/source-frames/" + "22".repeat(32) + "/2/" + "55".repeat(32) + "/" + "66".repeat(32) + ".pb",
+                "request-version", 32), "66".repeat(32));
+        return new SourcePublicationAuthorityClient.OriginalTaskRegistration("execution", "task-1", "worker-a",
+                new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+                new byte[32], new byte[32], new byte[]{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
+                writeRef, requestRef, List.of(new SourcePublicationAuthorityClient.Partition(0, 0),
+                new SourcePublicationAuthorityClient.Partition(1, 2)),
+                deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+    }
+
+    @Test
     void nativeKnownReceiptAndResolutionNeverGrantPhysicalIoOrAcceptWrongAction() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(30);
@@ -227,7 +310,62 @@ final class SourcePublicationAuthorityClientTlsTest {
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         final AtomicInteger mutations = new AtomicInteger();
         final AtomicInteger resolutions = new AtomicInteger();
+        final AtomicInteger registrations = new AtomicInteger();
+        volatile RegisterOriginalSourceTaskRequest last;
         volatile int mode;
+
+        @Override
+        public void registerOriginalSourceTask(RegisterOriginalSourceTaskRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            registrations.incrementAndGet();
+            last = request;
+            if (mode == 5) {
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            if (mode == 1) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.newBuilder()
+                                .setReason(org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason
+                                        .PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
+            if (mode == 2) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.newBuilder()
+                                .setReason(org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason
+                                        .NO_QUORUM)).build());
+                out.onCompleted();
+                return;
+            }
+            var operation = registrationOperationId(request);
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(mode == 3 ? ByteString.copyFrom(new byte[32]) : operation)
+                    .setIntentSha256(ByteString.copyFromUtf8("i".repeat(32)))
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(7)
+                    .setTaskProgress(SourceTaskProgressOutcome.newBuilder()
+                            .setAction(mode == 4 ? 4 : 5)
+                            .setStateSha256(ByteString.copyFromUtf8("a".repeat(32)))).build();
+            out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
+            out.onCompleted();
+        }
+
+        private static ByteString registrationOperationId(RegisterOriginalSourceTaskRequest request) {
+            var digest = Sha256Digests.sha256();
+            digest.update("PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            try (var sink = new java.security.DigestOutputStream(
+                    java.io.OutputStream.nullOutputStream(), digest)) {
+                var coded = CodedOutputStream.newInstance(sink);
+                coded.useDeterministicSerialization();
+                request.writeTo(coded);
+                coded.flush();
+            } catch (java.io.IOException failure) {
+                throw new AssertionError(failure);
+            }
+            return ByteString.copyFrom(digest.digest());
+        }
 
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,

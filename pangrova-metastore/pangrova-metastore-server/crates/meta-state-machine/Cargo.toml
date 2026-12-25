@@ -10,4 +10,5 @@ meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature", 
 meta-storage = { path = "../meta-storage" }
 
 sha2.workspace = true
+prost.workspace = true
 rustls.workspace = true

@@ -4,7 +4,7 @@
 #[path="worker_execution_authority_raft.rs"]
 pub(crate) mod worker_execution_authority_raft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
 use meta_storage::{ReadView,Family};
 use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
@@ -91,6 +91,53 @@ pub(crate) async fn prepare(root:&ActualRaft,original:SourceAuthorityOriginal,ce
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(mut command,archive,limits)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>return Ok(Ok(SourceAuthorityPrepared::Known(r))),Ok(None)=>(),Err(e)=>return Ok(Err(e))}
+  if !meta_state_machine::source_custody_completion(&command.intent){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
+  if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
+  command.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);
+  if command.validate().is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+  Ok(Ok(SourceAuthorityPrepared::New(command)))
+ }).await?;Ok(cut.value)
+}
+/// Preflight one exact original SourceAuthority task selection through the
+/// same selected Coordinator actor, source state, receipt ledger and Raft
+/// command path. The raw canonical request/seal/write-binding are verified
+/// against current selected source/ACL/catalog/admission/worker/qualification
+/// state before the deterministic Register action is submitted.
+pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:MetaScopeRoute,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityPrepared,ReadFailure>{
+ let absolute=deadline.absolute;
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+  let(target,activation,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let g=selected.generation;
+  let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
+  let Some(raw)=view.read(Family::State,&state_model::receipt_budget_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source receipt budget missing")};
+  let(br,budget)=ReceiptBudget::decode(&raw).map_err(err)?;
+  let Some(raw)=view.read(Family::State,&state_model::archive_retention_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source archive policy missing")};
+  let(pr,policy)=ArchiveRetentionPolicy::decode(&raw).map_err(err)?;let limits=policy.limits(&budget).map_err(err)?;
+  let Some(raw)=view.read(Family::State,&state_model::archive_root_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source archive root missing")};
+  let(ar,archive)=ArchiveRoot::decode(&raw,limits).map_err(err)?;
+  if [br,pr,ar].iter().any(|n|*n>applied.index)||policy.scope_id!=scope||archive.scope_id!=scope{return inner.corrupt("source archive selected mismatch")}
+  if let Some(raw)=view.read(Family::Auxiliary,&state_model::receipt_key(g,scope,&request.operation_id).map_err(err)?).map_err(err)?{
+   let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
+   if value.operation_id().map_err(err)?!=request.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("source current receipt key/revision mismatch")}
+   let OperationReceipt::SourceAuthority(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
+   if !matches!(receipt.outcome,SourceOutcome::TaskProgress{action:5,..})||receipt.absolute_deadline!=absolute{return Ok(Err(ReadFailure::PermissionDenied))}
+   return Ok(Ok(SourceAuthorityPrepared::Known(receipt)));
+  }
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let prepared=match meta_state_machine::prepare_original_task_selection(view,g,applied,&target,&transport_actor,&request,observed,membership.clone(),inner.apply_limits,inner.crypto_provider()?)?{
+   Some(v)=>v,None=>return Ok(Err(ReadFailure::PermissionDenied)),
+  };
+  let(plan,task)=prepared;
+  let intent=SourceIntent::Task(meta_protocol::source_task_model::SourceTaskIntent{plan,
+   accepted_actor_certificate_sha256:certificate,action:meta_protocol::source_task_model::SourceTaskAction::Register{task:Box::new(task)}});
+  if intent.transport_subject().1!=certificate{return Ok(Err(ReadFailure::PermissionDenied))}
+  let mut command=SourceAuthorityCommand{route:target,operation_id:request.operation_id.clone(),absolute_deadline:absolute,intent,
+   intent_sha256:[0;32],observed_at:observed,activation_version:activation,archive_evidence:None,transport_actor};
+  command.intent_sha256=match command.digest(){Ok(v)=>v,Err(_)=>return Ok(Err(ReadFailure::PermissionDenied))};
+  if !meta_state_machine::qualify_source_transport(view,g,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{
+   return Ok(Err(ReadFailure::PermissionDenied))
+  }
   if !meta_state_machine::source_custody_completion(&command.intent){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
   if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
   command.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);

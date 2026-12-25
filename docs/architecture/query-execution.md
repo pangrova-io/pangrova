@@ -1123,12 +1123,20 @@ Private COPY submissions use the Worker mutual-TLS listener and carry the
 original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
 immutable task structure and plan checksum in Worker Java. When Meta hard
-membership is configured, admission first verifies the canonical original task
-seal through Meta's task-selection authority using the exact current Ready lease
-and binds the returned original control epoch; legacy deployments keep the control
-epoch handshake. The HTTP adapter retains the validated submission and its typed
-callback context together through
-task routing and Native task creation. Admission checks a compaction task against its
+membership is configured, the Coordinator first registers the exact original
+SourceAuthority task selection through the one selected Meta mTLS channel,
+uploading only the immutable logical write-binding and request frames to the
+configured source frame provider route and binding the canonical seal, Worker
+execution identity, execution owner fence and control epoch; MetaServer
+independently validates the original source, ACL, catalog, admission, subject,
+anchor, Worker qualification and frame policy before persisting the task
+plan/frames/partition/task. Worker admission then verifies the canonical
+original task seal through Meta's task-selection authority using the exact
+current Ready lease and binds the returned original control epoch; legacy
+deployments keep the control epoch handshake. Unavailable, denied, stale or
+mismatched coordinator-side selection fails closed before network dispatch. The
+HTTP adapter retains the validated submission and its typed callback context
+together through task routing and Native task creation. Admission checks a compaction task against its
 JVM preparation grant. Relational execution and callbacks crossing JNI require a
 positive Native memory grant. For retained reads, admission checks the
 reader against the whole task, including the physical source projection and the

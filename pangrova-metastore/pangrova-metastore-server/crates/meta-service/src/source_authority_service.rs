@@ -2,6 +2,7 @@
 //! clock/activation or archive proof. An entered response is emitted only by
 //! the genuinely new original operation; exact receipt replay cannot reenter.
 use std::sync::Arc;
+use sha2::{Digest,Sha256};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
@@ -48,6 +49,25 @@ fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceip
 fn unavailable(reason:i32)->wire::SourceAuthorityUnavailable{wire::SourceAuthorityUnavailable{reason}}
 fn failure(f:ReadFailure)->wire::SourceAuthorityUnavailable{unavailable(match f{ReadFailure::NoQuorum=>7,ReadFailure::StaleRoute=>1,ReadFailure::PermissionDenied=>2,ReadFailure::DeadlineExceeded=>8,ReadFailure::Unavailable=>10})}
 fn rejected(r:SourceAuthorityRejection)->wire::SourceAuthorityUnavailable{unavailable(match r{SourceAuthorityRejection::StaleRoute=>1,SourceAuthorityRejection::PermissionDenied=>2,SourceAuthorityRejection::Conflict=>3,SourceAuthorityRejection::Capacity=>4,SourceAuthorityRejection::Unsupported=>5,SourceAuthorityRejection::ClockRegression=>6})}
+pub(crate) const MAX_REGISTER_ORIGINAL_TASK_BYTES:usize=meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES;
+fn registration_operation_id(request:&wire::RegisterOriginalSourceTaskRequest)->[u8;32]{
+ use prost::Message;
+ let mut digest=Sha256::new();digest.update(b"PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0");
+ digest.update(request.encode_to_vec());digest.finalize().into()
+}
+fn task_frame_reference(w:wire::OriginalTaskFrameReference)->Result<meta_protocol::immutable_root_ref::ImmutableObjectRef,Status>{
+ use meta_protocol::immutable_root_ref::{ImmutableObjectRef,ObjectProvider};
+ let provider=match w.provider{1=>ObjectProvider::S3,2=>ObjectProvider::Oss,_=>return Err(invalid("exact original task frame provider"))};
+ if w.scope_sha256.len()!=32||w.content_sha256.len()!=32||w.size_bytes==0||w.size_bytes>meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES{
+  return Err(invalid("original task frame reference bound"))
+ }
+ let scope:[u8;32]=w.scope_sha256.try_into().map_err(|_|invalid("original task frame scope"))?;
+ let content:[u8;32]=w.content_sha256.try_into().map_err(|_|invalid("original task frame content"))?;
+ let size=i64::try_from(w.size_bytes).map_err(|_|invalid("original task frame size"))?;
+ let reference=ImmutableObjectRef{provider,scope_sha256:scope,object_key:w.object_key,version_id:w.version_id,size_bytes:size,content_sha256:content};
+ reference.validate(meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES).map_err(|_|invalid("original task frame reference"))?;
+ Ok(reference)
+}
 pub struct SourceAuthorityService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
 impl SourceAuthorityService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,maximum_concurrent:usize)->std::io::Result<Self>{if maximum_concurrent==0||maximum_concurrent>64{return Err(std::io::Error::other("invalid source authority admission"))}Ok(Self{root,clock,admission:Arc::new(Semaphore::new(maximum_concurrent))})}
@@ -145,9 +165,69 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    }
   }}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:Some(result)}))
  }
+ async fn register_original_source_task(&self,request:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
+  use wire::source_authority_mutation_response::Result as R;
+  use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding},
+   source_task_model::OriginalTaskSelectionRequest};
+  use prost::Message;
+  let certificate=certificate(&request)?;
+  let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let mut w=request.into_inner();
+  if w.encoded_len()>MAX_REGISTER_ORIGINAL_TASK_BYTES{return Err(Status::resource_exhausted("source task registration bound"))}
+  let operation_id=registration_operation_id(&w);
+  let route=route(required(w.route.take(),"exact original source route")?)?;
+  let absolute=time(required(w.absolute_deadline.take(),"exact original task deadline")?)?;
+  if w.execution_id.is_empty()||w.execution_id.len()>128||w.task_id.is_empty()||w.task_id.len()>128||w.worker_id.is_empty()||w.worker_id.len()>128{
+   return Err(invalid("original task selection selector"))
+  }
+  let max_frame=meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES;
+  if w.task_request.is_empty()||w.task_request.len() as u64>max_frame||w.admission_seal.is_empty()||w.admission_seal.len()>64*1024||
+   w.original_write_binding.is_empty()||w.original_write_binding.len() as u64>max_frame{
+   return Err(invalid("original task selection frame bound"))
+  }
+  let task_request=TaskRequest::decode(w.task_request.as_slice()).map_err(|_|invalid("malformed original task request"))?;
+  let seal=TaskAdmissionSealRequest::decode(w.admission_seal.as_slice()).map_err(|_|invalid("malformed original task seal"))?;
+  let binding=WriteOutputBinding::decode(w.original_write_binding.as_slice()).map_err(|_|invalid("malformed original write binding"))?;
+  if task_request.encode_to_vec()!=w.task_request||seal.encode_to_vec()!=w.admission_seal||binding.encode_to_vec()!=w.original_write_binding{
+   return Err(invalid("noncanonical original task selection bytes"))
+  }
+  let attempt=task_request.attempt.as_ref().ok_or_else(||invalid("missing original task attempt"))?;
+  if attempt.query_or_job_id!=w.execution_id||attempt.task_id!=w.task_id{return Err(invalid("original task selection differs from request attempt"))}
+  if seal.attempt.as_ref()!=Some(attempt)||seal.deadline_epoch_ms!=task_request.deadline_epoch_ms{return Err(invalid("original task seal differs from request"))}
+  let expected_ms=absolute.epoch_second.checked_mul(1000).and_then(|v|v.checked_add(i64::from(absolute.nano/1_000_000)));
+  if absolute.nano%1_000_000!=0||expected_ms!=Some(i64::try_from(task_request.deadline_epoch_ms).map_err(|_|invalid("original task deadline"))?) {
+   return Err(invalid("original task selection deadline differs from request deadline"))
+  }
+  let write_binding_frame=task_frame_reference(required(w.write_binding_frame.take(),"original write binding frame")?)?;
+  let request_frame=task_frame_reference(required(w.request_frame.take(),"original request frame")?)?;
+  let write_sha:[u8;32]=Sha256::digest(&w.original_write_binding).into();
+  let request_sha:[u8;32]=Sha256::digest(&w.task_request).into();
+  if write_binding_frame.content_sha256!=write_sha||write_binding_frame.size_bytes!=w.original_write_binding.len() as i64||
+   request_frame.content_sha256!=request_sha||request_frame.size_bytes!=w.task_request.len() as i64{
+   return Err(invalid("original task frame reference differs from exact content"))
+  }
+  let mut auth=[0u8;32];
+  if w.authorization_receipt_sha256.len()!=32{return Err(invalid("original authorization receipt digest length"))}
+  auth.copy_from_slice(&w.authorization_receipt_sha256);
+  let mut partitions=Vec::with_capacity(w.partitions.len());
+  for p in &w.partitions{partitions.push((p.stage,p.partition));}
+  let original=OriginalTaskSelectionRequest{operation_id:operation_id.to_vec(),execution_id:w.execution_id,task_id:w.task_id,
+   worker_id:w.worker_id,raw_request:w.task_request,raw_seal:w.admission_seal,raw_write_binding:w.original_write_binding,
+   write_binding_frame,request_frame,authorization_receipt_sha256:auth,partitions};
+  if original.validate_selector().is_err(){return Err(invalid("invalid original task selection selector"))}
+  let result=async{
+   let d=self.deadline(absolute)?;
+   match self.root.register_original_source_task(route,original,certificate,d,self.clock.clone()).await?{
+    TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
+    TypedResponse::SourceAuthorityRejected{reason,..}=>Ok(R::Unavailable(rejected(reason))),
+    TypedResponse::NotAdmitted{..}=>Ok(R::Unavailable(unavailable(4))),
+    TypedResponse::ArchiveUnavailable{..}=>Ok(R::Unavailable(unavailable(9))),
+    _=>Err(ReadFailure::Unavailable),
+   }
+  }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));
+  Ok(Response::new(wire::SourceAuthorityMutationResponse{result:Some(result)}))
+ }
 }
-
-
 // The exact original typed source intents may require the existing source body
 // limit. TLS self identity is a small ordinary request, and is bounded by the
 // generated decoder before message allocation/handler entry instead.
@@ -156,18 +236,20 @@ use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,ht
 use wire::source_authority_service_server::{SourceAuthorityService as SourceRpc,SourceAuthorityServiceServer};
 const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const SQL_SESSION_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
+const REGISTER_TASK_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES:usize=16*1024;
-pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>}
-impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone()}}}
+pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
+impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone(),register:self.register.clone()}}}
 impl<T:SourceRpc> SourceAuthorityTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
  ordinary:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
- source:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
+ source:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
+ register:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES).max_encoding_message_size(ORDINARY_BYTES),
 }}}
 impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'static str=<SourceAuthorityServiceServer<T> as NamedService>::NAME;}
 impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
- fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else{self.source.call(req)}}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
 }
 #[cfg(test)]mod transport_tests{
  use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
@@ -179,6 +261,7 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   async fn read_source_query_admission(&self,_:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn read_source_sql_session(&self,_:Request<wire::ReadSourceSqlSessionRequest>)->Result<Response<wire::ReadSourceSqlSessionResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:None}))}
   async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
+ async fn register_original_source_task(&self,_:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::SourceAuthorityMutationResponse{result:None}))}
  }
  #[tokio::test]async fn source_self_actor_ordinary_limit_precedes_generated_handler(){
   let entered=Arc::new(AtomicUsize::new(0));let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let(stop,stopped)=oneshot::channel();
@@ -189,6 +272,25 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   client.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),1);
   let oversized=wire::ReadSourceSqlSessionRequest{tenant:"a".repeat(ORDINARY_BYTES+1),..Default::default()};let status=client.read_source_sql_session(oversized).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),1);
   client.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),2);
+  drop(client);let _=stop.send(());task.await.unwrap().unwrap();
+ }
+ #[test]fn original_task_operation_id_binds_the_complete_unmodified_request(){
+  use prost::Message;
+  let mut request=wire::RegisterOriginalSourceTaskRequest{execution_id:"execution".into(),task_id:"task".into(),worker_id:"worker".into(),
+   task_request:vec![1,2,3],admission_seal:vec![4,5],original_write_binding:vec![6,7],authorization_receipt_sha256:vec![8;32],
+   route:Some(wire::ReadRoute{scope_id:vec![9;8],directory_revision:Some(4),..Default::default()}),..Default::default()};
+  let expected={let mut digest=Sha256::new();digest.update(b"PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0");digest.update(request.encode_to_vec());let v:[u8;32]=digest.finalize().into();v};
+  assert_eq!(registration_operation_id(&request),expected);
+  request.execution_id="other".into();assert_ne!(registration_operation_id(&request),expected);
+ }
+ #[tokio::test]async fn original_task_registration_routes_exact_bound_and_rejects_oversize(){
+  let entered=Arc::new(AtomicUsize::new(0));let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let(stop,stopped)=oneshot::channel();
+  let task=tokio::spawn(tonic::transport::Server::builder().add_service(SourceAuthorityTransport::new(Probe{entered:entered.clone()})).serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener),async{let _=stopped.await;}));
+  let mut client=wire::source_authority_service_client::SourceAuthorityServiceClient::connect(format!("http://{address}")).await.unwrap().max_encoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES+1024*1024);
+  let ordinary=wire::RegisterOriginalSourceTaskRequest{task_request:vec![1;32*1024],..Default::default()};
+  client.register_original_source_task(ordinary).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),1,"register path accepts its larger exact body");
+  let oversized=wire::RegisterOriginalSourceTaskRequest{task_request:vec![1;MAX_REGISTER_ORIGINAL_TASK_BYTES],..Default::default()};
+  let status=client.register_original_source_task(oversized).await.unwrap_err();assert_ne!(status.code(),tonic::Code::Ok);assert_eq!(entered.load(Ordering::SeqCst),1,"oversize register body never enters handler");
   drop(client);let _=stop.send(());task.await.unwrap().unwrap();
  }
 }

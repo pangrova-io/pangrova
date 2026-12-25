@@ -16,7 +16,8 @@ public final class MetaPrivateObjectRouteSettings {
     /** Distinct original private credentials and namespace; no cross-role fallback. */
     public enum Purpose {
         BACKUP_PROVIDER("meta.backup-provider.storage."),
-        CATALOG_CONFIG_PROVIDER("meta.catalog-config-provider.storage.");
+        CATALOG_CONFIG_PROVIDER("meta.catalog-config-provider.storage."),
+        SOURCE_FRAME_PROVIDER("meta.source-frame-provider.storage.");
 
         private final String prefix;
 

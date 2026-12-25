@@ -103,12 +103,30 @@ assignment path. Tenant-limited and quality-read execution-anchor admission
 remains unavailable in Meta mode and fails closed because the Meta
 execution-owner protocol does not model PostgreSQL tenant slots or parent links.
 
-Meta Worker task dispatch also fails closed until original SourceAuthority task
-selection records are provisioned. The Coordinator derives and validates the
-canonical task-admission seal and installs the exact task-selection boundary
-before network dispatch, but no production registrar for the required original
-source, plan, admission and frame records exists yet; tasks are refused before
-dispatch instead of being sent without Meta selection.
+Meta Worker task dispatch uses the production original SourceAuthority task
+selection registrar on the same selected mTLS channel. Before any HTTP task
+submission, the Coordinator validates the canonical task-admission seal, exact
+Worker execution identity, current process owner fence, execution-route control
+epoch, exact retained issued task request, and deadline. For an original eager
+INSERT write task it resolves the admitted unissued write binding, exact eager
+INSERT authorization receipt and complete issued partition roster from the
+Coordinator write/task trackers, and requires the exact versioned source frame
+provider route under `meta.source-frame-provider.storage.*` (provider, scope,
+and key prefix must match the signed source qualification frame provider
+policy, and the route must support reserved writes plus exact versioned reads).
+It uploads the unissued write binding (`logical`) and canonical task request
+(`request`) as immutable frames to deterministic keys on that route and submits
+them, with the exact canonical request/seal bytes, through
+`SourceAuthorityService.RegisterOriginalSourceTask` on the selected channel.
+MetaServer independently verifies the canonical bytes, current source head,
+catalog, ACL, admission, subject, execution anchor, Worker qualification and
+frame provider policy, then persists the original task plan, logical/request
+frames, issued partition and task records through the original SourceAuthority
+task command. An exact duplicate returns the original receipt without mutation;
+conflicting existing records, stale or mismatched owner/Worker/control epoch,
+unavailable/denied responses, missing provider route, read/other write shapes
+and failed frame readback all fail closed before dispatch. No legacy path,
+synthetic record or fallback provider is used.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -125,6 +143,7 @@ dispatch instead of being sent without Meta selection.
 | `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
 | `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
 | `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
+| `meta.source-frame-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to upload immutable original SourceAuthority logical/request task frames; required before original task dispatch |
 
 
 ## Exact Stage imports

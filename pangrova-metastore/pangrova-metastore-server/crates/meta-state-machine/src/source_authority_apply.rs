@@ -518,6 +518,7 @@ pub fn qualify_source_transport(
    let p=&i.plan.authority;let Ok(lance)=p.source.lance()else{no!()};if !require_write(&mut selected,lance,&p.principal,&owner(&p.execution,&p.owner,&p.owner_incarnation,p.fence,p.coordinator_certificate_sha256,p.coordinator_enrollment_revision),target,now)?||!require_task_subject(&mut selected,p,target,now)?{no!()}
    let worker=match &i.action{
     SourceTaskAction::Issue{task}=>Some((task.worker.clone(),true)),
+    SourceTaskAction::Register{task}=>{if task.require_plan(&i.plan).is_err(){no!()}Some((task.worker.clone(),true))},
     SourceTaskAction::Finish{task_id,..}=>{let Some(SourceCell::Task(t))=selected.source(source_publication_model::original_task_key(g,&p.execution,task_id).map_err(err)?)?else{no!()};Some((t.worker,false))},
     _=>None
    };
@@ -574,6 +575,136 @@ pub fn qualify_source_transport(
  }
  Ok(!selected.exhausted)
 }
+
+/// Exact original task-selection verification outside replicated apply. Raw
+/// canonical TaskRequest, TaskAdmissionSealRequest and unissued WriteOutputBinding
+/// bytes are accepted only after every current original source, ACL, catalog,
+/// admission, subject, execution anchor, qualification and Worker check passes.
+/// The derived plan/task enter the existing deterministic registration action.
+pub fn prepare_original_task_selection(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,
+ route:&MetaScopeRoute,transport:&meta_protocol::source_transport_model::SourceTransportActor,
+ request:&meta_protocol::source_task_model::OriginalTaskSelectionRequest,
+ now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,
+ limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<(meta_protocol::source_task_model::OriginalSourceTaskPlan,meta_protocol::source_task_model::OriginalSourceTask)>>{
+ use meta_protocol::original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding,write_output_binding::Binding};
+ use meta_protocol::source_publication_model::SourceIdentity;
+ use meta_protocol::source_acl_model::TableIdentity;
+ use meta_protocol::source_task_model::{OriginalTaskOwner,OriginalTaskSource,OriginalSourceTaskPlan,TaskFrameRole,CurrentSourceTask};
+ use meta_protocol::worker_model::{WorkerIdentity,WorkerRegistrationRecord,WorkerLeaseRecord};
+ use prost::Message; use sha2::Digest;
+ macro_rules! no{()=>{return Ok(None)}}
+ if request.validate_selector().is_err(){no!()}
+ let max_frame=meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES;
+ if request.raw_request.is_empty()||request.raw_request.len() as u64>max_frame||
+  request.raw_seal.is_empty()||request.raw_seal.len()>64*1024||
+  request.raw_write_binding.is_empty()||request.raw_write_binding.len() as u64>max_frame{no!()}
+ let raw_request=TaskRequest::decode(request.raw_request.as_slice()).map_err(|_| err("noncanonical original task request bytes"))?;
+ let raw_seal=TaskAdmissionSealRequest::decode(request.raw_seal.as_slice()).map_err(|_| err("noncanonical original task seal bytes"))?;
+ let raw_write=WriteOutputBinding::decode(request.raw_write_binding.as_slice()).map_err(|_| err("noncanonical original write binding bytes"))?;
+ if raw_request.encode_to_vec()!=request.raw_request||raw_seal.encode_to_vec()!=request.raw_seal||
+  raw_write.encode_to_vec()!=request.raw_write_binding{no!()}
+ let Some(attempt)=raw_request.attempt.as_ref() else{no!()};
+ if attempt.query_or_job_id!=request.execution_id||attempt.task_id!=request.task_id{no!()}
+ if raw_seal.attempt.as_ref()!=Some(attempt)||raw_seal.deadline_epoch_ms!=raw_request.deadline_epoch_ms{no!()}
+ let now_ms=i128::from(now.epoch_second)*1000+i128::from(now.nano/1_000_000);
+ if raw_request.deadline_epoch_ms==0||i128::from(raw_request.deadline_epoch_ms)<=now_ms{no!()}
+ let Some(owner)=attempt.execution_owner.as_ref() else{no!()};
+ if owner.owner_id.is_empty()||owner.owner_incarnation.is_empty()||owner.fencing_token==0||owner.fencing_token>i64::MAX as u64{no!()}
+ let Some(worker_identity)=attempt.worker_execution_identity.as_ref() else{no!()};
+ let Some(sec)=raw_request.security.as_ref() else{no!()};
+ if sec.tenant_id.is_empty()||sec.principal.is_empty(){no!()}
+ let Some(write)=raw_request.execution_options.as_ref().and_then(|e|e.write.as_ref()) else{no!()};
+ if write.write_mode!="INSERT"||write.target_table.is_empty(){no!()}
+ let Some(bound)=write.output_binding.as_ref().and_then(|b|b.binding.as_ref()) else{no!()};
+ let Binding::Lance(bound)=bound else{no!()};
+ let Some(original)=raw_write.binding.as_ref() else{no!()};
+ let Binding::Lance(original)=original else{no!()};
+ if original.original_input_task.is_some()||original.ordinary_file.is_some()||!original.ordinary_file_vectors.is_empty(){no!()}
+ let Some(base)=original.base_snapshot.as_ref() else{no!()};
+ let Some(catalog_ref)=original.catalog.as_ref() else{no!()};
+ if base.exact_revision_scope_sha256.len()!=32||base.table_id.is_empty()||base.dataset_uri.is_empty()||
+  base.table_generation==0||catalog_ref.catalog_incarnation_id.is_empty()||catalog_ref.catalog_revision==0{no!()}
+ let Some(allocation)=original.original_input_allocation.as_ref() else{no!()};
+ if bound.original_input_task.is_none(){no!()}
+ let mut target_parts=write.target_table.split('.');
+ let(Some(catalog_name),Some(schema_name),Some(table_name),None)=(target_parts.next(),target_parts.next(),target_parts.next(),target_parts.next()) else{no!()};
+ if catalog_name.is_empty()||schema_name.is_empty()||table_name.is_empty()||catalog_ref.catalog_name!=catalog_name{no!()}
+ let exact_storage:[u8;32]=base.exact_revision_scope_sha256.as_slice().try_into().map_err(|_| err("exact source scope digest length"))?;
+ let source=SourceIdentity{table:TableIdentity{tenant:sec.tenant_id.clone(),catalog:catalog_name.to_owned(),
+  schema:schema_name.to_owned(),table:table_name.to_owned()},table_id:base.table_id.clone(),dataset_uri:base.dataset_uri.clone(),
+  generation:base.table_generation,deployment_incarnation:catalog_ref.catalog_incarnation_id.clone(),
+  deployment_revision:catalog_ref.catalog_revision,exact_storage_scope_sha256:exact_storage};
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,
+  max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+  exhausted:false,membership,applied};
+ let Some(SourceCell::Head(head))=selected.source(source_publication_model::source_head_key(g,&source).map_err(err)?)? else{no!()};
+ if head.source!=source||head.accepted.is_none(){no!()}
+ let Some((execution_route,_))=selected.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)? else{no!()};
+ let Some(anchor)=selected.original_execution_anchor(&request.execution_id,&owner.owner_id,&owner.owner_incarnation,owner.fencing_token as i64)? else{no!()};
+ let Some(acl)=load_acl(&mut selected,&source.table.tenant,&sec.principal)? else{no!()};
+ let refs=acl.refs();let current_acl=acl.view(&refs);
+ if current_acl.require_insert(&sec.principal,&source.table).is_err(){no!()}
+ if !selected.coordinator_owner(transport.certificate_sha256,transport.enrollment_revision,&owner.owner_id,&owner.owner_incarnation,route,now)?{no!()}
+ let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&source.table.catalog).map_err(err)?)? else{no!()};
+ let Some(admission)=selected.admission(request.execution_id.as_bytes())? else{no!()};
+ let Some(subject)=load_subject(&mut selected,request.execution_id.as_bytes())? else{no!()};
+ let issuer=subject.current(route,now)?;
+ if issuer.require(route,&subject.subject).is_err()||subject.subject.tenant!=source.table.tenant||subject.subject.principal!=sec.principal{no!()}
+ let stable=source.stable_scope(&head.schema_sha256).map_err(err)?;
+ let worker_identity=WorkerIdentity{worker_id:request.worker_id.clone(),admission_domain_id:worker_identity.admission_domain_id.clone(),incarnation_id:worker_identity.incarnation_id.clone()};
+ if worker_identity.worker_id.is_empty()||worker_identity.admission_domain_id.is_empty()||worker_identity.incarnation_id.is_empty(){no!()}
+ let Some(registration_raw)=selected.get(worker_model::registration_key(g,WORKER_REGISTRY_SCOPE,&worker_identity).map_err(err)?)? else{no!()};
+ let registration=WorkerRegistrationRecord::decode(&registration_raw).map_err(err)?;
+ let Some(lease_raw)=selected.get(worker_model::lease_key(g,WORKER_REGISTRY_SCOPE,&worker_identity).map_err(err)?)? else{no!()};
+ let lease=WorkerLeaseRecord::decode(&lease_raw).map_err(err)?;
+ let member=WorkerMember::join_records(registration,lease).map_err(err)?;
+ if member.registration.identity!=worker_identity{no!()}
+ let Some(process_raw)=selected.get(root_directory_model::RootActorProcess::worker_identity_key(g,&worker_identity).map_err(err)?)? else{no!()};
+ let(process_revision,process)=RootActorProcess::decode(&process_raw).map_err(err)?;prior(process_revision,selected.previous)?;
+ let Some(actor_raw)=selected.get(root_directory_model::actor_enrollment_key(g,process.certificate_sha256).map_err(err)?)? else{no!()};
+ let(enrollment_revision,enrollment)=RootActorEnrollment::decode(&actor_raw).map_err(err)?;
+ if !selected.actor_process(&enrollment,enrollment_revision)?{no!()}
+ let worker=StageWorker{fence:member.fence.clone(),certificate_sha256:process.certificate_sha256,enrollment_revision,registration_revision:member.registration_revision};
+ let Some(selected_worker)=selected.stage_worker(&worker,stable,route,now,provider)? else{no!()};
+ let qualification=selected_worker.qualification.clone();
+ let logical_target=meta_protocol::immutable_root_ref::ImmutableObjectTarget{provider:request.write_binding_frame.provider,
+  scope_sha256:request.write_binding_frame.scope_sha256,object_key:request.write_binding_frame.object_key.clone(),
+  size_bytes:request.write_binding_frame.size_bytes,content_sha256:request.write_binding_frame.content_sha256};
+ qualification.frame_provider.require_task_target(&OriginalTaskOwner{
+  source:OriginalTaskSource::Lance(source.clone()),execution_scope:meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+  execution:request.execution_id.clone(),principal:sec.principal.clone(),owner:owner.owner_id.clone(),owner_incarnation:owner.owner_incarnation.clone(),
+  fence:owner.fencing_token as i64,coordinator_certificate_sha256:transport.certificate_sha256,coordinator_enrollment_revision:transport.enrollment_revision,
+  query_admission_sha256:admission.commitment().map_err(err)?,authorization_receipt_sha256:request.authorization_receipt_sha256,
+  base_head_revision:head.head_revision,base_version:head.version,base_schema_sha256:head.schema_sha256},&TaskFrameRole::Logical,&logical_target).map_err(|_|err("logical source frame differs from qualification policy"))?;
+ let request_role=TaskFrameRole::Request{stage:attempt.stage_id,partition:attempt.partition_id,task:attempt.task_id.clone()};
+ let request_target=meta_protocol::immutable_root_ref::ImmutableObjectTarget{provider:request.request_frame.provider,
+  scope_sha256:request.request_frame.scope_sha256,object_key:request.request_frame.object_key.clone(),
+  size_bytes:request.request_frame.size_bytes,content_sha256:request.request_frame.content_sha256};
+ let authority=OriginalTaskOwner{source:OriginalTaskSource::Lance(source.clone()),
+  execution_scope:meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),execution:request.execution_id.clone(),
+  principal:sec.principal.clone(),owner:owner.owner_id.clone(),owner_incarnation:owner.owner_incarnation.clone(),fence:owner.fencing_token as i64,
+  coordinator_certificate_sha256:transport.certificate_sha256,coordinator_enrollment_revision:transport.enrollment_revision,
+  query_admission_sha256:admission.commitment().map_err(err)?,authorization_receipt_sha256:request.authorization_receipt_sha256,
+  base_head_revision:head.head_revision,base_version:head.version,base_schema_sha256:head.schema_sha256};
+ qualification.frame_provider.require_task_target(&authority,&request_role,&request_target).map_err(|_|err("request source frame differs from qualification policy"))?;
+ if !request.partitions.contains(&(attempt.stage_id,attempt.partition_id)){no!()}
+ let logical_allocation_sha256:[u8;32]=sha2::Sha256::digest(allocation.encode_to_vec()).into();
+ let plan=OriginalSourceTaskPlan{authority,logical_allocation_sha256,original_write_binding:request.write_binding_frame.clone(),partitions:request.partitions.clone()};
+ let current=CurrentSourceTask{head:&head,route,execution_route:&execution_route,acl:current_acl,catalog:&catalog,anchor:&anchor,
+  admission:&admission,current_at:now,coordinator_certificate_sha256:transport.certificate_sha256,coordinator_enrollment_revision:transport.enrollment_revision};
+ let selected_worker_view=selected_worker.current(route,now);
+ let task=meta_protocol::source_task_model::verify_original_task_issue(&plan,&current,&selected_worker_view,worker,
+  request.request_frame.clone(),&request.raw_request,&request.raw_seal,&request.raw_write_binding)
+  .map_err(|_|err("original task selection differs from verified request"))?;
+ if task.execution!=request.execution_id||task.task_id!=request.task_id||task.stage<0||task.partition<0||task.require_plan(&plan).is_err(){no!()}
+ let seal_sha:[u8;32]=sha2::Sha256::digest(&request.raw_seal).into();
+ if task.exact_request!=request.request_frame||task.admission_seal_sha256!=seal_sha{no!()}
+ Ok(Some((plan,task)))
+}
+
 /// Call only from the sole typed_apply before generic hot replay. Source
 /// public ACCEPT must recheck original current ACL even if exact receipt exists.
 pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_model::PersistedLogId>,applied:meta_protocol::storage_model::PersistedLogId,cmd:&SourceAuthorityCommand,batch:&mut AtomicBatch,limits:super::typed_apply::ApplyLimits,snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<TypedResponse>{
@@ -749,7 +880,7 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    }
   }
   SourceIntent::Task(i)=>{
-   use meta_protocol::source_task_model::{SourceTaskAction,CurrentSourceTask,CurrentTaskCommand,TaskFrameRole};
+   use meta_protocol::source_task_model::{SourceTaskAction,CurrentSourceTask,CurrentTaskCommand,CurrentTaskRegistration,TaskFrameRole};
    let p=&i.plan;let Ok(lance)=p.source.lance()else{deny!()};
    let Some(acl)=load_acl(&mut selected,&lance.table.tenant,&p.principal)?else{deny!()};
    let refs=acl.refs();let current_acl=acl.view(&refs);
@@ -765,6 +896,33 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let Some(subject)=load_subject(&mut selected,p.execution.as_bytes())?else{deny!()};
    let issuer=subject.current(&route,clock)?;
    if issuer.require(&route,&subject.subject).is_err()||subject.subject.tenant!=lance.table.tenant||subject.subject.principal!=p.principal{deny!()}
+   if let SourceTaskAction::Register{task:registered}=&i.action{
+    let stable=lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
+    let Some(qualification)=selected.qualification(stable,provider)?else{deny!()};
+    let Some(worker)=selected.stage_worker(&registered.worker,stable,&route,clock,provider)?else{deny!()};
+    let existing_plan=match selected.source(source_publication_model::original_task_plan_key(g,&p.execution).map_err(err)?)?{
+     None=>None,Some(SourceCell::TaskPlan(v))=>Some(v),_=>return Err(err("source original task plan wrong kind"))};
+    let existing_task=match selected.source(source_publication_model::original_task_key(g,&p.execution,&registered.task_id).map_err(err)?)?{
+     None=>None,Some(SourceCell::Task(v))=>Some(v),_=>return Err(err("original source issued task wrong kind"))};
+    let existing_partition=match selected.source(source_publication_model::original_task_partition_key(g,&p.execution,registered.stage,registered.partition).map_err(err)?)?{
+     None=>None,Some(SourceCell::TaskPartition(v))=>Some(v),_=>return Err(err("original source task partition wrong kind"))};
+    let logical_role=TaskFrameRole::Logical;
+    let logical_frame=match selected.source(source_publication_model::original_task_frame_key(g,&p.execution,&logical_role).map_err(err)?)?{
+     None=>None,Some(SourceCell::TaskFrame(v))=>Some(v),_=>return Err(err("original task immutable frame wrong kind"))};
+    let request_role=TaskFrameRole::Request{stage:registered.stage,partition:registered.partition,task:registered.task_id.clone()};
+    let request_frame=match selected.source(source_publication_model::original_task_frame_key(g,&p.execution,&request_role).map_err(err)?)?{
+     None=>None,Some(SourceCell::TaskFrame(v))=>Some(v),_=>return Err(err("original task immutable frame wrong kind"))};
+    let journal=match selected.source(source_publication_model::original_journal_key(g,&p.execution).map_err(err)?)?{
+     None=>None,Some(SourceCell::Journal(v))=>Some(v),_=>return Err(err("source original elected journal wrong kind"))};
+    let current=CurrentSourceTask{head:&head,route:&route,execution_route:&execution_route,acl:current_acl,catalog:&catalog,anchor:&anchor,admission:&admission,
+     current_at:clock,coordinator_certificate_sha256:p.coordinator_certificate_sha256,coordinator_enrollment_revision:p.coordinator_enrollment_revision};
+    let facts=CurrentTaskRegistration{current:&current,worker:worker.current(&route,clock),signed_source:&qualification,
+     selected_plan:existing_plan.as_ref(),selected_task:existing_task.as_ref(),selected_partition:existing_partition.as_ref(),
+     logical_frame:logical_frame.as_ref(),request_frame:request_frame.as_ref(),journal:journal.as_ref()};
+    let decision=gate_here!();let old=old_receipt(&decision)?;
+    let Ok((plan,receipt))=cmd.plan_task_registration(&facts,old,revision,activation)else{deny!()};
+    Mutation{changes:source_rows(g,revision,plan.cells)?,receipt,entered_now:plan.entered_now}
+   }else{
    let plan=match selected.source(source_publication_model::original_task_plan_key(g,&p.execution).map_err(err)?)?{
     None=>None,Some(SourceCell::TaskPlan(plan))=>Some(plan),_=>return Err(err("source original task plan wrong kind"))};
    let journal=match selected.source(source_publication_model::original_journal_key(g,&p.execution).map_err(err)?)?{
@@ -792,12 +950,14 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
       if index.require_task(&t).is_err(){deny!()}roster.push(t);
      }
     },
+    SourceTaskAction::Register{..}=>return Err(err("original source task registration is not an issue transition")),
    }
    let frame_role=match &i.action{
     SourceTaskAction::FreezePlan=>Some(TaskFrameRole::Logical),
     SourceTaskAction::Issue{task:t}=>Some(TaskFrameRole::Request{stage:t.stage,partition:t.partition,task:t.task_id.clone()}),
     SourceTaskAction::Finish{..}=>task.as_ref().map(|t|TaskFrameRole::Winner{stage:t.stage,partition:t.partition,task:t.task_id.clone()}),
     SourceTaskAction::Elect{..}=>None,
+    SourceTaskAction::Register{..}=>return Err(err("original source task registration is not a frame transition")),
    };
    let frame=if let Some(role)=&frame_role{
     match selected.source(source_publication_model::original_task_frame_key(g,&p.execution,role).map_err(err)?)?{
@@ -811,6 +971,7 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let decision=gate_here!();let old=old_receipt(&decision)?;
    let Ok((plan,receipt))=cmd.plan_task(&facts,old,revision,activation)else{deny!()};
    Mutation{changes:source_rows(g,revision,plan.cells)?,receipt,entered_now:plan.entered_now}
+   }
   }
   SourceIntent::TaskFrame(i)=>{
    use meta_protocol::source_task_model::CurrentTaskFrame;
@@ -1284,4 +1445,57 @@ mod physical_authority_tests {
   assert!(!verify(cfg_cert,8));
   drop(db);std::fs::remove_dir_all(root).unwrap();
  }
+ #[test]
+ fn original_task_selection_preflight_fails_closed_without_exact_current_source_state(){
+  use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAttemptId,ExecutionOwnerIdentity,WorkerExecutionIdentity,SecurityContext,TaskExecutionOptions,WriteTaskOptions,WriteOutputBinding,write_output_binding::Binding,LanceWriteBinding,AcceptedSourceSnapshotRef,CatalogExecutionBinding,TaskAdmissionSealRequest,OriginalArrowInputAllocation,OriginalArrowInputTaskIssuance},
+   immutable_root_ref::{ImmutableObjectRef,ObjectProvider},source_task_model::OriginalTaskSelectionRequest,source_transport_model::SourceTransportActor};
+  use prost::Message;use sha2::{Digest,Sha256};
+  let root=std::env::temp_dir().join(format!("meta-source-task-selection-{}",std::process::id()));
+  let mut directory=std::fs::DirBuilder::new();
+  #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;directory.mode(0o700);}
+  let _=std::fs::remove_dir_all(&root);directory.create(&root).unwrap();let root=std::fs::canonicalize(root).unwrap();
+  let path=GroupDirectory::new(&root,std::ffi::OsStr::new("db")).unwrap();
+  let limits=BatchLimits::new(128,4096,128*1024,4*1024*1024).unwrap();
+  let db=GroupDb::create_new(&path,&StorageIdentity::new(b"test-source-task-selection",b"test-format",128).unwrap(),limits).unwrap();
+  let applied=PersistedLogId{term:1,node_id:1,index:10};
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let mut root_route=route.clone();root_route.scope_id=ROOT_DIRECTORY_SCOPE.to_vec();
+  let mut registry_route=route.clone();registry_route.scope_id=WORKER_REGISTRY_SCOPE.to_vec();
+  let transport=SourceTransportActor{certificate_sha256:[3;32],enrollment_revision:1,enrollment_sha256:[4;32],permanent_process_sha256:[5;32],root_route,registry_route};
+  let membership=PersistedStoredMembership{log_id:None,membership:PersistedMembership{configs:vec![vec![1]],nodes:vec![(1,"node:1".into())]}};
+  let limits=super::super::typed_apply::ApplyLimits{max_anchors:10,max_receipt_bytes:32768,scan_records:64,scan_bytes:1024*1024};
+  let crypto=rustls::crypto::aws_lc_rs::default_provider();
+  let now=InstantValue{epoch_second:10,nano:0};
+  let make=|deadline:u64,fence:u64,partitions:Vec<(i32,i32)>|{
+   let attempt=TaskAttemptId{query_or_job_id:"query".into(),task_id:"task".into(),stage_id:0,partition_id:0,plan_epoch:1,attempt_id:0,fencing_token:1,control_epoch:1,
+    execution_owner:Some(ExecutionOwnerIdentity{owner_id:"coord".into(),owner_incarnation:"inc".into(),fencing_token:fence}),
+    worker_execution_identity:Some(WorkerExecutionIdentity{admission_domain_id:"domain".into(),incarnation_id:"inc".into()})};
+   let catalog=CatalogExecutionBinding{catalog_name:"catalog".into(),catalog_incarnation_id:"deployment".into(),catalog_revision:1,..Default::default()};
+   let original=LanceWriteBinding{original_input_allocation:Some(OriginalArrowInputAllocation::default()),
+    base_snapshot:Some(AcceptedSourceSnapshotRef{table_id:"table".into(),dataset_uri:"s3://bucket/table".into(),table_generation:1,exact_revision_scope_sha256:vec![7;32],catalog:Some(catalog.clone()),..Default::default()}),
+    catalog:Some(catalog),..Default::default()};
+   let bound=LanceWriteBinding{original_input_task:Some(OriginalArrowInputTaskIssuance::default()),..Default::default()};
+   let request=TaskRequest{attempt:Some(attempt.clone()),security:Some(SecurityContext{tenant_id:"tenant".into(),principal:"writer".into(),..Default::default()}),
+    execution_options:Some(TaskExecutionOptions{write:Some(WriteTaskOptions{target_table:"catalog.db.records".into(),write_mode:"INSERT".into(),
+     output_binding:Some(WriteOutputBinding{binding:Some(Binding::Lance(bound))}),..Default::default()}),..Default::default()}),..Default::default()};
+   let seal=TaskAdmissionSealRequest{attempt:Some(attempt),deadline_epoch_ms:deadline,..Default::default()};
+   let write=WriteOutputBinding{binding:Some(Binding::Lance(original))};
+   let raw_request=request.encode_to_vec();let raw_seal=seal.encode_to_vec();let raw_write=write.encode_to_vec();
+   let frame=|content:&[u8],role:u8|->ImmutableObjectRef{let h:[u8;32]=Sha256::digest(content).into();
+    ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[9;32],object_key:format!("private/source-frames/{}/{}.pb",role,h.iter().map(|b|format!("{b:02x}")).collect::<String>()),version_id:"version".into(),size_bytes:content.len() as i64,content_sha256:h}};
+   OriginalTaskSelectionRequest{operation_id:vec![1;32],execution_id:"query".into(),task_id:"task".into(),worker_id:"worker".into(),
+    raw_request:raw_request.clone(),request_frame:frame(&raw_request,2),raw_seal,raw_write_binding:raw_write.clone(),write_binding_frame:frame(&raw_write,1),
+    authorization_receipt_sha256:[8;32],partitions}
+  };
+  let preflight=|request:&OriginalTaskSelectionRequest|{let view=db.read_view().unwrap();
+   super::super::prepare_original_task_selection(&view,1,applied,&route,&transport,request,now,membership.clone(),limits,&crypto)};
+  assert!(preflight(&make(60_000,3,vec![(0,0)])).unwrap().is_none(),"missing source head must fail closed");
+  assert!(preflight(&make(60_000,3,vec![(0,1),(0,0)])).unwrap().is_none(),"unsorted partition roster must fail closed");
+  assert!(preflight(&make(10_000,3,vec![(0,0)])).unwrap().is_none(),"expired task deadline must fail closed");
+  assert!(preflight(&make(60_000,0,vec![(0,0)])).unwrap().is_none(),"stale zero owner fence must fail closed");
+  let mut noncanonical=make(60_000,3,vec![(0,0)]);noncanonical.raw_request.push(0);
+  assert!(preflight(&noncanonical).is_err(),"noncanonical request bytes must fail closed");
+  drop(db);std::fs::remove_dir_all(root).unwrap();
+ }
+
 }

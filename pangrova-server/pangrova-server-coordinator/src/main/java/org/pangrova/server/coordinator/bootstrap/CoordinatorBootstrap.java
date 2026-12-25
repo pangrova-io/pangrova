@@ -102,6 +102,8 @@ public final class CoordinatorBootstrap {
     private MetaCatalogDeploymentProjection metaCatalogProjection;
     private ObjectLocation metaCatalogConfigLocation;
     private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
+    private ObjectLocation metaSourceFrameLocation;
+    private ObjectStoreAccessorProvider metaSourceFrameAccessor;
     private CoordinatorMetaRuntime metaRuntime;
     private SecretResolver secretResolver;
     private ObservabilityBootstrap observability;
@@ -202,6 +204,23 @@ public final class CoordinatorBootstrap {
         }
         metaCatalogConfigLocation = location;
         metaCatalogConfigAccessor = accessorOwner;
+    }
+
+    /** Installs the sole configured exact versioned original source frame provider route. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void configureMetaSourceFrameProvider(ObjectLocation location,
+            ObjectStoreAccessorProvider accessorOwner) {
+        if (!lifecycle.canConfigureStartup() || metaDeployment == null || metaSourceFrameLocation != null) {
+            throw new IllegalStateException(
+                    "Coordinator Meta source frame provider must be configured once before Meta startup");
+        }
+        java.util.Objects.requireNonNull(location, "location");
+        java.util.Objects.requireNonNull(accessorOwner, "accessorOwner");
+        if (accessorOwner.storageType() != location.profile().type()) {
+            throw new IllegalArgumentException("Source frame accessor differs from its configured provider route");
+        }
+        metaSourceFrameLocation = location;
+        metaSourceFrameAccessor = accessorOwner;
     }
 
     /** Trusted metadata-owner factory only; no public SQL or Worker admission is installed. */
@@ -408,7 +427,8 @@ public final class CoordinatorBootstrap {
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
-                    new CoordinatorMetaTaskSelectionEmitter(() -> metaRuntime, null));
+                    metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
+                            query.taskTracker(), query.writeCommitTracker()));
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -682,10 +702,15 @@ public final class CoordinatorBootstrap {
                     executionAuthority, metadataDataSource, security, observability, coordinationProvider,
                     metaRuntime));
         } finally {
-            ObjectStoreAccessorProvider accessor = metaCatalogConfigAccessor;
+            ObjectStoreAccessorProvider catalogAccessor = metaCatalogConfigAccessor;
             metaCatalogConfigAccessor = null;
-            if (accessor != null) {
-                accessor.close();
+            if (catalogAccessor != null) {
+                catalogAccessor.close();
+            }
+            ObjectStoreAccessorProvider frameAccessor = metaSourceFrameAccessor;
+            metaSourceFrameAccessor = null;
+            if (frameAccessor != null) {
+                frameAccessor.close();
             }
         }
     }
@@ -1020,6 +1045,17 @@ public final class CoordinatorBootstrap {
         }
         executionAuthority = new org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority(
                 executionAnchors, config.coordinatorId(), incarnation, EXECUTION_OWNER_LEASE_TTL);
+    }
+
+    /** Production task-selection wiring: the real original SourceAuthority registrar, never a placeholder. */
+    static CoordinatorMetaTaskSelectionEmitter metaTaskSelectionEmitter(
+            java.util.function.Supplier<CoordinatorMetaRuntime> runtime,
+            ObjectLocation frameLocation, ObjectStoreAccessorProvider frameAccessor,
+            org.pangrova.coordinator.task.CoordinatorTaskTracker taskTracker,
+            org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeTracker) {
+        return new CoordinatorMetaTaskSelectionEmitter(runtime,
+                new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor,
+                        taskTracker, writeTracker));
     }
 
     private CoordinatorMetaRuntime openMetaRuntime() {

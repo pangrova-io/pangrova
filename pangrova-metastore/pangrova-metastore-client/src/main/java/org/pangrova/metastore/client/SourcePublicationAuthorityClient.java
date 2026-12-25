@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 
 import io.grpc.CallOptions;
@@ -9,6 +10,9 @@ import io.grpc.MethodDescriptor;
 import io.grpc.stub.ClientCalls;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Acceptance;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
@@ -17,7 +21,10 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
+import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
+import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.SourceAcceptOperationIntent;
@@ -33,7 +40,12 @@ import org.pangrova.protocol.meta.v1.SourceQualificationOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceStageOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
 import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -48,7 +60,11 @@ public final class SourcePublicationAuthorityClient {
     private static final ByteString SOURCE_SCOPE =
             ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final int MAX_REQUEST = 512 * 1024 + 4096;
+    private static final int MAX_REGISTER_REQUEST = 8 * 1024 * 1024;
     private static final int MAX_RESPONSE = 16 * 1024;
+    private static final byte[] TASK_REGISTRATION_OP_DOMAIN =
+            "PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     private static final MethodDescriptor<
                     SourceAuthorityMutationRequest, SourceAuthorityMutationResponse>
             MUTATE =
@@ -62,6 +78,13 @@ public final class SourcePublicationAuthorityClient {
                     MetaWireCodec.strict(
                             SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
                             ResolveSourceAuthorityResponse.parser(),
+                            MAX_RESPONSE);
+    private static final MethodDescriptor<
+                    RegisterOriginalSourceTaskRequest, SourceAuthorityMutationResponse>
+            REGISTER_ORIGINAL_TASK =
+                    MetaWireCodec.strict(
+                            SourceAuthorityServiceGrpc.getRegisterOriginalSourceTaskMethod(),
+                            SourceAuthorityMutationResponse.parser(),
                             MAX_RESPONSE);
 
     private final Channel channel;
@@ -299,6 +322,192 @@ public final class SourcePublicationAuthorityClient {
 
     private record TaskReceipt(int tag, boolean mayEnterIo, boolean frame) {}
 
+    /** Exact original task-selection inputs, including externally uploaded immutable frames. */
+    public record OriginalTaskRegistration(
+            String executionId,
+            String taskId,
+            String workerId,
+            byte[] taskRequest,
+            byte[] admissionSeal,
+            byte[] originalWriteBinding,
+            byte[] authorizationReceiptSha256,
+            ObjectRef writeBindingFrame,
+            ObjectRef requestFrame,
+            List<Partition> partitions,
+            Instant absoluteDeadline) {
+        public OriginalTaskRegistration {
+            if (executionId == null || executionId.isBlank() || executionId.length() > 128
+                    || taskId == null || taskId.isBlank() || taskId.length() > 128
+                    || workerId == null || workerId.isBlank() || workerId.length() > 128
+                    || absoluteDeadline == null || writeBindingFrame == null || requestFrame == null) {
+                throw new IllegalArgumentException("Original source task registration requires exact bounded identity");
+            }
+            taskRequest = Objects.requireNonNull(taskRequest, "taskRequest").clone();
+            admissionSeal = Objects.requireNonNull(admissionSeal, "admissionSeal").clone();
+            originalWriteBinding = Objects.requireNonNull(originalWriteBinding, "originalWriteBinding").clone();
+            authorizationReceiptSha256 =
+                    Objects.requireNonNull(authorizationReceiptSha256, "authorizationReceiptSha256").clone();
+            if (taskRequest.length == 0 || taskRequest.length > 16 * 1024 * 1024
+                    || originalWriteBinding.length == 0 || originalWriteBinding.length > 16 * 1024 * 1024
+                    || admissionSeal.length == 0 || admissionSeal.length > 64 * 1024
+                    || authorizationReceiptSha256.length != 32
+                    || java.util.Arrays.equals(authorizationReceiptSha256, new byte[32])) {
+                throw new IllegalArgumentException("Original source task registration exceeds its exact frame bounds");
+            }
+            partitions = List.copyOf(Objects.requireNonNull(partitions, "partitions"));
+            if (partitions.isEmpty() || partitions.size() > 256) {
+                throw new IllegalArgumentException(
+                        "Original source task registration requires its exact partition roster");
+            }
+            Partition previous = null;
+            for (Partition partition : partitions) {
+                if (partition == null || partition.stage < 0 || partition.partition < 0
+                        || previous != null && previous.compareTo(partition) >= 0) {
+                    throw new IllegalArgumentException("Original source task partitions must be sorted and unique");
+                }
+                previous = partition;
+            }
+            requireFrame(writeBindingFrame);
+            requireFrame(requestFrame);
+        }
+
+        @Override
+        public byte[] taskRequest() { return taskRequest.clone(); }
+        @Override
+        public byte[] admissionSeal() { return admissionSeal.clone(); }
+        @Override
+        public byte[] originalWriteBinding() { return originalWriteBinding.clone(); }
+        @Override
+        public byte[] authorizationReceiptSha256() { return authorizationReceiptSha256.clone(); }
+    }
+
+    /** One original planner partition selected by the exact source task plan. */
+    public record Partition(int stage, int partition) implements Comparable<Partition> {
+        public Partition {
+            if (stage < 0 || partition < 0) {
+                throw new IllegalArgumentException("Original source task partition must be non-negative");
+            }
+        }
+
+        @Override
+        public int compareTo(Partition other) {
+            int stageCompare = Integer.compare(stage, other.stage);
+            return stageCompare == 0 ? Integer.compare(partition, other.partition) : stageCompare;
+        }
+    }
+
+    public sealed interface TaskRegistration permits TaskRegistered, Unavailable {}
+
+    public record TaskRegistered(SourceAuthorityMutationReceipt receipt) implements TaskRegistration {
+        public TaskRegistered {
+            Objects.requireNonNull(receipt, "receipt");
+        }
+    }
+
+    /**
+     * One exact original SourceAuthority task registration through the same
+     * selected source-authority channel. The server independently verifies the
+     * canonical request/seal/write binding and current source/owner/Worker state.
+     */
+    public TaskRegistration registerOriginalTask(
+            OriginalTaskRegistration original, MetaCallDeadline workflow) {
+        Objects.requireNonNull(original, "original");
+        Objects.requireNonNull(workflow, "workflow");
+        var request = registrationRequest(original);
+        if (request.getSerializedSize() > MAX_REGISTER_REQUEST) {
+            throw new IllegalArgumentException("Original source task registration request bound");
+        }
+        var operationId = registrationOperationId(request);
+        workflow.limit(original.absoluteDeadline());
+        var result = unary(REGISTER_ORIGINAL_TASK, request, workflow, MAX_REGISTER_REQUEST);
+        return switch (result.getResultCase()) {
+            case RECEIPT -> new TaskRegistered(requireRegistrationReceipt(
+                    result.getReceipt(), operationId, original.absoluteDeadline(), request.getRoute()));
+            case UNAVAILABLE -> unavailable(result.getUnavailable());
+            default -> throw invalid("Absent original source task registration result");
+        };
+    }
+
+    private RegisterOriginalSourceTaskRequest registrationRequest(OriginalTaskRegistration original) {
+        var builder = RegisterOriginalSourceTaskRequest.newBuilder()
+                .setRoute(route)
+                .setAbsoluteDeadline(instant(original.absoluteDeadline()))
+                .setExecutionId(original.executionId())
+                .setTaskId(original.taskId())
+                .setWorkerId(original.workerId())
+                .setTaskRequest(ByteString.copyFrom(original.taskRequest()))
+                .setAdmissionSeal(ByteString.copyFrom(original.admissionSeal()))
+                .setOriginalWriteBinding(ByteString.copyFrom(original.originalWriteBinding()))
+                .setAuthorizationReceiptSha256(ByteString.copyFrom(original.authorizationReceiptSha256()))
+                .setWriteBindingFrame(frame(original.writeBindingFrame()))
+                .setRequestFrame(frame(original.requestFrame()));
+        for (Partition partition : original.partitions()) {
+            builder.addPartitions(OriginalTaskPartition.newBuilder()
+                    .setStage(partition.stage()).setPartition(partition.partition()));
+        }
+        return builder.build();
+    }
+
+    private static OriginalTaskFrameReference frame(ObjectRef value) {
+        var revision = value.revision();
+        int provider = revision.provider() == StorageType.S3 ? 1
+                : revision.provider() == StorageType.OSS ? 2 : 0;
+        if (provider == 0 || revision.sizeBytes() <= 0 || revision.sizeBytes() > 16L * 1024 * 1024) {
+            throw new IllegalArgumentException("Original task frame requires an exact bounded S3 or OSS revision");
+        }
+        return OriginalTaskFrameReference.newBuilder()
+                .setProvider(provider)
+                .setScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(revision.scopeSha256())))
+                .setObjectKey(revision.objectKey())
+                .setVersionId(revision.versionId())
+                .setSizeBytes(revision.sizeBytes())
+                .setContentSha256(ByteString.copyFrom(HexFormat.of().parseHex(value.contentSha256())))
+                .build();
+    }
+
+    private static void requireFrame(ObjectRef value) {
+        if (value == null) throw new IllegalArgumentException("Original task frame is required");
+        var revision = value.revision();
+        if (revision.sizeBytes() <= 0 || revision.sizeBytes() > 16L * 1024 * 1024
+                || revision.provider() != StorageType.S3 && revision.provider() != StorageType.OSS) {
+            throw new IllegalArgumentException("Original task frame requires an exact bounded S3 or OSS revision");
+        }
+        HexFormat.of().parseHex(revision.scopeSha256());
+        HexFormat.of().parseHex(value.contentSha256());
+    }
+
+    private static ByteString registrationOperationId(RegisterOriginalSourceTaskRequest request) {
+        var digest = Sha256Digests.sha256();
+        digest.update(TASK_REGISTRATION_OP_DOMAIN);
+        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            var coded = CodedOutputStream.newInstance(sink);
+            coded.useDeterministicSerialization();
+            request.writeTo(coded);
+            coded.flush();
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot encode exact original source task selection", failure);
+        }
+        return ByteString.copyFrom(digest.digest());
+    }
+
+    private static SourceAuthorityMutationReceipt requireRegistrationReceipt(
+            SourceAuthorityMutationReceipt receipt, ByteString operationId, Instant deadline, ReadRoute route) {
+        if (!receipt.getOperationId().equals(operationId)
+                || receipt.getIntentSha256().size() != 32
+                || !receipt.hasOriginalDeadline()
+                || !receipt.getOriginalDeadline().equals(instant(deadline))
+                || !receipt.hasAppliedRevision()
+                || Long.compareUnsigned(receipt.getAppliedRevision(), route.getDirectoryRevision()) <= 0
+                || !receipt.hasTaskProgress()
+                || !receipt.getTaskProgress().hasAction()
+                || receipt.getTaskProgress().getAction() != 5) {
+            throw invalid("Original source task receipt does not bind its exact registration");
+        }
+        SourceAuthorityChecks.digest(receipt.getIntentSha256());
+        SourceAuthorityChecks.digest(receipt.getTaskProgress().getStateSha256());
+        return receipt;
+    }
+
     public sealed interface Mutation permits Known, Entered, Unavailable {}
 
     public sealed interface Resolution permits Known, Missing, Unavailable {}
@@ -309,7 +518,7 @@ public final class SourcePublicationAuthorityClient {
     public record Missing(SourceAuthorityMissing observation) implements Resolution {}
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
-            implements Mutation, Resolution {}
+            implements Mutation, Resolution, TaskRegistration {}
 
     /**
      * Only a direct newly committed stage I/O transition, claimable once in its original live
@@ -545,7 +754,12 @@ public final class SourcePublicationAuthorityClient {
 
     private <Q extends Message, S extends Message> S unary(
             MethodDescriptor<Q, S> method, Q request, MetaCallDeadline workflow) {
-        if (request.getSerializedSize() > MAX_REQUEST) {
+        return unary(method, request, workflow, MAX_REQUEST);
+    }
+
+    private <Q extends Message, S extends Message> S unary(
+            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline workflow, int maxRequestBytes) {
+        if (request.getSerializedSize() > maxRequestBytes) {
             throw new IllegalArgumentException("Source request bound");
         }
         var response =

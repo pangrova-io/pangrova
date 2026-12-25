@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class MetaPrivateObjectRouteSettingsTest {
     private static final String BACKUP = "meta.backup-provider.storage.";
     private static final String CATALOG = "meta.catalog-config-provider.storage.";
+    private static final String SOURCE_FRAME = "meta.source-frame-provider.storage.";
 
     @Test
     void privateRoleRoutesAreExplicitDisjointAndPreserveOriginalProviderProfile() {
@@ -39,6 +40,20 @@ class MetaPrivateObjectRouteSettingsTest {
         values.put(CATALOG + "endpoint", "http://storage.example");
         assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
                 PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER));
+        values.put(CATALOG + "endpoint", "https://storage.example");
+        // The original source-frame provider is a third distinct private route, never a fallback role.
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER));
+        values.putAll(route(SOURCE_FRAME, "S3", "s3://bucket/frames"));
+        var frames = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER);
+        assertEquals(StorageType.S3, frames.profile().type());
+        assertEquals("frames", frames.baseKey());
+        assertNotEquals(backup.revisionScopeSha256(), frames.revisionScopeSha256());
+        assertNotEquals(catalog.revisionScopeSha256(), frames.revisionScopeSha256());
+        values.remove(SOURCE_FRAME + "root-uri");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER));
     }
 
     private static Map<String, String> route(String prefix, String provider, String root) {

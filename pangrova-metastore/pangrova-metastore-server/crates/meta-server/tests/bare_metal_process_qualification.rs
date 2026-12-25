@@ -1206,7 +1206,7 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("RootGroupProvisionService/ResolveRootGroup", groups.resolve_root_group(wire::ResolveRootGroupRequest::default()).await);
     expect_mounted("RootGroupProvisionService/ReadRootGroupStatus", groups.read_root_group_status(wire::ReadRootGroupStatusRequest::default()).await);
 
-    // SourceAuthorityService (6)
+    // SourceAuthorityService (7)
     let mut source = wire::source_authority_service_client::SourceAuthorityServiceClient::new(channel.clone());
     expect_mounted("SourceAuthorityService/MutateSourceAuthority", source.mutate_source_authority(wire::SourceAuthorityMutationRequest::default()).await);
     expect_mounted("SourceAuthorityService/ResolveSourceAuthority", source.resolve_source_authority(wire::ResolveSourceAuthorityRequest::default()).await);
@@ -1214,6 +1214,7 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("SourceAuthorityService/ReadSourceQueryAdmission", source.read_source_query_admission(wire::ReadSourceQueryAdmissionRequest::default()).await);
     expect_mounted("SourceAuthorityService/ReadCurrentSourceActor", source.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await);
     expect_mounted("SourceAuthorityService/ReadSourceSqlSession", source.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await);
+    expect_mounted("SourceAuthorityService/RegisterOriginalSourceTask", source.register_original_source_task(wire::RegisterOriginalSourceTaskRequest::default()).await);
 
     // QueryJournalService (6)
     let mut journal = wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());

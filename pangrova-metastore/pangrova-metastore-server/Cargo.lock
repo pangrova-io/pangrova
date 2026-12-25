@@ -785,6 +785,7 @@ version = "0.0.0"
 dependencies = [
  "meta-protocol",
  "meta-storage",
+ "prost",
  "rustls",
  "sha2",
 ]

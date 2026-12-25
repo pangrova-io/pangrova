@@ -767,6 +767,27 @@ impl SourceAuthorityCommand{
             outcome:SourceOutcome::TaskProgress{action:i.tag(),state_sha256:proof.finalize().into()}};
         receipt.encode(MAX_CELL)?;Ok((plan,receipt))
     }
+    /// Exact original source task selection registration. The typed service preflight
+    /// verifies the raw canonical TaskRequest/seal/write binding against selected state;
+    /// deterministic apply revalidates the same current source/worker/frame identities,
+    /// rejects any conflicting existing plan/task/frame, and repeats an exact duplicate
+    /// registration without mutating state.
+    pub fn plan_task_registration(&self,current:&crate::source_task_model::CurrentTaskRegistration<'_>,existing:Option<&SourceAuthorityReceipt>,applied_revision:u64,activation:u64)
+       ->Result<(crate::source_task_model::TaskCommandPlan,SourceAuthorityReceipt),CodecError>{
+        use crate::source_task_model::{SourceTaskAction,TaskCommandPlan};
+        exact_current(self,current.current.route,current.current.current_at,activation)?;
+        let SourceIntent::Task(i)=&self.intent else{return Err(CodecError::Kind)};
+        if !matches!(i.action,SourceTaskAction::Register{..}){return Err(CodecError::Kind)}
+        if let Some(r)=existing{receipt_matches(self,r)?;if !matches!(r.outcome,SourceOutcome::TaskProgress{action,..} if action==i.tag()){return Err(CodecError::Inconsistent)}
+            i.require_registration_authority(current)?;
+            return Ok((TaskCommandPlan{cells:Vec::new(),entered_now:false},r.clone()))}
+        let plan=i.plan_registration(current,&self.operation_id,applied_revision)?;
+        let mut proof=Sha256::new();proof.update(b"PANGROVA-META-ORIGINAL-SOURCE-TASK-STATE-V17\0");
+        for cell in &plan.cells{let k=cell.key(1)?;let v=cell.encode(applied_revision)?;proof.update((k.len()as u64).to_be_bytes());proof.update(k);proof.update((v.len()as u64).to_be_bytes());proof.update(v);}
+        let receipt=SourceAuthorityReceipt{operation_id:self.operation_id.clone(),intent_sha256:self.intent_sha256,applied_revision,absolute_deadline:self.absolute_deadline,
+            outcome:SourceOutcome::TaskProgress{action:i.tag(),state_sha256:proof.finalize().into()}};
+        receipt.encode(MAX_CELL)?;Ok((plan,receipt))
+    }
     pub fn plan_catalog(&self,current:&CurrentCatalogProof<'_>,existing:Option<&SourceAuthorityReceipt>,applied:crate::storage_model::PersistedLogId,activation:u64)
         ->Result<(Vec<CatalogCell>,bool,bool,SourceAuthorityReceipt),CodecError>{
         exact_current(self,current.route,current.observed_at,activation)?;
@@ -1365,6 +1386,82 @@ mod tests{
         let denied=OriginalSecurity{writer_grants:RoleGrants{role:"writer-role".into(),grants:Vec::new()},..OriginalSecurity::new()};let denied_roles=[&denied.writer_grants];
         let revoked=CurrentSourcePrepare{acl:denied.writer_acl(&denied_roles),..committed};
         assert!(seal_cmd.plan_prepare(&revoked,Some(&seal_receipt),13,1).is_err());
+    }
+    #[cfg(feature="capability-ingress")]
+    #[test]
+    fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts(){
+        use crate::{source_task_model::{OriginalSourceTaskPlan,OriginalSourceTask,SourceTaskAction,SourceTaskIntent,CurrentSourceTask,CurrentTaskRegistration,TaskFrameRole},
+            source_stage_model::{StageWorker,SignedSourceQualification,CurrentStageWorker},
+            source_input_frame::FrameProviderPolicy,
+            worker_model::{WorkerIdentity,WorkerFence,WorkerMember,WorkerRegistration,WorkerLifecycle},
+            root_directory_model::{RootActorEnrollment,RootActorRole},immutable_root_ref::ObjectProvider};
+        let auth=OriginalSecurity::new();let roles=[&auth.writer_grants];let mut source=OriginalSource::new();
+        let base=source.reservation.candidate.clone();source.head.version=1;source.head.rows=base.rows;source.head.head_revision=2;source.head.accepted=Some(base);
+        let route=route();let mut root=route.clone();root.scope_id=crate::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec();
+        let mut registry=route.clone();registry.scope_id=crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
+        let owner=sessions::SqlOwner{tenant:"tenant".into(),principal:"writer".into()};
+        let admission=OriginalQueryAdmission{owner:owner.clone(),query_operation_id:b"write".to_vec(),session_id:[22;16],session_revision:0,
+         admitted_at:at(2),expires_at:at(100),raw_request_fingerprint:[21;32],scoped_request_fingerprint:OriginalQueryAdmission::scoped_fingerprint(&owner,[22;16],0,[21;32]),effective_properties_sha256:[23;32]};
+        let frame_ref=|content:Hash,role:u8,task:&str|ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[30;32],object_key:format!("private/original-frames/{}/{}/{}/{}.pb",
+         hex(&Sha256::digest(b"write").into()),role,if task.is_empty(){"logical".into()}else{hex(&Sha256::digest(task.as_bytes()).into())},hex(&content)),version_id:"immutable-version".into(),size_bytes:32,content_sha256:content};
+        let plan=OriginalSourceTaskPlan{authority:crate::source_task_model::OriginalTaskOwner{source:crate::source_task_model::OriginalTaskSource::Lance(source.head.source.clone()),execution_scope:execution_route().scope_id,execution:"write".into(),principal:"writer".into(),owner:"coord".into(),owner_incarnation:"inc".into(),fence:3,
+         coordinator_certificate_sha256:[25;32],coordinator_enrollment_revision:1,query_admission_sha256:admission.commitment().unwrap(),authorization_receipt_sha256:[17;32],base_head_revision:2,base_version:1,
+         base_schema_sha256:[12;32]},logical_allocation_sha256:[31;32],original_write_binding:frame_ref([32;32],1,""),partitions:vec![(0,0)]};
+        let identity=WorkerIdentity{worker_id:"worker".into(),admission_domain_id:"01234567-89ab-cdef-0123-456789abcdef".into(),incarnation_id:"12345678-89ab-cdef-0123-456789abcdef".into()};
+        let fence=WorkerFence{identity:identity.clone(),generation:1,token:2};
+        let worker=StageWorker{fence:fence.clone(),certificate_sha256:[3;32],enrollment_revision:3,registration_revision:5};
+        let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[3;32],role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),
+         process_incarnation:identity.incarnation_id.clone(),worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:2,registry_authority_epoch:2,active:true,allowed_scopes:vec![crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()]};
+        let member=WorkerMember{qualified_worker_pool_id:None,registration:WorkerRegistration{identity,host:"host".into(),http_port:1,transport_port:2,protocol_version:2,rack_id:None,data_locality:vec![],
+         result_port:3,capability_inventory:vec![1,2,3],copy_tls_port:4,shuffle:None,cdc_ingest_supported:false,stage:None},
+         fence,lifecycle:WorkerLifecycle::Ready,registered_at:at(1),expires_at:at(100),revision:6,registration_revision:5};
+        let release=SignedSourceQualification{stable_scope_sha256:plan.source.lance().unwrap().stable_scope(&plan.base_schema_sha256).unwrap(),acceptance_sha256:[18;32],
+         inventory_sha256:Sha256::digest(&member.registration.capability_inventory).into(),retirement_enabled:true,
+         frame_provider:FrameProviderPolicy{provider:ObjectProvider::S3,scope_sha256:[30;32],key_prefix:"private/original-frames".into(),purpose_mask:15},frame_authority_sha256:[19;32]};
+        let w=||CurrentStageWorker{source_route:&route,root_route:&root,worker_registry_route:&registry,selected_enrollment:&enrollment,enrollment_revision:3,selected_worker:&member,
+         selected_signed_source_release:&release,current_at:at(10)};
+        let current=CurrentSourceTask{head:&source.head,route:&route,execution_route:&source.execution_route,acl:auth.writer_acl(&roles),catalog:&source.catalog,anchor:&source.anchor,admission:&admission,current_at:at(10),
+         coordinator_certificate_sha256:[25;32],coordinator_enrollment_revision:1};
+        let task=OriginalSourceTask{execution:"write".into(),task_id:"task1".into(),stage:0,partition:0,plan_sha256:plan.commitment().unwrap(),worker:worker.clone(),
+         admission_seal_sha256:[33;32],attempt_sha256:[34;32],issued_task_sha256:[35;32],physical_inventory_sha256:[36;32],exact_request:frame_ref([37;32],2,"task1"),deadline_epoch_ms:20000,terminal:None};
+        let facts=||CurrentTaskRegistration{current:&current,worker:w(),signed_source:&release,selected_plan:None,selected_task:None,selected_partition:None,logical_frame:None,request_frame:None,journal:None};
+        let tc=|action,actor,op:&[u8]|command(SourceIntent::Task(SourceTaskIntent{plan:plan.clone(),accepted_actor_certificate_sha256:actor,action}),op);
+        let register=tc(SourceTaskAction::Register{task:Box::new(task.clone())},[25;32],b"register");
+        assert_eq!(SourceAuthorityCommand::decode_payload(&register.encode_payload(MAX_SOURCE_COMMAND_BYTES).unwrap(),1,MAX_SOURCE_COMMAND_BYTES).unwrap(),register);
+        let (plan_cells,receipt)=register.plan_task_registration(&facts(),None,10,1).unwrap();
+        assert!(!plan_cells.entered_now);assert_eq!(plan_cells.cells.len(),5);
+        assert!(matches!(receipt.outcome,SourceOutcome::TaskProgress{action:5,..}));
+        for cell in &plan_cells.cells{assert_eq!(SourceCell::decode(&cell.encode(10).unwrap()).unwrap().1,*cell);}
+        let selected_plan=plan_cells.cells.iter().find_map(|c|if let SourceCell::TaskPlan(v)=c{Some(v)}else{None}).unwrap();
+        let selected_task=plan_cells.cells.iter().find_map(|c|if let SourceCell::Task(v)=c{Some(v)}else{None}).unwrap();
+        let selected_partition=plan_cells.cells.iter().find_map(|c|if let SourceCell::TaskPartition(v)=c{Some(v)}else{None}).unwrap();
+        let mut selected_logical=None;let mut selected_request=None;
+        for cell in &plan_cells.cells{if let SourceCell::TaskFrame(frame)=cell{match frame.role{TaskFrameRole::Logical=>selected_logical=Some(frame),_=>selected_request=Some(frame)}}}
+        let selected_logical=selected_logical.unwrap();let selected_request=selected_request.unwrap();
+        let selected=CurrentTaskRegistration{selected_plan:Some(selected_plan),selected_task:Some(selected_task),selected_partition:Some(selected_partition),
+         logical_frame:Some(selected_logical),request_frame:Some(selected_request),..facts()};
+        let (replay,replay_receipt)=register.plan_task_registration(&selected,Some(&receipt),11,1).unwrap();
+        assert!(replay.cells.is_empty());assert!(!replay.entered_now);assert_eq!(replay_receipt,receipt);
+        // Exact duplicate registration without the prior operation receipt still mutates nothing.
+        let (duplicate,duplicate_receipt)=register.plan_task_registration(&selected,None,12,1).unwrap();
+        assert!(duplicate.cells.is_empty());assert!(matches!(duplicate_receipt.outcome,SourceOutcome::TaskProgress{action:5,..}));
+        // A conflicting existing plan, task or missing frame is rejected deterministically.
+        let mut wrong_plan=plan.clone();wrong_plan.partitions=vec![(0,0),(0,1)];
+        let wrong_plan_facts=CurrentTaskRegistration{selected_plan:Some(&wrong_plan),..facts()};
+        assert!(register.plan_task_registration(&wrong_plan_facts,None,13,1).is_err());
+        let mut wrong_task=task.clone();wrong_task.attempt_sha256=[99;32];
+        let wrong_task_facts=CurrentTaskRegistration{selected_plan:Some(selected_plan),selected_task:Some(&wrong_task),selected_partition:Some(selected_partition),
+         logical_frame:Some(selected_logical),request_frame:Some(selected_request),..facts()};
+        assert!(register.plan_task_registration(&wrong_task_facts,None,13,1).is_err());
+        let missing_logical=CurrentTaskRegistration{selected_plan:Some(selected_plan),selected_task:None,selected_partition:None,logical_frame:None,request_frame:None,..facts()};
+        assert!(register.plan_task_registration(&missing_logical,None,13,1).is_err());
+        let mut request=crate::source_task_model::OriginalTaskSelectionRequest{operation_id:vec![1;32],execution_id:"write".into(),task_id:"task1".into(),worker_id:"worker".into(),
+         raw_request:vec![1],raw_seal:vec![2],raw_write_binding:vec![3],write_binding_frame:plan.original_write_binding.clone(),request_frame:task.exact_request.clone(),
+         authorization_receipt_sha256:[17;32],partitions:vec![(0,0)]};
+        assert!(request.validate_selector().is_ok());
+        request.partitions=vec![(0,1),(0,0)];assert!(request.validate_selector().is_err());
+        request.partitions=vec![(0,0)];request.authorization_receipt_sha256=[0;32];assert!(request.validate_selector().is_err());
+        request.authorization_receipt_sha256=[17;32];request.operation_id=vec![1;31];assert!(request.validate_selector().is_err());
     }
     fn revoke_command()->SourceAuthorityCommand{command(SourceIntent::RevokeInsertRestrict(RevokeSourceIntent{owner:ddl_owner("revoke"),table:table(),actor_principal:"grant-owner".into(),target_role:"writer-role".into(),
         subject_attestation_sha256:subject().commitment().unwrap()}),b"revoke")}

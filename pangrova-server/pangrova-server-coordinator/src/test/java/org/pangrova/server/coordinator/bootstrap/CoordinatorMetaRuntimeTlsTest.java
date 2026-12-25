@@ -1,6 +1,55 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
+import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceTaskProgressOutcome;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Proxy;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import io.grpc.Server;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -207,6 +256,365 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    @Test
+    void productionRegistrarRegistersOriginalSourceTaskAndDuplicateIsIdempotent() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var harness = OriginalTaskHarness.create(fixture.runtime);
+            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            emitter.emit(harness.request, harness.worker);
+            assertThat(fixture.sourceAuthority.registrations).hasValue(1);
+            var first = fixture.sourceAuthority.last;
+            assertThat(first).isNotNull();
+            assertThat(first.getExecutionId()).isEqualTo(harness.executionId);
+            assertThat(first.getTaskId()).isEqualTo(harness.taskId);
+            assertThat(first.getWorkerId()).isEqualTo("worker-a");
+            assertThat(first.getTaskRequest().size()).isPositive();
+            assertThat(first.getAdmissionSeal().size()).isPositive();
+            assertThat(first.getOriginalWriteBinding().size()).isPositive();
+            assertThat(first.getAuthorizationReceiptSha256().size()).isEqualTo(32);
+            assertThat(first.getWriteBindingFrame().getProvider()).isEqualTo(1);
+            assertThat(first.getRequestFrame().getProvider()).isEqualTo(1);
+            assertThat(first.getWriteBindingFrame().getVersionId()).isEqualTo("source-frame-version-1");
+            assertThat(first.getRequestFrame().getVersionId()).isEqualTo("source-frame-version-2");
+            assertThat(first.getPartitionsList()).containsExactly(
+                    org.pangrova.protocol.meta.v1.OriginalTaskPartition.newBuilder()
+                            .setStage(0).setPartition(0).build());
+            assertThat(harness.accessor.puts).hasValue(2);
+            assertThat(harness.accessor.verifiedHeads).hasValue(2);
+
+            emitter.emit(harness.request, harness.worker);
+            assertThat(fixture.sourceAuthority.registrations).hasValue(2);
+            assertThat(fixture.sourceAuthority.last).isEqualTo(first);
+            assertThat(harness.accessor.puts).hasValue(2);
+            assertThat(harness.accessor.reusedHeads).hasValue(2);
+        }
+    }
+
+    @Test
+    void productionRegistrarFailsClosedOnMismatchUnavailableDeniedAndMissingRoute() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var harness = OriginalTaskHarness.create(fixture.runtime);
+            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            var foreignWorker = new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
+                    org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
+                    org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
+                    Instant.now(), 0.9, null, 2, null, List.of(), null,
+                    org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0,
+                    new WorkerExecutionIdentity("00000000-0000-0000-0000-000000000001",
+                            "00000000-0000-0000-0000-000000000009"));
+            assertThatThrownBy(() -> emitter.emit(harness.request, foreignWorker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Worker differs");
+            var staleEpoch = harness.withAttempt(attempt -> attempt
+                    .setControlEpoch(harness.request.taskRequest().getAttempt().getControlEpoch() + 1));
+            assertThatThrownBy(() -> emitter.emit(staleEpoch, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("control epoch");
+            var staleFence = harness.withAttempt(attempt -> attempt
+                    .setExecutionOwner(attempt.getExecutionOwner().toBuilder().setFencingToken(0)));
+            assertThatThrownBy(() -> emitter.emit(staleFence, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("not canonical");
+            var wrongOwner = harness.withAttempt(attempt -> attempt
+                    .setExecutionOwner(attempt.getExecutionOwner().toBuilder().setOwnerIncarnation("foreign")));
+            assertThatThrownBy(() -> emitter.emit(wrongOwner, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("execution owner");
+            assertThat(fixture.sourceAuthority.registrations).hasValue(0);
+
+            fixture.sourceAuthority.denied = true;
+            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("denied or unavailable");
+            fixture.sourceAuthority.denied = false;
+            fixture.sourceAuthority.unavailable = true;
+            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("denied or unavailable");
+            fixture.sourceAuthority.unavailable = false;
+            assertThat(fixture.sourceAuthority.registrations).hasValue(2);
+
+            var missingRoute = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
+                    null, null, harness.tasks, harness.writes);
+            assertThatThrownBy(() -> missingRoute.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("meta.source-frame-provider.storage.*");
+        }
+    }
+
+    @Test
+    void bootstrapMetaSourceFrameProviderValidatesExplicitRouteAndAccessorIdentity() throws Exception {
+        try (var fixture = new Fixture()) {
+            var bootstrap = new CoordinatorBootstrap(
+                    CoordinatorBootstrapConfig.withDefaults("meta-source-frame-bootstrap", 0));
+            var provider = OriginalTaskHarness.frameProvider();
+            assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
+                    OriginalTaskHarness.location(), provider))
+                    .isInstanceOf(IllegalStateException.class);
+            bootstrap.configureMetaDeployment(fixture.settings);
+            assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
+                    OriginalTaskHarness.location(), OriginalTaskHarness.foreignProvider()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), provider);
+            assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
+                    OriginalTaskHarness.location(), provider))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    private static final class OriginalTaskHarness {
+        final String executionId = "original-task-execution-" + UUID.randomUUID();
+        final String taskId = "original-task";
+        final WorkerInfo worker = workerA();
+        final CoordinatorTaskTracker tasks = new CoordinatorTaskTracker();
+        final NativeWriteCommitTracker writes = new NativeWriteCommitTracker();
+        final FrameObjectProvider accessor = new FrameObjectProvider();
+        final ObjectLocation location = location();
+        final SubmitTaskRequest request;
+
+        private OriginalTaskHarness(CoordinatorMetaRuntime runtime) throws Exception {
+            var table = new QualifiedTableName("catalog", "db", "records");
+            var schema = ProtocolChecksums.sha256(new byte[]{1});
+            var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
+                    .setConnectorProvider("lance").setCatalogIncarnationId("deployment")
+                    .setCatalogRevision(1).setConfigurationFingerprint(schema).build();
+            var logical = ByteString.copyFromUtf8("bounded-original-arrow-schema-fixture");
+            var allocation = OriginalArrowInputAllocation.newBuilder().setWriteId("write-id")
+                    .setGeneration("generation").setDatasetSchemaFenceSha256(schema)
+                    .addWriteColumnNames("blob").setLogicalSchemaIpc(logical)
+                    .setLogicalSchemaSha256(ProtocolChecksums.sha256(logical)).setMaximumRows(2)
+                    .setMaximumObjectBytes(4096).setMaximumTotalBytes(8192).setMaximumObjects(2).build();
+            var payload = ByteString.copyFromUtf8("exact original output fixture");
+            var snapshot = AcceptedSourceSnapshotRef.newBuilder().setCatalog(catalog)
+                    .setDatasetUri("s3://bucket/table.lance").setVersion(1).setTenantId("tenant-1")
+                    .setPhysicalSchemaSha256(schema).setClosureProfileValue(2)
+                    .setExactRevisionScopeSha256(schema.getDigest()).build();
+            var original = LanceWriteBinding.newBuilder().setDatasetUri("s3://bucket/table.lance")
+                    .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                    .setExpectedReadVersion(1).setSchemaFenceSha256(schema).setWriteId("write-id")
+                    .setGeneration("generation").setCatalog(catalog)
+                    .setAllocationStagingPrefix("_pangrova/staging")
+                    .setTransactionStagingPrefix("_pangrova/staging").addWriteColumnNames("blob")
+                    .setBaseSnapshot(snapshot).setOriginalInputAllocation(allocation)
+                    .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setPayload(payload)
+                            .setPayloadChecksum(ProtocolChecksums.sha256(payload))
+                            .addWriteColumnNames("blob")).build();
+            var fence = runtime.currentProcessFence();
+            var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(executionId).setTaskId(taskId)
+                    .setStageId(0).setPartitionId(0).setPlanEpoch(1).setFencingToken(1)
+                    .setControlEpoch(runtime.executionAuthorityEpoch())
+                    .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                            .setOwnerId(fence.getIdentity().getCoordinatorId())
+                            .setOwnerIncarnation(fence.getIdentity().getIncarnation())
+                            .setFencingToken(3))
+                    .setWorkerExecutionIdentity(worker.workerExecutionIdentity().toProto()).build();
+            var plan = ByteString.copyFrom(new byte[]{1});
+            var initial = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                    .setAttempt(attempt).setSubstraitPlan(plan)
+                    .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan))
+                    .setDeadlineEpochMs(Instant.now().plusSeconds(120).toEpochMilli())
+                    .setTaskKind(TaskKind.TASK_KIND_WRITE)
+                    .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
+                            .setTenantId("tenant-1").setPrincipal("writer"))
+                    .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant")
+                            .setCpuSlots(1).setNativeMemoryBytes(1_048_576).setSpillBytes(8192)
+                            .setObjectStoreWriteBytes(8192))
+                    .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(
+                            WriteTaskOptions.newBuilder().setTargetTable(table.toString())
+                                    .setWriteMode("INSERT").setOutputBinding(
+                                            WriteOutputBinding.newBuilder().setLance(original))))
+                    .build();
+            String root = "s3://bucket/table.lance/"
+                    + org.pangrova.protocol.catalog.NativeWriteBinder.attemptPrefix(
+                            original.getAllocationStagingPrefix(), attempt) + "/original-arrow";
+            var storage = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
+                    .setRequireS3Version(true).setExactRevisionScopeSha256(schema.getDigest()).build();
+            var bound = OriginalArrowInputTaskPlan.bind(initial, allocation, storage);
+            request = SubmitTaskRequest.from(bound);
+            writes.registerWriteContext(executionId, "catalog", new ConnectorOutputTableHandle() { },
+                    new ConnectorSession() {
+                        @Override public String getUser() { return "writer"; }
+                        @Override public Optional<String> getCatalog() { return Optional.of("catalog"); }
+                        @Override public Optional<String> getSchema() { return Optional.of("db"); }
+                        @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant-1"); }
+                        @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority>
+                                getQueryAuthority() { return Optional.empty(); }
+                    }, WriteOutputBinding.newBuilder().setLance(original).build().toByteArray(),
+                    authorizationReceipt(), new WriteAllocationIntent("INSERT", Map.of()), null, null);
+            tasks.registerTask(executionId, taskId);
+            tasks.registerTaskRequest(taskId, request);
+        }
+
+        SubmitTaskRequest withAttempt(java.util.function.UnaryOperator<TaskAttemptId.Builder> change) {
+            var base = request.taskRequest();
+            var builder = base.getAttempt().toBuilder();
+            change.apply(builder);
+            return SubmitTaskRequest.from(base.toBuilder().setAttempt(builder).build());
+        }
+
+        static OriginalTaskHarness create(CoordinatorMetaRuntime runtime) throws Exception {
+            return new OriginalTaskHarness(runtime);
+        }
+
+        static ObjectLocation location() {
+            return ObjectLocation.forRoot("source-frames", StorageType.S3,
+                    "s3://bucket/private/source-frames", "https://fixture.invalid", "region",
+                    Map.of(), Map.of());
+        }
+
+        static FrameObjectProvider frameProvider() { return new FrameObjectProvider(); }
+
+        static ObjectStoreAccessorProvider foreignProvider() {
+            return new FrameObjectProvider(StorageType.OSS, ObjectLocation.forRoot("foreign", StorageType.OSS,
+                    "oss://bucket/private/source-frames", "https://fixture.invalid", "region",
+                    Map.of(), Map.of()));
+        }
+
+        private static WriteAuthorizationReceipt authorizationReceipt() {
+            var table = new QualifiedTableName("catalog", "db", "records");
+            var declaration = new WriteDeclarationSnapshot(table, "ab".repeat(32), "cd".repeat(32), false);
+            var scope = new DeferredAuthorizationScope(java.util.List.of(
+                    new DeferredAuthorizationScope.TablePermission(table, java.util.Set.of(),
+                            Privilege.INSERT, AuthorizedReadMode.NONE,
+                            DeferredAuthorizationScope.PolicySnapshot.empty())),
+                    Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, java.util.List.of())));
+            return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
+        }
+
+        private static WorkerInfo workerA() {
+            var identity = new WorkerExecutionIdentity("00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-000000000002");
+            return new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
+                    org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
+                    org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
+                    Instant.now(), 0.9, null, 2, null, List.of(), null,
+                    org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, identity);
+        }
+    }
+
+    private static final class FrameObjectProvider implements ObjectStoreAccessorProvider {
+        final StorageType storage;
+        final ObjectLocation externalLocation;
+        final AtomicInteger puts = new AtomicInteger();
+        final AtomicInteger reusedHeads = new AtomicInteger();
+        final AtomicInteger verifiedHeads = new AtomicInteger();
+        private final java.util.concurrent.ConcurrentHashMap<String, ExactObjectRevision> revisions =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        private final java.util.concurrent.ConcurrentHashMap<String, AtomicReference<byte[]>> contents =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        private final ObjectStoreAccessor accessor;
+
+        FrameObjectProvider() {
+            this(StorageType.S3, null);
+        }
+
+        FrameObjectProvider(StorageType storage, ObjectLocation externalLocation) {
+            this.storage = storage;
+            this.externalLocation = externalLocation;
+            this.accessor = (ObjectStoreAccessor) Proxy.newProxyInstance(
+                    ObjectStoreAccessor.class.getClassLoader(), new Class<?>[]{ObjectStoreAccessor.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "storageType" -> storage;
+                        case "supportsReservedPut", "supportsExactVersionReads", "supportsExactConditionalCreate" -> true;
+                        case "requireReservedPutTarget" -> ((ObjectLocation) args[0])
+                                .exactTarget((String) args[1], (Long) args[2]);
+                        case "headExactVersion" -> {
+                            String path = (String) args[1];
+                            ExactObjectRevision existing = revisions.get(path);
+                            if (existing == null) {
+                                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND,
+                                        "absent exact frame");
+                            }
+                            reusedHeads.incrementAndGet();
+                            yield existing;
+                        }
+                        case "putReservedRevision" -> {
+                            assertThat(args).hasSize(6);
+                            assertThat((Duration) args[5]).isPositive();
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            String path = (String) args[1];
+                            byte[] bytes = ((java.io.InputStream) args[2]).readAllBytes();
+                            int ordinal = puts.incrementAndGet();
+                            String version = "source-frame-version-" + ordinal;
+                            var revision = route.exactTarget(path, (long) bytes.length).acknowledged(version);
+                            revisions.put(path, revision);
+                            contents.computeIfAbsent(path, ignored -> new AtomicReference<>()).set(bytes);
+                            yield revision;
+                        }
+                        case "statReservedRevision" -> {
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            ExactObjectRevision revision = (ExactObjectRevision) args[1];
+                            byte[] bytes = contents.get(route.requireRevisionPath(storage, revision)).get();
+                            verifiedHeads.incrementAndGet();
+                            yield new FileStat(route.requireRevisionPath(storage, revision), bytes.length,
+                                    Instant.now(), null, null, revision.versionId(), null, revision.versionId());
+                        }
+                        case "openRevisionRange" -> {
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            ExactObjectRevision revision = (ExactObjectRevision) args[1];
+                            long offset = (Long) args[2];
+                            long length = (Long) args[3];
+                            byte[] bytes = contents.get(route.requireRevisionPath(storage, revision)).get();
+                            byte[] slice = java.util.Arrays.copyOfRange(bytes, Math.toIntExact(offset),
+                                    Math.toIntExact(offset + length));
+                            yield new ExactObjectReadStream(new ByteArrayInputStream(slice), () -> {}, slice.length);
+                        }
+                        default -> throw new AssertionError("Unexpected frame provider operation: " + method.getName());
+                    });
+        }
+
+        @Override public StorageType storageType() { return storage; }
+        @Override public ObjectStoreAccessor accessor(org.pangrova.filesystem.api.profile.StorageProfile profile) {
+            return accessor;
+        }
+        @Override public void close() { }
+    }
+
+    private static final class SourceAuthorityTaskService
+            extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
+        final AtomicInteger registrations = new AtomicInteger();
+        volatile RegisterOriginalSourceTaskRequest last;
+        volatile boolean denied;
+        volatile boolean unavailable;
+
+        @Override
+        public void registerOriginalSourceTask(RegisterOriginalSourceTaskRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            registrations.incrementAndGet();
+            last = request;
+            if (denied) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
+            if (unavailable) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.NO_QUORUM)).build());
+                out.onCompleted();
+                return;
+            }
+            var digest = Sha256Digests.sha256();
+            digest.update("PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
+                    .getBytes(StandardCharsets.US_ASCII));
+            digest.update(request.toByteArray());
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(ByteString.copyFrom(digest.digest()))
+                    .setIntentSha256(ByteString.copyFromUtf8("i".repeat(32)))
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(7)
+                    .setTaskProgress(SourceTaskProgressOutcome.newBuilder().setAction(5)
+                            .setStateSha256(ByteString.copyFromUtf8("a".repeat(32)))).build();
+            out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
+            out.onCompleted();
+        }
+    }
+
     private static WorkerInfo workerInfo(String admissionDomain, String incarnation) {
         var identity = new WorkerExecutionIdentity(admissionDomain, incarnation);
         return new WorkerInfo("worker-meta", "127.0.0.1", 8090, 0, 0,
@@ -320,6 +728,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         final RootService root = new RootService();
         final CoordinatorService coordinator;
         final WorkerService workers = new WorkerService();
+        final SourceAuthorityTaskService sourceAuthority = new SourceAuthorityTaskService();
         final Server server;
         final int port;
         final MetaDeploymentSettings settings;
@@ -336,7 +745,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).addService(root).addService(coordinator).addService(workers)
+                    .sslContext(ssl).addService(root).addService(coordinator).addService(workers).addService(sourceAuthority)
                     .build().start();
             port = server.getPort();
             settings = new MetaDeploymentSettings("localhost", port, CLUSTER, GROUP,

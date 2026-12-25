@@ -2,9 +2,9 @@
 //! large network TaskRequest and Worker fragment remain immutable I frames;
 //! their typed verified identities, not a second payload roster, enter Meta.
 use crate::{authenticated_index::Hash,command_model::{framed,read_frame,text,opaque,InstantValue},
- immutable_root_ref::ImmutableObjectRef,source_publication_model::{SourceIdentity,SourceHead},
- source_stage_model::{StageWorker,CurrentStageWorker},source_stage_state::{worker,read_worker},
- source_input_frame::{OriginalElectedCohort,ElectedWinnerSummary,MAX_INPUT_FRAME_BYTES},
+ immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},source_publication_model::{SourceIdentity,SourceHead},
+ source_stage_model::{StageWorker,CurrentStageWorker,SignedSourceQualification},source_stage_state::{worker,read_worker},
+ source_input_frame::{OriginalElectedCohort,ElectedWinnerSummary,FrameTransferPhase,MAX_INPUT_FRAME_BYTES},
  storage_model::{CodecError,Cursor}};
 use sha2::{Digest,Sha256};
 fn sha(bytes:&[u8])->Hash{Sha256::digest(bytes).into()}
@@ -86,6 +86,35 @@ impl OriginalSourceTaskPlan{
  pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"PANGROVA-META-ORIGINAL-SOURCE-TASK-PLAN-V17\0".to_vec();self.append(&mut p)?;Ok(sha(&p))}
 }
 
+/// Externally supplied exact original task selection request for the typed
+/// SourceAuthority registration RPC. Raw request/seal/write-binding bytes are
+/// verified against these bounded immutable references and current source state.
+#[derive(Clone,Debug)]
+pub struct OriginalTaskSelectionRequest{
+ pub operation_id:Vec<u8>,pub execution_id:String,pub task_id:String,pub worker_id:String,
+ pub raw_request:Vec<u8>,pub raw_seal:Vec<u8>,pub raw_write_binding:Vec<u8>,
+ pub write_binding_frame:ImmutableObjectRef,pub request_frame:ImmutableObjectRef,
+ pub authorization_receipt_sha256:Hash,pub partitions:Vec<(i32,i32)>,
+}
+impl OriginalTaskSelectionRequest{
+ pub fn validate_selector(&self)->Result<(),CodecError>{
+  opaque(&self.operation_id)?;
+  if self.operation_id.len()!=32||self.execution_id.is_empty()||self.execution_id.len()>128
+   ||self.task_id.is_empty()||self.task_id.len()>128||self.worker_id.is_empty()||self.worker_id.len()>128
+   ||self.authorization_receipt_sha256==[0;32]{
+   return Err(CodecError::Bounds)
+  }
+  self.write_binding_frame.validate(MAX_INPUT_FRAME_BYTES)?;
+  self.request_frame.validate(MAX_INPUT_FRAME_BYTES)?;
+  if self.partitions.is_empty()||self.partitions.len()>256{return Err(CodecError::Bounds)}
+  let mut last=None;
+  for &(stage,partition) in &self.partitions{
+   if stage<0||partition<0||last.is_some_and(|v|v>=(stage,partition)){return Err(CodecError::Inconsistent)}
+   last=Some((stage,partition));
+  }
+  Ok(())
+ }
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct OriginalSourceTask{
  pub execution:String,pub task_id:String,pub stage:i32,pub partition:i32,pub plan_sha256:Hash,pub worker:StageWorker,
@@ -345,14 +374,14 @@ impl OriginalTaskPartition{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum SourceTaskAction{
  FreezePlan,Issue{task:OriginalSourceTask},Finish{task_id:String,terminal:OriginalTaskTerminal},
- Elect{fingerprint:Hash},
+ Elect{fingerprint:Hash},Register{task:Box<OriginalSourceTask>},
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SourceTaskIntent{
  pub plan:OriginalSourceTaskPlan,pub accepted_actor_certificate_sha256:Hash,pub action:SourceTaskAction,
 }
 impl SourceTaskIntent{
- pub fn tag(&self)->u8{match self.action{SourceTaskAction::FreezePlan=>1,SourceTaskAction::Issue{..}=>2,SourceTaskAction::Finish{..}=>3,SourceTaskAction::Elect{..}=>4}}
+ pub fn tag(&self)->u8{match self.action{SourceTaskAction::FreezePlan=>1,SourceTaskAction::Issue{..}=>2,SourceTaskAction::Finish{..}=>3,SourceTaskAction::Elect{..}=>4,SourceTaskAction::Register{..}=>5}}
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.plan.append(p)?;nz(&self.accepted_actor_certificate_sha256)?;p.extend(self.accepted_actor_certificate_sha256);p.push(self.tag());
   match &self.action{
@@ -360,12 +389,14 @@ impl SourceTaskIntent{
    SourceTaskAction::Issue{task}=>{if task.terminal.is_some(){return Err(CodecError::Inconsistent)}task.append(p)},
    SourceTaskAction::Finish{task_id,terminal}=>{st(p,task_id)?;terminal.append(p)},
    SourceTaskAction::Elect{fingerprint}=>{nz(fingerprint)?;p.extend(fingerprint);Ok(())},
+   SourceTaskAction::Register{task}=>{if task.terminal.is_some(){return Err(CodecError::Inconsistent)}task.as_ref().append(p)},
   }
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let plan=OriginalSourceTaskPlan::read(r)?;let accepted_actor_certificate_sha256=h(r)?;
   let action=match r.u8()?{1=>SourceTaskAction::FreezePlan,2=>SourceTaskAction::Issue{task:OriginalSourceTask::read(r)?},
-   3=>SourceTaskAction::Finish{task_id:rs(r)?,terminal:OriginalTaskTerminal::read(r)?},4=>SourceTaskAction::Elect{fingerprint:h(r)?},_=>return Err(CodecError::Kind)};
+   3=>SourceTaskAction::Finish{task_id:rs(r)?,terminal:OriginalTaskTerminal::read(r)?},4=>SourceTaskAction::Elect{fingerprint:h(r)?},
+   5=>SourceTaskAction::Register{task:Box::new(OriginalSourceTask::read(r)?)},_=>return Err(CodecError::Kind)};
   let v=Self{plan,accepted_actor_certificate_sha256,action};v.append(&mut Vec::new())?;Ok(v)
  }
 }
@@ -375,12 +406,104 @@ pub struct CurrentTaskCommand<'a>{
  pub selected_frame:Option<&'a OriginalTaskFrame>,pub complete_roster:&'a [OriginalSourceTask],pub journal:Option<&'a crate::source_publication_model::OriginalWriteJournal>,
 }
 pub struct TaskCommandPlan{pub cells:Vec<crate::source_publication_model::SourceCell>,pub entered_now:bool}
+/// Exact original task-registration state at one selected source read cut.
+pub struct CurrentTaskRegistration<'a>{
+ pub current:&'a CurrentSourceTask<'a>,pub worker:CurrentStageWorker<'a>,
+ pub signed_source:&'a SignedSourceQualification,
+ pub selected_plan:Option<&'a OriginalSourceTaskPlan>,pub selected_task:Option<&'a OriginalSourceTask>,
+ pub selected_partition:Option<&'a OriginalTaskPartition>,pub logical_frame:Option<&'a OriginalTaskFrame>,
+ pub request_frame:Option<&'a OriginalTaskFrame>,pub journal:Option<&'a crate::source_publication_model::OriginalWriteJournal>,
+}
+fn task_frame_target(revision:&ImmutableObjectRef)->Result<ImmutableObjectTarget,CodecError>{
+ revision.validate(MAX_INPUT_FRAME_BYTES)?;
+ Ok(ImmutableObjectTarget{provider:revision.provider,scope_sha256:revision.scope_sha256,
+  object_key:revision.object_key.clone(),size_bytes:revision.size_bytes,content_sha256:revision.content_sha256})
+}
+fn verified_task_frame(owner:&OriginalTaskOwner,role:&TaskFrameRole,qualification:&SignedSourceQualification,
+ operation:&[u8],revision:&ImmutableObjectRef)->Result<OriginalTaskFrame,CodecError>{
+ let target=task_frame_target(revision)?;
+ qualification.frame_provider.require_task_target(owner,role,&target)?;
+ opaque(operation)?;
+ let mut digest=Sha256::new();digest.update(b"PANGROVA-META-ORIGINAL-TASK-FRAME-START-V17\0");
+ digest.update(owner.commitment()?);let mut encoded_role=Vec::new();role.append(&mut encoded_role)?;
+ digest.update(encoded_role);digest.update(operation);
+ Ok(OriginalTaskFrame{owner:owner.clone(),role:role.clone(),target,
+  provider_authority_sha256:qualification.frame_authority_sha256,
+  phase:FrameTransferPhase::Verified{start_sha256:digest.finalize().into(),revision:revision.clone()}})
+}
 impl SourceTaskIntent{
+ pub(crate) fn require_registration_authority(&self,c:&CurrentTaskRegistration<'_>)->Result<(),CodecError>{
+  self.append(&mut Vec::new())?;c.current.require(&self.plan)?;
+  let SourceTaskAction::Register{task}=&self.action else{return Err(CodecError::Kind)};
+  if self.accepted_actor_certificate_sha256!=self.plan.coordinator_certificate_sha256||task.terminal.is_some(){return Err(CodecError::Inconsistent)}
+  task.require_plan(&self.plan)?;
+  let owner=&self.plan.authority;let lance=owner.source.lance()?;
+  let stable=lance.stable_scope(&owner.base_schema_sha256)?;
+  if c.signed_source.stable_scope_sha256!=stable{return Err(CodecError::Inconsistent)}
+  c.current.require_worker(&self.plan,&task.worker,&c.worker,true)?;
+  let n=i128::from(c.current.current_at.epoch_second)*1000+i128::from(c.current.current_at.nano/1_000_000);
+  if i128::from(task.deadline_epoch_ms)<=n{return Err(CodecError::Inconsistent)}
+  let logical_role=TaskFrameRole::Logical;
+  let request_role=TaskFrameRole::Request{stage:task.stage,partition:task.partition,task:task.task_id.clone()};
+  c.signed_source.frame_provider.require_task_target(owner,&logical_role,&task_frame_target(&self.plan.original_write_binding)?)?;
+  c.signed_source.frame_provider.require_task_target(owner,&request_role,&task_frame_target(&task.exact_request)?)?;
+  Ok(())
+ }
+ pub fn require_registration_current(&self,c:&CurrentTaskRegistration<'_>)->Result<(),CodecError>{
+  if c.journal.is_some(){return Err(CodecError::Inconsistent)}
+  self.require_registration_authority(c)?;
+  let SourceTaskAction::Register{task}=&self.action else{return Err(CodecError::Kind)};
+  let owner=&self.plan.authority;
+  let logical_role=TaskFrameRole::Logical;
+  let request_role=TaskFrameRole::Request{stage:task.stage,partition:task.partition,task:task.task_id.clone()};
+  match (c.selected_plan,c.selected_task,c.selected_partition,c.logical_frame,c.request_frame){
+   (None,None,None,None,None)=>Ok(()),
+   (Some(plan),None,None,Some(frame),None) if plan==&self.plan=>{
+    frame.require_verified(owner,&logical_role,&self.plan.original_write_binding)?;
+    if frame.provider_authority_sha256!=c.signed_source.frame_authority_sha256{return Err(CodecError::Inconsistent)}Ok(())
+   },
+   (Some(plan),Some(indexed),Some(index),Some(frame),Some(request_frame)) if plan==&self.plan&&indexed==task.as_ref()=>{
+    frame.require_verified(owner,&logical_role,&self.plan.original_write_binding)?;
+    if frame.provider_authority_sha256!=c.signed_source.frame_authority_sha256{return Err(CodecError::Inconsistent)}
+    request_frame.require_verified(owner,&request_role,&task.exact_request)?;
+    if request_frame.provider_authority_sha256!=c.signed_source.frame_authority_sha256{return Err(CodecError::Inconsistent)}
+    index.require_task(task)
+   },
+   _=>Err(CodecError::Inconsistent),
+  }
+ }
+ pub fn plan_registration(&self,c:&CurrentTaskRegistration<'_>,operation:&[u8],applied_revision:u64)->Result<TaskCommandPlan,CodecError>{
+  use crate::source_publication_model::SourceCell;
+  self.require_registration_current(c)?;
+  let SourceTaskAction::Register{task}=&self.action else{return Err(CodecError::Kind)};
+  let owner=&self.plan.authority;let mut cells=Vec::new();
+  let logical_role=TaskFrameRole::Logical;
+  if c.selected_plan.is_none(){
+   cells.push(SourceCell::TaskPlan(self.plan.clone()));
+   cells.push(SourceCell::TaskFrame(verified_task_frame(owner,&logical_role,c.signed_source,operation,&self.plan.original_write_binding)?));
+  }
+  if c.selected_task.is_none(){
+   let request_role=TaskFrameRole::Request{stage:task.stage,partition:task.partition,task:task.task_id.clone()};
+   cells.push(SourceCell::TaskFrame(verified_task_frame(owner,&request_role,c.signed_source,operation,&task.exact_request)?));
+   cells.push(SourceCell::TaskPartition(OriginalTaskPartition{execution:task.execution.clone(),stage:task.stage,partition:task.partition,
+    task_id:task.task_id.clone(),plan_sha256:self.plan.commitment()?,issued:true}));
+   cells.push(SourceCell::Task(task.as_ref().clone()));
+  }
+  for cell in &cells{cell.encode(applied_revision)?;}
+  Ok(TaskCommandPlan{cells,entered_now:false})
+ }
  pub fn require_current(&self,c:&CurrentTaskCommand<'_>)->Result<(),CodecError>{
   self.append(&mut Vec::new())?;c.current.require(&self.plan)?;
-  if !matches!(self.action,SourceTaskAction::FreezePlan)&&c.selected_plan!=Some(&self.plan){return Err(CodecError::Inconsistent)}
+  if !matches!(self.action,SourceTaskAction::FreezePlan|SourceTaskAction::Register{..})&&c.selected_plan!=Some(&self.plan){return Err(CodecError::Inconsistent)}
+  if matches!(self.action,SourceTaskAction::Register{..})&&c.selected_plan.is_some_and(|plan|plan!=&self.plan){return Err(CodecError::Inconsistent)}
   let actor=match &self.action{
    SourceTaskAction::Issue{task}=>{
+    c.current.require_worker(&self.plan,&task.worker,c.worker.as_ref().ok_or(CodecError::Inconsistent)?,true)?;
+    let n=i128::from(c.current.current_at.epoch_second)*1000+i128::from(c.current.current_at.nano/1_000_000);
+    if i128::from(task.deadline_epoch_ms)<=n{return Err(CodecError::Inconsistent)}
+    self.plan.coordinator_certificate_sha256
+   },
+   SourceTaskAction::Register{task}=>{
     c.current.require_worker(&self.plan,&task.worker,c.worker.as_ref().ok_or(CodecError::Inconsistent)?,true)?;
     let n=i128::from(c.current.current_at.epoch_second)*1000+i128::from(c.current.current_at.nano/1_000_000);
     if i128::from(task.deadline_epoch_ms)<=n{return Err(CodecError::Inconsistent)}

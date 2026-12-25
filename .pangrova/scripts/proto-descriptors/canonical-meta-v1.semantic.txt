@@ -2398,6 +2398,35 @@ file {
     field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
   }
   message_type {
+    name: "OriginalTaskFrameReference"
+    field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "provider" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "object_key" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "objectKey" }
+    field { name: "version_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "versionId" }
+    field { name: "size_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
+    field { name: "content_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+  }
+  message_type {
+    name: "OriginalTaskPartition"
+    field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stage" }
+    field { name: "partition" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partition" }
+  }
+  message_type {
+    name: "RegisterOriginalSourceTaskRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "task_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "worker_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "task_request" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskRequest" }
+    field { name: "admission_seal" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSeal" }
+    field { name: "original_write_binding" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalWriteBinding" }
+    field { name: "authorization_receipt_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationReceiptSha256" }
+    field { name: "write_binding_frame" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OriginalTaskFrameReference" json_name: "writeBindingFrame" }
+    field { name: "request_frame" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OriginalTaskFrameReference" json_name: "requestFrame" }
+    field { name: "partitions" number: 12 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OriginalTaskPartition" json_name: "partitions" }
+  }
+  message_type {
     name: "SourceQualificationOperationIntent"
     field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
   }
@@ -3691,6 +3720,7 @@ file {
     method { name: "ReadSourceQueryAdmission" input_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse" }
     method { name: "ReadCurrentSourceActor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse" }
     method { name: "ReadSourceSqlSession" input_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse" }
+    method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
   }
   service {
     name: "QueryJournalService"

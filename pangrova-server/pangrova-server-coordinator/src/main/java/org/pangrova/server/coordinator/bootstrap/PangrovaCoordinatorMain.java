@@ -320,7 +320,22 @@ public final class PangrovaCoordinatorMain {
                 throw failure;
             }
         }
-        LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={}", catalogConfigRoute);
+        boolean sourceFrameRoute = configuration.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."));
+        if (sourceFrameRoute) {
+            var location = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                    org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER);
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider accessor =
+                    org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
+            try {
+                bootstrap.configureMetaSourceFrameProvider(location, accessor);
+            } catch (RuntimeException failure) {
+                accessor.close();
+                throw failure;
+            }
+        }
+        LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={} sourceFrameRoute={}",
+                catalogConfigRoute, sourceFrameRoute);
     }
 
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(

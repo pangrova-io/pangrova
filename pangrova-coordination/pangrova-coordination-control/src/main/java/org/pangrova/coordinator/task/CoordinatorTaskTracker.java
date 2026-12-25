@@ -881,6 +881,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.request(taskId);
     }
 
+    /** Exact retained issued requests for one original query scope; no second task index. */
+    public List<SubmitTaskRequest> getQueryTaskRequests(String queryId) {
+        return taskIdentityStore.queryRequests(queryId);
+    }
+
     /** Returns the original issued scheduled fact, preserving event identity and producer time on retry. */
     public org.pangrova.query.api.journal.TaskStateEvent scheduledJournalEvent(String taskId) {
         return taskIdentityStore.scheduledEvent(taskId);

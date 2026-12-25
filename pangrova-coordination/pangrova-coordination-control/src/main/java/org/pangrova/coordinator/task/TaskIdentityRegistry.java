@@ -9,6 +9,7 @@ import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskKind;
 
+import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -796,6 +797,19 @@ final class TaskIdentityRegistry {
     synchronized SubmitTaskRequest request(String taskId) {
         Identity identity = identities.get(taskId);
         return retainedRequest(taskId, identity);
+    }
+
+    /** Exact currently retained issued requests for one original query scope, without a second index. */
+    synchronized List<SubmitTaskRequest> queryRequests(String queryId) {
+        Scope scope = scopes.get(queryId);
+        if (scope == null || scope.retired || scope.cleanupClaimed) return List.of();
+        List<SubmitTaskRequest> result = new ArrayList<>();
+        for (String taskId : scope.tasks) {
+            Identity identity = identities.get(taskId);
+            SubmitTaskRequest request = retainedRequest(taskId, identity);
+            if (request != null) result.add(request);
+        }
+        return List.copyOf(result);
     }
 
     synchronized void remove(String taskId) {

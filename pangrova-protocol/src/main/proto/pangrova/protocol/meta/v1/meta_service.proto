@@ -1955,6 +1955,9 @@ service SourceAuthorityService {
   rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
   rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
   rpc ReadSourceSqlSession(ReadSourceSqlSessionRequest) returns (ReadSourceSqlSessionResponse);
+  // Exact original task admission selection for one canonical network TaskRequest
+  // and its externally uploaded immutable write/request frames. No new authority.
+  rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
 }
 message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
 message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
@@ -1965,6 +1968,32 @@ message SourceCatalogOperationIntent { bytes canonical_original_body = 1; }
 message SourcePrepareOperationIntent { bytes canonical_original_body = 1; }
 message SourceStageOperationIntent { bytes canonical_original_body = 1; }
 message SourceTaskOperationIntent { bytes canonical_original_body = 1; }
+message OriginalTaskFrameReference {
+  uint32 provider = 1; // 1 = S3, 2 = OSS; no other provider.
+  bytes scope_sha256 = 2;
+  string object_key = 3;
+  string version_id = 4;
+  uint64 size_bytes = 5;
+  bytes content_sha256 = 6;
+}
+message OriginalTaskPartition {
+  int32 stage = 1;
+  int32 partition = 2;
+}
+message RegisterOriginalSourceTaskRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string worker_id = 5;
+  bytes task_request = 6;       // Exact canonical v2 TaskRequest bytes.
+  bytes admission_seal = 7;     // Exact canonical v2 TaskAdmissionSealRequest bytes.
+  bytes original_write_binding = 8; // Exact canonical unissued WriteOutputBinding bytes.
+  bytes authorization_receipt_sha256 = 9;
+  OriginalTaskFrameReference write_binding_frame = 10;
+  OriginalTaskFrameReference request_frame = 11;
+  repeated OriginalTaskPartition partitions = 12;
+}
 message SourceQualificationOperationIntent { bytes canonical_original_body = 1; }
 message ManagedFormatOperationIntent { bytes canonical_original_body = 1; }
 message SourceAuthorityMutationRequest {
