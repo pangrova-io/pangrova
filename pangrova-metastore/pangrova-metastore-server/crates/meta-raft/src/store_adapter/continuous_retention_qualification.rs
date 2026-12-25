@@ -81,5 +81,5 @@ struct FixtureDirectory(std::path::PathBuf);
 impl Drop for FixtureDirectory{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
 fn tempfile_path()->std::path::PathBuf{
  let path=std::env::temp_dir().join(format!("pangrova-continuous-retention-{}",std::process::id()));
- let mut builder=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}builder.create(&path).unwrap();path
+ let mut builder=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}builder.create(&path).unwrap();std::fs::canonicalize(&path).unwrap()
 }

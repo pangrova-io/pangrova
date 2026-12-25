@@ -83,6 +83,7 @@ impl RunningHost{
     }
     async fn shutdown_at(mut self,end:Instant)->io::Result<()>{
         let mut problem=None;
+        let tracked:Vec<std::sync::Weak<RunningGroup>>=self.groups.values().map(Arc::downgrade).collect();
         let mut tasks=tokio::task::JoinSet::new();
         for group in self.groups.values().cloned(){tasks.spawn(async move{group.shutdown().await});}
         while !tasks.is_empty(){
@@ -99,6 +100,18 @@ impl RunningHost{
                 Ok(Ok(Ok(())))=>{},
                 _=>{task.abort();problem=Some(fail("actual peer listener shutdown not confirmed"));}
             }
+        }
+        // Release host-owned references and confirm detached HTTP/2 stream tasks
+        // finish dropping RunningGroup (and RocksDB LOCK) within the same deadline.
+        self.recovery.take();
+        self.witness_spool.take();
+        self.groups.clear();
+        while tracked.iter().any(|owner|owner.strong_count()>0){
+            let Ok(delay)=remaining(end) else{
+                problem=Some(fail("actual physical group owner still retained at shutdown deadline"));
+                break;
+            };
+            tokio::time::sleep(delay.min(Duration::from_millis(5))).await;
         }
         problem.map_or(Ok(()),Err)
     }
@@ -212,10 +225,19 @@ impl<R:meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHos
             if descriptor!=self.verified.manifest().descriptor{return Err(fail("actual root descriptor differs from signed genesis"))}
             Ok::<_,io::Error>(())
         }.await;
-        if let Err(error)=result{let _=self.running.shutdown().await;return Err(error)}
+        if let Err(error)=result{
+            let Self{running,root,verified,proposer,ready,genesis_command,collector,clock,..}=self;
+            drop((root,verified,proposer,ready,genesis_command,collector,clock));
+            let _=running.shutdown().await;
+            return Err(error)
+        }
         Ok(self.running)
     }
-    pub async fn shutdown(self)->io::Result<()>{self.running.shutdown().await}
+    pub async fn shutdown(self)->io::Result<()>{
+        let Self{running,root,verified,proposer,ready,genesis_command,collector,clock,..}=self;
+        drop((root,verified,proposer,ready,genesis_command,collector,clock));
+        running.shutdown().await
+    }
 }
 
 /// Starts the same actual Raft/physical owner and the same original bounded
@@ -470,9 +492,11 @@ impl RunningHost{
             let directory=meta_service::directory_route_service::RootDirectoryReadService::new(root.clone(),clock.clone(),ordinary.clone());
             let workers=meta_service::worker_registry_service::WorkerRegistryService::new(root.clone(),self.groups.values().cloned().collect(),
                 cfg.max_groups,clock.clone(),ordinary.clone(),cfg.admission.worker_list_sessions,cfg.admission.worker_scan_bytes,seal.clone())?;
-            let coordinators=meta_service::coordinator_membership_service::CoordinatorMembershipService::new(root.clone(),clock.clone(),ordinary,seal,
+            let coordinators=meta_service::coordinator_membership_service::CoordinatorMembershipService::new(root.clone(),clock.clone(),ordinary,seal.clone(),
                 cfg.admission.catalog_sessions,cfg.admission.catalog_capture_records,cfg.admission.catalog_capture_bytes,cfg.admission.catalog_total_bytes,
                 cfg.admission.catalog_workflow_millis)?;
+            let journal=meta_service::query_journal_service::QueryJournalService::new(root.clone(),clock.clone(),seal,
+                Arc::new(Semaphore::new(cfg.admission.query_journal_requests)));
             let admin=meta_service::root_recovery_service::RootRecoveryService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.admin_requests)));
             let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.provider_control_requests)),self.witness_spool.as_ref().ok_or_else(||fail("actual captured witness spool absent"))?.clone(),self.recovery_operation)?;
             let source=meta_service::source_authority_service::SourceAuthorityService::new(root.clone(),clock.clone(),cfg.admission.source_requests)?;
@@ -492,6 +516,7 @@ impl RunningHost{
                     .add_service(service.into_server()).add_service(meta_protocol::rpc::root_directory_read_service_server::RootDirectoryReadServiceServer::new(directory).max_decoding_message_size(ORDINARY_WIRE_BYTES).max_encoding_message_size(ORDINARY_WIRE_BYTES)).add_service(admin.into_server()).add_service(provider.into_server())
                     .add_service(meta_service::worker_registry_transport::WorkerRegistryTransport::new(workers))
                     .add_service(CoordinatorMembershipServiceServer::new(coordinators).max_decoding_message_size(ORDINARY_WIRE_BYTES).max_encoding_message_size(LARGE_WIRE_BYTES))
+                    .add_service(journal.into_server())
                     .add_service(source.into_server()).add_service(bootstrap.into_server()).add_service(groups.into_server());
                 ready.send(()).map_err(|_|fail("user startup no longer waiting"))?;
                 router.serve_with_incoming_shutdown(incoming,async move{let _=recv.await;}).await

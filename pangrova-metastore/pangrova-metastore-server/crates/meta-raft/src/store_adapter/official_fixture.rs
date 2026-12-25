@@ -142,8 +142,7 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
                 return Err(io::Error::other("unexpected exact upstream transfer fixture"));
             }
             let mut source_placement=dest.clone();source_placement.node_id=1;
-            data.require_qualification_source(&source_placement)?;
-            let mut source=data.prepare_transfer(config().snapshot.max_stream_bytes,16)?;
+            let mut source=data.prepare_qualification_transfer(&source_placement,config().snapshot.max_stream_bytes,16)?;
             let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
             let receiver=self.actual.snapshot_receiver(16).await?;
             let peer=VerifiedPeer{placement:source_placement,process_incarnation:b"official-fixture-voter-1".to_vec(),

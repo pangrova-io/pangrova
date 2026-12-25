@@ -155,8 +155,15 @@ impl WitnessProofBuilder for PathSpool{
 #[cfg(test)]
 mod tests{
  use super::*;
+ fn test_dir(name:&str)->PathBuf{
+  let path=std::env::temp_dir().join(format!("{name}-{}",std::process::id()));
+  let mut builder=std::fs::DirBuilder::new();
+  #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+  builder.create(&path).unwrap();
+  std::fs::canonicalize(&path).unwrap()
+ }
  #[test]fn captured_witness_spool_exact_order_sha_quota_and_cleanup(){
-  let path=std::env::temp_dir().join(format!("pangrova-witness-spool-test-{}",std::process::id()));std::fs::create_dir(&path).unwrap();
+  let path=test_dir("pangrova-witness-spool-test");
   let pool=WitnessSpoolPool::new(&path,8,16,8).unwrap();let mut a=pool.reserve(b"a",8,8).unwrap();
   assert!(pool.reserve(b"a",1,8).is_err());let b=pool.reserve(b"b",8,8).unwrap();assert!(pool.reserve(b"c",1,8).is_err());
   assert!(a.append(1,b"x").is_err());a.append(0,b"1234").unwrap();a.append(4,b"5678").unwrap();
@@ -165,7 +172,7 @@ mod tests{
   drop(sealed);assert!(pool.reserve(b"a",1,8).is_err());drop(r);drop(b);let c=pool.reserve(b"a",8,8).unwrap();assert!(c.finish([0;32]).is_err());assert!(pool.reserve(b"a",8,7).is_err());std::fs::remove_dir(&path).unwrap();
  }
  #[test]fn original_admission_two_sections_atomic_maximum_and_last_reader_cleanup(){
-  let path=std::env::temp_dir().join(format!("pangrova-admission-spool-test-{}",std::process::id()));std::fs::create_dir(&path).unwrap();
+  let path=test_dir("pangrova-admission-spool-test");
   let intent_max=meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
   assert_eq!(MAX_CANONICAL_ADMISSION_SPOOL_BYTES,273_712_937);
   let pool=WitnessSpoolPool::new(&path,MAX_CANONICAL_WITNESS_BYTES,MAX_CANONICAL_ADMISSION_SPOOL_BYTES,MAX_CANONICAL_ADMISSION_SPOOL_BYTES).unwrap();
@@ -187,7 +194,7 @@ mod tests{
  }
  #[test]fn captured_path_prefix_keeps_original_bytes_and_quota_without_copy(){
   use meta_protocol::receipt_archive_model::index_pages::{OriginalReadWitness,ReadAncestor};
-  let path=std::env::temp_dir().join(format!("pangrova-witness-path-test-{}",std::process::id()));std::fs::create_dir(&path).unwrap();
+  let path=test_dir("pangrova-witness-path-test");
   let budget=PathReadLimits{max_page_reads:3,max_total_bytes:1024};let pool=WitnessSpoolPool::new(&path,2048,4096,2048).unwrap();
   let mut builder=pool.new_path(b"scope",[7;32],budget,2048,Arc::new(||Ok(()))).unwrap();
   builder.append(b"first",ReadNext::Sibling(7)).unwrap();let first=builder.source().unwrap();
@@ -202,7 +209,7 @@ mod tests{
 
  #[test]fn expired_path_reader_stops_without_releasing_live_resource(){
   use std::sync::atomic::{AtomicBool,Ordering};
-  let path=std::env::temp_dir().join(format!("pangrova-witness-cancel-test-{}",std::process::id()));std::fs::create_dir(&path).unwrap();
+  let path=test_dir("pangrova-witness-cancel-test");
   let pool=WitnessSpoolPool::new(&path,128,256,128).unwrap();let live=Arc::new(AtomicBool::new(true));let flag=live.clone();
   let mut builder=pool.new_path(b"scope",[7;32],PathReadLimits{max_page_reads:2,max_total_bytes:64},128,Arc::new(move||if flag.load(Ordering::Acquire){Ok(())}else{Err(io::Error::new(io::ErrorKind::TimedOut,"actual canceled fixture reader"))})).unwrap();
   builder.append(b"ancestor",ReadNext::Sibling(4)).unwrap();let source=builder.source().unwrap();let mut reader=source.open_reader().unwrap();let mut byte=[0];reader.read_exact(&mut byte).unwrap();

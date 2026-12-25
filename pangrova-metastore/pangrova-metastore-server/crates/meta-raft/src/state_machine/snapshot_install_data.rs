@@ -164,5 +164,10 @@ impl SnapshotData{
   owner.require_identity(&crate::state_machine::physical_identity(placement)?).map_err(err)
  }
  #[cfg(test)]
+ pub(crate) fn prepare_qualification_transfer(self,placement:&GroupPlacementIdentity,max_bytes:u64,chunk:usize)->io::Result<SnapshotTransferSource>{
+  self.require_qualification_source(placement)?;
+  SnapshotTransferSource::prepare(self.physical,max_bytes,chunk)
+ }
+ #[cfg(test)]
  pub(crate) fn read_handle(&mut self)->io::Result<&mut std::fs::File>{self.physical.read_handle()}
 }

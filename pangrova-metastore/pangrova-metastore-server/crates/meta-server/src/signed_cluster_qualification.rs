@@ -257,7 +257,24 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let mut wrong_pin=args_for("resolve-root-emergency","recovery-admin");wrong_pin[3]=hex(&admin_cert);
  assert!(crate::root_emergency_operator::run_with_clock(&wrong_pin,clock.as_ref()).await.is_err());
 
- let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route,recovery_admin,d,clock.clone()).await.is_ok());
+ let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route.clone(),recovery_admin,d,clock.clone()).await.is_ok());
+ // Verify QueryJournalService is live on the sole production mTLS user listener:
+ // oversized ordinary requests fail pre-decode and unauthorized roles fail closed
+ // with typed unavailable (never UNIMPLEMENTED).
+ {
+  let tls=tonic::transport::ClientTlsConfig::new().domain_name("127.0.0.1")
+   .ca_certificate(tonic::transport::Certificate::from_pem(fs::read(dir.join("ca.pem")).unwrap()))
+   .identity(tonic::transport::Identity::from_pem(fs::read(dir.join("recovery-admin.pem")).unwrap(),fs::read(dir.join("recovery-admin.key")).unwrap()));
+  let channel=tonic::transport::Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap().connect().await.unwrap();
+  let mut journal=wire::query_journal_service_client::QueryJournalServiceClient::new(channel).max_encoding_message_size(64*1024);
+  let oversized=wire::ReadCurrentJournalProviderActorRequest{execution_route:Some(wire::ReadRoute{scope_id:vec![1;16*1024+1],..Default::default()}),..Default::default()};
+  let status=journal.read_current_journal_provider_actor(oversized).await.unwrap_err();
+  assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted),"{status:?}");
+  let at=shift(clock.now().unwrap(),10);
+  let wire_route=wire::ReadRoute{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),scope_id:route.scope_id.clone(),owner_epoch:Some(route.owner_epoch),directory_revision:Some(route.directory_revision),authority_epoch:Some(route.authority_epoch)};
+  let reply=journal.read_current_journal_provider_actor(wire::ReadCurrentJournalProviderActorRequest{execution_route:Some(wire_route),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(at.epoch_second),nano:Some(at.nano)})}).await.unwrap().into_inner();
+  assert!(matches!(reply.result,Some(wire::read_current_source_actor_response::Result::Unavailable(_))),"{reply:?}");
+ }
  drop(fresh);drop(wrong);drop(leader);serving.shutdown().await.unwrap();
  let mut closing=tokio::task::JoinSet::new();for h in hosts{closing.spawn(h.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}
  assert!(final_owners.iter().all(|owner|owner.upgrade().is_none()),"stopped emergency serving host retained a physical owner");
