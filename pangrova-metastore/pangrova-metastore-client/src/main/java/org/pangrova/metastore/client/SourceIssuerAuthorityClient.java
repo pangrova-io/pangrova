@@ -65,6 +65,11 @@ public final class SourceIssuerAuthorityClient {
     private static final MethodDescriptor<ReadSourceSqlSessionRequest, ReadSourceSqlSessionResponse> SESSION_READ =
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceSqlSessionMethod(),
                     ReadSourceSqlSessionResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest,
+            org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse> RESOLVE_SUBJECT =
+            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
+                    org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse.parser(), MAX_FRAME);
+
     private final Channel channel;
     private final ReadRoute route;
 
@@ -428,9 +433,41 @@ public final class SourceIssuerAuthorityClient {
         var original = selected.admission();
         var request = request(SourceIssuerIntentCodec.subject(issuer, original, authenticatedAt, subjectExpiresAt,
                 statementSha256, deadline));
-        var response = mutate(request, deadline, workflow);
-        if (response.hasUnavailable()) return rejected(response.getUnavailable());
-        var receipt = receipt(request, response);
+        final SourceAuthorityMutationResponse response;
+        try {
+            response = mutate(request, deadline, workflow);
+        } catch (io.grpc.StatusRuntimeException uncertain) {
+            if (uncertain.getStatus().getCode() != io.grpc.Status.Code.UNAVAILABLE) throw uncertain;
+            return readOriginalSubject(request, issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
+                    workflow).orElseThrow(() -> uncertain);
+        }
+        if (response.hasUnavailable()) {
+            var rejection = rejected(response.getUnavailable());
+            if (rejection.reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) return rejection;
+            return readOriginalSubject(request, issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
+                    workflow).orElse(rejection);
+        }
+        return requireOriginalSubject(issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
+                receipt(request, response));
+    }
+
+    /** UNKNOWN admits no replay. Even a known original receipt is not a new authorization. */
+    private java.util.Optional<SubjectResult> readOriginalSubject(SourceAuthorityMutationRequest request, Issuer issuer,
+            SourceIssuerIntentCodec.FrozenAdmission original, Instant authenticatedAt, Instant subjectExpiresAt,
+            String statementSha256, MetaCallDeadline workflow) {
+        workflow.requireLive();
+        var status = unary(RESOLVE_SUBJECT, org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest.newBuilder()
+                .setOriginal(request).setStatusDeadline(request.getAbsoluteDeadline()).build(), workflow);
+        if (!status.hasReceipt()) return java.util.Optional.empty();
+        var known = status.getReceipt();
+        SourceAuthorityChecks.requireReceipt(request, known);
+        workflow.requireLive();
+        return java.util.Optional.of(requireOriginalSubject(issuer, original, authenticatedAt, subjectExpiresAt,
+                statementSha256, known));
+    }
+
+    private static SubjectResult requireOriginalSubject(Issuer issuer, SourceIssuerIntentCodec.FrozenAdmission original,
+            Instant authenticatedAt, Instant subjectExpiresAt, String statementSha256, SourceAuthorityMutationReceipt receipt) {
         String expected = SourceIssuerIntentCodec.subjectCommitment(issuer, original, authenticatedAt,
                 subjectExpiresAt,
                 statementSha256);

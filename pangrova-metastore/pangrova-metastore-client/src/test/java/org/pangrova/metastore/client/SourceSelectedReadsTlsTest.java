@@ -174,6 +174,42 @@ final class SourceSelectedReadsTlsTest {
     }
 
     @Test
+    void lostSubjectResponseReadsOnlyTheSameOriginalReceiptAndNeverResends() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var live = workflow(deadline);
+            var client = f.client.sourceIssuerAuthority(ROUTE);
+            var selected = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.freeze(QUERY, deadline, live));
+            var start = selected.admission().admittedAt();
+            var expires = selected.admission().expiresAt();
+            String expected = SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected.admission(), start,
+                    expires, SUBJECT);
+            f.service.subjectExpected = expected;
+            for (int mode : List.of(21, 22, 23, 24, 25, 26, 27, 28, 29)) {
+                f.service.subjectMode = mode;
+                int writes = f.service.subjectWrites, reads = f.service.subjectReads;
+                if (mode == 21 || mode == 26) {
+                    assertEquals(expected, assertInstanceOf(SourceIssuerAuthorityClient.SubjectCommitted.class,
+                            client.issueSubject(ISSUER, selected, start, expires, SUBJECT, deadline, live)).attestationSha256());
+                } else if (mode >= 27) {
+                    var denied = assertInstanceOf(SourceIssuerAuthorityClient.Rejected.class,
+                            client.issueSubject(ISSUER, selected, start, expires, SUBJECT, deadline, live));
+                    assertEquals(mode == 28 ? SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
+                            : SourceAuthorityUnavailable.Reason.UNAVAILABLE, denied.reason());
+                } else {
+                    var failure = assertThrows(StatusRuntimeException.class,
+                            () -> client.issueSubject(ISSUER, selected, start, expires, SUBJECT, deadline, live));
+                    assertEquals(mode == 22 ? Status.Code.UNAVAILABLE : mode == 25 ? Status.Code.PERMISSION_DENIED
+                            : Status.Code.DATA_LOSS, failure.getStatus().getCode());
+                }
+                assertEquals(writes + 1, f.service.subjectWrites);
+                assertEquals(reads + (mode == 25 || mode == 28 ? 0 : 1), f.service.subjectReads);
+            }
+        }
+    }
+
+    @Test
     void selectedRoleAndWorkflowAreNotInterchangeable() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(30);
@@ -314,6 +350,33 @@ final class SourceSelectedReadsTlsTest {
 
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile int mode;
+        volatile int subjectMode, subjectWrites, subjectReads;
+        volatile String subjectExpected;
+        volatile SourceAuthorityMutationRequest lastSubject;
+        @Override
+        public void resolveSourceAuthority(org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest request,
+                StreamObserver<org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse> out) {
+            subjectReads++;
+            var original = request.getOriginal();
+            if (!original.equals(lastSubject) || !request.getStatusDeadline().equals(original.getAbsoluteDeadline())) {
+                out.onError(Status.INVALID_ARGUMENT.asRuntimeException()); return;
+            }
+            var status = org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse.newBuilder();
+            if (subjectMode == 29) {
+                status.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+            } else if (subjectMode == 22 || subjectMode == 27) {
+                status.setMissing(org.pangrova.protocol.meta.v1.SourceAuthorityMissing.newBuilder()
+                        .setOperationId(original.getOperationId()).setIntentSha256(original.getIntentSha256()));
+            } else {
+                status.setReceipt(SourceAuthorityMutationReceipt.newBuilder().setOperationId(original.getOperationId())
+                        .setIntentSha256(subjectMode == 23 ? bytes(POLICY) : original.getIntentSha256())
+                        .setOriginalDeadline(original.getAbsoluteDeadline()).setAppliedRevision(8)
+                        .setSubjectAttested(org.pangrova.protocol.meta.v1.SourceSubjectAttestedOutcome.newBuilder()
+                                .setAttestationSha256(bytes(subjectMode == 24 ? POLICY : subjectExpected))));
+            }
+            out.onNext(status.build()); out.onCompleted();
+        }
         String selfCertificate;
 
         @Override
@@ -419,6 +482,19 @@ final class SourceSelectedReadsTlsTest {
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
+            if (subjectMode >= 21 && subjectMode <= 29) {
+                subjectWrites++;
+                lastSubject = request;
+                if (subjectMode >= 26) {
+                    var failure = SourceAuthorityUnavailable.newBuilder().setReason(subjectMode == 28
+                            ? SourceAuthorityUnavailable.Reason.PERMISSION_DENIED : SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+                    out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(failure).build());
+                    out.onCompleted();
+                    return;
+                }
+                out.onError((subjectMode == 25 ? Status.PERMISSION_DENIED : Status.UNAVAILABLE).asRuntimeException());
+                return;
+            }
             Instant start = mode == 6 ? admitted.minusSeconds(1) : mode == 7 ? admitted.plusSeconds(30)
                     : mode == 8 ? admitted.minusSeconds(60) : admitted;
             Instant end = mode == 8 ? admitted.minusSeconds(30) : expires;
