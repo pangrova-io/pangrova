@@ -26,14 +26,55 @@ class NativeWorkflowContractsTest(unittest.TestCase):
         fixture = native.split("- name: Set up Native fixture JDK\n", 1)[1].split("\n\n", 1)[0]
         platform = "fromJSON(inputs.platform).name == 'linux-aarch_64'"
         self.assertEqual(native.count("actions/setup-java@"), 1)
-        self.assertIn("java-version: ${{ " + platform + " && '17.0.21.1.2' || '17' }}", fixture)
-        self.assertIn("distribution: ${{ " + platform + " && 'corretto' || 'temurin' }}", fixture)
+        self.assertIn("|| " + platform + " && '17.0.21.1.2' || '17' }}", fixture)
+        self.assertIn("|| " + platform + " && 'corretto' || 'temurin' }}", fixture)
         self.assertNotIn("continue-on-error", fixture)
         self.assertNotIn("if:", fixture)
         independent = workflow.split("\n  native-oss-linked:\n", 1)[1]
         fixture = independent.split("- name: Set up Native fixture JDK\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("java-version: '17'", fixture)
         self.assertIn("distribution: temurin", fixture)
+
+    def test_macos_native_fixture_jdk_is_exact_and_fail_closed(self):
+        workflow = (ROOT / "workflows/native-platform.yml").read_text()
+        native = workflow.split("\n  native-build:\n", 1)[1].split("\n  native-oss-linked:\n", 1)[0]
+        fetch = step_script(native, "Fetch the exact macOS Native fixture JDK")
+        verify = step_script(native, "Verify the installed macOS fixture JDK")
+        fixture = native.split("- name: Set up Native fixture JDK\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("osx-aarch_64:arm64)", fetch)
+        self.assertIn("osx-x86_64:x86_64)", fetch)
+        self.assertIn("2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109", fetch)
+        self.assertIn("63a1469b52a8063a9f70e539f815093f3a33ef71e6f901b5f43545dbe4e72858", fetch)
+        self.assertIn("jdk-17.0.21.1%2B2/OpenJDK17U-jdk_${arch}_mac_hotspot_17.0.21.1_2.tar.gz", fetch)
+        self.assertIn("| shasum -a 256 -c -", fetch)
+        self.assertIn("'osx' && '17.0.21.1+2'", fixture)
+        self.assertIn("'osx' && 'jdkfile'", fixture)
+        self.assertIn("format('{0}/native-fixture-jdk.tar.gz', runner.temp)", fixture)
+        self.assertIn("force-download: ${{ fromJSON(inputs.platform).os == 'osx' }}", fixture)
+        self.assertIn("java.runtime.version = 17.0.21.1+2", verify)
+        self.assertIn("java.vendor = Eclipse Adoptium", verify)
+        self.assertIn('os.arch = $arch', verify)
+        for script in (fetch, verify):
+            subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        # A mismatched platform is rejected before any download or installation.
+        result = subprocess.run(["bash", "-c", fetch], env={**os.environ, "NATIVE_PLATFORM": "unsupported"},
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unexpected macOS Native fixture platform", result.stderr)
+        # A successful transport with altered bytes is still a rejected archive.
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "uname").write_text('#!/bin/sh\necho arm64\n')
+            (tmp / "curl").write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf altered > "$2"\n')
+            for command in ("uname", "curl"):
+                (tmp / command).chmod(0o755)
+            result = subprocess.run(["bash", "-c", fetch],
+                                    env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
+                                         "NATIVE_PLATFORM": "osx-aarch_64", "RUNNER_TEMP": directory},
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((tmp / "native-fixture-jdk.tar.gz").read_text(), "altered")
+            self.assertIn("FAILED", result.stdout)
 
     def test_linked_oss_qualification_has_its_own_x86_runner_and_artifact(self):
         workflow = (ROOT / "workflows/native-platform.yml").read_text()
