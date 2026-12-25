@@ -15,8 +15,11 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectVersionCustodyOwner;
 import org.pangrova.metastore.api.ImmutableRootRef.RootType;
 import org.pangrova.metastore.api.ImmutableRootRef.ScopeId;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 
@@ -32,7 +35,7 @@ class ImmutableRootRefCodecTest {
             "71cf7f670b70f4a43ae06535c4ddba413c9b813c77ba7594257077e4fa3dee2b",
             "216487fd452c957f87cf8557abc51454530756269e3b4e3400b12c35901cf8bb",
             "d88b50957620f4c7716a9312e07501d556d9cd1e8dcbe7270610b90d0cced657",
-            "89fa70c6193c88fc1271dc550f093d32527f0cc0481ad6a8113592fd76a76c95");
+            "14c3247134b9d2a13df07ea6cffe187c3fefd448e109a905b0b6f4cfad589365");
     private static final List<String> TARGETS = List.of(
             "b9c4d9361ea534399abf555934a6434dc8e3facd3ce5b78d671e584f7f8585c4",
             "1f175f08e71165710544e758fd723bb500d4c47b5300fd7ee101a2b7965631fc",
@@ -40,7 +43,7 @@ class ImmutableRootRefCodecTest {
             "1f175f08e71165710544e758fd723bb500d4c47b5300fd7ee101a2b7965631fc");
 
     static ImmutableRootRef root(int n) {
-        RootType kind = RootType.fromWireTag(n);
+        RootType kind = n == 4 ? RootType.DATASET_CUSTODY_INDEX : RootType.fromWireTag(n);
         ImmutableRootRef.Owner owner = n == 4 ? new ObjectVersionCustodyOwner(
                 new ScopeId(ImmutableRootRef.OBJECT_VERSION_CUSTODY_SCOPE.getBytes(StandardCharsets.US_ASCII)))
                 : n == 3 ? new ArchiveOwner(new ScopeId(new byte[]{0, 2, (byte) 254}))
@@ -100,6 +103,34 @@ class ImmutableRootRefCodecTest {
         assertThrows(IllegalArgumentException.class, () -> new ImmutableRootRef(original.rootType(), original.owner(),
                 2, 1, original.semanticRootSha256(), original.object(), original.memberCount(), original.requiredFeatures(),
                 original.acceptedSourceSha256(), original.ancestorSha256()));
+    }
+
+    @Test
+    void registeredTypesRoundTripTheSameCanonicalBytesAsRust() throws Exception {
+        var limits = new Limits(8 * 1024 * 1024, 100_000_000, 31 | ImmutableRootRef.MANAGED_NATIVE_FEATURES);
+        var input = getClass().getResourceAsStream("/immutable-root-wire-registry.tsv");
+        try (var rows = new BufferedReader(new InputStreamReader(
+                java.util.Objects.requireNonNull(input), StandardCharsets.US_ASCII))) {
+            var vectors = rows.lines().toList();
+            assertEquals(10, vectors.size());
+            for (String row : vectors) {
+                String[] fields = row.split("\t", -1);
+                int tag = Integer.parseInt(fields[1]);
+                byte[] bytes = HexFormat.of().parseHex(fields[3]);
+                if (tag == 0) {
+                    assertThrows(IllegalArgumentException.class, () -> ImmutableRootRefCodec.decode(bytes, limits));
+                    continue;
+                }
+                var decoded = ImmutableRootRefCodec.decode(bytes, limits);
+                assertEquals(tag, decoded.rootType().wireTag());
+                if (tag == 4 || tag == 5) {
+                    var owner = (ImmutableRootRef.ManagedFormatOwner) decoded.owner();
+                    assertEquals(Integer.parseInt(fields[2]), owner.format().wireTag());
+                    assertEquals("07".repeat(32), owner.stableTableSha256());
+                }
+                assertArrayEquals(bytes, ImmutableRootRefCodec.encode(decoded, limits));
+            }
+        }
     }
 
     @Test

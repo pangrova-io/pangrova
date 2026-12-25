@@ -235,12 +235,12 @@ pub enum RootType{
     DatasetPhysicalDirectory=1,
     DatasetExternalMediaDirectory=2,
     ReceiptArchiveIndex=3,
-    NativeFormatMembership=4,NativeFormatSlotRoster=5,NativePhysicalNameCustody=6,
+    NativeFormatMembership=4,NativeFormatSlotRoster=5,NativePhysicalNameCustody=6,DatasetCustodyIndex=7,
 }
 impl RootType{
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
         match r.u8()?{1=>Ok(Self::DatasetPhysicalDirectory),2=>Ok(Self::DatasetExternalMediaDirectory),
-            3=>Ok(Self::ReceiptArchiveIndex),4=>Ok(Self::NativeFormatMembership),5=>Ok(Self::NativeFormatSlotRoster),6=>Ok(Self::NativePhysicalNameCustody),_=>Err(CodecError::Kind)}
+            3=>Ok(Self::ReceiptArchiveIndex),4=>Ok(Self::NativeFormatMembership),5=>Ok(Self::NativeFormatSlotRoster),6=>Ok(Self::NativePhysicalNameCustody),7=>Ok(Self::DatasetCustodyIndex),_=>Err(CodecError::Kind)}
     }
 }
 
@@ -250,6 +250,7 @@ pub enum RootOwner{
     ReceiptArchive{scope_id:Vec<u8>},
     ManagedFormat{scope_id:Vec<u8>,format:u8,stable_table_sha256:Hash},
     NativePhysicalNames{scope_id:Vec<u8>,exclusive_namespace_sha256:Hash},
+    ObjectVersionCustody{scope_id:Vec<u8>},
 }
 impl RootOwner{
     fn append(&self,kind:RootType,out:&mut Vec<u8>)->Result<(),CodecError>{
@@ -264,6 +265,10 @@ impl RootOwner{
                 if scope_id!=crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE||!matches!(*format,1|2)||*stable_table_sha256==[0;32]{return Err(CodecError::Inconsistent)}
                 out.push(3);framed(out,scope_id)?;out.push(*format);out.extend(stable_table_sha256);
             }
+            (RootType::DatasetCustodyIndex,Self::ObjectVersionCustody{scope_id})=>{
+                if scope_id!=crate::root_directory_model::DATASET_CUSTODY_SCOPE{return Err(CodecError::Inconsistent)}
+                out.push(4);framed(out,scope_id)?;
+            }
             (RootType::NativePhysicalNameCustody,Self::NativePhysicalNames{scope_id,exclusive_namespace_sha256})=>{if scope_id!=crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE||*exclusive_namespace_sha256==[0;32]{return Err(CodecError::Inconsistent)}out.push(5);framed(out,scope_id)?;out.extend(exclusive_namespace_sha256);}
             _=>return Err(CodecError::Kind)
         }
@@ -274,13 +279,14 @@ impl RootOwner{
             1=>Self::Dataset{scope_id:read_frame(r,128)?,dataset:DatasetVersion::read(r)?},
             2=>Self::ReceiptArchive{scope_id:read_frame(r,128)?},
             3=>Self::ManagedFormat{scope_id:read_frame(r,128)?,format:r.u8()?,stable_table_sha256:read_hash(r)?},
+            4=>Self::ObjectVersionCustody{scope_id:read_frame(r,128)?},
             5=>Self::NativePhysicalNames{scope_id:read_frame(r,128)?,exclusive_namespace_sha256:read_hash(r)?},
             _=>return Err(CodecError::Kind)
         };
         value.append(kind,&mut Vec::new())?;Ok(value)
     }
     pub fn scope_id(&self)->&[u8]{
-        match self{Self::Dataset{scope_id,..}|Self::ReceiptArchive{scope_id}|Self::ManagedFormat{scope_id,..}|Self::NativePhysicalNames{scope_id,..}=>scope_id}
+        match self{Self::Dataset{scope_id,..}|Self::ReceiptArchive{scope_id}|Self::ManagedFormat{scope_id,..}|Self::NativePhysicalNames{scope_id,..}|Self::ObjectVersionCustody{scope_id}=>scope_id}
     }
 }
 
@@ -331,6 +337,7 @@ impl ImmutableRootRef{
             RootType::DatasetExternalMediaDirectory if self.member_count==0||self.member_count>MAX_MEDIA_MEMBERS as u64=>return Err(CodecError::Bounds),
             RootType::ReceiptArchiveIndex if self.member_count==0=>return Err(CodecError::Bounds),
             RootType::NativeFormatMembership|RootType::NativeFormatSlotRoster=>{let RootOwner::ManagedFormat{format,..}=&self.owner else{return Err(CodecError::Kind)};let max=match format{1=>100_000,2=>1_048_576,_=>return Err(CodecError::Kind)};if self.member_count==0||self.member_count>max||self.required_features!=crate::managed_format_model::MANAGED_SOURCE_FEATURES{return Err(CodecError::Bounds)}},
+            RootType::DatasetCustodyIndex if self.member_count==0||self.required_features&16==0=>return Err(CodecError::Bounds),
             RootType::NativePhysicalNameCustody if self.member_count==0||self.required_features!=crate::managed_format_model::MANAGED_SOURCE_FEATURES=>return Err(CodecError::Bounds),
             _=>{}
         }
@@ -435,6 +442,7 @@ mod tests {
                 RootOwner::Dataset{scope_id:b"tenant-dataset".to_vec(),dataset:dataset()},
             RootType::ReceiptArchiveIndex=>RootOwner::ReceiptArchive{scope_id:b"original-ledger".to_vec()},
             RootType::NativeFormatMembership|RootType::NativeFormatSlotRoster=>RootOwner::ManagedFormat{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),format:1,stable_table_sha256:[7;32]},
+            RootType::DatasetCustodyIndex=>RootOwner::ObjectVersionCustody{scope_id:crate::root_directory_model::DATASET_CUSTODY_SCOPE.to_vec()},
             RootType::NativePhysicalNameCustody=>RootOwner::NativePhysicalNames{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),exclusive_namespace_sha256:[8;32]}
         };
         ImmutableRootRef{root_type:kind,owner,writer_schema_version:1,format_version:1,semantic_root_sha256:[3;32],
@@ -452,6 +460,28 @@ mod tests {
             assert!(ImmutableRootRef::decode(&encoded,limits()).unwrap()==v);
         }
     }
+    #[test]
+    fn registered_types_round_trip_the_same_canonical_bytes_as_java(){
+        let limits=RootLimits{activated_features:31|crate::managed_format_model::MANAGED_SOURCE_FEATURES,..limits()};
+        let vectors=include_str!("../../../../pangrova-metastore-client/src/test/resources/immutable-root-wire-registry.tsv").lines().collect::<Vec<_>>();
+        assert_eq!(vectors.len(),10);
+        for row in vectors{
+            let parts=row.split('\t').collect::<Vec<_>>();
+            let tag:u8=parts[1].parse().unwrap();
+            let body=parts[3].as_bytes().chunks_exact(2)
+                .map(|pair|u8::from_str_radix(std::str::from_utf8(pair).unwrap(),16).unwrap()).collect::<Vec<_>>();
+            if tag==0{assert!(ImmutableRootRef::decode(&body,limits).is_err());continue}
+            let value=ImmutableRootRef::decode(&body,limits).unwrap();
+            assert_eq!(value.root_type as u8,tag);
+            if matches!(tag,4|5){match &value.owner{
+                RootOwner::ManagedFormat{format,stable_table_sha256,..}=>{
+                    assert_eq!(*format,parts[2].parse::<u8>().unwrap());assert_eq!(*stable_table_sha256,[7;32]);
+                },_=>panic!("wrong native root owner")
+            }}
+            assert_eq!(value.encode(limits).unwrap(),body);
+        }
+    }
+
     #[test]
     fn owner_scope_and_all_original_identity_fields_bound(){
         let v=root(RootType::DatasetExternalMediaDirectory);let digest=v.commitment(limits()).unwrap();

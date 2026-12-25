@@ -50,9 +50,18 @@ final class ImmutableRootRefCodec {
             } else if (ref.owner() instanceof ArchiveOwner archive) {
                 out.writeByte(2);
                 frame(out, archive.scopeId().bytes());
-            } else if (ref.owner() instanceof ObjectVersionCustodyOwner custody) {
+            } else if (ref.owner() instanceof ImmutableRootRef.ManagedFormatOwner format) {
                 out.writeByte(3);
+                frame(out, format.scopeId().bytes());
+                out.writeByte(format.format().wireTag());
+                out.write(digest(format.stableTableSha256()));
+            } else if (ref.owner() instanceof ObjectVersionCustodyOwner custody) {
+                out.writeByte(4);
                 frame(out, custody.scopeId().bytes());
+            } else if (ref.owner() instanceof ImmutableRootRef.NativePhysicalNamesOwner names) {
+                out.writeByte(5);
+                frame(out, names.scopeId().bytes());
+                out.write(digest(names.exclusiveNamespaceSha256()));
             } else {
                 throw invalid();
             }
@@ -84,7 +93,11 @@ final class ImmutableRootRefCodec {
                 case 1 -> new DatasetOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)),
                         readDataset(in));
                 case 2 -> new ArchiveOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)));
-                case 3 -> new ObjectVersionCustodyOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)));
+                case 3 -> new ImmutableRootRef.ManagedFormatOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)),
+                        ImmutableRootRef.NativeFormat.fromWireTag(in.readUnsignedByte()), readDigest(in));
+                case 4 -> new ObjectVersionCustodyOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)));
+                case 5 -> new ImmutableRootRef.NativePhysicalNamesOwner(
+                        new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)), readDigest(in));
                 default -> throw invalid();
             };
             String semantic = readDigest(in);

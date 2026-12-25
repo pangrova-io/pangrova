@@ -24,6 +24,8 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
     public static final int MAX_SCOPE_BYTES = 128;
     public static final String OBJECT_VERSION_CUSTODY_SCOPE = "system/object-version-custody/v1";
     private static final long FEATURE_DATASET_CUSTODY = 16;
+    public static final long MANAGED_NATIVE_FEATURES = 256L | 2048L;
+    public static final String SOURCE_PUBLICATION_SCOPE = "system/security-source-publication/v1";
     public static final int MAX_NAME_CHARACTERS = 255;
     public static final int MAX_NAME_UTF8 = 4 * MAX_NAME_CHARACTERS;
     private static final long MAX_PHYSICAL_MEMBERS = 500_000;
@@ -37,6 +39,10 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         boolean matchingOwner = switch (rootType) {
             case DATASET_PHYSICAL_DIRECTORY, DATASET_EXTERNAL_MEDIA_DIRECTORY -> owner instanceof DatasetOwner;
             case RECEIPT_ARCHIVE_INDEX -> owner instanceof ArchiveOwner;
+            case NATIVE_FORMAT_MEMBERSHIP, NATIVE_FORMAT_SLOT_ROSTER -> owner instanceof ManagedFormatOwner nativeOwner
+                    && memberCount <= nativeOwner.format().maxMembers() && requiredFeatures == MANAGED_NATIVE_FEATURES;
+            case NATIVE_PHYSICAL_NAME_CUSTODY -> owner instanceof NativePhysicalNamesOwner
+                    && requiredFeatures == MANAGED_NATIVE_FEATURES;
             case DATASET_CUSTODY_INDEX -> owner instanceof ObjectVersionCustodyOwner;
         };
         if (writerSchemaVersion != WRITER_SCHEMA_VERSION || formatVersion != FORMAT_VERSION
@@ -54,7 +60,8 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         return switch (type) {
             case DATASET_PHYSICAL_DIRECTORY -> count >= 0 && count <= MAX_PHYSICAL_MEMBERS;
             case DATASET_EXTERNAL_MEDIA_DIRECTORY -> count > 0 && count <= MAX_MEDIA_MEMBERS;
-            case RECEIPT_ARCHIVE_INDEX, DATASET_CUSTODY_INDEX -> count > 0;
+            case RECEIPT_ARCHIVE_INDEX, DATASET_CUSTODY_INDEX, NATIVE_FORMAT_MEMBERSHIP,
+                    NATIVE_FORMAT_SLOT_ROSTER, NATIVE_PHYSICAL_NAME_CUSTODY -> count > 0;
         };
     }
 
@@ -71,7 +78,10 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         DATASET_PHYSICAL_DIRECTORY(1),
         DATASET_EXTERNAL_MEDIA_DIRECTORY(2),
         RECEIPT_ARCHIVE_INDEX(3),
-        DATASET_CUSTODY_INDEX(4);
+        NATIVE_FORMAT_MEMBERSHIP(4),
+        NATIVE_FORMAT_SLOT_ROSTER(5),
+        NATIVE_PHYSICAL_NAME_CUSTODY(6),
+        DATASET_CUSTODY_INDEX(7);
 
         private final int wireTag;
 
@@ -85,7 +95,10 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
                 case 1 -> DATASET_PHYSICAL_DIRECTORY;
                 case 2 -> DATASET_EXTERNAL_MEDIA_DIRECTORY;
                 case 3 -> RECEIPT_ARCHIVE_INDEX;
-                case 4 -> DATASET_CUSTODY_INDEX;
+                case 4 -> NATIVE_FORMAT_MEMBERSHIP;
+                case 5 -> NATIVE_FORMAT_SLOT_ROSTER;
+                case 6 -> NATIVE_PHYSICAL_NAME_CUSTODY;
+                case 7 -> DATASET_CUSTODY_INDEX;
                 default -> throw invalid();
             };
         }
@@ -127,7 +140,8 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         @Override public String toString() { return "DatasetVersion[identity=REDACTED]"; }
     }
 
-    public sealed interface Owner permits DatasetOwner, ArchiveOwner, ObjectVersionCustodyOwner {
+    public sealed interface Owner permits DatasetOwner, ArchiveOwner, ManagedFormatOwner,
+            ObjectVersionCustodyOwner, NativePhysicalNamesOwner {
         ScopeId scopeId();
     }
 
@@ -140,6 +154,40 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
 
     public record ArchiveOwner(ScopeId scopeId) implements Owner {
         public ArchiveOwner { Objects.requireNonNull(scopeId); }
+    }
+
+    public enum NativeFormat {
+        ICEBERG(1, 100_000), PAIMON(2, 1_048_576);
+
+        private final int wireTag;
+        private final long maxMembers;
+
+        NativeFormat(int wireTag, long maxMembers) { this.wireTag = wireTag; this.maxMembers = maxMembers; }
+        public int wireTag() { return wireTag; }
+        public long maxMembers() { return maxMembers; }
+        public static NativeFormat fromWireTag(int tag) {
+            return switch (tag) { case 1 -> ICEBERG; case 2 -> PAIMON; default -> throw invalid(); };
+        }
+    }
+
+    /** Original format/table owner, independent of the object provider and of dataset-level custody. */
+    public record ManagedFormatOwner(ScopeId scopeId, NativeFormat format, String stableTableSha256) implements Owner {
+        public ManagedFormatOwner {
+            requireSourceOwner(scopeId, stableTableSha256);
+            Objects.requireNonNull(format);
+        }
+    }
+
+    public record NativePhysicalNamesOwner(ScopeId scopeId, String exclusiveNamespaceSha256) implements Owner {
+        public NativePhysicalNamesOwner { requireSourceOwner(scopeId, exclusiveNamespaceSha256); }
+    }
+
+    private static void requireSourceOwner(ScopeId scope, String digest) {
+        Objects.requireNonNull(scope);
+        requireDigest(digest);
+        if (digest.equals("0".repeat(64)) || !Arrays.equals(scope.bytes(), SOURCE_PUBLICATION_SCOPE.getBytes(StandardCharsets.US_ASCII))) {
+            throw invalid();
+        }
     }
 
     /** One original global broad object-version custody owner, never a tenant-specific reverse root. */
