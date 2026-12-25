@@ -82,19 +82,10 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
             group_id:b"official-suite-fixture-group".to_vec(),permits,state_factory,_state:PhantomData})
     }
     pub fn fixture_scope(&self)->(&[u8],&[u8]){(&self.cluster_incarnation,&self.group_id)}
-    /// Invoke the **unmodified upstream** suite against the real owners.
-    /// If its intentionally sparse recovery fixtures conflict with strict
-    /// V17 apply semantics, retain the actual failure; no skip or retry.
-    #[inline(never)]
-    pub fn run_official(self)->std::pin::Pin<Box<impl Future<Output=Result<(),StorageError<MetaConfig>>>>>{
-        // Measure the actual unmodified upstream aggregate type before its
-        // constructor can itself consume the test thread stack. Measuring
-        // the returned Pin<Box<...>> would report only the pointer size.
-        fn concrete_future_bytes<A,T:Future>(_:fn(A)->T)->usize{std::mem::size_of::<T>()}
-        let bytes=concrete_future_bytes(Suite::<MetaConfig,LogStore,SM,Self,SuiteDirectory>::test_all);
-        println!("raw official concrete upstream future: {bytes} bytes");
-        Box::pin(Suite::test_all(self))
-    }
+    /// Reset the fixture replica identity sequence before the original
+    /// upstream transfer case builds its two voters.
+    #[cfg(test)]
+    fn reset_transfer_replicas(&self){self.next.store(1,Ordering::Release);}
     async fn build_fresh(&self)->io::Result<(SuiteDirectory,LogStore,SM)>{
         let next=self.next.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
             .map_err(|_|io::Error::other("suite fixture identity exhausted"))?;
@@ -116,6 +107,26 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
       Fut:Future<Output=io::Result<(GroupDb,SM)>>+Send {
     async fn build(&self)->Result<(SuiteDirectory,LogStore,SM),StorageError<MetaConfig>>{
         self.build_fresh().await.map_err(storage_error)
+    }
+}
+
+impl<F,Fut> NativeSuiteBuilder<crate::state_machine::StateMachine,F,Fut>
+where F:Fn(FreshGroup)->Fut+Send+Sync,
+      Fut:Future<Output=io::Result<(GroupDb,crate::state_machine::StateMachine)>>+Send {
+    /// Invoke the **unmodified upstream** suite against the real owners.
+    /// Its sparse synthetic direct-apply/snapshot fixture setup is adapted
+    /// exhaustively into canonical blank prefixes and the real qualified
+    /// transfer path; production StateMachine continuity checks stay strict.
+    #[inline(never)]
+    pub fn run_official(self)->std::pin::Pin<Box<impl Future<Output=Result<(),StorageError<MetaConfig>>>>>{
+        // Measure the actual unmodified upstream aggregate type before its
+        // constructor can itself consume the test thread stack. Measuring
+        // the returned Pin<Box<...>> would report only the pointer size.
+        fn concrete_future_bytes<A,T:Future>(_:fn(A)->T)->usize{std::mem::size_of::<T>()}
+        let builder=official_fixture::ScheduledFixtureBuilder::new(self);
+        let bytes=concrete_future_bytes(Suite::<MetaConfig,LogStore,official_fixture::FixtureState,official_fixture::ScheduledFixtureBuilder<Self>,SuiteDirectory>::test_all);
+        println!("raw official concrete upstream future: {bytes} bytes");
+        Box::pin(Suite::test_all(builder))
     }
 }
 

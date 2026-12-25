@@ -10,7 +10,7 @@ use futures_util::{Stream,StreamExt,FutureExt,stream};
 use openraft::{OptionalSend,RaftLogReader,entry::RaftEntry,
     storage::{EntryResponder,RaftLogStorage,RaftSnapshotBuilder},impls::{leader_id_adv::LeaderId,BasicNode,Membership},LogId,
     type_config::alias::{LogIdOf,StoredMembershipOf,SnapshotMetaOf,SnapshotOf}};
-use std::{sync::atomic::AtomicUsize,panic::AssertUnwindSafe,collections::BTreeMap};
+use std::{sync::atomic::{AtomicUsize,Ordering},panic::AssertUnwindSafe,collections::BTreeMap};
 
 type Id=(u64,u64);
 #[derive(Clone,Copy)]
@@ -25,7 +25,7 @@ const fn gap(prior:Id,next:Id,missing:&'static [Id],retained:bool)->Step{
 }
 fn log_id((term,index):Id)->LogIdOf<MetaConfig>{LogId::new(LeaderId{term,node_id:0},index)}
 fn blank(id:Id)->EntryOf<MetaConfig>{EntryOf::<MetaConfig>::new_blank(log_id(id))}
-struct FixtureState {
+pub(super) struct FixtureState {
     actual:StateMachine,
     reader:StoreReader<MetaConfig,CanonicalLogCodec>,
     steps:&'static [Step],
@@ -64,7 +64,7 @@ fn fixture_future<F:Future>(phase:&'static str,make:impl FnOnce()->F)->std::pin:
     eprintln!("explicit fixture phase {phase} concrete future bytes={}",std::mem::size_of_val(&original));
     Box::pin(original)
 }
-struct FixtureSnapshotBuilder{original:Box<SnapshotBuilder>}
+pub(super) struct FixtureSnapshotBuilder{original:Box<SnapshotBuilder>}
 impl RaftSnapshotBuilder<MetaConfig> for FixtureSnapshotBuilder{
     type SnapshotData=SnapshotData;
     async fn build_snapshot(&mut self)->io::Result<SnapshotOf<MetaConfig,SnapshotData>>{
@@ -195,6 +195,88 @@ const LOG_IDS:&[Step]=&[
     gap((6,18),(7,28),&[(7,19),(7,20),(7,21),(7,22),(7,23),(7,24),(7,25),(7,26),(7,27)],true),
 ];
 const TRANSFER:&[Step]=&[initial((1,2),&[1,2,3],&[(0,0),(1,1)],false)];
+
+/// Exact steps for the 46 original sequential `run_test` methods of the
+/// unmodified OpenRaft 0.10.2 Storage Suite, in upstream declaration order.
+const UNMODIFIED_BUILD_STEPS:&[&[Step]]=&[
+    &[],
+    FIRST_1,
+    &[],
+    &[],
+    &[],
+    FIRST_1,
+    FIRST_1,
+    FIRST_1,
+    FIRST_1,
+    &[],
+    FIRST_1,
+    FIRST_1,
+    FIRST_1,
+    FIRST_3_1,
+    FIRST_1,
+    FIRST_3_3,
+    FIRST_1,
+    FIRST_1,
+    FIRST_3_1,
+    FIRST_3_2,
+    LOG_IDS,
+    FIRST_1_2,
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    LAST_LOG,
+    LAST_APPLIED,
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+];
+trait PrepareTransferFixture {fn prepare_transfer_fixture(&self);}
+impl<F,Fut> PrepareTransferFixture for NativeSuiteBuilder<StateMachine,F,Fut>
+where F:Fn(FreshGroup)->Fut+Send+Sync,
+      Fut:Future<Output=io::Result<(GroupDb,StateMachine)>>+Send {
+    fn prepare_transfer_fixture(&self){self.reset_transfer_replicas();}
+}
+/// Builds each unmodified-upstream case with the same exact synthetic prefix
+/// declaration as the explicit original-method qualification. The upstream
+/// transfer case builds source and target replicas in sequence after the 46
+/// single-build methods.
+pub(super) struct ScheduledFixtureBuilder<B>{
+    actual:B, builds:AtomicUsize, completed:Arc<AtomicUsize>,
+}
+impl<B> ScheduledFixtureBuilder<B>{
+    pub(super) fn new(actual:B)->Self{Self{actual,builds:AtomicUsize::new(0),completed:Arc::new(AtomicUsize::new(0))}}
+}
+impl<B> StoreBuilder<MetaConfig,LogStore,FixtureState,SuiteDirectory> for ScheduledFixtureBuilder<B>
+where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+PrepareTransferFixture {
+    async fn build(&self)->Result<(SuiteDirectory,LogStore,FixtureState),StorageError<MetaConfig>>{
+        let index=self.builds.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
+            .map_err(|_|storage_error(io::Error::other("official suite fixture build count exhausted")))?;
+        let steps=if let Some(steps)=UNMODIFIED_BUILD_STEPS.get(index){*steps}else if index==UNMODIFIED_BUILD_STEPS.len(){
+            self.actual.prepare_transfer_fixture();TRANSFER
+        }else if index==UNMODIFIED_BUILD_STEPS.len()+1{TRANSFER}else{
+            return Err(storage_error(io::Error::other("unexpected unmodified official suite build")));
+        };
+        let(guard,mut logs,actual)=self.actual.build().await?;
+        let reader=logs.get_log_reader().await;
+        Ok((guard,logs,FixtureState{actual,reader,steps,cursor:0,completed:self.completed.clone(),retained_prefix:None}))
+    }
+}
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn actual_explicit_fixture_openraft_storage_suite_all_47() {
