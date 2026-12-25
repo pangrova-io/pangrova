@@ -343,6 +343,7 @@ pub struct SourceAuthorityCommand{
     pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
 }
 impl SourceIntent{
+ pub fn discriminator(&self)->u16{match self{SourceIntent::Accept(_)=>22,SourceIntent::RevokeInsertRestrict(_)=>23,SourceIntent::AttestSubject(_)=>24,SourceIntent::SqlSession(_)=>25,SourceIntent::FreezeQuery(_)=>26,SourceIntent::Catalog(_)=>27,SourceIntent::Prepare(_)=>28,SourceIntent::Stage(_)=>29,SourceIntent::Task(_)|SourceIntent::TaskFrame(_)=>30,SourceIntent::Qualify(_)|SourceIntent::QualifyCatalogConfig(_)|SourceIntent::QualifyNativeProofPolicy(_)=>31,SourceIntent::ManagedFormat(_)=>37}}
  fn append_body(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         match self{SourceIntent::Accept(i)=>{i.append(p)?;},SourceIntent::RevokeInsertRestrict(i)=>{i.append(p)?;},SourceIntent::AttestSubject(i)=>{i.append(p)?;},SourceIntent::SqlSession(i)=>{i.append(p)?;},SourceIntent::FreezeQuery(i)=>{i.append(p)?;},SourceIntent::Catalog(i)=>{i.append(p)?;},SourceIntent::Prepare(i)=>{i.append(p)?;},SourceIntent::Stage(i)=>{i.append(p)?;},SourceIntent::Task(i)=>{p.push(1);i.append(p)?;},SourceIntent::TaskFrame(i)=>{p.push(2);i.append(p)?;},SourceIntent::Qualify(i)=>{p.push(1);i.append(p)?;},SourceIntent::QualifyCatalogConfig(i)=>{p.push(2);i.append(p)?;},SourceIntent::QualifyNativeProofPolicy(i)=>{p.push(3);i.append(p)?;},SourceIntent::ManagedFormat(i)=>i.append(p)?,}
   Ok(())
@@ -407,8 +408,31 @@ impl SourceIntent{
   }
  }
 }
+/// Bounded canonical original SourceAuthority intent carrier for cold
+/// admission. It carries the complete original typed intent for outcome and
+/// policy validation while binding the exact stable original digest.
+pub const MAX_SOURCE_INTENT_PREIMAGE_BYTES:usize=MAX_SOURCE_COMMAND_BYTES+2*2+2*128+12+1;
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SourceIntentPreimage{pub scope_id:Vec<u8>,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent:SourceIntent}
+impl SourceIntentPreimage{
+ pub fn encode(&self)->Result<Vec<u8>,CodecError>{
+  if self.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Err(CodecError::Inconsistent)}
+  opaque(&self.operation_id)?;self.absolute_deadline.validate()?;self.intent.encode_body()?;
+  let mut p=Vec::new();framed(&mut p,&self.scope_id)?;framed(&mut p,&self.operation_id)?;self.absolute_deadline.append(&mut p);
+  p.push(u8::try_from(self.intent.discriminator()).map_err(|_|CodecError::Kind)?);self.intent.append_body(&mut p)?;
+  if p.len()>MAX_SOURCE_INTENT_PREIMAGE_BYTES{return Err(CodecError::Bounds)}Ok(p)
+ }
+ pub fn decode(bytes:&[u8])->Result<Self,CodecError>{
+  if bytes.len()>MAX_SOURCE_INTENT_PREIMAGE_BYTES{return Err(CodecError::Bounds)}
+  let mut r=Cursor::new(bytes);let scope_id=read_frame(&mut r,128)?;let operation_id=read_frame(&mut r,128)?;
+  let absolute_deadline=InstantValue::read(&mut r)?;let tag=r.u8()?;let body_len=r.rest.len();let body=r.take(body_len)?;
+  r.finish()?;let intent=SourceIntent::decode_body(u16::from(tag),body)?;
+  let v=Self{scope_id,operation_id,absolute_deadline,intent};if v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
+ }
+ pub fn digest(&self)->Result<Hash,CodecError>{SourceAuthorityCommand::intent_digest(&self.scope_id,&self.operation_id,self.absolute_deadline,&self.intent)}
+}
 impl SourceAuthorityCommand{
-    pub fn discriminator(&self)->u16{match self.intent{SourceIntent::Accept(_)=>22,SourceIntent::RevokeInsertRestrict(_)=>23,SourceIntent::AttestSubject(_)=>24,SourceIntent::SqlSession(_)=>25,SourceIntent::FreezeQuery(_)=>26,SourceIntent::Catalog(_)=>27,SourceIntent::Prepare(_)=>28,SourceIntent::Stage(_)=>29,SourceIntent::Task(_)|SourceIntent::TaskFrame(_)=>30,SourceIntent::Qualify(_)|SourceIntent::QualifyCatalogConfig(_)|SourceIntent::QualifyNativeProofPolicy(_)=>31,SourceIntent::ManagedFormat(_)=>37}}
+    pub fn discriminator(&self)->u16{self.intent.discriminator()}
     fn append_intent(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         opaque(&self.operation_id)?;self.absolute_deadline.validate()?;framed(p,&self.route.scope_id)?;framed(p,&self.operation_id)?;
         self.absolute_deadline.append(p);
@@ -416,11 +440,21 @@ impl SourceAuthorityCommand{
         Ok(())
     }
     pub fn digest(&self)->Result<Hash,CodecError>{
+        Self::intent_digest(&self.route.scope_id,&self.operation_id,self.absolute_deadline,&self.intent)
+    }
+    /// Exact stable digest of the original source intent preimage. The wire
+    /// carrier encodes the complete original intent body; this digest uses the
+    /// original SqlSession stable projection, never the wire carrier bytes.
+    pub fn intent_digest(scope_id:&[u8],operation_id:&[u8],absolute_deadline:InstantValue,intent:&SourceIntent)->Result<Hash,CodecError>{
+        opaque(operation_id)?;absolute_deadline.validate()?;
         let mut p=INTENT_DOMAIN.to_vec();
-        if let SourceIntent::SqlSession(i)=&self.intent{
-            opaque(&self.operation_id)?;self.absolute_deadline.validate()?;framed(&mut p,&self.route.scope_id)?;framed(&mut p,&self.operation_id)?;
-            self.absolute_deadline.append(&mut p);p.push(25);i.append_stable(&mut p)?;
-        }else{self.append_intent(&mut p)?;}Ok(Sha256::digest(p).into())
+        framed(&mut p,scope_id)?;framed(&mut p,operation_id)?;absolute_deadline.append(&mut p);
+        if let SourceIntent::SqlSession(i)=intent{
+            p.push(25);i.append_stable(&mut p)?;
+        }else{
+            p.push(u8::try_from(intent.discriminator()).map_err(|_|CodecError::Kind)?);intent.append_body(&mut p)?;
+        }
+        Ok(Sha256::digest(p).into())
     }
     pub fn validate(&self)->Result<(),CodecError>{
         require_scope(&self.route)?;self.observed_at.validate()?;
@@ -1628,6 +1662,20 @@ mod tests{
         let bytes=cmd.encode_payload(MAX_CELL).unwrap();assert_eq!(SourceAuthorityCommand::decode_payload(&bytes,1,MAX_CELL).unwrap(),cmd);
         let mut bad=bytes;bad.push(0);assert!(SourceAuthorityCommand::decode_payload(&bad,1,MAX_CELL).is_err());
         let cell=AclCell::RoleGrants(security.writer_grants.clone());let bytes=cell.encode(11).unwrap();assert_eq!(AclCell::decode(&bytes).unwrap().1,cell);
+    }
+    #[test]
+    fn source_intent_preimage_keeps_exact_original_digest_and_stable_session_projection(){
+        use crate::source_sql_session_model::{SessionActor,SqlOwner,SqlProperties,SqlSessionIntent,SqlSessionMutation};
+        let route=route();let owner=SqlOwner{tenant:"tenant".into(),principal:"alice".into()};
+        let intent=SourceIntent::SqlSession(SqlSessionIntent{actor:SessionActor{owner,issuer_certificate_sha256:[1;32],enrollment_revision:1},
+            mutation:SqlSessionMutation::Open{session_id:[9;16],open_key_sha256:[2;32],properties:SqlProperties(vec![]),lifetime_ms:1_000}});
+        let preimage=SourceIntentPreimage{scope_id:route.scope_id.clone(),operation_id:b"source-op".to_vec(),absolute_deadline:at(10),intent:intent.clone()};
+        let command=SourceAuthorityCommand{transport_actor:test_transport_actor(&intent,&route),route,operation_id:b"source-op".to_vec(),absolute_deadline:at(10),intent:intent.clone(),intent_sha256:preimage.digest().unwrap(),observed_at:at(5),activation_version:1,archive_evidence:None};
+        assert_eq!(preimage.digest().unwrap(),command.digest().unwrap());
+        let canonical=preimage.encode().unwrap();assert_eq!(SourceIntentPreimage::decode(&canonical).unwrap(),preimage);
+        let mut changed=intent.clone();if let SourceIntent::SqlSession(i)=&mut changed{if let SqlSessionMutation::Open{session_id,..}=&mut i.mutation{*session_id=[8;16];}}
+        assert_eq!(SourceIntentPreimage{intent:changed,..preimage.clone()}.digest().unwrap(),preimage.digest().unwrap());
+        let mut corrupt=canonical;corrupt.push(0);assert!(SourceIntentPreimage::decode(&corrupt).is_err());
     }
 }
 

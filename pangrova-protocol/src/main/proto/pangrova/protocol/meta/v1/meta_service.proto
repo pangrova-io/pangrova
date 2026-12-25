@@ -874,10 +874,16 @@ enum MetaReceiptAdmissionPurpose {
   META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE = 6;
   META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_MUTATION = 7;
   META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_RESOLVE = 8;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_MUTATION = 9;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_RESOLVE = 10;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_MUTATION = 11;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_RESOLVE = 12;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_HISTORY_READ = 13;
 }
 enum MetaReceiptAdmissionKind {
   META_RECEIPT_ADMISSION_KIND_UNSPECIFIED = 0;
   META_RECEIPT_ADMISSION_KIND_WORKER = 2;
+  META_RECEIPT_ADMISSION_KIND_SOURCE_AUTHORITY = 4;
   META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER = 10;
   META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL = 13;
   META_RECEIPT_ADMISSION_KIND_TASK_WINDOW = 14;
@@ -890,7 +896,7 @@ message MetaReceiptAdmissionWitness {
   bytes stable_intent_sha256 = 5;
   bytes original_user_certificate_sha256 = 6; // exact original presented user TLS identity
   bytes original_user_authority_sha256 = 7; // independently recomputed current selected typed actor facts
-  AnchorInstant original_absolute_deadline = 8; // absent only Worker Resolve
+  AnchorInstant original_absolute_deadline = 8; // absent only Worker Resolve and historical SourceAuthority read
   bytes root_commitment_sha256 = 9;
   RaftLogId expected_applied = 10;
 }

@@ -39,8 +39,8 @@ fn receipt_admission_claim(v:&wire::MetaBackupReadClaim,intent_length:u64,intent
  use meta_protocol::{receipt_admission_intent::ReceiptAdmissionPurpose as P,receipt_archive_model::ReceiptKind};
  let Some(M::ReceiptAdmissionWitness(w))=&v.captured_archive_member else{return Err(invalid())};
  if !v.canonical_snapshot_manifest_sha256.is_empty()||w.archive_operation_id.is_empty()||w.archive_operation_id.len()>128{return Err(invalid())}
- let purpose=match w.purpose{1=>P::WorkerMutation,2=>P::WorkerResolve,3=>P::ExecutionMutation,4=>P::ExecutionResolve,5=>P::QueryJournalMutation,6=>P::QueryJournalResolve,7=>P::TaskWindowMutation,8=>P::TaskWindowResolve,_=>return Err(invalid())};
- let kind=match w.receipt_kind{2=>ReceiptKind::Worker,10=>ReceiptKind::ExecutionOwner,13=>ReceiptKind::QueryJournal,14=>ReceiptKind::TaskWindow,_=>return Err(invalid())};
+ let purpose=match w.purpose{1=>P::WorkerMutation,2=>P::WorkerResolve,3=>P::ExecutionMutation,4=>P::ExecutionResolve,5=>P::QueryJournalMutation,6=>P::QueryJournalResolve,7=>P::TaskWindowMutation,8=>P::TaskWindowResolve,9=>P::SourceAuthorityMutation,10=>P::SourceAuthorityResolve,11=>P::SourceBootstrapMutation,12=>P::SourceBootstrapResolve,13=>P::SourceAuthorityHistoryRead,_=>return Err(invalid())};
+ let kind=match w.receipt_kind{2=>ReceiptKind::Worker,4=>ReceiptKind::SourceAuthority,10=>ReceiptKind::ExecutionOwner,13=>ReceiptKind::QueryJournal,14=>ReceiptKind::TaskWindow,_=>return Err(invalid())};
  if purpose.kind()!=kind{return Err(invalid())}
  Ok(meta_raft::state_machine::ReceiptAdmissionRangeClaim{root_route:route(required(v.route.clone(),"root route")?)?,scope_route:route(required(w.scope_route.clone(),"exact original operation scope")?)?,purpose,kind,operation_id:w.archive_operation_id.clone(),intent_sha256:hash(w.stable_intent_sha256.clone())?,user_certificate:hash(w.original_user_certificate_sha256.clone())?,actor_sha256:hash(w.original_user_authority_sha256.clone())?,original_deadline:w.original_absolute_deadline.map(time).transpose()?,root_commitment:hash(w.root_commitment_sha256.clone())?,expected_applied:log(w.expected_applied.clone())?,original:reference(v.original.clone())?,absolute_deadline:time(required(v.absolute_deadline,"operation read deadline")?)?,required_through:time(required(v.required_through,"original retention horizon")?)?,offset:required(v.offset,"original range offset")?,length:required(v.length,"original range length")?,intent_length,intent_body_sha256,witness_length,witness_sha256})
 }
@@ -294,3 +294,54 @@ impl AdmittedWitnessReader{fn check(&mut self)->std::io::Result<()>{
  let now=self.clock.now()?;if self.cancelled.load(Ordering::Acquire)||self.deadline.check(now,self.previous).is_err(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"captured witness verification canceled or expired"))}self.previous=Some(now);Ok(())
 }}
 impl std::io::Read for AdmittedWitnessReader{fn read(&mut self,bytes:&mut[u8])->std::io::Result<usize>{self.check()?;let n=self.reader.read(bytes)?;self.check()?;Ok(n)}}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ use meta_protocol::receipt_admission_intent::ReceiptAdmissionPurpose as P;
+ use meta_protocol::receipt_archive_model::ReceiptKind;
+
+ fn route(scope:&[u8])->wire::ReadRoute{
+  wire::ReadRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:scope.to_vec(),owner_epoch:Some(1),directory_revision:Some(1),authority_epoch:Some(1)}
+ }
+ fn source_claim(purpose:i32,kind:i32,deadline:Option<InstantValue>)->wire::MetaBackupReadClaim{
+  wire::MetaBackupReadClaim{route:Some(route(meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE)),
+   canonical_snapshot_manifest_sha256:Vec::new(),
+   original:Some(wire::MetaBackupObjectRevision{target:Some(wire::MetaBackupObjectTarget{provider:1,provider_scope_sha256:vec![3;32],object_key:"archive/original".into(),size_bytes:Some(5),content_sha256:vec![4;32]}),version_id:"v1".into()}),
+   absolute_deadline:Some(wire_time(InstantValue{epoch_second:500,nano:0})),offset:Some(0),length:Some(5),
+   required_through:Some(wire_time(InstantValue{epoch_second:900,nano:0})),
+   captured_archive_member:Some(wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(wire::MetaReceiptAdmissionWitness{
+    scope_route:Some(route(meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE)),purpose,receipt_kind:kind,
+    archive_operation_id:b"original-source-op".to_vec(),stable_intent_sha256:vec![5;32],original_user_certificate_sha256:vec![6;32],
+    original_user_authority_sha256:vec![7;32],original_absolute_deadline:deadline.map(wire_time),root_commitment_sha256:vec![8;32],
+    expected_applied:Some(wire::RaftLogId{term:Some(1),node_id:Some(1),index:Some(9)})}))}
+ }
+ #[test]
+ fn receipt_admission_claim_maps_source_and_historical_purposes_exactly(){
+  let deadline=InstantValue{epoch_second:400,nano:0};
+  let cases=[
+   (9,P::SourceAuthorityMutation,ReceiptKind::SourceAuthority),
+   (10,P::SourceAuthorityResolve,ReceiptKind::SourceAuthority),
+   (11,P::SourceBootstrapMutation,ReceiptKind::SourceAuthority),
+   (12,P::SourceBootstrapResolve,ReceiptKind::SourceAuthority),
+   (13,P::SourceAuthorityHistoryRead,ReceiptKind::SourceAuthority),
+  ];
+  for (wire_purpose,purpose,kind) in cases{
+   let claim=source_claim(wire_purpose,match kind{ReceiptKind::SourceAuthority=>4,_=>unreachable!()},
+    if wire_purpose==13{None}else{Some(deadline)});
+   let parsed=receipt_admission_claim(&claim,512,[8;32],64,[9;32]).unwrap();
+   assert_eq!(parsed.purpose,purpose);assert_eq!(parsed.kind,kind);
+   assert_eq!(parsed.operation_id,b"original-source-op");
+   assert_eq!(parsed.intent_sha256,[5;32]);assert_eq!(parsed.intent_body_sha256,[8;32]);assert_eq!(parsed.intent_length,512);
+   assert_eq!(parsed.witness_sha256,[9;32]);assert_eq!(parsed.witness_length,64);
+   assert_eq!(parsed.scope_route.scope_id,meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE);
+   assert_eq!(parsed.original_deadline,if wire_purpose==13{None}else{Some(deadline)});
+   assert_eq!(parsed.expected_applied,PersistedLogId{term:1,node_id:1,index:9});
+  }
+  // A mismatched receipt kind, unknown purpose and unknown kind stay invalid
+  // before any authority/provider I/O.
+  assert!(receipt_admission_claim(&source_claim(13,10,None),512,[8;32],64,[9;32]).is_err());
+  assert!(receipt_admission_claim(&source_claim(14,4,None),512,[8;32],64,[9;32]).is_err());
+  assert!(receipt_admission_claim(&source_claim(9,5,Some(deadline)),512,[8;32],64,[9;32]).is_err());
+ }
+}

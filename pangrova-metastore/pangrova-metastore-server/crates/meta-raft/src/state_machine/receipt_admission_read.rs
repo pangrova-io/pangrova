@@ -4,7 +4,7 @@
 use std::{io,sync::{Arc,Mutex},io::Read};
 use sha2::{Digest,Sha256};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},storage_model::PersistedLogId,root_directory_model::{self,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
- receipt_admission_intent::{ReceiptAdmissionIntent,ReceiptAdmissionPurpose,ReceiptAdmissionActorCut},receipt_archive_model::{ReceiptKind,transfer::ProviderIdentity,index_pages::{WitnessProofSource,OriginalReadWitness,OriginalReadUse},retention::{ArchiveAdmissionEvidence,AdmissionDecision,resolve_admission}},worker_model::WorkerIdentity,
+ receipt_admission_intent::{ReceiptAdmissionIntent,ReceiptAdmissionPurpose,ReceiptAdmissionActorCut},receipt_archive_model::{ReceiptKind,transfer::ProviderIdentity,index_pages::{WitnessProofSource,OriginalReadWitness,OriginalReadUse},retention::{ArchiveAdmissionEvidence,AdmissionDecision,resolve_admission,resolve_historical_admission}},worker_model::WorkerIdentity,
  immutable_root_ref::ImmutableObjectRef,immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH};
 use meta_storage::{Family,ReadView};
 use super::{StateMachine,TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},current_anchor_read::with_verified_view,read_deadline::ReadDeadline,authority_read::{self,decode_scope,decode_group,exact_membership,VerifiedActorContext},root_control_read::load_root_actor,root_backup_read::BackupAuthorityObservation};
@@ -66,7 +66,9 @@ impl ReceiptAdmissionSelection{
  pub fn require_original_receipt_actor(&self,receipt:&meta_protocol::state_model::OperationReceipt)->io::Result<bool>{
   use meta_protocol::state_model::OperationReceipt;
   let intent=&*self.request.intent;let operation=intent.operation_id().map_err(err)?;let digest=intent.intent_sha256().map_err(err)?;
-  if receipt.operation_id().map_err(err)?!=operation||receipt.intent_sha256().map_err(err)?!=digest||receipt.applied_revision().map_err(err)?>self.archive.applied.index{return Ok(false)}
+  let history=matches!(intent,ReceiptAdmissionIntent::SourceAuthorityHistory{..});
+  if receipt.operation_id().map_err(err)?!=operation||receipt.applied_revision().map_err(err)?>self.archive.applied.index{return Ok(false)}
+  if !history&&receipt.intent_sha256().map_err(err)?!=digest{return Ok(false)}
   Ok(match (intent,receipt){
    (ReceiptAdmissionIntent::WorkerMutation(v),OperationReceipt::Worker(r))=>self.worker.as_ref().is_some_and(|(identity,pool)|identity==&v.identity&&identity==&r.identity&&r.absolute_deadline==v.absolute_deadline&&r.require_qualified_pool(pool.as_deref()).is_ok()&&r.outcome!=meta_protocol::worker_model::WorkerOutcome::NotAdmitted),
    (ReceiptAdmissionIntent::WorkerResolve{..},OperationReceipt::Worker(r))=>self.worker.as_ref().is_some_and(|(identity,pool)|identity==&r.identity&&r.require_qualified_pool(pool.as_deref()).is_ok()&&r.outcome!=meta_protocol::worker_model::WorkerOutcome::NotAdmitted),
@@ -76,13 +78,27 @@ impl ReceiptAdmissionSelection{
     meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{scope_policy_sha256,..}=>matches!(&r.outcome,meta_protocol::query_journal_command::QueryJournalOutcome::Qualified{policy_sha256,..} if scope_policy_sha256==policy_sha256),
     _=>true,
    },
+   (ReceiptAdmissionIntent::SourceAuthority{preimage,..},OperationReceipt::SourceAuthority(r))=>r.absolute_deadline==preimage.absolute_deadline&&preimage.intent.require_outcome(&r.outcome).is_ok(),
+   (ReceiptAdmissionIntent::SourceBootstrap{intent,..},OperationReceipt::SourceAuthority(r))=>intent.action.require_replay(r,&digest,intent.absolute_deadline).is_ok(),
+   (ReceiptAdmissionIntent::SourceAuthorityHistory{read},OperationReceipt::SourceAuthority(r))=>{
+    use meta_protocol::{source_publication_model::SourceOutcome,source_sql_session_model::SqlSessionReceiptRead};
+    read.operation_id().map_err(err)?==r.operation_id&&match (read,&r.outcome){
+     (SqlSessionReceiptRead::Assignment(i),SourceOutcome::SqlSession{session_id,revision,closed:false,..})=>*session_id==i.session_id&&*revision>0,
+     (SqlSessionReceiptRead::Open(_),SourceOutcome::SqlSession{session_id,revision:0,closed:false,..})=>*session_id!=[0;16],
+     _=>false,
+    }
+   },
    _=>false,
   })
  }
  pub fn decide(&self,evidence:Option<&ArchiveAdmissionEvidence>)->io::Result<AdmissionDecision>{
   let identity=self.request.intent.operation_id().map_err(err)?;let digest=self.request.intent.intent_sha256().map_err(err)?;
   let proof=evidence.map(|e|e.decode_for_policy(self.archive.limits)).transpose().map_err(err)?;
-  let result=resolve_admission(&self.archive.root,&self.request.route.scope_id,&identity,self.request.intent.purpose().kind(),digest,self.archive.hot_receipt.as_deref(),proof.as_ref(),self.archive.limits).map_err(err)?;
+  let result=if self.request.intent.purpose().is_history_read(){
+   resolve_historical_admission(&self.archive.root,&self.request.route.scope_id,&identity,self.request.intent.purpose().kind(),proof.as_ref(),self.archive.limits).map_err(err)?
+  }else{
+   resolve_admission(&self.archive.root,&self.request.route.scope_id,&identity,self.request.intent.purpose().kind(),digest,self.archive.hot_receipt.as_deref(),proof.as_ref(),self.archive.limits).map_err(err)?
+  };
   if let AdmissionDecision::ExactReplay(r)=&result{if !self.require_original_receipt_actor(r)?{return Ok(AdmissionDecision::Conflict)}}
   Ok(result)
  }
@@ -141,6 +157,9 @@ pub(crate) async fn select_receipt_admission(root:&ActualRaft,request:ReceiptAdm
    ReceiptAdmissionIntent::QueryJournal{..}=>{
     match super::query_journal_read::select_cold_journal_actor(inner,view,selected,cluster,group,applied,now,&original.route,original.user_certificate,original.intent.as_ref(),mutation)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))}
    },
+   ReceiptAdmissionIntent::SourceAuthority{..}|ReceiptAdmissionIntent::SourceBootstrap{..}|ReceiptAdmissionIntent::SourceAuthorityHistory{..}=>{
+    match super::source_authority_read::select_cold_source_actor(inner,view,selected,cluster,group,applied,now,&original.route,original.user_certificate,original.intent.as_ref(),mutation)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))}
+   },
   };
   if let Some(ctx)=selected_ctx.as_ref(){let exact=super::execution_owner_read::cold_execution_facts(ctx)?;
    if actor.certificate_sha256!=exact.certificate_sha256||actor.enrollment_revision!=exact.enrollment_revision||actor.enrollment_sha256!=exact.enrollment_sha256||actor.permanent_process_sha256!=exact.permanent_process_sha256||actor.root_route!=exact.root_route||actor.registry_route!=exact.registry_route||actor.scope_route!=exact.scope_route{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -176,7 +195,7 @@ impl ReceiptAdmissionRangeClaim{
  fn validate(&self,deadline:ReadDeadline)->bool{
   self.kind==self.purpose.kind()&&self.purpose.require_scope(&self.scope_route.scope_id).is_ok()&&self.root_route.validate().is_ok()&&self.scope_route.validate().is_ok()&&self.root_route.scope_id==ROOT_DIRECTORY_SCOPE&&self.root_route.cluster_incarnation==self.scope_route.cluster_incarnation&&self.root_route.group_id==self.scope_route.group_id&&!self.operation_id.is_empty()&&self.operation_id.len()<=128&&self.expected_applied.index>0&&
   [self.intent_sha256,self.user_certificate,self.actor_sha256,self.root_commitment,self.intent_body_sha256,self.witness_sha256].iter().all(|v|*v!=[0;32])&&self.intent_length>0&&self.intent_length<=self.purpose.maximum_body_bytes() as u64&&self.witness_length>=34&&self.length>0&&
-  self.original_deadline.is_some()!=(self.purpose==ReceiptAdmissionPurpose::WorkerResolve)&&
+  self.original_deadline.is_some()==self.purpose.requires_original_deadline()&&
   self.original_deadline.is_none_or(|v|v.validate().is_ok()&&v.nano%1000==0)&&self.absolute_deadline.validate().is_ok()&&self.absolute_deadline.nano%1000==0&&self.required_through.validate().is_ok()&&self.required_through.nano%1000==0&&
   self.offset.checked_add(self.length).is_some_and(|end|u64::try_from(self.original.size_bytes).is_ok_and(|size|end<=size))&&deadline.absolute_deadline()<=self.absolute_deadline
  }
@@ -196,9 +215,10 @@ pub(crate) async fn preflight_receipt_admission(raft:&ActualRaft,claim:ReceiptAd
   let (p,_,_)=match select_provider_peer(inner,view,selected,cluster,group,applied,now,&claim.root_route,provider,peer)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let Some(raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,claim.user_certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
   let(rev,a)=RootActorEnrollment::decode(&raw).map_err(err)?;
-  let role=match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::Coordinator,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)};
+  let source=claim.purpose.is_source_authority();
+  let role=if source{matches!(a.role,RootActorRole::Administrator|RootActorRole::Coordinator|RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider)}else{match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::Coordinator,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)}};
   if !role||!a.active||a.certificate_sha256!=claim.user_certificate||a.cluster_incarnation!=cluster||a.root_authority_epoch!=claim.root_route.authority_epoch||rev>applied.index||
-   (a.role!=RootActorRole::Administrator&&a.allowed_scopes.binary_search(&claim.scope_route.scope_id).is_err()){return Ok(Err(ReadFailure::PermissionDenied))}
+   (!source&&a.role!=RootActorRole::Administrator&&a.allowed_scopes.binary_search(&claim.scope_route.scope_id).is_err()){return Ok(Err(ReadFailure::PermissionDenied))}
   let process=root_directory_model::RootActorProcess::for_actor(&a).map_err(err)?;
   let Some(raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
   let(r,v)=root_directory_model::RootActorProcess::decode(&raw).map_err(err)?;
@@ -206,7 +226,10 @@ pub(crate) async fn preflight_receipt_admission(raft:&ActualRaft,claim:ReceiptAd
   // atomically created with the same scalar revision; revoke is already
   // denied above. Do not reserve a bounded spool from a stale process cut.
   if r!=rev||r>applied.index||v!=process{return inner.corrupt("cold original active user process differs")}
-  match a.role{
+  if source{
+   let cut=match super::source_authority_read::select_source_grant_actor(inner,view,selected,cluster,group,applied,now,&claim.scope_route,claim.user_certificate,&a.role,rev)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   if cut.commitment(claim.purpose).map_err(err)?!=claim.actor_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
+  }else{match a.role{
    RootActorRole::Worker=>{
     let current=match super::worker_mutation_read::select_cold_worker_actor(inner,view,selected,cluster,group,applied,now,&claim.scope_route,claim.user_certificate,None,claim.purpose.is_mutation(),deadline)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
     if current.facts.commitment(claim.purpose).map_err(err)?!=claim.actor_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -228,7 +251,7 @@ pub(crate) async fn preflight_receipt_admission(raft:&ActualRaft,claim:ReceiptAd
     if facts.commitment(claim.purpose).map_err(err)?!=claim.actor_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
    },
    _=>return Ok(Err(ReadFailure::PermissionDenied)),
-  }
+  }}
   let Some(archive)=meta_state_machine::select_current_archive_read(view,selected.generation,applied,&claim.scope_route,&claim.operation_id)?else{return Ok(Err(ReadFailure::StaleRoute))};
   if archive.hot_receipt.is_some()||archive.root_commitment().map_err(err)?!=claim.root_commitment||!claim.expected_applied.at_or_before(applied)||archive.root.min_retained_through!=Some(claim.required_through)||claim.required_through<deadline.absolute_deadline()||claim.original.validate(archive.limits.max_object_bytes).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   let max=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1)*archive.limits.max_object_bytes.min(MAX_PAGE_BYTES as u64)};
@@ -255,7 +278,13 @@ pub(crate) async fn verify_receipt_admission_range(raft:&ActualRaft,claim:Receip
  let before=select_receipt_admission(raft,request.clone(),deadline,clock.clone(),Some((provider,peer))).await?;
  if !claim.require_selected(&before,deadline).map_err(|_|ReadFailure::PermissionDenied)?||before.provider.as_ref()!=Some(&pre.provider){return Err(ReadFailure::PermissionDenied)}
  let context=before.clone();let c=claim.clone();
- tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||OriginalReadWitness::require_receipt_admission_source(witness.as_ref(),&context.archive.root,&context.archive.transfer,&c.operation_id,c.kind,c.intent_sha256,&c.original,OriginalReadUse::Range{offset:c.offset,length:c.length},context.archive.limits,context.path_budget()))).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)?.map_err(|_|ReadFailure::PermissionDenied)?;
+ tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||{
+  if c.purpose.is_history_read(){
+   OriginalReadWitness::require_historical_receipt_source(witness.as_ref(),&context.archive.root,&context.archive.transfer,&c.operation_id,c.kind,&c.original,OriginalReadUse::Range{offset:c.offset,length:c.length},context.archive.limits,context.path_budget())
+  }else{
+   OriginalReadWitness::require_receipt_admission_source(witness.as_ref(),&context.archive.root,&context.archive.transfer,&c.operation_id,c.kind,c.intent_sha256,&c.original,OriginalReadUse::Range{offset:c.offset,length:c.length},context.archive.limits,context.path_budget())
+  }
+ })).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)?.map_err(|_|ReadFailure::PermissionDenied)?;
  let after=select_receipt_admission(raft,request,deadline,clock.clone(),Some((provider,peer))).await?;
  if !before.same_current(&after)||!claim.require_selected(&after,deadline).map_err(|_|ReadFailure::PermissionDenied)?{return Err(ReadFailure::PermissionDenied)}
  Ok(BackupAuthorityObservation{applied:after.archive.applied,expires_at:after.expires_at,provider:after.provider.ok_or(ReadFailure::Unavailable)?,provider_logical_id:after.provider_logical_id.ok_or(ReadFailure::Unavailable)?,provider_process_incarnation:after.provider_process.ok_or(ReadFailure::Unavailable)?,preview_claim_id:None})

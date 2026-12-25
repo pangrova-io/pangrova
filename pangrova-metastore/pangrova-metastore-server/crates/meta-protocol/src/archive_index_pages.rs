@@ -207,7 +207,17 @@ impl OriginalReadWitness{
  /// additionally matches the leaf scope/kind/stable intent and exact
  /// immutable original byte range; no unrelated body or retention stat.
  pub fn require_receipt_admission_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
-  kind.require_scope(&root.scope_id)?;if intent_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+  Self::require_receipt_admission_source_bound(source,root,transfer,operation,kind,Some(intent_sha256),target,usage,limits,budget)
+ }
+ /// Historical read proof for one exact operation/kind leaf. The leaf's own
+ /// canonical intent digest remains covered by the authenticated leaf and
+ /// receipt bytes; no unrelated body or retention stat is permitted.
+ pub fn require_historical_receipt_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,operation:&[u8],kind:ReceiptKind,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  Self::require_receipt_admission_source_bound(source,root,transfer,operation,kind,None,target,usage,limits,budget)
+ }
+ fn require_receipt_admission_source_bound(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,operation:&[u8],kind:ReceiptKind,intent_sha256:Option<Hash>,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  kind.require_scope(&root.scope_id)?;
+  if intent_sha256.is_some_and(|digest|digest==[0;32]){return Err(CodecError::Inconsistent)}
   let key=operation_key(&root.scope_id,operation)?.path();
   let(resolved,_)=Self::resolve_target_stream(source.open_reader()?.as_mut(),source.len(),source.sha256(),root,transfer,limits,budget)?;
   match &resolved{
@@ -216,7 +226,7 @@ impl OriginalReadWitness{
     if (0..bits).any(|i|prefix[i/8]&(0x80>>(i%8))!=key[i/8]&(0x80>>(i%8)))||!matches!(usage,OriginalReadUse::Range{offset:0,length} if length==n.object.size_bytes as u64){return Err(CodecError::Inconsistent)}
    },
    ResolvedArchiveRead::Receipt(leaf)=>{
-    if leaf.scope_id!=root.scope_id||leaf.operation_id!=operation||leaf.kind!=kind||leaf.intent_sha256!=intent_sha256||!matches!(usage,OriginalReadUse::Range{offset,length} if offset==leaf.offset&&length==leaf.length){return Err(CodecError::Inconsistent)}
+    if leaf.scope_id!=root.scope_id||leaf.operation_id!=operation||leaf.kind!=kind||intent_sha256.is_some_and(|digest|leaf.intent_sha256!=digest)||!matches!(usage,OriginalReadUse::Range{offset,length} if offset==leaf.offset&&length==leaf.length){return Err(CodecError::Inconsistent)}
    },
   }
   Self::require_resolved_target(resolved,target,usage,limits)
@@ -332,6 +342,23 @@ pub fn read_admission_evidence<R:WitnessedArchiveReader>(root:&ArchiveRoot,trans
   LookupDecision::Unavailable=>return Err(CodecError::Inconsistent),
   LookupDecision::ProvenNonmembership|LookupDecision::Conflict=>None,
   LookupDecision::Historical(leaf)=>Some(traversal.read_leaf(&leaf)?),
+ };
+ retention::ArchiveAdmissionEvidence::from_proof(&retention::ArchiveAdmissionProof{membership:proof,archived_receipt_bytes},limits)
+}
+/// Exact historical receipt proof construction for one exact selected
+/// operation. The path must resolve to that operation; a historical leaf read
+/// verifies and returns its complete original canonical receipt bytes. Any
+/// missing/stale/short/corrupt external page or receipt remains error.
+pub fn read_historical_admission_evidence<R:WitnessedArchiveReader>(root:&ArchiveRoot,transfer:&ArchiveTransferState,scope:&[u8],operation:&[u8],kind:ReceiptKind,reader:&mut R,limits:ArchiveLimits,budget:PathReadLimits)->Result<retention::ArchiveAdmissionEvidence,CodecError>{
+ kind.require_scope(scope)?;
+ let mut traversal=WitnessTraversal::new(root,transfer,limits,budget,reader)?;
+ let proof=read_path(root,transfer,scope,operation,&mut traversal,limits,budget)?.proof()?;
+ let archived_receipt_bytes=match &proof.leaf{
+  None=>None,
+  Some(leaf)=>{
+   if leaf.scope_id!=root.scope_id||leaf.operation_id!=operation||leaf.kind!=kind{return Err(CodecError::Inconsistent)}
+   Some(traversal.read_leaf(leaf)?)
+  }
  };
  retention::ArchiveAdmissionEvidence::from_proof(&retention::ArchiveAdmissionProof{membership:proof,archived_receipt_bytes},limits)
 }
@@ -604,9 +631,18 @@ mod tests{
   let mut p=Provider{root:&root,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
   assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut p,limits(),reads()).is_err());drop(p);
   fixture.pages.insert(removed.0.object_key.clone(),removed);
+  let mut historical_provider=Provider{root:&root,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
+  let historical=read_historical_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,&mut historical_provider,limits(),reads()).unwrap();
+  assert_eq!(historical_provider.receipts,1);
+  let historical_proof=historical.decode_for_policy(limits()).unwrap();
+  assert!(matches!(retention::resolve_historical_admission(&root,scope,b"witness-0",ReceiptKind::ExecutionOwner,Some(&historical_proof),limits()).unwrap(),retention::AdmissionDecision::ExactReplay(r) if r.operation_id().unwrap()==b"witness-0"));
+  assert_eq!(retention::resolve_admission(&root,scope,b"witness-0",ReceiptKind::ExecutionOwner,[4;32],None,Some(&historical_proof),limits()).unwrap(),retention::AdmissionDecision::Conflict);
+  let missing=read_historical_admission_evidence(&root,&t,scope,b"new-operation",ReceiptKind::ExecutionOwner,&mut historical_provider,limits(),reads()).unwrap();
+  assert_eq!(retention::resolve_historical_admission(&root,scope,b"new-operation",ReceiptKind::ExecutionOwner,Some(&missing.decode_for_policy(limits()).unwrap()),limits()).unwrap(),retention::AdmissionDecision::NotAdmittedUnavailable);
   let mut stale=root.clone();stale.min_retained_through=Some(InstantValue{epoch_second:301,nano:0});
+  assert_eq!(retention::resolve_historical_admission(&stale,scope,b"witness-0",ReceiptKind::ExecutionOwner,Some(&historical_proof),limits()).unwrap(),retention::AdmissionDecision::NotAdmittedUnavailable);
   let mut stale_provider=Provider{root:&stale,transfer:&t,objects:&fixture.pages,pages:0,receipts:0,corrupt_receipt:false,deny:false};
-  assert!(read_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,[3;32],&mut stale_provider,limits(),reads()).is_err());assert_eq!(stale_provider.pages,0);
+  assert!(read_historical_admission_evidence(&root,&t,scope,b"witness-0",ReceiptKind::ExecutionOwner,&mut stale_provider,limits(),reads()).is_err());assert_eq!(stale_provider.pages,0);
  }
  #[test]fn missing_corrupt_old_page_and_stale_evidence_never_admit(){
   let mut fixture=Fixture::default();let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();let stale=read_path(&empty,&transfer(0),crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"new",&mut fixture,limits(),reads()).unwrap();

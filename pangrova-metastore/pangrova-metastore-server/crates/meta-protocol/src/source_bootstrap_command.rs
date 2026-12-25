@@ -4,6 +4,9 @@
 use crate::{command_model::{InstantValue,MetaScopeRoute},source_bootstrap_import::{SourceBootstrapAction,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES,MAX_SOURCE_BOOTSTRAP_ROOT_HEADER_BYTES,MAX_SOURCE_BOOTSTRAP_PAGE_BYTES},root_directory_model::{ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},storage_model::{CodecError,Cursor},receipt_archive_model::retention::ArchiveAdmissionEvidence};
 use sha2::{Digest,Sha256};
 use serde::{Serialize,Deserialize};
+/// Exact maximum canonical SourceBootstrapIntent wire body: the bounded
+/// original action plus the bounded root header enforced by `canonical_bytes`.
+pub const MAX_SOURCE_BOOTSTRAP_INTENT_BYTES:usize=MAX_SOURCE_BOOTSTRAP_ROOT_HEADER_BYTES/2+MAX_SOURCE_BOOTSTRAP_PAGE_BYTES+5;
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SourceBootstrapIntent{
  pub administrator_certificate:[u8;32],pub administrator_revision:u64,

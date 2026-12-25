@@ -35,7 +35,8 @@ pub(super) fn select_pending_domain(inner:&Inner,view:&ReadView<'_>,selected:&Se
  if [br,pr,ar].iter().any(|r|*r>applied.index)||policy.scope_id!=scope||archive.scope_id!=scope{return inner.corrupt("source bootstrap archive selected mismatch")}
  Ok(Ok((actor,archive,limits,activation)))
 }
-pub(crate) enum SourceBootstrapPrepared{New{activation:u64,observed:InstantValue,proof:Option<ArchiveAdmissionEvidence>},Known(SourceAuthorityReceipt)}
+pub(crate) enum SourceBootstrapPrepared{New{activation:u64,observed:InstantValue,proof:Option<ArchiveAdmissionEvidence>},Known(SourceAuthorityReceipt),Cold(SourceBootstrapIntent)}
+pub(crate) enum SourceBootstrapResolved{Status(SourceBootstrapStatus),Cold(SourceBootstrapIntent)}
 /// Resolve exact selected hot/archived bootstrap operation admission. Missing
 /// or unverifiable proof for a nonempty archive is explicit unavailable, never
 /// a new operation or archive absence permission.
@@ -60,6 +61,7 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
    return Ok(Ok(SourceBootstrapPrepared::Known(r)))
   }
   let(decision,evidence)=archive_admission(view,&selected,applied,&op,digest,&root,limits,archive_evidence.as_ref())?;
+  if root.count!=0&&archive_evidence.is_none(){return Ok(Ok(SourceBootstrapPrepared::Cold(intent.clone())))}
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
     if intent.action.require_replay(&r,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
@@ -89,7 +91,7 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
  }).await?;Ok(cut.value)
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum SourceBootstrapStatus{Receipt(SourceAuthorityReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
-pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
+pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapResolved,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(_,root,limits,_)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let operation=intent.operation_id().map_err(err)?;let digest=intent.digest().map_err(err)?;
@@ -99,18 +101,19 @@ pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
    if value.operation_id().map_err(err)?!=operation||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("source bootstrap exact stored receipt key or revision mismatch")}
    let OperationReceipt::SourceAuthority(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
    if intent.action.require_replay(&receipt,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-   return Ok(Ok(SourceBootstrapStatus::Receipt(receipt)))
+   return Ok(Ok(SourceBootstrapResolved::Status(SourceBootstrapStatus::Receipt(receipt))))
   }
-  if root.count==0{return Ok(Ok(SourceBootstrapStatus::KnownMissing{applied}))}
+  if root.count==0{return Ok(Ok(SourceBootstrapResolved::Status(SourceBootstrapStatus::KnownMissing{applied})))}
+  if archive_evidence.is_none(){return Ok(Ok(SourceBootstrapResolved::Cold(intent)))}
   let(decision,_)=archive_admission(view,&selected,applied,&operation,digest,&root,limits,archive_evidence.as_ref())?;
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(receipt))=>{
     if intent.action.require_replay(&receipt,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-    Ok(Ok(SourceBootstrapStatus::Receipt(receipt)))
+    Ok(Ok(SourceBootstrapResolved::Status(SourceBootstrapStatus::Receipt(receipt))))
    },
    AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
-   AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceBootstrapStatus::KnownMissing{applied})),
-   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceBootstrapStatus::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceBootstrapResolved::Status(SourceBootstrapStatus::KnownMissing{applied}))),
+   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceBootstrapResolved::Status(SourceBootstrapStatus::Unavailable))),
   }
  }).await?;Ok(cut.value)
 }
@@ -128,7 +131,8 @@ fn qualifier_receipt_matches(r:&SourceAuthorityReceipt,cmd:&SourceAuthorityComma
  let SourceIntent::QualifyCatalogConfig(q)=&cmd.intent else{return false};
  r.operation_id==cmd.operation_id&&r.intent_sha256==cmd.intent_sha256&&r.absolute_deadline==cmd.absolute_deadline&&matches!(&r.outcome,SourceOutcome::CatalogConfigQualified{policy_sha256,..} if *policy_sha256==q.scope_policy_sha256)
 }
-pub(crate) enum CatalogConfigPrepared{Known(SourceAuthorityReceipt),New(SourceAuthorityCommand)}
+pub(crate) enum CatalogConfigPrepared{Known(SourceAuthorityReceipt),New(SourceAuthorityCommand),Cold(CatalogConfigQualificationOriginal)}
+pub(crate) enum CatalogConfigResolved{Status(SourceBootstrapStatus),Cold(CatalogConfigQualificationOriginal)}
 pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeRoute,original:CatalogConfigQualificationOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogConfigPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let q=&original.qualification;
@@ -142,6 +146,7 @@ pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeR
    if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}return Ok(Ok(CatalogConfigPrepared::Known(r)))
   }
   let(decision,evidence)=archive_admission(view,&selected,applied,&cmd.operation_id,cmd.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
+  if archive.count!=0&&original.archive_evidence.is_none(){return Ok(Ok(CatalogConfigPrepared::Cold(original.clone())))}
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
     if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}
@@ -161,7 +166,7 @@ pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeR
   Ok(Ok(CatalogConfigPrepared::New(cmd)))
  }).await?;Ok(cut.value)
 }
-pub(crate) async fn resolve_qualification(root:&ActualRaft,root_route:MetaScopeRoute,original:CatalogConfigQualificationOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
+pub(crate) async fn resolve_qualification(root:&ActualRaft,root_route:MetaScopeRoute,original:CatalogConfigQualificationOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogConfigResolved,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let q=&original.qualification;
   let(actor,archive,limits,activation)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
@@ -171,18 +176,19 @@ pub(crate) async fn resolve_qualification(root:&ActualRaft,root_route:MetaScopeR
    let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
    if value.operation_id().map_err(err)?!=cmd.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("catalog qualifier exact selected receipt mismatch")}
    let OperationReceipt::SourceAuthority(r)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-   if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}return Ok(Ok(SourceBootstrapStatus::Receipt(r)))
+   if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}return Ok(Ok(CatalogConfigResolved::Status(SourceBootstrapStatus::Receipt(r))))
   }
-  if archive.count==0{return Ok(Ok(SourceBootstrapStatus::KnownMissing{applied}))}
+  if archive.count==0{return Ok(Ok(CatalogConfigResolved::Status(SourceBootstrapStatus::KnownMissing{applied})))}
+  if original.archive_evidence.is_none(){return Ok(Ok(CatalogConfigResolved::Cold(original)))}
   let(decision,_)=archive_admission(view,&selected,applied,&cmd.operation_id,cmd.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
     if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}
-    Ok(Ok(SourceBootstrapStatus::Receipt(r)))
+    Ok(Ok(CatalogConfigResolved::Status(SourceBootstrapStatus::Receipt(r))))
    },
    AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
-   AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceBootstrapStatus::KnownMissing{applied})),
-   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceBootstrapStatus::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>Ok(Ok(CatalogConfigResolved::Status(SourceBootstrapStatus::KnownMissing{applied}))),
+   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(CatalogConfigResolved::Status(SourceBootstrapStatus::Unavailable))),
   }
  }).await?;Ok(cut.value)
 }

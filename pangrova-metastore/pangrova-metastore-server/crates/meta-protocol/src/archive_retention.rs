@@ -178,6 +178,25 @@ pub fn resolve_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:Rece
   }
  }
 }
+/// Read-only exact historical receipt resolution by operation identity. The
+/// proof must bind the selected root, operation, kind and complete canonical
+/// receipt bytes; the leaf digest is verified internally by the canonical leaf
+/// and receipt bytes. Missing proof or nonmembership is unavailable, never a
+/// new operation or absence permission.
+pub fn resolve_historical_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,
+    archive:Option<&ArchiveAdmissionProof>,limits:ArchiveLimits)->Result<AdmissionDecision,CodecError>{
+ if root.scope_id!=scope{return Err(CodecError::Inconsistent)}root.commitment(limits)?;kind.require_scope(scope)?;
+ let Some(archive)=archive else{return Ok(AdmissionDecision::NotAdmittedUnavailable)};
+ match lookup_historical(root,scope,operation,kind,Some(&archive.membership),limits)?{
+  LookupDecision::Unavailable=>Ok(AdmissionDecision::NotAdmittedUnavailable),
+  LookupDecision::Conflict=>Ok(AdmissionDecision::Conflict),
+  LookupDecision::ProvenNonmembership=>Ok(AdmissionDecision::NotAdmittedUnavailable),
+  LookupDecision::Historical(leaf)=>match &archive.archived_receipt_bytes{
+   None=>Ok(AdmissionDecision::NotAdmittedUnavailable),
+   Some(bytes)=>{let receipt=leaf.verify_receipt_bytes(bytes,limits)?;if receipt.operation_id()?!=operation{return Err(CodecError::Inconsistent)}Ok(AdmissionDecision::ExactReplay(receipt))}
+  }
+ }
+}
 
 pub struct RetirementInput<'a>{
  pub root:&'a ArchiveRoot,pub policy:&'a ArchiveRetentionPolicy,pub budget:&'a ReceiptBudget,pub barrier:&'a ArchiveSafetyBarrier,pub actor:&'a ArchiveAuthority,pub route_sha256:Hash,pub cluster:&'a[u8],pub group:&'a[u8],pub coverage:ArchiveInsertCoverage,

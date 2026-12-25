@@ -30,7 +30,12 @@ impl RunningGroup{
    let _permit=permit;
    let mut reader=ColdReader(authority.open_receipt_admission(&placement,context.clone(),deadline,provider_clock).map_err(|_|ReadFailure::Unavailable)?);
    let operation=intent.operation_id().map_err(|_|ReadFailure::PermissionDenied)?;let digest=intent.intent_sha256().map_err(|_|ReadFailure::PermissionDenied)?;
-   read_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,intent.purpose().kind(),digest,&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
+   let purpose=intent.purpose();
+   if purpose.is_history_read(){
+    meta_protocol::receipt_archive_model::index_pages::read_historical_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,purpose.kind(),&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
+   }else{
+    read_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,purpose.kind(),digest,&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
+   }
   })).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)??;
   let after=self.receipt_admission_selection(request,deadline,clock.clone()).await?;
   if !before.same_current(&after){return Err(ReadFailure::Unavailable)}

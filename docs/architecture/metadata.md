@@ -60,10 +60,13 @@ admission evidence against the committed immutable root; exact historical
 receipts or observations are returned only after root commitment, proof path,
 leaf identity/digest and original receipt revision verify. Missing, stale,
 forged or unverified proof fails closed as unavailable/UNKNOWN and is never
-absence, permission to reissue or a new operation. Wire-level remote provider
-admission of SourceAuthority cold receipts is not yet part of the existing
-backup provider admission purposes; callers without exact supplied evidence
-remain unavailable when the Source archive root is nonempty.
+absence, permission to reissue or a new operation. The existing backup
+provider cold-admission wire also admits SourceAuthority receipts through
+typed SourceAuthority/SourceBootstrap mutation and resolve purposes, exact
+historical SQL session receipt reads, and exact provider generation/root
+proof lookup. A production Source read or preflight with a nonempty archive
+root obtains the exact current provider proof without caller-supplied
+internal evidence; a missing or unhealthy provider remains unavailable.
 
 
 The historical generic object-dependency graph (metadata relation service,

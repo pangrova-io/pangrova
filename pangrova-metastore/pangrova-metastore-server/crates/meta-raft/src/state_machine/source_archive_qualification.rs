@@ -242,6 +242,12 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
  assert_eq!(meta_state_machine::decide_selected(&view,g,applied.index,meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation:&early_op,kind:ReceiptKind::SourceAuthority,intent_sha256:early_receipt.intent_sha256},Some(&stale),None).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
  assert_eq!(meta_state_machine::decide_selected(&view,g,applied.index,meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation:b"foreign-archived-op",kind:ReceiptKind::SourceAuthority,intent_sha256:[5;32]},Some(&archived),None).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
  assert_eq!(meta_state_machine::decide_selected(&view,g,applied.index,meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation:&early_op,kind:ReceiptKind::SourceAuthority,intent_sha256:[99;32]},Some(&archived),None).unwrap(),AdmissionDecision::Conflict);
+ let archived_proof=archived.decode_for_policy(l).unwrap();
+ assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(early_receipt.clone())));
+ let stale_proof=stale.decode_for_policy(l).unwrap();
+ assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&stale_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
+ assert!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,b"foreign-archived-op",ReceiptKind::SourceAuthority,Some(&archived_proof),l).is_err());
+ assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_before,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
  drop(view);
  // Exact historical SQL OPEN read returns the original committed observation
  // only after the selected archive proof verifies.
@@ -256,7 +262,7 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
   sql::SelectedSqlSessionRead::Observed(v)=>{assert_eq!(v.session_id,[31;16]);assert_eq!(v.revision,0);assert_eq!(v.row_revision,early_receipt.applied_revision);assert_eq!(v.expires_at,t(5));},
   other=>panic!("exact archived SQL OPEN observation required: {other:?}"),
  }
- assert_eq!(read(None),sql::SelectedSqlSessionRead::Unavailable);
+ assert_eq!(read(None),sql::SelectedSqlSessionRead::ArchiveRequired(early_op.clone()));
  assert_eq!(read(Some(&stale)),sql::SelectedSqlSessionRead::Unavailable);
  // Archived conflict cannot reissue or become a new operation.
  let archived_conflict=source_command(&db,&e,&source,activation,issuer_cert,SourceIntent::SqlSession(early_open.clone()),early_op.clone(),31,100,Some(archived.clone()));

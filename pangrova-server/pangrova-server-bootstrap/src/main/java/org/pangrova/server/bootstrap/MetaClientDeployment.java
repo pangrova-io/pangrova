@@ -29,6 +29,10 @@ public final class MetaClientDeployment implements AutoCloseable {
 
     public MetaClient client() { return client; }
     public MetaRoute route() { return route; }
+    public org.pangrova.metastore.client.MetaBackupAuthorityClient backupAuthority(
+            String logicalId, String processIncarnation) {
+        return client.backupAuthority(route, logicalId, processIncarnation);
+    }
 
     @Override public void close() { client.close(); }
 }

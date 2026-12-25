@@ -1,16 +1,21 @@
 //! Sealed original typed request for cold receipt admission. This is the
 //! same original domain intent codec, not a permission or new receipt.
-use crate::{command_model::{InstantValue,framed,read_frame},storage_model::{CodecError,Cursor},worker_model::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution_owner_model::ExecutionOwnerIntent,query_journal_command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt_archive_model::ReceiptKind,task_window_model::TaskWindowIntent};
+use crate::{command_model::{InstantValue,framed,read_frame},storage_model::{CodecError,Cursor},worker_model::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution_owner_model::ExecutionOwnerIntent,query_journal_command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt_archive_model::ReceiptKind,task_window_model::TaskWindowIntent,
+ source_publication_model::{SourceIntentPreimage,MAX_SOURCE_INTENT_PREIMAGE_BYTES},source_bootstrap_command::{SourceBootstrapIntent,MAX_SOURCE_BOOTSTRAP_INTENT_BYTES},source_sql_session_model::{SqlSessionReceiptRead,MAX_SQL_SESSION_RECEIPT_READ_BYTES}};
 pub const MAX_COLD_RECEIPT_INTENT_BYTES:usize=MAX_WORKER_INTENT_BYTES;
 const WORKER_RESOLVE_DOMAIN:&[u8]=b"PANGROVA-META-WORKER-RESOLVE-V1\0";
 pub const MAX_WORKER_RESOLVE_INTENT_BYTES:usize=WORKER_RESOLVE_DOMAIN.len()+2+128+32;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum ReceiptAdmissionPurpose{WorkerMutation,WorkerResolve,ExecutionMutation,ExecutionResolve,QueryJournalMutation,QueryJournalResolve,TaskWindowMutation,TaskWindowResolve}
+pub enum ReceiptAdmissionPurpose{WorkerMutation,WorkerResolve,ExecutionMutation,ExecutionResolve,QueryJournalMutation,QueryJournalResolve,TaskWindowMutation,TaskWindowResolve,SourceAuthorityMutation,SourceAuthorityResolve,SourceBootstrapMutation,SourceBootstrapResolve,SourceAuthorityHistoryRead}
 impl ReceiptAdmissionPurpose{
- pub fn kind(self)->ReceiptKind{match self{Self::WorkerMutation|Self::WorkerResolve=>ReceiptKind::Worker,Self::ExecutionMutation|Self::ExecutionResolve=>ReceiptKind::ExecutionOwner,Self::QueryJournalMutation|Self::QueryJournalResolve=>ReceiptKind::QueryJournal,Self::TaskWindowMutation|Self::TaskWindowResolve=>ReceiptKind::TaskWindow}}
+ pub fn kind(self)->ReceiptKind{match self{Self::WorkerMutation|Self::WorkerResolve=>ReceiptKind::Worker,Self::ExecutionMutation|Self::ExecutionResolve=>ReceiptKind::ExecutionOwner,Self::QueryJournalMutation|Self::QueryJournalResolve=>ReceiptKind::QueryJournal,Self::TaskWindowMutation|Self::TaskWindowResolve=>ReceiptKind::TaskWindow,Self::SourceAuthorityMutation|Self::SourceAuthorityResolve|Self::SourceAuthorityHistoryRead|Self::SourceBootstrapMutation|Self::SourceBootstrapResolve=>ReceiptKind::SourceAuthority}}
  pub fn require_scope(self,scope:&[u8])->Result<(),CodecError>{self.kind().require_scope(scope)}
- pub fn is_mutation(self)->bool{matches!(self,Self::WorkerMutation|Self::ExecutionMutation|Self::QueryJournalMutation|Self::TaskWindowMutation)}
- pub fn maximum_body_bytes(self)->usize{match self{Self::WorkerMutation=>MAX_WORKER_INTENT_BYTES,Self::WorkerResolve=>MAX_WORKER_RESOLVE_INTENT_BYTES,Self::ExecutionMutation|Self::ExecutionResolve=>ExecutionOwnerIntent::MAX_CANONICAL_BODY_BYTES,Self::QueryJournalMutation|Self::QueryJournalResolve=>MAX_JOURNAL_COMMAND_BYTES,Self::TaskWindowMutation|Self::TaskWindowResolve=>TaskWindowIntent::MAX_CANONICAL_BODY_BYTES}}
+ pub fn is_mutation(self)->bool{matches!(self,Self::WorkerMutation|Self::ExecutionMutation|Self::QueryJournalMutation|Self::TaskWindowMutation|Self::SourceAuthorityMutation|Self::SourceBootstrapMutation)}
+ pub fn is_source_authority(self)->bool{matches!(self,Self::SourceAuthorityMutation|Self::SourceAuthorityResolve|Self::SourceBootstrapMutation|Self::SourceBootstrapResolve|Self::SourceAuthorityHistoryRead)}
+ pub fn is_history_read(self)->bool{self==Self::SourceAuthorityHistoryRead}
+ pub fn requires_original_deadline(self)->bool{!matches!(self,Self::WorkerResolve|Self::SourceAuthorityHistoryRead)}
+ pub fn maximum_body_bytes(self)->usize{match self{Self::WorkerMutation=>MAX_WORKER_INTENT_BYTES,Self::WorkerResolve=>MAX_WORKER_RESOLVE_INTENT_BYTES,Self::ExecutionMutation|Self::ExecutionResolve=>ExecutionOwnerIntent::MAX_CANONICAL_BODY_BYTES,Self::QueryJournalMutation|Self::QueryJournalResolve=>MAX_JOURNAL_COMMAND_BYTES,Self::TaskWindowMutation|Self::TaskWindowResolve=>TaskWindowIntent::MAX_CANONICAL_BODY_BYTES,Self::SourceAuthorityMutation|Self::SourceAuthorityResolve=>MAX_SOURCE_INTENT_PREIMAGE_BYTES,Self::SourceBootstrapMutation|Self::SourceBootstrapResolve=>MAX_SOURCE_BOOTSTRAP_INTENT_BYTES,Self::SourceAuthorityHistoryRead=>MAX_SQL_SESSION_RECEIPT_READ_BYTES}}
+ fn tag(self)->u8{match self{Self::WorkerMutation=>1,Self::WorkerResolve=>2,Self::ExecutionMutation=>3,Self::ExecutionResolve=>4,Self::QueryJournalMutation=>5,Self::QueryJournalResolve=>6,Self::TaskWindowMutation=>7,Self::TaskWindowResolve=>8,Self::SourceAuthorityMutation=>9,Self::SourceAuthorityResolve=>10,Self::SourceBootstrapMutation=>11,Self::SourceBootstrapResolve=>12,Self::SourceAuthorityHistoryRead=>13}}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum ReceiptAdmissionIntent{
@@ -19,12 +24,15 @@ pub enum ReceiptAdmissionIntent{
  Execution{intent:ExecutionOwnerIntent,resolve:bool},
  QueryJournal{intent:QueryJournalIntent,absolute_deadline:InstantValue,resolve:bool},
  TaskWindow{intent:TaskWindowIntent,resolve:bool},
+ SourceAuthority{preimage:Box<SourceIntentPreimage>,resolve:bool},
+ SourceBootstrap{intent:Box<SourceBootstrapIntent>,resolve:bool},
+ SourceAuthorityHistory{read:SqlSessionReceiptRead},
 }
 impl ReceiptAdmissionIntent{
- pub fn purpose(&self)->ReceiptAdmissionPurpose{match self{Self::WorkerMutation(_)=>ReceiptAdmissionPurpose::WorkerMutation,Self::WorkerResolve{..}=>ReceiptAdmissionPurpose::WorkerResolve,Self::Execution{resolve:false,..}=>ReceiptAdmissionPurpose::ExecutionMutation,Self::Execution{resolve:true,..}=>ReceiptAdmissionPurpose::ExecutionResolve,Self::QueryJournal{resolve:false,..}=>ReceiptAdmissionPurpose::QueryJournalMutation,Self::QueryJournal{resolve:true,..}=>ReceiptAdmissionPurpose::QueryJournalResolve,Self::TaskWindow{resolve:false,..}=>ReceiptAdmissionPurpose::TaskWindowMutation,Self::TaskWindow{resolve:true,..}=>ReceiptAdmissionPurpose::TaskWindowResolve}}
- pub fn operation_id(&self)->Result<Vec<u8>,CodecError>{Ok(match self{Self::WorkerMutation(v)=>v.operation_id.clone(),Self::WorkerResolve{operation_id,..}=>operation_id.clone(),Self::Execution{intent,..}=>intent.operation_id.clone(),Self::QueryJournal{intent,..}=>intent.operation_id()?,Self::TaskWindow{intent,..}=>intent.operation_id.clone()})}
- pub fn intent_sha256(&self)->Result<[u8;32],CodecError>{match self{Self::WorkerMutation(v)=>v.digest(),Self::WorkerResolve{intent_sha256,..}=>if *intent_sha256==[0;32]{Err(CodecError::Inconsistent)}else{Ok(*intent_sha256)},Self::Execution{intent,..}=>intent.digest(),Self::QueryJournal{intent,absolute_deadline,..}=>QueryJournalCommand::intent_digest(intent,*absolute_deadline),Self::TaskWindow{intent,..}=>intent.digest()}}
- pub fn absolute_deadline(&self)->Option<InstantValue>{match self{Self::WorkerMutation(v)=>Some(v.absolute_deadline),Self::WorkerResolve{..}=>None,Self::Execution{intent,..}=>Some(intent.absolute_deadline),Self::QueryJournal{absolute_deadline,..}=>Some(*absolute_deadline),Self::TaskWindow{intent,..}=>Some(intent.absolute_deadline)}}
+ pub fn purpose(&self)->ReceiptAdmissionPurpose{match self{Self::WorkerMutation(_)=>ReceiptAdmissionPurpose::WorkerMutation,Self::WorkerResolve{..}=>ReceiptAdmissionPurpose::WorkerResolve,Self::Execution{resolve:false,..}=>ReceiptAdmissionPurpose::ExecutionMutation,Self::Execution{resolve:true,..}=>ReceiptAdmissionPurpose::ExecutionResolve,Self::QueryJournal{resolve:false,..}=>ReceiptAdmissionPurpose::QueryJournalMutation,Self::QueryJournal{resolve:true,..}=>ReceiptAdmissionPurpose::QueryJournalResolve,Self::TaskWindow{resolve:false,..}=>ReceiptAdmissionPurpose::TaskWindowMutation,Self::TaskWindow{resolve:true,..}=>ReceiptAdmissionPurpose::TaskWindowResolve,Self::SourceAuthority{resolve:false,..}=>ReceiptAdmissionPurpose::SourceAuthorityMutation,Self::SourceAuthority{resolve:true,..}=>ReceiptAdmissionPurpose::SourceAuthorityResolve,Self::SourceBootstrap{resolve:false,..}=>ReceiptAdmissionPurpose::SourceBootstrapMutation,Self::SourceBootstrap{resolve:true,..}=>ReceiptAdmissionPurpose::SourceBootstrapResolve,Self::SourceAuthorityHistory{..}=>ReceiptAdmissionPurpose::SourceAuthorityHistoryRead}}
+ pub fn operation_id(&self)->Result<Vec<u8>,CodecError>{Ok(match self{Self::WorkerMutation(v)=>v.operation_id.clone(),Self::WorkerResolve{operation_id,..}=>operation_id.clone(),Self::Execution{intent,..}=>intent.operation_id.clone(),Self::QueryJournal{intent,..}=>intent.operation_id()?,Self::TaskWindow{intent,..}=>intent.operation_id.clone(),Self::SourceAuthority{preimage,..}=>preimage.operation_id.clone(),Self::SourceBootstrap{intent,..}=>intent.operation_id()?,Self::SourceAuthorityHistory{read}=>read.operation_id()?})}
+ pub fn intent_sha256(&self)->Result<[u8;32],CodecError>{match self{Self::WorkerMutation(v)=>v.digest(),Self::WorkerResolve{intent_sha256,..}=>if *intent_sha256==[0;32]{Err(CodecError::Inconsistent)}else{Ok(*intent_sha256)},Self::Execution{intent,..}=>intent.digest(),Self::QueryJournal{intent,absolute_deadline,..}=>QueryJournalCommand::intent_digest(intent,*absolute_deadline),Self::TaskWindow{intent,..}=>intent.digest(),Self::SourceAuthority{preimage,..}=>preimage.digest(),Self::SourceBootstrap{intent,..}=>intent.digest(),Self::SourceAuthorityHistory{read}=>read.digest()}}
+ pub fn absolute_deadline(&self)->Option<InstantValue>{match self{Self::WorkerMutation(v)=>Some(v.absolute_deadline),Self::WorkerResolve{..}=>None,Self::Execution{intent,..}=>Some(intent.absolute_deadline),Self::QueryJournal{absolute_deadline,..}=>Some(*absolute_deadline),Self::TaskWindow{intent,..}=>Some(intent.absolute_deadline),Self::SourceAuthority{preimage,..}=>Some(preimage.absolute_deadline),Self::SourceBootstrap{intent,..}=>Some(intent.absolute_deadline),Self::SourceAuthorityHistory{..}=>None}}
  pub fn encode_body(&self)->Result<Vec<u8>,CodecError>{
   let body=match self{
    Self::WorkerMutation(v)=>v.canonical_bytes()?,
@@ -32,6 +40,9 @@ impl ReceiptAdmissionIntent{
    Self::Execution{intent,..}=>intent.encode_body()?,
    Self::QueryJournal{intent,..}=>intent.encode_body()?,
    Self::TaskWindow{intent,..}=>intent.encode_body()?,
+   Self::SourceAuthority{preimage,..}=>preimage.encode()?,
+   Self::SourceBootstrap{intent,..}=>intent.canonical_bytes()?,
+   Self::SourceAuthorityHistory{read}=>read.encode()?,
   };
   if body.is_empty()||body.len()>self.purpose().maximum_body_bytes(){return Err(CodecError::Bounds)}
   self.intent_sha256()?;if let Some(t)=self.absolute_deadline(){t.validate()?;if t.nano%1000!=0{return Err(CodecError::Bounds)}}Ok(body)
@@ -44,6 +55,9 @@ impl ReceiptAdmissionIntent{
    ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve=>Self::Execution{intent:ExecutionOwnerIntent::decode_body(raw)?,resolve:purpose==ReceiptAdmissionPurpose::ExecutionResolve},
    ReceiptAdmissionPurpose::QueryJournalMutation|ReceiptAdmissionPurpose::QueryJournalResolve=>Self::QueryJournal{intent:QueryJournalIntent::decode_body(raw)?,absolute_deadline:absolute_deadline.ok_or(CodecError::Inconsistent)?,resolve:purpose==ReceiptAdmissionPurpose::QueryJournalResolve},
    ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>Self::TaskWindow{intent:TaskWindowIntent::decode_body(raw)?,resolve:purpose==ReceiptAdmissionPurpose::TaskWindowResolve},
+   ReceiptAdmissionPurpose::SourceAuthorityMutation|ReceiptAdmissionPurpose::SourceAuthorityResolve=>Self::SourceAuthority{preimage:Box::new(SourceIntentPreimage::decode(raw)?),resolve:purpose==ReceiptAdmissionPurpose::SourceAuthorityResolve},
+   ReceiptAdmissionPurpose::SourceBootstrapMutation|ReceiptAdmissionPurpose::SourceBootstrapResolve=>{let intent=SourceBootstrapIntent::decode(raw)?;if intent.canonical_bytes()?.len()>MAX_SOURCE_BOOTSTRAP_INTENT_BYTES{return Err(CodecError::Bounds)}Self::SourceBootstrap{intent:Box::new(intent),resolve:purpose==ReceiptAdmissionPurpose::SourceBootstrapResolve}},
+   ReceiptAdmissionPurpose::SourceAuthorityHistoryRead=>{if absolute_deadline.is_some(){return Err(CodecError::Inconsistent)}Self::SourceAuthorityHistory{read:SqlSessionReceiptRead::decode(raw)?}},
   };
   if v.purpose()!=purpose||v.absolute_deadline()!=absolute_deadline||v.encode_body()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)
  }
@@ -72,6 +86,11 @@ impl ReceiptAdmissionIntent{
   let journal=QueryJournalIntent::Start{selector:JournalEventSelector{query_id:"query-cold".into(),event_id:[4;16],draft_sha256:[5;32]},actor:JournalProviderActor{certificate_sha256:[6;32],enrollment_revision:7},terminal:false};
   let digest=QueryJournalCommand::intent_digest(&journal,deadline).unwrap();let raw=journal.encode_body().unwrap();
   for resolve in [false,true]{let v=ReceiptAdmissionIntent::QueryJournal{intent:journal.clone(),absolute_deadline:deadline,resolve};assert_eq!(v.intent_sha256().unwrap(),digest);assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).is_err())}
+  let source=crate::source_publication_model::SourceIntent::SqlSession(crate::source_sql_session_model::SqlSessionIntent{actor:crate::source_sql_session_model::SessionActor{owner:crate::source_sql_session_model::SqlOwner{tenant:"t".into(),principal:"p".into()},issuer_certificate_sha256:[7;32],enrollment_revision:2},mutation:crate::source_sql_session_model::SqlSessionMutation::Open{session_id:[9;16],open_key_sha256:[8;32],properties:crate::source_sql_session_model::SqlProperties(vec![]),lifetime_ms:1000}});
+  let preimage=crate::source_publication_model::SourceIntentPreimage{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),operation_id:b"source-op".to_vec(),absolute_deadline:deadline,intent:source};
+  for resolve in [false,true]{let v=ReceiptAdmissionIntent::SourceAuthority{preimage:Box::new(preimage.clone()),resolve};let raw=v.encode_body().unwrap();assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).is_err());assert_eq!(v.intent_sha256().unwrap(),preimage.digest().unwrap())}
+  let read=crate::source_sql_session_model::SqlSessionReceiptRead::Open(crate::source_sql_session_model::SqlSessionOpenReadIntent{owner:crate::source_sql_session_model::SqlOwner{tenant:"t".into(),principal:"p".into()},key_sha256:[8;32],lifetime_ms:1000,properties:crate::source_sql_session_model::SqlProperties(vec![])});
+  let v=ReceiptAdmissionIntent::SourceAuthorityHistory{read};let raw=v.encode_body().unwrap();assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).is_err());
   assert_eq!(MAX_COLD_RECEIPT_INTENT_BYTES,4_227_072);
  }
 }
@@ -97,7 +116,7 @@ impl ReceiptAdmissionActorCut{
   let exec=matches!(purpose,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve);
   if exec&&self.coordinator.is_none()||matches!(purpose,ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve)&&self.coordinator.is_some(){return Err(CodecError::Inconsistent)}
   let mut p=b"PANGROVA-META-COLD-RECEIPT-ACTOR-CUT-V1\0".to_vec();
-  p.push(match purpose{ReceiptAdmissionPurpose::WorkerMutation=>1,ReceiptAdmissionPurpose::WorkerResolve=>2,ReceiptAdmissionPurpose::ExecutionMutation=>3,ReceiptAdmissionPurpose::ExecutionResolve=>4,ReceiptAdmissionPurpose::QueryJournalMutation=>5,ReceiptAdmissionPurpose::QueryJournalResolve=>6,ReceiptAdmissionPurpose::TaskWindowMutation=>7,ReceiptAdmissionPurpose::TaskWindowResolve=>8});
+  p.push(purpose.tag());
   p.extend(self.certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());p.extend(self.enrollment_sha256);p.extend(self.permanent_process_sha256);
   self.root_route.append(&mut p)?;self.registry_route.append(&mut p)?;self.scope_route.append(&mut p)?;
   p.push(u8::from(self.coordinator.is_some()));if let Some(c)=&self.coordinator{if c.member_revision==0||c.credential_revision==0||c.expires_at.nano%1000!=0{return Err(CodecError::Inconsistent)}c.expires_at.validate()?;crate::coordinator_model::append_fence(&c.fence,&mut p)?;p.extend(c.member_revision.to_be_bytes());p.extend(c.credential_revision.to_be_bytes());c.expires_at.append(&mut p);}

@@ -90,7 +90,81 @@ fn known_receipt(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:Pers
  if receipt.intent_sha256!=command.intent_sha256||receipt.absolute_deadline!=command.absolute_deadline||command.intent.require_outcome(&receipt.outcome).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
  Ok(Ok(Some(receipt)))
 }
-pub(crate) enum SourceAuthorityPrepared{Known(SourceAuthorityReceipt),New(SourceAuthorityCommand)}
+pub(crate) enum SourceAuthorityPrepared{Known(SourceAuthorityReceipt),New(SourceAuthorityCommand),Cold(SourceAuthorityOriginal),ColdTask{original:SourceAuthorityOriginal,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest}}
+pub(crate) enum SourceAuthorityResolved{Status(SourceAuthorityStatus),Cold(SourceAuthorityOriginal)}
+fn source_root_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],applied:PersistedLogId)->io::Result<Option<MetaScopeRoute>>{
+ let Some(directory)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(None)};
+ if directory.state!=root_directory_model::RouteState::Active||directory.transfer_id.is_some(){return Ok(None)}
+ Ok(Some(directory.binding().map_err(err)?))
+}
+fn transport_actor_cut(a:&SourceTransportActor,scope_route:MetaScopeRoute)->meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{
+ meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{certificate_sha256:a.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.root_route.clone(),registry_route:a.registry_route.clone(),scope_route,coordinator:None}
+}
+fn root_actor_cut(a:&super::root_control_read::CurrentRootActor,scope_route:MetaScopeRoute)->meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{
+ meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.route.clone(),registry_route:a.route.clone(),scope_route,coordinator:None}
+}
+/// Exact cold-admission original actor selection for every SourceAuthority
+/// receipt purpose. Only the selected current source/admin actor is returned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_cold_source_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent,mutation:bool)->io::Result<Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,ReadFailure>>{
+ use meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent as I;
+ match intent{
+  I::SourceAuthority{preimage,resolve}=>{
+   if *resolve==mutation{return Ok(Err(ReadFailure::PermissionDenied))}
+   if let meta_protocol::source_publication_model::SourceIntent::QualifyCatalogConfig(q)=&preimage.intent{
+    if certificate!=q.administrator_certificate_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
+    let Some(root)=source_root_route(inner,view,selected,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+    let(actor,_,_,_)=match super::source_bootstrap_read::select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,route,mutation,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+    return Ok(Ok(root_actor_cut(&actor,route.clone())))
+   }
+   let original=SourceAuthorityOriginal{route:route.clone(),operation_id:preimage.operation_id.clone(),absolute_deadline:preimage.absolute_deadline,intent_sha256:preimage.digest().map_err(err)?,intent:preimage.intent.clone(),archive_evidence:None};
+   let(command,_,_)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   Ok(Ok(transport_actor_cut(&command.transport_actor,route.clone())))
+  },
+  I::SourceBootstrap{intent:bootstrap,resolve}=>{
+   if *resolve==mutation{return Ok(Err(ReadFailure::PermissionDenied))}
+   if &bootstrap.target_route!=route||certificate!=bootstrap.administrator_certificate{return Ok(Err(ReadFailure::PermissionDenied))}
+   let Some(root)=source_root_route(inner,view,selected,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+   let(actor,_,_,_)=match super::source_bootstrap_read::select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root,certificate,bootstrap.administrator_certificate,bootstrap.administrator_revision,&bootstrap.target_route,mutation,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   Ok(Ok(root_actor_cut(&actor,route.clone())))
+  },
+  I::SourceAuthorityHistory{read}=>{
+   if mutation{return Ok(Err(ReadFailure::PermissionDenied))}
+   let(_,_,transport)=match select_actor(inner,view,selected,cluster,group,applied,observed,route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   let membership=crate::codec::stored_from_library(&selected.applied.1);let provider=inner.crypto_provider()?;
+   let result=match read{
+    meta_protocol::source_sql_session_model::SqlSessionReceiptRead::Assignment(i)=>meta_state_machine::read_source_sql_session(view,selected.generation,applied,route,i,&transport,observed,membership,inner.apply_limits,provider,None)?,
+    meta_protocol::source_sql_session_model::SqlSessionReceiptRead::Open(i)=>meta_state_machine::read_source_sql_open_receipt(view,selected.generation,applied,route,i,&transport,observed,membership,inner.apply_limits,provider,None)?,
+   };
+   let operation=read.operation_id().map_err(err)?;
+   match result{
+    meta_protocol::source_sql_session_model::SelectedSqlSessionRead::ArchiveRequired(op) if op==operation=>{},
+    meta_protocol::source_sql_session_model::SelectedSqlSessionRead::Observed(_)|meta_protocol::source_sql_session_model::SelectedSqlSessionRead::Rejected(_)=>{},
+    _=>return Ok(Err(ReadFailure::PermissionDenied)),
+   }
+   Ok(Ok(transport_actor_cut(&transport,route.clone())))
+  },
+  _=>Ok(Err(ReadFailure::PermissionDenied)),
+ }
+}
+/// Provider reverse-authority actor check independent of an intent body. It
+/// supports every exact active source role plus the pending admin bootstrap.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_source_grant_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],role:&RootActorRole,expected_revision:u64)->io::Result<Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,ReadFailure>>{
+ if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
+ match role{
+  RootActorRole::Administrator=>{
+   let Some(root)=source_root_route(inner,view,selected,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+   let(actor,_,_,_)=match super::source_bootstrap_read::select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root,certificate,certificate,expected_revision,route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   Ok(Ok(root_actor_cut(&actor,route.clone())))
+  },
+  RootActorRole::Coordinator|RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider=>{
+   let(_,_,transport)=match select_actor(inner,view,selected,cluster,group,applied,observed,route,role,certificate,Some(expected_revision))?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+   Ok(Ok(transport_actor_cut(&transport,route.clone())))
+  },
+  _=>Ok(Err(ReadFailure::PermissionDenied)),
+ }
+}
 /// Resolve exact hot/archived operation admission under one pinned selected
 /// view. An empty committed archive yields its canonical empty admission
 /// evidence; a nonempty archive requires supplied exact proof. Missing or
@@ -107,6 +181,7 @@ pub(crate) async fn prepare(root:&ActualRaft,original:SourceAuthorityOriginal,ce
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(mut command,archive,limits)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>return Ok(Ok(SourceAuthorityPrepared::Known(r))),Ok(None)=>(),Err(e)=>return Ok(Err(e))}
+  if archive.count!=0&&original.archive_evidence.is_none(){return Ok(Ok(SourceAuthorityPrepared::Cold(original)))}
   let(decision,evidence)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
@@ -164,6 +239,10 @@ pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:Me
   if !meta_state_machine::qualify_source_transport(view,g,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{
    return Ok(Err(ReadFailure::PermissionDenied))
   }
+  if archive.count!=0&&archive_evidence.is_none(){
+   let original=SourceAuthorityOriginal{route:command.route.clone(),operation_id:command.operation_id.clone(),absolute_deadline:command.absolute_deadline,intent_sha256:command.intent_sha256,intent:command.intent.clone(),archive_evidence:None};
+   return Ok(Ok(SourceAuthorityPrepared::ColdTask{original,request}))
+  }
   let(decision,evidence)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,archive_evidence.as_ref())?;
   match decision{
    AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(receipt))=>{
@@ -182,22 +261,23 @@ pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:Me
  }).await?;Ok(cut.value)
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum SourceAuthorityStatus{Receipt(SourceAuthorityReceipt),KnownMissing{applied:PersistedLogId,observed:InstantValue},Unavailable}
-pub(crate) async fn resolve(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityStatus,ReadFailure>{
+pub(crate) async fn resolve(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityResolved,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(command,archive,limits)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{
-   Ok(Some(r))=>Ok(Ok(SourceAuthorityStatus::Receipt(r))),
+   Ok(Some(r))=>Ok(Ok(SourceAuthorityResolved::Status(SourceAuthorityStatus::Receipt(r)))),
    Ok(None)=>{
-    if archive.count==0{return Ok(Ok(SourceAuthorityStatus::KnownMissing{applied,observed}))}
+    if archive.count==0{return Ok(Ok(SourceAuthorityResolved::Status(SourceAuthorityStatus::KnownMissing{applied,observed})))}
+    if original.archive_evidence.is_none(){return Ok(Ok(SourceAuthorityResolved::Cold(original)))}
     let(decision,_)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
     match decision{
      AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
       if r.intent_sha256!=command.intent_sha256||r.absolute_deadline!=command.absolute_deadline||command.intent.require_outcome(&r.outcome).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-      Ok(Ok(SourceAuthorityStatus::Receipt(r)))
+      Ok(Ok(SourceAuthorityResolved::Status(SourceAuthorityStatus::Receipt(r))))
      },
      AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
-     AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceAuthorityStatus::KnownMissing{applied,observed})),
-     AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceAuthorityStatus::Unavailable)),
+     AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceAuthorityResolved::Status(SourceAuthorityStatus::KnownMissing{applied,observed}))),
+     AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceAuthorityResolved::Status(SourceAuthorityStatus::Unavailable))),
     }
    },
    Err(e)=>Ok(Err(e))}
@@ -240,11 +320,15 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
  Known(meta_protocol::source_sql_session_model::SqlSessionReadIntent),
  Open(meta_protocol::source_sql_session_model::SqlSessionOpenReadIntent),
 }
-#[derive(Clone,Debug)]pub enum SelectedSqlSessionObservation{
+#[derive(Clone,Debug)] pub enum SelectedSqlSessionObservation{
  Observed{selected:SourceSelectedObservation<meta_protocol::source_sql_session_model::SqlSessionReadObservation>,expires_at:InstantValue},
  Rejected(meta_protocol::source_sql_session_model::SqlSessionRejection),
 }
-pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
+#[derive(Clone,Debug)] pub(crate) enum SourceSqlSessionReadOutcome{
+ Selected(SelectedSqlSessionObservation),
+ Cold{route:MetaScopeRoute,intent:OriginalSqlSessionRead,operation_id:Vec<u8>},
+}
+pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSqlSessionReadOutcome,ReadFailure>{
  use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(route,_,actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
@@ -257,9 +341,10 @@ pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRout
    SelectedSqlSessionRead::Observed(value)=>{
     let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?).min(value.valid_through);
     if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-    Ok(Ok(SelectedSqlSessionObservation::Observed{selected:SourceSelectedObservation{route,applied,observed,revision:value.row_revision,value},expires_at}))
+    Ok(Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Observed{selected:SourceSelectedObservation{route,applied,observed,revision:value.row_revision,value},expires_at})))
    },
-   SelectedSqlSessionRead::Rejected(reason)=>Ok(Ok(SelectedSqlSessionObservation::Rejected(reason))),
+   SelectedSqlSessionRead::Rejected(reason)=>Ok(Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Rejected(reason)))),
+   SelectedSqlSessionRead::ArchiveRequired(operation_id)=>Ok(Ok(SourceSqlSessionReadOutcome::Cold{route,intent,operation_id})),
    SelectedSqlSessionRead::Unavailable=>Ok(Err(ReadFailure::PermissionDenied)),
   }
  }).await?;Ok(cut.value)

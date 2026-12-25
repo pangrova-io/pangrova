@@ -83,10 +83,14 @@ class MetaBackupProviderServiceTest {
             .setOwnerEpoch(1).setDirectoryRevision(1).setAuthorityEpoch(1).build();
 
     @Test void allColdPurposesUseTheirActualOriginalCanonicalDecoderLimit() {
-        int[] limits = {4_227_072, 194, 4096, 4096, 131_072, 131_072};
+        int[] limits = {4_227_072, 194, 4096, 4096, 131_072, 131_072, 8_192, 8_192,
+                524_561, 524_561, 1_312_773, 1_312_773, 16_384};
         for (int purpose = 1; purpose <= limits.length; purpose++) {
-            int kind = purpose <= 2 ? 2 : purpose <= 4 ? 10 : 13;
-            String scope = purpose <= 2 ? "system/worker-registry/v1" : "system/execution-owner/v1";
+            int kind = purpose <= 2 ? 2 : purpose <= 4 ? 10 : purpose <= 6 ? 13
+                    : purpose <= 8 ? 14 : 4;
+            String scope = purpose <= 2 ? "system/worker-registry/v1"
+                    : purpose <= 8 ? "system/execution-owner/v1"
+                    : "system/security-source-publication/v1";
             var builder = org.pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness.newBuilder()
                     .setScopeRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8(scope)))
                     .setPurposeValue(purpose).setReceiptKindValue(kind)
@@ -94,7 +98,7 @@ class MetaBackupProviderServiceTest {
                     .setStableIntentSha256(digest(DATA)).setOriginalUserCertificateSha256(digest(DATA))
                     .setOriginalUserAuthoritySha256(digest(DATA)).setRootCommitmentSha256(digest(DATA))
                     .setExpectedApplied(log(6));
-            if (purpose != 2) builder.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
+            if (purpose != 2 && purpose != 13) builder.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
             var exact = builder.build();
             assertEquals(limits[purpose - 1],
                     org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(exact));
@@ -105,7 +109,7 @@ class MetaBackupProviderServiceTest {
                     () -> org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(
                             exact.toBuilder().setScopeRoute(WIRE).build()));
             var badDeadline = exact.toBuilder();
-            if (purpose == 2) badDeadline.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
+            if (purpose == 2 || purpose == 13) badDeadline.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
             else badDeadline.clearOriginalAbsoluteDeadline();
             assertThrows(IllegalArgumentException.class,
                     () -> org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(badDeadline.build()));
@@ -236,9 +240,7 @@ class MetaBackupProviderServiceTest {
                     // do not edit the old serialized START or known provider ACK.
                     Instant oldDeadline = Instant.ofEpochSecond(start.getClaim().getAbsoluteDeadline().getEpochSecond(),
                             start.getClaim().getAbsoluteDeadline().getNano());
-                    org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(12))
-                            .pollInterval(java.time.Duration.ofMillis(25))
-                            .until(() -> !Instant.now().isBefore(oldDeadline));
+                    awaitUntil(java.time.Duration.ofSeconds(12), () -> !Instant.now().isBefore(oldDeadline));
                     assertTrue(!Instant.now().isBefore(oldDeadline));
                     assertEquals(start, ack.getStarted());
                     int beforeExpired = rootFixture.verifyCalls;
@@ -543,7 +545,7 @@ class MetaBackupProviderServiceTest {
     }
 
     private static void awaitSpools(Path spool, long count) throws Exception {
-        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> {
+        awaitUntil(Duration.ofSeconds(5), () -> {
             try (var files = Files.list(spool)) {
                 return files.count() == count;
             }
@@ -1341,6 +1343,17 @@ class MetaBackupProviderServiceTest {
                             ? "00000000-0000-0000-0000-000000000009" : process)
                     .setExpiresAt(request.getStarted().getClaim().getAbsoluteDeadline()).build());
             out.onCompleted();
+        }
+    }
+
+    private static void awaitUntil(Duration timeout, java.util.concurrent.Callable<Boolean> condition)
+            throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (!condition.call()) {
+            if (System.nanoTime() - deadline >= 0) {
+                throw new AssertionError("condition not met within " + timeout);
+            }
+            Thread.sleep(25);
         }
     }
 }

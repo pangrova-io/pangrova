@@ -191,7 +191,7 @@ pub enum LookupDecision{Unavailable,ProvenNonmembership,Historical(ArchiveLeaf),
 /// Pure exact archive lookup decision. This does not authenticate a caller,
 /// grant authorization, retrieve a provider object, or permit a mutation.
 /// No proof means unavailable, not absent. Changed root never reuses evidence.
-pub fn lookup(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
+fn lookup_bound(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Option<Hash>,
     proof:Option<&ArchiveLookupProof>,limits:ArchiveLimits)->Result<LookupDecision,CodecError>{
     kind.require_scope(scope)?;
     let expected=root.commitment(limits)?;
@@ -206,10 +206,23 @@ pub fn lookup(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,int
     proof.path.verify(key,leaf_hash,&root.tree_sha256).map_err(|_|CodecError::Checksum)?;
     match &proof.leaf{
         None=>Ok(LookupDecision::ProvenNonmembership),
-        Some(leaf) if leaf.intent_sha256!=intent_sha256=>Ok(LookupDecision::Conflict),
+        Some(leaf) if intent_sha256.is_some_and(|digest|leaf.intent_sha256!=digest)=>Ok(LookupDecision::Conflict),
         Some(leaf) if leaf.kind!=kind=>Err(CodecError::Inconsistent),
         Some(leaf)=>Ok(LookupDecision::Historical(leaf.clone())),
     }
+}
+/// Exact archive lookup for an admitted original operation intent. The
+/// supplied intent digest is part of the leaf binding.
+pub fn lookup(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
+    proof:Option<&ArchiveLookupProof>,limits:ArchiveLimits)->Result<LookupDecision,CodecError>{
+    lookup_bound(root,scope,operation,kind,Some(intent_sha256),proof,limits)
+}
+/// Exact operation-bound archive lookup for a historical read whose original
+/// mutation intent digest is not available. Scope, operation, kind, root
+/// commitment, Merkle path and exact leaf bytes remain mandatory.
+pub fn lookup_historical(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,
+    proof:Option<&ArchiveLookupProof>,limits:ArchiveLimits)->Result<LookupDecision,CodecError>{
+    lookup_bound(root,scope,operation,kind,None,proof,limits)
 }
 
 /// Pure proof of a proposed insertion and the exact hot occupancy it references.

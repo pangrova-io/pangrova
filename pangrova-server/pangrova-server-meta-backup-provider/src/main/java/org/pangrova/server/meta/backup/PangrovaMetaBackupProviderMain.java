@@ -90,7 +90,7 @@ public final class PangrovaMetaBackupProviderMain {
                 providerLeaf = ByteString.copyFrom(Sha256Digests.sha256().digest(
                         CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded()));
             }
-            var authority = meta.client().backupAuthority(meta.route(), settings.logicalId(), identity.incarnationId());
+            var authority = meta.backupAuthority(settings.logicalId(), identity.incarnationId());
             int cap = settings.maxOperations();
             rpc = bounded(Math.multiplyExact(cap, 2));
             operations = bounded(cap);

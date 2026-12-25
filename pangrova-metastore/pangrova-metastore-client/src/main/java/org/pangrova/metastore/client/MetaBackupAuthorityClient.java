@@ -85,9 +85,18 @@ public final class MetaBackupAuthorityClient {
 
     public static final int MAX_ORIGINAL_INTENT_BYTES = 4_227_072;
     private static final int MAX_WORKER_RESOLVE_INTENT_BYTES = 194;
+    private static final int SOURCE_AUTHORITY_RECEIPT_KIND = 4;
     private static final int QUERY_JOURNAL_RECEIPT_KIND = 13;
+    private static final int TASK_WINDOW_RECEIPT_KIND = 14;
+    private static final int SOURCE_BOOTSTRAP_MUTATION_PURPOSE = 11;
+    private static final int SOURCE_BOOTSTRAP_RESOLVE_PURPOSE = 12;
+    private static final int SOURCE_HISTORY_READ_PURPOSE = 13;
     private static final int MAX_EXECUTION_INTENT_BYTES = 4_096;
     private static final int MAX_JOURNAL_INTENT_BYTES = 131_072;
+    private static final int MAX_TASK_WINDOW_INTENT_BYTES = 8_192;
+    private static final int MAX_SOURCE_AUTHORITY_INTENT_BYTES = 524_561;
+    private static final int MAX_SOURCE_BOOTSTRAP_INTENT_BYTES = 1_312_773;
+    private static final int MAX_SOURCE_HISTORY_READ_BYTES = 16_384;
 
     /** Original typed canonical decoder limits; no independent wire grant. */
     public static int originalIntentLimit(MetaReceiptAdmissionWitness witness) {
@@ -122,10 +131,38 @@ public final class MetaBackupAuthorityClient {
                 scope = "system/execution-owner/v1";
                 limit = MAX_JOURNAL_INTENT_BYTES;
             }
+            case 7, 8 -> {
+                if (kind != TASK_WINDOW_RECEIPT_KIND) {
+                    throw new IllegalArgumentException("Wrong exact TaskWindow receipt kind");
+                }
+                scope = "system/execution-owner/v1";
+                limit = MAX_TASK_WINDOW_INTENT_BYTES;
+            }
+            case 9, 10 -> {
+                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
+                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
+                }
+                scope = "system/security-source-publication/v1";
+                limit = MAX_SOURCE_AUTHORITY_INTENT_BYTES;
+            }
+            case SOURCE_BOOTSTRAP_MUTATION_PURPOSE, SOURCE_BOOTSTRAP_RESOLVE_PURPOSE -> {
+                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
+                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
+                }
+                scope = "system/security-source-publication/v1";
+                limit = MAX_SOURCE_BOOTSTRAP_INTENT_BYTES;
+            }
+            case SOURCE_HISTORY_READ_PURPOSE -> {
+                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
+                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
+                }
+                scope = "system/security-source-publication/v1";
+                limit = MAX_SOURCE_HISTORY_READ_BYTES;
+            }
             default -> throw new IllegalArgumentException("Unknown exact cold receipt admission purpose");
         }
         if (!ByteString.copyFromUtf8(scope).equals(witness.getScopeRoute().getScopeId())
-                || (purpose != 2) != witness.hasOriginalAbsoluteDeadline()) {
+                || (purpose != 2 && purpose != SOURCE_HISTORY_READ_PURPOSE) != witness.hasOriginalAbsoluteDeadline()) {
             throw new IllegalArgumentException("Cold receipt admission scope/deadline differs from typed purpose");
         }
         if (witness.hasOriginalAbsoluteDeadline()) instant(witness.getOriginalAbsoluteDeadline());

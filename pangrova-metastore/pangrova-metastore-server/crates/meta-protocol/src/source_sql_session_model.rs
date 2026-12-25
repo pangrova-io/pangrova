@@ -70,7 +70,42 @@ pub enum SqlSessionRejection{
  RevisionConflict=1,MutationConflict=2,RevisionLimit=3,OpenConflict=4,ActiveQuota=5,ReceiptExpired=6,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum SelectedSqlSessionRead{Observed(SqlSessionReadObservation),Rejected(SqlSessionRejection),Unavailable}
+pub enum SelectedSqlSessionRead{Observed(SqlSessionReadObservation),Rejected(SqlSessionRejection),Unavailable,ArchiveRequired(Vec<u8>)}
+/// Maximum canonical historical SQL session receipt read identity. It carries
+/// only the bounded owner/key/session/property fields of the original read.
+pub const MAX_SQL_SESSION_RECEIPT_READ_BYTES:usize=16*1024;
+const RECEIPT_READ_DOMAIN:&[u8]=b"PANGROVA-META-SQL-SESSION-RECEIPT-READ-V17\0";
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SqlSessionReceiptRead{Assignment(SqlSessionReadIntent),Open(SqlSessionOpenReadIntent)}
+impl SqlSessionReceiptRead{
+ pub fn encode(&self)->Result<Vec<u8>,CodecError>{
+  let mut p=RECEIPT_READ_DOMAIN.to_vec();
+  match self{
+   Self::Assignment(i)=>{
+    if i.validate().is_err()||!matches!(i.purpose,SqlSessionReadPurpose::AssignmentReceipt{..}){return Err(CodecError::Inconsistent)}
+    p.push(1);i.owner.append(&mut p)?;p.extend(i.session_id);
+    let SqlSessionReadPurpose::AssignmentReceipt{operation_id}=&i.purpose else{return Err(CodecError::Inconsistent)};
+    opaque(operation_id)?;framed(&mut p,operation_id)?;
+   }
+   Self::Open(i)=>{i.validate()?;p.push(2);i.owner.append(&mut p)?;p.extend(i.key_sha256);p.extend(i.lifetime_ms.to_be_bytes());i.properties.append(&mut p)?;}
+  }
+  if p.len()>MAX_SQL_SESSION_RECEIPT_READ_BYTES{return Err(CodecError::Bounds)}Ok(p)
+ }
+ pub fn decode(raw:&[u8])->Result<Self,CodecError>{
+  if raw.len()>MAX_SQL_SESSION_RECEIPT_READ_BYTES{return Err(CodecError::Bounds)}
+  let mut r=Cursor::new(raw.strip_prefix(RECEIPT_READ_DOMAIN).ok_or(CodecError::NonCanonical)?);
+  let v=match r.u8()?{
+   1=>{let owner=SqlOwner::read(&mut r)?;let session_id=id(&mut r)?;let operation_id=read_frame(&mut r,128)?;
+    Self::Assignment(SqlSessionReadIntent{owner,session_id,purpose:SqlSessionReadPurpose::AssignmentReceipt{operation_id}})},
+   2=>{let owner=SqlOwner::read(&mut r)?;let key_sha256=hash(&mut r)?;let lifetime_ms=r.u64()?;let properties=SqlProperties::read(&mut r)?;
+    Self::Open(SqlSessionOpenReadIntent{owner,key_sha256,lifetime_ms,properties})},
+   _=>return Err(CodecError::Kind),
+  };
+  r.finish()?;if v.encode()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)
+ }
+ pub fn operation_id(&self)->Result<Vec<u8>,CodecError>{match self{Self::Assignment(i)=>{let SqlSessionReadPurpose::AssignmentReceipt{operation_id}=&i.purpose else{return Err(CodecError::Inconsistent)};assignment_receipt_operation_id(&i.owner,i.session_id,operation_id)},Self::Open(i)=>open_receipt_operation_id(&i.owner,i.key_sha256)}}
+ pub fn digest(&self)->Result<Hash,CodecError>{Ok(digest(&self.encode()?))}
+}
 /// Original keyed OPEN identity is independent of the server-random candidate
 /// UUID and is the same physical shared receipt key used by mutation.
 pub fn open_receipt_operation_id(owner:&SqlOwner,key:Hash)->Result<Vec<u8>,CodecError>{
