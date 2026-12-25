@@ -8,7 +8,7 @@ use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use meta_protocol::command_model::InstantValue;
 use tokio::time::Instant;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
- "usage: meta-server <serve|root-recover|fresh-root|resume-root> <config.json> <root-group-hex> <process-incarnation-hex> [signed-manifest canonical-genesis raw-operator-key operator-key-sha256-hex]")}
+ "usage: meta-server <serve|root-recover|fresh-root|resume-root|probe-ready|submit-root-emergency|resolve-root-emergency> ...")}
 fn end(cap:Duration)->io::Result<Instant>{Instant::now().checked_add(cap).ok_or_else(invalid)}
 fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
  let t=clock.now()?;let n=u64::from(t.nano)+u64::from(cap.subsec_nanos());
@@ -20,6 +20,11 @@ fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
 async fn main()->io::Result<()>{
  let args=std::env::args().skip(1).collect::<Vec<_>>();
  if args.as_slice()==["--version"]{println!("meta-server {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ if args.first().is_some_and(|v|v=="probe-ready"){
+  rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
+  let proof=meta_server::readiness_probe::run(&args).await?;
+  println!("{}",proof.to_json());return Ok(())
+ }
  if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
   let receipt=meta_server::root_emergency_operator::run(&args).await?;
@@ -30,6 +35,7 @@ async fn main()->io::Result<()>{
  let mode=args[0].as_str();
  if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root")||
   (matches!(mode,"fresh-root"|"resume-root")!=(args.len()==8)){return Err(invalid())}
+ meta_server::observability::emit("startup_begin",mode,&args[2],"starting",None,None);
  let mut signals=shutdown_signal::ShutdownSignals::install()?;
  // Exactly the qualified one product provider; no alternative crypto
  // fallback. Also used by tonic standard handshake and signed bootstrap.
@@ -42,7 +48,7 @@ async fn main()->io::Result<()>{
  let root_id=OperatorConfig::decode_identity_hex(&args[2])?;
  let process=OperatorConfig::decode_identity_hex(&args[3])?;
  let startup=config.startup_timeout();let shutdown=config.shutdown_timeout();let recovery=config.recovery_timeout();let user=config.take_user_listener()?;
- let host=if matches!(mode,"fresh-root"|"resume-root"){
+ let (host,genesis_index)=if matches!(mode,"fresh-root"|"resume-root"){
   let pin:[u8;32]=OperatorConfig::decode_identity_hex(&args[7])?.try_into().map_err(|_|invalid())?;
   let input=VerifiedBootstrapInput::load(Path::new(&args[4]),Path::new(&args[5]),Path::new(&args[6]),pin,provider.as_ref(),
    clock.now()?,meta_protocol::bootstrap_model::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)?;
@@ -50,14 +56,16 @@ async fn main()->io::Result<()>{
   let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
    input.verified,input.command,&process,current,clock.clone(),provider.clone()).await?;
   tokio::select!{
-   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;return Err(e)}},
+   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;meta_server::observability::emit("startup_failed",mode,&args[2],"error",Some(meta_server::observability::error_class(&e)),None);return Err(e)}},
    signal=signals.wait()=>{signal?;return signals.drain(boot.shutdown(),end(shutdown)?).await}
   }
-  boot.into_committed().await?
+  let index=match boot.status().await?{meta_raft::node::RootBootstrapStatus::Committed(id)=>Some(id.index),_=>None};
+  (boot.into_committed().await?,index)
  }else{
-  runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?
+  (runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?,None)
  };
  let mut host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
+ meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,genesis_index);
  if mode=="root-recover"{
   let result=tokio::select!{
    result=host.run_root_recovery(deadline(clock.as_ref(),recovery)?)=>Some(result),
@@ -74,5 +82,12 @@ async fn main()->io::Result<()>{
  }
  host.start_floor_maintenance()?;
  signals.wait().await?;
- let stop=end(shutdown)?;signals.drain(host.shutdown_at(stop),stop).await
+ meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
+ let stop=end(shutdown)?;
+ let outcome=signals.drain(host.shutdown_at(stop),stop).await;
+ match &outcome{
+  Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
+  Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
+ }
+ outcome
 }

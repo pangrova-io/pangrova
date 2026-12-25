@@ -18,3 +18,5 @@ mod user_admission;
 #[cfg(test)] mod signed_cluster_qualification;
 
 pub mod root_emergency_operator;
+pub mod observability;
+pub mod readiness_probe;
