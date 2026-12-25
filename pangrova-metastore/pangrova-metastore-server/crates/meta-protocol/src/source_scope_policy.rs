@@ -26,6 +26,46 @@ pub fn max_source_key_bytes()->usize{
 pub fn max_source_value_bytes()->Result<usize,CodecError>{
  storage_model::max_encoded_envelope_bytes(crate::source_acl_model::MAX_ACL_CELL_BYTES)
 }
+/// A genuinely new SQL OPEN charges the worst original selected footprint:
+/// 128 compact-index members plus 17 distinct route/actor/ACL/roster and
+/// candidate keys. Root/source share one exact group and selected key cache;
+/// CLOSE needs one fewer candidate key. Archive/floor comparisons are owned
+/// by the existing separate fixed ApplyCore batch reservation.
+pub fn sql_roster_required_scan_bounds()->Result<(usize,usize),CodecError>{
+ use crate::{root_directory_model as root,state_model as state,source_sql_session_model as sql,source_acl_model::AclIdentity};
+ let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;let root_scope=root::ROOT_DIRECTORY_SCOPE;
+ let state_value=state::max_state_value_bytes()?;
+ let owner=sql::SqlOwner{tenant:"界".repeat(512),principal:"界".repeat(512)};
+ let acl_name="a".repeat(1024);
+ let member_value=storage_model::max_encoded_envelope_bytes(1+3*(2+1024))?;
+ let session_value=sql::max_sql_session_cell_bytes()?;let member_head=sql::max_sql_session_head_bytes()?;
+ let head_key=sql::sql_head_key(1,[1;16])?.len();
+ // For current general route/directory envelopes, use their existing
+ // bounded common state encoding maximum; no increase to that codec.
+ let rows=[
+  (state::route_key(1,scope)?.len(),state_value),(state::route_key(1,root_scope)?.len(),state_value),
+  (root::scope_key(1,scope)?.len(),state_value),(root::scope_key(1,root_scope)?.len(),state_value),
+  (root::group_key(1,&[1;128])?.len(),root::max_group_encoded_bytes()?),
+  (crate::scope_recovery_release::scope_recovery_qualified_key(1,scope)?.len(),crate::scope_recovery_release::ScopeRecoveryQualified::max_encoded_bytes()?),
+  (root::actor_enrollment_key(1,[1;32])?.len(),root::max_encoded_actor_bytes()?),
+  (state::max_state_key_bytes(),root::max_encoded_actor_process_bytes()?),
+  (crate::source_domain_budget::source_domain_budget_key(1)?.len(),storage_model::max_encoded_envelope_bytes(64)?),
+  (source_scope_policy_key(1)?.len(),storage_model::max_encoded_envelope_bytes(MAX_POLICY_BYTES)?),
+  (crate::source_qualification_model::catalog_config_qualification_key(1)?.len(),storage_model::max_encoded_envelope_bytes(crate::source_qualification_model::MAX_CATALOG_CONFIG_QUALIFICATION_BYTES)?),
+  (AclIdentity::Tenant(acl_name.clone()).key(1)?.len(),max_source_value_bytes()?),
+  (AclIdentity::Membership(acl_name.clone(),acl_name).key(1)?.len(),member_value),
+  (sql::sql_open_index_key(1,&owner,&[1;32])?.len(),session_value),
+  (head_key,member_head),(sql::sql_revision_key(1,[1;16],0)?.len(),session_value),
+  (sql::sql_tenant_roster_key(1,"tenant")?.len(),session_value),
+ ];
+ let bytes=rows.iter().try_fold(0usize,|n,(k,v)|n.checked_add(*k).and_then(|x|x.checked_add(*v)).ok_or(CodecError::Bounds))?;
+ let bytes=bytes.checked_add(128usize.checked_mul(head_key.checked_add(member_head).ok_or(CodecError::Bounds)?).ok_or(CodecError::Bounds)?).ok_or(CodecError::Bounds)?;
+ Ok((rows.len()+128,bytes))
+}
+pub fn require_sql_roster_scan_capacity(records:usize,bytes:usize)->Result<(),CodecError>{
+ let(required_records,required_bytes)=sql_roster_required_scan_bounds()?;
+ if records.min(MAX_SOURCE_SELECTED_RECORDS)<required_records||bytes.min(MAX_SOURCE_SELECTED_BYTES)<required_bytes{return Err(CodecError::Bounds)}Ok(())
+}
 fn nz(h:&Hash)->Result<(),CodecError>{if h==&[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 
@@ -228,6 +268,15 @@ pub(crate) mod tests{
    initial_authority:InitialSourceAuthority{exact_manifest:ImmutableObjectRef{provider:ObjectProvider::S3,
     scope_sha256:[6;32],object_key:"private/import/manifest.pb".into(),version_id:"exact-version".into(),size_bytes:100,content_sha256:[7;32]},
     semantic_roster_sha256:[8;32],origin_authority_sha256:[9;32],records:12,bytes:2048,authorization_revision:5,pages:1,max_key_bytes:128,max_value_bytes:1024,reference_records:256,reference_bytes:65536}}
+ }
+ #[test]fn selected_sql_roster_preflight_covers_full_128_heads_before_provisioning(){
+  let(records,bytes)=sql_roster_required_scan_bounds().unwrap();
+  assert_eq!(records,145);assert!(bytes<MAX_SOURCE_SELECTED_BYTES);
+  require_sql_roster_scan_capacity(records,bytes).unwrap();
+  assert!(require_sql_roster_scan_capacity(64,bytes).is_err());
+  assert!(require_sql_roster_scan_capacity(records-1,bytes).is_err());
+  assert!(require_sql_roster_scan_capacity(records,bytes-1).is_err());
+  println!("SQL_ROSTER_SCAN_RECORDS={records} SQL_ROSTER_SCAN_BYTES={bytes}");
  }
  #[test]fn exact_scope_policy_canonical_and_roster_capacity(){
   let p=policy();

@@ -132,23 +132,49 @@ pub(crate) async fn qualify_execution_domain_replicated(db:&GroupDb,sm:&mut Stat
 }
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,mut root:QualifiedRootFixture,member:MembershipLimits,snapshot:SnapshotLimits,apply_limits:ApplyLimits,provider:&'a rustls::crypto::CryptoProvider,receipt_count:u64)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=QualifiedExecutionFixture>+Send+'a>>{Box::pin(async move{
+pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,root:QualifiedRootFixture,member:MembershipLimits,snapshot:SnapshotLimits,apply_limits:ApplyLimits,provider:&'a rustls::crypto::CryptoProvider,receipt_count:u64)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=QualifiedExecutionFixture>+Send+'a>>{
+ qualify_execution_domain_fixture(db,sm,place,copies,entries,root,member,snapshot,apply_limits,provider,receipt_count,false)
+}
+fn quota_fixture_principal(group:u8)->String{format!("p{group:02}{}","😀".repeat(252))}
+/// Only the directed full-quota Native fixture adds these controlled original
+/// members and re-signs its newly derived original immutable manifest.
+fn full_sql_quota_fixture(policy:&mut SourceScopePolicy,page:&mut SourceBootstrapImportPage){
+ use meta_protocol::{source_acl_model::{AclCell,TenantMembership},source_bootstrap_import::SourceBootstrapCell,source_scope_policy::InitialSourceRoster};
+ use sha2::{Digest,Sha256};
+ for group in 0..16u8{page.rows.push(SourceBootstrapCell::Acl(AclCell::Membership(TenantMembership{tenant:"tenant-a".into(),principal:quota_fixture_principal(group),role:"writer".into()})));}
+ page.rows.sort_by_key(|r|r.encode_selected(1,1).unwrap().0);
+ let mut roster=InitialSourceRoster::new();let(mut max_key,mut max_value)=(0,0);let mut manifest=b"PANGROVA-CONTROLLED-ORIGINAL-SOURCE-FIXTURE-V17\0".to_vec();manifest.extend((page.rows.len()as u64).to_be_bytes());
+ for row in &page.rows{
+  let(key,raw)=row.encode_selected(1,1).unwrap();let relative=&key[9..];roster.observe(relative,&raw).unwrap();max_key=max_key.max(key.len());max_value=max_value.max(raw.len());
+  manifest.extend((relative.len()as u32).to_be_bytes());manifest.extend(relative);manifest.extend((raw.len()as u32).to_be_bytes());manifest.extend(raw);
+ }
+ let(hash,records,bytes)=roster.finish();let sha:[u8;32]=Sha256::digest(&manifest).into();let hex=sha.iter().map(|b|format!("{b:02x}")).collect::<String>();
+ let a=&mut policy.initial_authority;a.semantic_roster_sha256=hash;a.records=records;a.bytes=bytes;a.max_key_bytes=max_key as u64;a.max_value_bytes=max_value as u64;
+ a.exact_manifest.object_key=format!("private/import/fixture/{hex}.pb");a.exact_manifest.version_id=format!("fixture-{hex}");a.exact_manifest.size_bytes=i64::try_from(manifest.len()).unwrap();a.exact_manifest.content_sha256=sha;
+ page.verified_original_authority=a.clone();
+}
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn qualify_execution_domain_fixture<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,mut root:QualifiedRootFixture,member:MembershipLimits,snapshot:SnapshotLimits,apply_limits:ApplyLimits,provider:&'a rustls::crypto::CryptoProvider,receipt_count:u64,full_sql_quota:bool)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=QualifiedExecutionFixture>+Send+'a>>{Box::pin(async move{
  // Use the earlier independent actual typed source fixture bytes. The
  // original authority bodies are controlled fixture data, not cloud audit
  // evidence. Every current pending signature is freshly verified here.
- let (_,policy)=SourceScopePolicy::decode(&hex(source_fixture_vectors::POLICY)).unwrap();
+ let (_,mut policy)=SourceScopePolicy::decode(&hex(source_fixture_vectors::POLICY)).unwrap();
+ let mut page=SourceBootstrapImportPage::decode(&hex(source_fixture_vectors::PAGE)).unwrap();
+ if full_sql_quota{full_sql_quota_fixture(&mut policy,&mut page);}
  // The old 16 MiB fixture rejected the very first real source provision.
  // Prove the reason against the actual selected signed root reservation,
  // exact signed source domain/watch maxima and canonical recovery slots,
  // even before the remaining mandatory source proof/control rows.
  let g=generation(db);let(_,group_capacity)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(&value(db,Family::State,&meta_protocol::root_scope_model::group_capacity_key(g).unwrap())).unwrap();
- let source_spec=spec(RegistryProvisionPolicy::SecuritySourcePublication(policy.clone()),"fixture/source-archive",30);
+ let mut source_spec=spec(RegistryProvisionPolicy::SecuritySourcePublication(policy.clone()),"fixture/source-archive",30);
+ if full_sql_quota{source_spec.receipt_budget.max_count=160;}
  let(_,recovery_bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();
  let source_lower_bound=group_capacity.reserved_bytes.checked_add(policy.maximum_bytes).and_then(|v|v.checked_add(policy.initial_watch().ok()?.max_bytes)).and_then(|v|v.checked_add(recovery_bytes)).and_then(|v|v.checked_add(source_spec.receipt_budget.max_bytes)).unwrap();
  assert!(source_lower_bound>16*1024*1024,"old physical stream bound must be insufficient: {source_lower_bound}");
  assert!(source_lower_bound<=group_capacity.max_bytes&&group_capacity.max_bytes<=snapshot.max_stream_bytes,"complete signed source capacity must fit the physical fixture");
- let mut page=SourceBootstrapImportPage::decode(&hex(source_fixture_vectors::PAGE)).unwrap();
  let (_,mut config)=InstallCatalogConfigQualification::decode(&hex(source_fixture_vectors::CONFIG)).unwrap();
+ config.scope_policy_sha256=policy.commitment().unwrap();
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,source_spec,b"create-source".to_vec()).await;
  let g=generation(db);let actor_raw=value(db,Family::State,&meta_protocol::root_directory_model::actor_enrollment_key(g,[7;32]).unwrap());
  let(_,actor)=RootActorEnrollment::decode(&actor_raw).unwrap();let process=meta_protocol::root_directory_model::RootActorProcess::for_actor(&actor).unwrap();
@@ -229,7 +255,7 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let features=1|4|8|32|64|128|256|1024;
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
- let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
+ let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let (db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
@@ -295,6 +321,64 @@ fn journal_fixture_command(db:&GroupDb,f:&QualifiedExecutionFixture,intent:Query
   observed_at:time(&f.root,at),activation_version:1,transport,archive_evidence:Some(empty_evidence(db,EXECUTION_OWNER_SCOPE))}
 }
 #[tokio::test]
+async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity(){
+ use meta_protocol::source_sql_session_model::{self as sql,SqlOwner,SessionActor,SqlSessionIntent,SqlSessionMutation,SqlProperties};
+ let folder=std::env::temp_dir().join(format!("meta-v17-sql-full-quota-native-{}",std::process::id()));let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&folder).unwrap();let temp=Temp(fs::canonicalize(folder).unwrap());
+ let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+ let place=GroupPlacementIdentity{cluster_incarnation:b"actual-full-sql-quota".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+ let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+ let features=1|4|8|32|64|128|256|1024;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
+ let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
+ let(scan_records,scan_bytes)=meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap();
+ assert_eq!(scan_records,145);assert!(meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(64,scan_bytes).is_err());
+ let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records,scan_bytes};
+ let snapshot=SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
+ let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
+ let initial=root::qualify_initial_root(&db,&mut sm,&place,membership,apply_limits,snapshot).await;
+ let mut f=qualify_execution_domain_fixture(&db,&mut sm,&place,&mut [],&mut Vec::new(),initial,membership,snapshot,apply_limits,&provider,32,true).await;
+ let g=generation(&db);let(_,source,_)=state_model::decode_route(&value(&db,Family::State,&state_model::route_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap();
+ let issuer_cert=[61;32];let issuer_rev=enroll_fixture_role(&sm,&mut f,&source,RootActorRole::AuthenticationIssuer,issuer_cert,"full-quota-original-issuer").await;
+ let open_for=|principal:String,n:u8|SqlSessionIntent{actor:SessionActor{owner:SqlOwner{tenant:"tenant-a".into(),principal},issuer_certificate_sha256:issuer_cert,enrollment_revision:issuer_rev},mutation:SqlSessionMutation::Open{session_id:[n;16],open_key_sha256:[n;32],properties:SqlProperties(vec![]),lifetime_ms:60_000}};
+ let used=||ReceiptBudget::decode(&value(&db,Family::State,&state_model::receipt_budget_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap().1.used_count;
+ for group in 0..16u8{
+  for j in 1..=8u8{
+   let n=group*8+j;let open=open_for(quota_fixture_principal(group),n);
+   let response=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(open.clone()),open.shared_operation_id().unwrap(),4).await;
+   assert!(matches!(&response,TypedResponse::SourceAuthority(r) if matches!(&r.outcome,SourceOutcome::SqlSession{session_id,revision:0,..} if *session_id==[n;16])),"original full tenant session {n}: {response:?}");
+  }
+  if group==0{
+   let n=used();let ninth=open_for(quota_fixture_principal(0),129);
+   let denied=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(ninth.clone()),ninth.shared_operation_id().unwrap(),4).await;
+   assert!(!matches!(denied,TypedResponse::SourceAuthority(_)));assert_eq!(used(),n);
+  }
+ }
+ let roster=||sql::SqlSessionCell::decode(&value(&db,Family::State,&sql::sql_tenant_roster_key(g,"tenant-a").unwrap())).unwrap().1;
+ assert!(matches!(roster(),sql::SqlSessionCell::TenantRoster(r) if r.active.len()==128));
+ let n=used();let extra=open_for("alice".into(),130);
+ let denied=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(extra.clone()),extra.shared_operation_id().unwrap(),4).await;
+ assert!(!matches!(denied,TypedResponse::SourceAuthority(_)));assert_eq!(used(),n);
+ let first=open_for(quota_fixture_principal(0),1);let close=SqlSessionIntent{actor:first.actor,mutation:SqlSessionMutation::Close{session_id:[1;16]}};
+ // Same canonical key/byte occupancy and valid envelope checksum cannot
+ // disguise an actual original member's raw principal commitment. Keep
+ // the exact selected prior revision, and restore only this controlled
+ // corrupted fixture before the genuine mutation.
+ let key=sql::sql_tenant_roster_key(g,"tenant-a").unwrap();let raw=value(&db,Family::State,&key);
+ let(rev,sql::SqlSessionCell::TenantRoster(mut corrupt))=sql::SqlSessionCell::decode(&raw).unwrap()else{panic!("actual original SQL roster")};
+ corrupt.active[0].principal_sha256=corrupt.active[8].principal_sha256;
+ let bad=sql::SqlSessionCell::TenantRoster(corrupt).encode(rev).unwrap();assert_eq!(bad.len(),raw.len());
+ let mut write=meta_storage::AtomicBatch::new(batch);write.put(Family::State,&key,&bad).unwrap();assert_eq!(db.commit(write).unwrap(),meta_storage::CommitOutcome::Applied);
+ let n=used();let refused=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(close.clone()),close.shared_operation_id().unwrap(),5).await;
+ assert!(!matches!(refused,TypedResponse::SourceAuthority(_)));assert_eq!(used(),n);assert_eq!(value(&db,Family::State,&key),bad);
+ let mut write=meta_storage::AtomicBatch::new(batch);write.put(Family::State,&key,&raw).unwrap();assert_eq!(db.commit(write).unwrap(),meta_storage::CommitOutcome::Applied);
+ let closed=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(close.clone()),close.shared_operation_id().unwrap(),5).await;
+ assert!(matches!(&closed,TypedResponse::SourceAuthority(r) if matches!(&r.outcome,SourceOutcome::SqlSession{closed:true,..})),"full original roster CLOSE: {closed:?}");
+ assert!(matches!(roster(),sql::SqlSessionCell::TenantRoster(r) if r.active.len()==127));
+ let extra=open_for("alice".into(),131);let opened=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(extra.clone()),extra.shared_operation_id().unwrap(),5).await;
+ assert!(matches!(opened,TypedResponse::SourceAuthority(_)));assert!(matches!(roster(),sql::SqlSessionCell::TenantRoster(r) if r.active.len()==128));
+ drop(sm);drop(db);
+}
+#[tokio::test]
 async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve(){
  use meta_protocol::{source_sql_session_model::{self as sql,SqlOwner,SessionActor,SqlSessionIntent,SqlSessionMutation,SqlProperty,SqlProperties,FreezeQueryIntent,OriginalQueryAdmission},
   source_publication_model::DdlExecutionOwner,query_journal_acceptance::{self as journal,QueryJournalDraft,QueryJournalRecord,QueryJournalTerminalDraft,JournalProviderActor,TerminalQueryState},
@@ -308,7 +392,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let features=1|4|8|32|64|128|256|1024;
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
- let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:64,scan_bytes:8*1024*1024};
+ let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
@@ -324,7 +408,14 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let session=[23;16];let props=SqlProperties(vec![SqlProperty::Catalog("lake".into())]);
  let open=SqlSessionIntent{actor:issuer.clone(),mutation:SqlSessionMutation::Open{session_id:session,open_key_sha256:[24;32],properties:props.clone(),lifetime_ms:60_000}};
  let response=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(open.clone()),open.shared_operation_id().unwrap(),4).await;
- assert!(matches!(response,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{session_id,revision:0,..} if session_id==session)));
+ assert!(matches!(&response,TypedResponse::SourceAuthority(r) if matches!(&r.outcome,SourceOutcome::SqlSession{session_id,revision:0,..} if *session_id==session)),"actual first signed tenant OPEN: {response:?}");
+ let original_open_response=response.clone();
+ let selected_roster_key=sql::sql_tenant_roster_key(g,&subject.tenant).unwrap();
+ let selected=sql::SqlSessionCell::decode(&value(&db,Family::State,&selected_roster_key)).unwrap().1;
+ let sql::SqlSessionCell::TenantRoster(selected)=selected else{panic!("actual original SQL roster")};
+ assert!(selected.require_tenant(&subject.tenant).is_ok());assert_eq!(selected.active.len(),1);
+ let sql::SqlSessionCell::Head(selected_head)=sql::SqlSessionCell::decode(&value(&db,Family::State,&sql::sql_head_key(g,session).unwrap())).unwrap().1 else{panic!("actual original SQL head")};
+ selected.active[0].require_head(&selected_head).unwrap();
  let query="actual-set";
  let freeze=FreezeQueryIntent{actor:issuer.clone(),query_operation_id:query.as_bytes().to_vec(),session_id:session,expected_revision:0,
   raw_request_fingerprint:[25;32],effective_properties:props};
@@ -406,6 +497,17 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let(record_revision,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
  assert!(record.terminal());assert_eq!(selected_budget().reserved_count,initial_reserved);
  assert_eq!(QueryJournalReceipt::future_receipt_reserve(&record,32768).unwrap(),(0,0));
+ // Close the actual first opened original session, remove only its
+ // positive active roster member, and replay its exact retained OPEN receipt.
+ let close=SqlSessionIntent{actor:issuer.clone(),mutation:SqlSessionMutation::Close{session_id:session}};
+ let response=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(close.clone()),close.shared_operation_id().unwrap(),8).await;
+ assert!(matches!(&response,TypedResponse::SourceAuthority(r) if matches!(&r.outcome,SourceOutcome::SqlSession{revision:1,closed:true,..})),"actual compact roster CLOSE: {response:?}");
+ let roster=sql::SqlSessionCell::decode(&value(&db,Family::State,&sql::sql_tenant_roster_key(g,&subject.tenant).unwrap())).unwrap().1;
+ assert!(matches!(roster,sql::SqlSessionCell::TenantRoster(r) if r.require_tenant(&subject.tenant).is_ok()&&r.active.is_empty()));
+ let closed_roster_raw=value(&db,Family::State,&selected_roster_key);let budget_key=state_model::receipt_budget_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();let budget_raw=value(&db,Family::State,&budget_key);
+ let replay=source_fixture_command(&db,&sm,&mut f,&source,issuer_cert,SourceIntent::SqlSession(open.clone()),open.shared_operation_id().unwrap(),8).await;
+ assert_eq!(replay,original_open_response);assert_eq!(value(&db,Family::State,&selected_roster_key),closed_roster_raw);
+ assert_eq!(value(&db,Family::State,&budget_key),budget_raw);
  // True selected physical store retained receipt and original index join.
  let applied_log=id(f.root.next_index-1);let actor=transport_for_fixture(&db,&f,RootActorRole::AuthenticationIssuer,&source,issuer_cert);
  let membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&value(&db,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY),member).unwrap();

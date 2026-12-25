@@ -21,7 +21,7 @@ impl Fixture{
   Self{root,dir,placement:GroupPlacementIdentity{cluster_incarnation:b"actual-native-authority".to_vec(),group_id:b"control-group".to_vec(),node_id:1,storage_generation:1},
    batch:BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap(),
    entry,
-   apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024},
+   apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024},
    snapshot:SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024},
    runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()},
    crypto:Arc::new(rustls::crypto::aws_lc_rs::default_provider())}

@@ -81,6 +81,9 @@ fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_p
 fn require_source_policy(policy:&meta_protocol::source_scope_policy::SourceScopePolicy,apply:super::ApplyLimits,snapshot:meta_protocol::snapshot_model::SnapshotLimits,physical:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,root_receipt:ReceiptBudget,root_max_leaf_bytes:usize)->io::Result<()>{
  use meta_protocol::source_scope_policy::{MAX_SOURCE_SELECTED_BYTES,MAX_SOURCE_SELECTED_RECORDS,max_source_key_bytes,max_source_value_bytes};
  let bounds=policy.activation_bounds().map_err(err)?;let key=max_source_key_bytes().max(state_model::max_state_key_bytes());let value=max_source_value_bytes().map_err(err)?;
+ meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(apply.scan_records,apply.scan_bytes)
+  .map_err(|_|err("actual selected source capacity cannot verify all original SQL session quota heads"))?;
+
  let fixed=meta_protocol::root_directory_model::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes)
   .max(state_model::max_state_value_bytes().map_err(err)?).max(meta_protocol::storage_model::max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(err)?).max(meta_protocol::storage_model::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?);
  let fixed_count=48usize;let fixed_bytes=fixed_count.checked_mul(key.checked_add(fixed).ok_or_else(||err("source fixed bytes overflow"))?).ok_or_else(||err("source fixed bytes overflow"))?;

@@ -1089,7 +1089,7 @@ pub(crate) mod tests{
   let features=1|4|8|32|64|128|256;
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
   let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
-  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
+  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
   // Use the exact complete signed source fixture envelope already
   // qualified by the real source/Coordinator/execution domain. The
   // previous16MiB group reservation was below the actual source policy

@@ -1324,7 +1324,7 @@ mod tests{
         let owner=SqlOwner{tenant:"tenant".into(),principal:"grant-owner".into()};
         let enrolled=issuer_enrollment();let root=issuer_root_route();let route=route();
         let actor=SessionActor{owner:owner.clone(),issuer_certificate_sha256:enrolled.certificate_sha256,enrollment_revision:1};
-        let mut roster=SqlTenantRoster{tenant:owner.tenant.clone(),active:vec![]};
+        let mut roster=SqlTenantRoster::empty(&owner.tenant).unwrap();
         let original=SqlSessionIntent{actor:actor.clone(),mutation:SqlSessionMutation::Open{session_id:[1;16],open_key_sha256:[2;32],properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())]),lifetime_ms:1000}};
         let emit=|label:&str,c:&SourceAuthorityCommand|{println!("ISSUER_{}_BODY={}\nISSUER_{}_OP={}\nISSUER_{}_DIGEST={}",label,c.intent.encode_body().unwrap().iter().map(|v|format!("{v:02x}")).collect::<String>(),label,c.operation_id.iter().map(|v|format!("{v:02x}")).collect::<String>(),label,hex(&c.intent_sha256));};
         let op=original.shared_operation_id().unwrap();let open=command(SourceIntent::SqlSession(original.clone()),&op);

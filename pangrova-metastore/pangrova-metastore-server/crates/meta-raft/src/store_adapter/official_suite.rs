@@ -578,7 +578,7 @@ mod concrete {
         let mut c=config();let features=1|4|8|32|64|128|256|1024;
         c.log=StoreLimits{batch:BatchLimits::new(4096,16384,5*1024*1024,128*1024*1024).unwrap(),max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
         c.entry.max_entry_payload_bytes=4*1024*1024+256;c.entry.max_command_bytes=4*1024*1024;c.entry.supported_features=features;
-        c.apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
+        c.apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
         c.snapshot=SnapshotLimits{membership:c.entry.membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:64*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
         c.runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:64*1024*1024};
         c

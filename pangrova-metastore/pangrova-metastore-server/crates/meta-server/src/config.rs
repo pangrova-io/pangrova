@@ -190,6 +190,10 @@ impl StorageConfig{
         let log=StoreLimits{batch,max_entries:self.log_entries,max_bytes:self.log_bytes,page_entries:self.log_page_entries,page_bytes:self.log_page_bytes,recovery_timeout:finite(self.recovery_ms)?};
         let horizon=LiveHorizon::new(self.max_live_index,self.max_live_term)?;
         let apply=ApplyLimits{max_anchors:self.apply.max_anchors,max_receipt_bytes:self.apply.max_receipt_bytes,scan_records:self.apply.scan_records,scan_bytes:self.apply.scan_bytes};
+        if entry.supported_features&meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION!=0{
+            meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(apply.scan_records,apply.scan_bytes)
+                .map_err(|_|invalid("actual selected source capacity cannot verify all original SQL session quota heads"))?;
+        }
         let snapshot=SnapshotLimits{membership,supported_features:entry.supported_features,max_manifest_bytes:self.snapshot.max_manifest_bytes,max_records:self.snapshot.max_records,max_stream_bytes:self.snapshot.max_stream_bytes,max_key_bytes:self.snapshot.max_key_bytes,max_value_bytes:self.snapshot.max_value_bytes};
         let a=self.artifact;
         let runtime=SnapshotRuntimeLimits{stage_records:a.stage_records,stage_bytes:a.stage_bytes,artifact_files:a.artifact_files,artifact_bytes:a.artifact_bytes,
@@ -249,6 +253,12 @@ mod tests{
         let mut longer=fixture.clone();longer["host"]["recovery_operation_ms"]=serde_json::json!(240000);
         assert!(validate(&longer).err().unwrap().to_string().contains("two complete root recovery operations"));
         assert!(!root.join("group-zero").exists()); // never create on config validation
+        let mut insufficient_source=fixture.clone();
+        insufficient_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION);
+        insufficient_source["groups"][0]["storage"]["apply"]["scan_records"]=serde_json::json!(64);
+        insufficient_source["groups"][0]["storage"]["apply"]["scan_bytes"]=serde_json::json!(8*1024*1024);
+        assert!(validate(&insufficient_source).err().unwrap().to_string().contains("all original SQL session quota heads"));
+        assert!(!root.join("group-zero").exists());
         let maximum=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES;
         let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
         assert!(validate(&under).err().unwrap().to_string().contains("full legal canonical"));

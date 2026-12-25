@@ -245,6 +245,9 @@ mod tests{
 
   let mut rows=vec![
    SourceBootstrapCell::Acl(AclCell::Tenant(TenantAuthority{tenant:"tenant-a".into(),active:true,allowed_catalogs:vec!["lake".into()],allowed_schemas:vec!["raw".into()]})),
+   // Controlled fixture starts with no original active sessions; the positive
+   // empty roster is part of the original signed import, not synthesized at OPEN.
+   SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(crate::source_sql_session_model::SqlTenantRoster::empty("tenant-a").unwrap())),
    SourceBootstrapCell::Acl(AclCell::Membership(TenantMembership{tenant:"tenant-a".into(),principal:"alice".into(),role:"writer".into()})),
    SourceBootstrapCell::Acl(AclCell::DirectRoles(DirectRoleAssignments{principal:"alice".into(),roles:vec!["writer".into()]})),
    SourceBootstrapCell::Acl(AclCell::RoleGrants(RoleGrants{role:"writer".into(),grants:vec![grant]})),
@@ -257,16 +260,41 @@ mod tests{
   let mut roster=InitialSourceRoster::new();let(mut max_key,mut max_value)=(0,0);
   for row in &rows{let(key,raw)=row.encode_selected(1,1).unwrap();roster.observe(&key[9..],&raw).unwrap();max_key=max_key.max(key.len());max_value=max_value.max(raw.len());}
   let(root,records,bytes)=roster.finish();
+  // Rebuild the controlled original fixture manifest identity from its
+  // exact sorted canonical typed rows. Never reuse an earlier object
+  // version/checksum after changing the signed authority roster.
+  let mut manifest=b"PANGROVA-CONTROLLED-ORIGINAL-SOURCE-FIXTURE-V17\0".to_vec();
+  manifest.extend(records.to_be_bytes());
+  for row in &rows{
+   let(key,raw)=row.encode_selected(1,1).unwrap();let relative=&key[9..];
+   manifest.extend((relative.len()as u32).to_be_bytes());manifest.extend(relative);
+   manifest.extend((raw.len()as u32).to_be_bytes());manifest.extend(raw);
+  }
+  let manifest_sha:Hash=Sha256::digest(&manifest).into();let manifest_hex=crate::source_publication_model::hex(&manifest_sha);
+  policy.initial_authority.exact_manifest.object_key=format!("private/import/fixture/{manifest_hex}.pb");
+  policy.initial_authority.exact_manifest.version_id=format!("fixture-{manifest_hex}");
+  policy.initial_authority.exact_manifest.size_bytes=i64::try_from(manifest.len()).unwrap();
+  policy.initial_authority.exact_manifest.content_sha256=manifest_sha;
   policy.initial_authority.semantic_roster_sha256=root;policy.initial_authority.records=records;policy.initial_authority.bytes=bytes;
   policy.initial_authority.max_key_bytes=max_key as u64;policy.initial_authority.max_value_bytes=max_value as u64;
   (policy,pending,rows,signer)
  }
  #[test]fn signed_page_and_complete_fixture_for_real_two_generation_restart(){
   let(policy,pending,rows,signer)=fixture();
-  let page=SourceBootstrapImportPage{pending:pending.clone(),policy_sha256:policy.commitment().unwrap(),
+  use aws_lc_rs::signature::{Ed25519KeyPair,KeyPair};
+  let raw="302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".as_bytes().chunks_exact(2)
+   .map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect::<Vec<_>>();
+  let key=Ed25519KeyPair::from_pkcs8(&raw).unwrap();assert_eq!(key.public_key().as_ref(),&signer);
+  let mut page=SourceBootstrapImportPage{pending:pending.clone(),policy_sha256:policy.commitment().unwrap(),
    verified_original_authority:policy.initial_authority.clone(),ordinal:0,rows,signer_key:signer,signature:[1;64]};
-  let complete=SourceBootstrapEvidence{pending:pending.clone(),observed_cut:PersistedLogId{term:1,node_id:1,index:10},
+  page.signature=key.sign(&page.canonical_signed_body().unwrap()).as_ref().try_into().unwrap();
+  let mut complete=SourceBootstrapEvidence{pending:pending.clone(),observed_cut:PersistedLogId{term:1,node_id:1,index:10},
    policy_sha256:policy.commitment().unwrap(),verified_original_authority:policy.initial_authority.clone(),signer_key:signer,signature:[1;64]};
+  complete.signature=key.sign(&complete.canonical_signed_body().unwrap()).as_ref().try_into().unwrap();
+  #[cfg(feature="bootstrap-signature")]{
+   let provider=rustls::crypto::aws_lc_rs::default_provider();let prior=PersistedLogId{term:1,node_id:1,index:10};
+   page.verify(&pending,&policy,prior,&provider).unwrap();complete.verify(&pending,&policy,prior,&provider).unwrap();
+  }
   let hex=|v:&[u8]|v.iter().map(|b|format!("{b:02x}")).collect::<String>();
   println!("IMPORT_POLICY={}\nIMPORT_PAGE_BODY={}\nIMPORT_PAGE_RAW={}\nIMPORT_COMPLETE_BODY={}\nIMPORT_COMPLETE_RAW={}",
    hex(&policy.encode(2).unwrap()),hex(&page.canonical_signed_body().unwrap()),hex(&page.encode().unwrap()),
@@ -279,8 +307,9 @@ mod tests{
   config_body.extend(1u32.to_be_bytes());crate::command_model::framed(&mut config_body,format!("META_CATALOG_CONFIG_V17:{}",crate::source_publication_model::hex(&policy.catalog_config_provider.commitment().unwrap())).as_bytes()).unwrap();
   let config=crate::source_qualification_model::InstallCatalogConfigQualification{scope_policy_sha256:policy.commitment().unwrap(),
     administrator_certificate_sha256:[13;32],administrator_enrollment_revision:2,
-    evidence:crate::source_qualification_model::SignedOriginalReleaseRole{signer_key:signer,body:config_body.clone(),signature:[1;64]}};
+    evidence:crate::source_qualification_model::SignedOriginalReleaseRole{signer_key:signer,body:config_body.clone(),signature:key.sign(&config_body).as_ref().try_into().unwrap()}};
   config.require_policy(&policy).unwrap();
+  #[cfg(feature="bootstrap-signature")]config.verify(&policy,&rustls::crypto::aws_lc_rs::default_provider()).unwrap();
   println!("IMPORT_CONFIG_BODY={}\nIMPORT_CONFIG_RAW={}",hex(&config_body),hex(&config.encode(3).unwrap()));
   assert_eq!(SourceBootstrapImportPage::decode(&page.encode().unwrap()).unwrap(),page);
   let action=SourceBootstrapAction::ImportPage(page.clone());assert_eq!(SourceBootstrapAction::decode(&action.encode().unwrap()).unwrap(),action);

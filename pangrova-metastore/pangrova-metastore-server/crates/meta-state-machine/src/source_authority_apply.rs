@@ -902,6 +902,16 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let head=match selected.session(sql::sql_head_key(g,session_id).map_err(err)?)?{None=>None,Some(SqlSessionCell::Head(h))=>Some(h),_=>return Err(err("original SQL head kind mismatch"))};
    let selected_revision=match selected.session(sql::sql_revision_key(g,session_id,selected_rev).map_err(err)?)?{None=>None,Some(SqlSessionCell::Revision(r))=>Some(r),_=>return Err(err("original SQL revision kind mismatch"))};
    let Some(SqlSessionCell::TenantRoster(roster))=selected.session(sql::sql_tenant_roster_key(g,&i.actor.owner.tenant).map_err(err)?)?else{deny!()};
+   if roster.require_tenant(&i.actor.owner.tenant).is_err(){deny!();}
+   // A new quota mutation verifies every original roster member against its
+   // selected raw session head before counting compact principal commitments.
+   // Exact historical receipt replay never acquires a new active quota.
+   if old.is_none()&&matches!(&i.mutation,SqlSessionMutation::Open{..}|SqlSessionMutation::Close{..}){
+    for member in &roster.active{
+     let Some(SqlSessionCell::Head(member_head))=selected.session(sql::sql_head_key(g,member.session_id).map_err(err)?)?else{deny!()};
+     if member_head.owner.tenant!=i.actor.owner.tenant||member.require_head(&member_head).is_err(){deny!();}
+    }
+   }
    // A new SET requires the actual same admitted query journal, not only
    // the current authenticated session and its provisional frozen admission.
    // Exact known receipt replay remains independent of new execution authority.

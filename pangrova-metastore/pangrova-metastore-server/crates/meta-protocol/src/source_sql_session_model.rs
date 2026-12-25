@@ -216,7 +216,7 @@ impl SqlSessionCell{
         let mut r=Cursor::new(p);let v=match r.u8()?{1=>Self::Head(SqlSessionHead::read(&mut r)?),2=>Self::Revision(SqlSessionRevision::read(&mut r)?),3=>Self::OpenIndex(SqlOpenIndex::read(&mut r)?),4=>Self::TenantRoster(SqlTenantRoster::read(&mut r)?),_=>return Err(CodecError::Kind)};
         r.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
     }
-    pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{match self{Self::Head(h)=>sql_head_key(generation,h.session_id),Self::Revision(r)=>sql_revision_key(generation,r.session_id,r.revision),Self::OpenIndex(x)=>sql_open_index_key(generation,&x.owner,&x.key_sha256),Self::TenantRoster(x)=>sql_tenant_roster_key(generation,&x.tenant)}}
+    pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{match self{Self::Head(h)=>sql_head_key(generation,h.session_id),Self::Revision(r)=>sql_revision_key(generation,r.session_id,r.revision),Self::OpenIndex(x)=>sql_open_index_key(generation,&x.owner,&x.key_sha256),Self::TenantRoster(x)=>sql_tenant_roster_commitment_key(generation,x.tenant_sha256)}}
 }
 fn key(generation:u64,tag:u8,fields:&[&[u8]])->Result<Vec<u8>,CodecError>{
     let mut p=crate::state_model::generation_prefix(generation)?;p.extend([tag,1]);
@@ -235,40 +235,71 @@ impl SqlOpenIndex{
 pub fn sql_open_index_key(g:u64,owner:&SqlOwner,digest:&Hash)->Result<Vec<u8>,CodecError>{
  let mut p=Vec::new();owner.append(&mut p)?;require_hash(digest)?;key(g,36,&[&[3],&p,digest])
 }
+/// Domain-separated commitments compact the existing quota index only;
+/// the selected immutable ACL and session head retain the exact raw identity.
+pub fn sql_roster_tenant_commitment(tenant:&str)->Result<Hash,CodecError>{
+ text(tenant)?;if tenant.contains('\0')||tenant.len()>1024{return Err(CodecError::Bounds)}
+ let mut body=b"PANGROVA-META-SQL-ROSTER-TENANT-V17\0".to_vec();framed(&mut body,tenant.as_bytes())?;Ok(digest(&body))
+}
+pub fn sql_roster_principal_commitment(principal:&str)->Result<Hash,CodecError>{
+ let mut body=b"PANGROVA-META-SQL-ROSTER-PRINCIPAL-V17\0".to_vec();str_field(&mut body,principal)?;Ok(digest(&body))
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct SqlActiveMember{pub principal:String,pub session_id:[u8;16],pub expires_at:InstantValue}
+pub struct SqlActiveMember{pub principal_sha256:Hash,pub session_id:[u8;16],pub expires_at:InstantValue}
+impl SqlActiveMember{
+ pub fn from_head(head:&SqlSessionHead)->Result<Self,CodecError>{
+  head.append(&mut Vec::new())?;if head.closed_at.is_some(){return Err(CodecError::Inconsistent)}
+  Ok(Self{principal_sha256:sql_roster_principal_commitment(&head.owner.principal)?,session_id:head.session_id,expires_at:head.expires_at})
+ }
+ pub fn require_head(&self,head:&SqlSessionHead)->Result<(),CodecError>{
+  if self!=&Self::from_head(head)?{return Err(CodecError::Inconsistent)}Ok(())
+ }
+}
 /// Exact original bounded tenant active-session index (128 tenant/8 owner).
 /// Expired entries may be removed from this admission index, NEVER from the
-/// underlying immutable session/replay history.
+/// underlying immutable session/replay history. A commitment is not an identity grant.
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct SqlTenantRoster{pub tenant:String,pub active:Vec<SqlActiveMember>}
+pub struct SqlTenantRoster{pub tenant_sha256:Hash,pub active:Vec<SqlActiveMember>}
 impl SqlTenantRoster{
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  str_field(p,&self.tenant)?;if self.active.len()>128||self.active.windows(2).any(|w|w[0].session_id>=w[1].session_id){return Err(CodecError::Bounds);}
-  p.extend((self.active.len()as u16).to_be_bytes());for m in &self.active{str_field(p,&m.principal)?;if m.session_id==[0;16]{return Err(CodecError::Bounds);}p.extend(m.session_id);m.expires_at.validate()?;m.expires_at.append(p);}Ok(())
+ pub fn empty(tenant:&str)->Result<Self,CodecError>{Ok(Self{tenant_sha256:sql_roster_tenant_commitment(tenant)?,active:vec![]})}
+ pub fn require_tenant(&self,tenant:&str)->Result<(),CodecError>{
+  if self.tenant_sha256!=sql_roster_tenant_commitment(tenant)?{return Err(CodecError::Inconsistent)}Ok(())
  }
- fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let tenant=read_string(r)?;let n=r.u16()? as usize;if n>128{return Err(CodecError::Bounds);}let mut active=Vec::with_capacity(n);
-  for _ in 0..n{active.push(SqlActiveMember{principal:read_string(r)?,session_id:id(r)?,expires_at:InstantValue::read(r)?});}
-  let v=Self{tenant,active};v.append(&mut Vec::new())?;Ok(v)}
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  require_hash(&self.tenant_sha256)?;if self.active.len()>128||self.active.windows(2).any(|w|w[0].session_id>=w[1].session_id){return Err(CodecError::Bounds);}
+  p.extend(self.tenant_sha256);p.extend((self.active.len()as u16).to_be_bytes());for m in &self.active{require_hash(&m.principal_sha256)?;p.extend(m.principal_sha256);if m.session_id==[0;16]{return Err(CodecError::Bounds);}p.extend(m.session_id);m.expires_at.validate()?;m.expires_at.append(p);}Ok(())
+ }
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let tenant_sha256=hash(r)?;let n=r.u16()? as usize;if n>128{return Err(CodecError::Bounds);}
+  let mut active=Vec::with_capacity(n);
+  for _ in 0..n{active.push(SqlActiveMember{principal_sha256:hash(r)?,session_id:id(r)?,expires_at:InstantValue::read(r)?});}
+  let v=Self{tenant_sha256,active};v.append(&mut Vec::new())?;Ok(v)}
  pub fn admit(&self,head:&SqlSessionHead,now:InstantValue)->Result<Self,CodecError>{
-  self.append(&mut Vec::new())?;head.append(&mut Vec::new())?;now.validate()?;
-  if self.tenant!=head.owner.tenant||head.opened_at!=now||head.closed_at.is_some(){return Err(CodecError::Inconsistent);}
-  let mut next=self.clone();next.active.retain(|m|m.expires_at>now);
-  if next.active.len()>=128||next.active.iter().filter(|m|m.principal==head.owner.principal).count()>=8{return Err(CodecError::Bounds);}
+  self.append(&mut Vec::new())?;self.require_tenant(&head.owner.tenant)?;head.append(&mut Vec::new())?;now.validate()?;
+  if head.opened_at!=now||head.closed_at.is_some(){return Err(CodecError::Inconsistent);}
+  let member=SqlActiveMember::from_head(head)?;let mut next=self.clone();next.active.retain(|m|m.expires_at>now);
+  if next.active.len()>=128||next.active.iter().filter(|m|m.principal_sha256==member.principal_sha256).count()>=8{return Err(CodecError::Bounds);}
   let idx=next.active.binary_search_by_key(&head.session_id,|m|m.session_id).err().ok_or(CodecError::Inconsistent)?;
-  next.active.insert(idx,SqlActiveMember{principal:head.owner.principal.clone(),session_id:head.session_id,expires_at:head.expires_at});next.append(&mut Vec::new())?;Ok(next)
+  next.active.insert(idx,member);next.append(&mut Vec::new())?;Ok(next)
  }
  pub fn close(&self,head:&SqlSessionHead,now:InstantValue)->Result<Self,CodecError>{
-  self.append(&mut Vec::new())?;if self.tenant!=head.owner.tenant{return Err(CodecError::Inconsistent);}
+  self.append(&mut Vec::new())?;self.require_tenant(&head.owner.tenant)?;
   let mut next=self.clone();
   if let Ok(i)=next.active.binary_search_by_key(&head.session_id,|m|m.session_id){
-   if next.active[i].principal!=head.owner.principal||next.active[i].expires_at!=head.expires_at{return Err(CodecError::Inconsistent);}
-   next.active.remove(i);
+   next.active[i].require_head(head)?;next.active.remove(i);
   }else if head.closed_at.is_none()&&head.expires_at>now{return Err(CodecError::Inconsistent);}
   next.active.retain(|m|m.expires_at>now);Ok(next)
  }
 }
-pub fn sql_tenant_roster_key(g:u64,tenant:&str)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();str_field(&mut p,tenant)?;key(g,36,&[&[4],&p])}
+fn sql_tenant_roster_commitment_key(g:u64,commitment:Hash)->Result<Vec<u8>,CodecError>{require_hash(&commitment)?;key(g,36,&[&[4],&commitment])}
+pub fn sql_tenant_roster_key(g:u64,tenant:&str)->Result<Vec<u8>,CodecError>{sql_tenant_roster_commitment_key(g,sql_roster_tenant_commitment(tenant)?)}
+/// Existing SqlOwner bounds allow at most 512 UTF-16 units per raw name,
+/// no more than three UTF-8 bytes each. Include the closed-at field so
+/// even a selected closed head can be checked and rejected within the cap.
+pub fn max_sql_session_head_bytes()->Result<usize,CodecError>{
+ storage_model::max_encoded_envelope_bytes(1+2*(2+512*3)+16+8+12+12+1+12+32+8)
+}
+pub fn max_sql_session_cell_bytes()->Result<usize,CodecError>{storage_model::max_encoded_envelope_bytes(MAX_RECORD)}
+
 
 /// Original freeze immutable query acceptance identity. The exact selected
 /// current session revision is checked once; later SET/close does not mutate
@@ -460,6 +491,34 @@ mod selected_session_read_tests{
   operation_id:assignment_receipt_operation_id(&owner(),[1;16],b"query").unwrap(),intent_sha256:[5;32],
   applied_revision:20,absolute_deadline:when(60),outcome:SourceOutcome::SqlSession{
    session_id:[1;16],revision:1,expires_at:when(110),properties:revision().properties,closed:false}}}
+ #[test]
+ fn compact_roster_supports_complete_original_tenant_and_principal_quota(){
+  let tenant="😀".repeat(255);let mut roster=SqlTenantRoster::empty(&tenant).unwrap();
+  let mut heads=Vec::new();
+  for group in 0..16u8{
+   let principal=format!("p{group:02}{}","😀".repeat(252));
+   for j in 1..=8u8{
+    let n=group*8+j;let mut h=head();h.owner=SqlOwner{tenant:tenant.clone(),principal:principal.clone()};
+    h.session_id=[n;16];h.open_key_sha256=[n;32];
+    roster=roster.admit(&h,when(10)).unwrap();heads.push(h);
+   }
+   if group==0{let mut ninth=heads[0].clone();ninth.session_id=[129;16];ninth.open_key_sha256=[129;32];assert!(roster.admit(&ninth,when(10)).is_err());}
+  }
+  assert_eq!(roster.active.len(),128);
+  let cell=SqlSessionCell::TenantRoster(roster.clone());let raw=cell.encode(6).unwrap();
+  let(_,_,payload)=storage_model::decode(Kind::SourceSqlSession,&raw,FEATURE_SOURCE_PUBLICATION,MAX_RECORD).unwrap();
+  assert_eq!(payload.len(),7715);assert!(raw.len()<8192);assert_eq!(SqlSessionCell::decode(&raw).unwrap().1,cell);
+  assert_eq!(cell.key(7).unwrap(),sql_tenant_roster_key(7,&tenant).unwrap());
+  let mut extra=heads[0].clone();extra.session_id=[129;16];extra.open_key_sha256=[129;32];extra.owner.principal="additional".into();
+  assert!(roster.admit(&extra,when(10)).is_err());
+  for (m,h) in roster.active.iter().zip(&heads){m.require_head(h).unwrap();}
+  let mut wrong=heads[0].clone();wrong.owner.principal="other".into();assert!(roster.active[0].require_head(&wrong).is_err());
+  let mut wrong=heads[0].clone();wrong.owner.tenant="other".into();assert!(roster.close(&wrong,when(11)).is_err());
+  let mut duplicate=roster.clone();duplicate.active[1]=duplicate.active[0].clone();assert!(SqlSessionCell::TenantRoster(duplicate).encode(7).is_err());
+  let mut corrupt=roster.clone();corrupt.active[0].principal_sha256=corrupt.active[8].principal_sha256;
+  assert!(corrupt.active[0].require_head(&heads[0]).is_err());
+  let after=roster.close(&heads[0],when(11)).unwrap();assert_eq!(after.active.len(),127);
+ }
  #[test]
  fn exact_active_head_requires_current_open_revision_and_owner(){
   let h=head();let r=revision();let i=active();

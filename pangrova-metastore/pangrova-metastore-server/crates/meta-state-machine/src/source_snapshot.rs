@@ -79,7 +79,11 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     }
    },
    SourceRelativeValue::Acl(cell)=>match cell{
-    AclCell::AuthorizationRevision(_)|AclCell::Tenant(_)|AclCell::GrantChildren(_)|AclCell::RoleGrants(_)=>{},
+    AclCell::AuthorizationRevision(_)|AclCell::GrantChildren(_)|AclCell::RoleGrants(_)=>{},
+    AclCell::Tenant(t)=>{
+     let SqlSessionCell::TenantRoster(roster)=self.session(sql::sql_tenant_roster_key(self.generation,&t.tenant).map_err(err)?)?else{return Err(err("source tenant missing exact SQL session roster"))};
+     roster.require_tenant(&t.tenant).map_err(err)?;
+    },
     AclCell::Membership(m)=>{self.acl(AclIdentity::Tenant(m.tenant.clone()))?;},
     AclCell::DirectRoles(r)=>{for role in &r.roles{self.acl(AclIdentity::RoleGrants(role.clone()))?;}},
    },
@@ -88,9 +92,11 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
      let SqlSessionCell::Revision(r)=self.session(sql::sql_revision_key(self.generation,h.session_id,h.current_revision).map_err(err)?)?else{return Err(err("session head missing current revision"))};
      let SqlSessionCell::OpenIndex(i)=self.session(sql::sql_open_index_key(self.generation,&h.owner,&h.open_key_sha256).map_err(err)?)?else{return Err(err("session head missing exact open index"))};
      let SqlSessionCell::TenantRoster(roster)=self.session(sql::sql_tenant_roster_key(self.generation,&h.owner.tenant).map_err(err)?)?else{return Err(err("session head missing original tenant roster"))};
+     self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
+     roster.require_tenant(&h.owner.tenant).map_err(err)?;
      let member=roster.active.iter().find(|m|m.session_id==h.session_id);
      if r.revision!=h.current_revision||i.owner!=h.owner||i.key_sha256!=h.open_key_sha256||i.session_id!=h.session_id
-       ||member.is_some_and(|m|m.principal!=h.owner.principal||m.expires_at!=h.expires_at||h.closed_at.is_some())
+       ||member.is_some_and(|m|m.require_head(&h).is_err())
        ||(h.closed_at.is_none()&&h.expires_at>self.clock&&member.is_none()){return Err(err("session head/index/roster mismatch"))}
     },
     SqlSessionCell::Revision(r)=>{
@@ -103,12 +109,12 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
      if h.owner!=i.owner||h.open_key_sha256!=i.key_sha256{return Err(err("session open index identity mismatch"))}
     },
     SqlSessionCell::TenantRoster(r)=>{
-     self.acl(AclIdentity::Tenant(r.tenant.clone()))?;
-     let mut counts=BTreeMap::<&str,usize>::new();
+     let mut counts=BTreeMap::<[u8;32],usize>::new();
      for m in &r.active{
       let SqlSessionCell::Head(h)=self.session(sql::sql_head_key(self.generation,m.session_id).map_err(err)?)?else{return Err(err("session roster member missing head"))};
-      if h.owner.tenant!=r.tenant||h.owner.principal!=m.principal||h.expires_at!=m.expires_at||h.closed_at.is_some(){return Err(err("session roster member identity mismatch"))}
-      if m.expires_at>self.clock{let n=counts.entry(&m.principal).or_default();*n+=1;if *n>8{return Err(err("session principal quota exceeded"))}}
+      self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
+      r.require_tenant(&h.owner.tenant).map_err(err)?;m.require_head(&h).map_err(err)?;
+      if m.expires_at>self.clock{let n=counts.entry(m.principal_sha256).or_default();*n+=1;if *n>8{return Err(err("session principal quota exceeded"))}}
      }
     },
    },
@@ -392,11 +398,12 @@ pub struct SourceSnapshotProof{
  grants:BTreeMap<u64,Option<u64>>,children:BTreeMap<u64,Vec<u64>>,authorization_revision:bool,
  budget:Option<meta_protocol::source_domain_budget::SourceDomainBudget>,
  stage_counts:BTreeMap<[u8;32],u16>,stage_slots:BTreeMap<[u8;32],BTreeSet<u16>>,
+ tenant_commitments:BTreeSet<[u8;32]>,session_rosters:BTreeSet<[u8;32]>,
 }
 impl SourceSnapshotProof{
  pub fn new(max_records:usize,max_bytes:usize)->io::Result<Self>{
   if max_records==0||max_bytes==0{return Err(err("source snapshot aggregate bounds"))}
-  Ok(Self{max_records,max_bytes,records:0,bytes:0,catalog_records:0,catalog_bytes:0,grants:BTreeMap::new(),children:BTreeMap::new(),authorization_revision:false,budget:None,stage_counts:BTreeMap::new(),stage_slots:BTreeMap::new()})
+  Ok(Self{max_records,max_bytes,records:0,bytes:0,catalog_records:0,catalog_bytes:0,grants:BTreeMap::new(),children:BTreeMap::new(),authorization_revision:false,budget:None,stage_counts:BTreeMap::new(),stage_slots:BTreeMap::new(),tenant_commitments:BTreeSet::new(),session_rosters:BTreeSet::new()})
  }
  pub fn observe(&mut self,r:&SourceRelativeRecord,encoded_bytes:usize)->io::Result<()>{
   if r.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Err(err("source snapshot aggregate foreign scope"))}
@@ -411,6 +418,13 @@ impl SourceSnapshotProof{
    self.catalog_bytes=self.catalog_bytes.checked_add(encoded_bytes).ok_or_else(||err("source catalog byte overflow"))?;
   }
   match &r.value{
+   SourceRelativeValue::Acl(AclCell::Tenant(t))=>{
+    let commitment=sql::sql_roster_tenant_commitment(&t.tenant).map_err(err)?;
+    if !self.tenant_commitments.insert(commitment){return Err(err("duplicate original tenant roster commitment"))}
+   },
+   SourceRelativeValue::Session(SqlSessionCell::TenantRoster(r))=>{
+    if !self.session_rosters.insert(r.tenant_sha256){return Err(err("duplicate original SQL session roster"))}
+   },
    SourceRelativeValue::Acl(AclCell::RoleGrants(v))=>{for grant in &v.grants{
     if grant.parent_grant_id.is_some_and(|parent|parent>=grant.id){return Err(err("non-forward original grant lineage"))}
     if self.grants.insert(grant.id,grant.parent_grant_id).is_some(){return Err(err("duplicate original grant identity"))}
@@ -435,6 +449,7 @@ impl SourceSnapshotProof{
    return Err(err("source-domain budget differs from exact selected primary occupancy"))
   }
   if !self.authorization_revision{return Err(err("missing original authorization revision"))}
+  if self.tenant_commitments!=self.session_rosters{return Err(err("source tenant/SQL session roster set mismatch"))}
   let mut derived=BTreeMap::<u64,BTreeSet<u64>>::new();
   for (&id,&parent) in &self.grants{
    derived.entry(id).or_default();
@@ -463,6 +478,22 @@ mod tests{
  fn grant(id:u64,parent:Option<u64>)->OriginalGrant{OriginalGrant{id,privilege:"INSERT".into(),object_type:"TABLE".into(),
   catalog:Some("lake".into()),schema:Some("raw".into()),table:Some("events".into()),column:None,
   with_grant_option:true,cascade_revoke:false,granted_by:Some("owner".into()),granted_at:InstantValue{epoch_second:1,nano:0},parent_grant_id:parent}}
+ #[test]fn every_exact_selected_tenant_requires_one_positive_roster_even_when_empty(){
+  let tenant=row(AclCell::Tenant(meta_protocol::source_acl_model::TenantAuthority{tenant:"tenant-a".into(),active:true,allowed_catalogs:vec![],allowed_schemas:vec![]}));
+  let auth=row(AclCell::AuthorizationRevision(9));
+  let make_roster=|name:&str|SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Session(SqlSessionCell::TenantRoster(sql::SqlTenantRoster::empty(name).unwrap()))};
+  let roster=make_roster("tenant-a");let foreign=make_roster("tenant-b");
+  let check=|rows:&[&SourceRelativeRecord]|->io::Result<_>{
+   let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(meta_protocol::source_domain_budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:rows.len()as u64,used_bytes:64*rows.len()as u64,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0})};
+   let mut proof=SourceSnapshotProof::new(10,8192)?;proof.observe(&budget,64)?;for r in rows{proof.observe(r,64)?}proof.finish()
+  };
+  assert!(check(&[&auth,&tenant,&roster]).is_ok());
+  assert!(check(&[&auth,&tenant]).is_err());
+  assert!(check(&[&auth,&tenant,&foreign]).is_err());
+  assert!(check(&[&auth,&tenant,&roster,&foreign]).is_err());
+  assert!(check(&[&auth,&tenant,&tenant,&roster]).is_err());
+  assert!(check(&[&auth,&tenant,&roster,&roster]).is_err());
+ }
  #[test]fn exact_complete_grant_children_and_global_identity(){
   let rows=[row(AclCell::AuthorizationRevision(9)),row(AclCell::RoleGrants(RoleGrants{role:"parent".into(),grants:vec![grant(1,None)]})),
     row(AclCell::RoleGrants(RoleGrants{role:"child".into(),grants:vec![grant(2,Some(1))]})),
