@@ -47,12 +47,12 @@ def fork_scores(path):
     return scores
 
 
-def classify(base, current, same_jar):
+def classify(base, current, same_jar, *, expected_count=CASE_COUNT):
     old = GATE.load_measurements(base, "baseline")
     new = GATE.load_measurements(current, "candidate")
     comparisons = GATE.compare(new, old, LIMIT)
-    if len(comparisons) != CASE_COUNT or any(key[2] != "thrpt" for key, *_ in comparisons):
-        raise ValueError(f"expected {CASE_COUNT} complete throughput cases")
+    if len(comparisons) != expected_count or any(key[2] != "thrpt" for key, *_ in comparisons):
+        raise ValueError(f"expected {expected_count} complete throughput cases")
     raw_old, raw_new = fork_scores(base), fork_scores(current)
     result = []
     for key, prev, now, _, regressed in comparisons:
@@ -93,13 +93,49 @@ def classify(base, current, same_jar):
             "unqualified": unqualified, "review_required": review, "cases": result}
 
 
-def associated_hashes(directory, base, candidate):
+def associated_hashes(directory, base, candidate, *, require_campaign=False):
     """Qualification requires the complete predeclared paired cohort."""
     spec = importlib.util.spec_from_file_location(
         "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
     paired = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(paired)
-    return paired.validate(directory, base, candidate)
+    return paired.validate(directory, base, candidate, require_campaign=require_campaign)
+
+
+def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidate, *, archived=False):
+    """Never supplies a qualification result; used for independent original-harness A/A diagnosis only."""
+    spec = importlib.util.spec_from_file_location(
+        "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
+    paired = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(paired)
+    campaign = paired.campaign_identity(campaign_dir)
+    runner = paired.verify_shard_receipt(directory, campaign, shard_index)
+    if not archived and runner != paired.runner_identity():
+        raise ValueError("diagnostic runner differs from original measurement")
+    identity, _ = campaign
+    hashes, grouped = paired.reconstruct(directory, campaign=campaign, shard=shard_index)
+    for phase, rows in grouped.items():
+        if paired.read_json(directory / (phase + ".json")) != rows:
+            raise ValueError("shard diagnostic phase differs from original paired forks")
+    count = CASE_COUNT // identity["shards"]
+    for output, first, second in ((base, "phase1-base", "phase4-base"),
+                                  (candidate, "phase2-candidate", "phase3-candidate")):
+        value = paired.POOL.pool(directory / (first + ".json"), directory / (second + ".json"),
+                                 expected_count=count)
+        if output.exists():
+            if paired.read_json(output) != value:
+                raise ValueError("shard diagnostic scores differ from original pooled forks")
+        elif archived:
+            raise ValueError("archived original pooled evidence absent")
+        else:
+            paired.write_json(output, value)
+    report = classify(base, candidate, hashes["base.jar"] == hashes["candidate.jar"],
+                      expected_count=count)
+    report.update(purpose="diagnostic_only", campaign_sha256=campaign[1], shard=shard_index,
+                  schedule_sha256=paired.digest(directory / "paired-schedule.json"),
+                  measurement_runner_sha256=runner,
+                  jdk_file_sha256=identity["jdk"])
+    return report
 
 
 def main():
@@ -107,14 +143,32 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--evidence-dir", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-campaign", action="store_true")
+    mode.add_argument("--diagnostic-shard", action="store_true")
+    parser.add_argument("--archived-measurement", action="store_true",
+                        help="recompute diagnostic-only evidence from verified archived shard")
+    parser.add_argument("--campaign-dir", type=Path)
+    parser.add_argument("--shard-index", type=int)
     args = parser.parse_args()
     try:
-        base_hash, candidate_hash = associated_hashes(args.evidence_dir, args.base, args.candidate)
-        report = classify(args.base, args.candidate, base_hash == candidate_hash)
+        if args.archived_measurement and not args.diagnostic_shard:
+            raise ValueError("archived mode is diagnostic-only")
+        if args.diagnostic_shard:
+            if args.campaign_dir is None or args.shard_index is None:
+                raise ValueError("missing exact campaign/shard for diagnostic-only report")
+            report = diagnostic_shard_report(args.evidence_dir, args.campaign_dir, args.shard_index,
+                                               args.base, args.candidate, archived=args.archived_measurement)
+        else:
+            base_hash, candidate_hash = associated_hashes(args.evidence_dir, args.base, args.candidate,
+                                                          require_campaign=args.require_campaign)
+            report = classify(args.base, args.candidate, base_hash == candidate_hash)
     except (ValueError, KeyError, TypeError, ArithmeticError, OSError, argparse.ArgumentTypeError) as error:
         print(f"INVALID_EVIDENCE: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report, default=str, indent=2, allow_nan=False))
+    if args.diagnostic_shard:
+        return 0  # separately labelled report, not a qualification decision
     return {"PASS": 0, "REGRESSION": 1}.get(report["outcome"], 2)
 
 

@@ -2,6 +2,9 @@ package org.pangrova.testing.testkit.function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.v2.SignatureArgument;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -74,6 +77,28 @@ class ActualNativeCatalogueTest {
         assertThat(ActualNativeCatalogue.RESOURCE).isEqualTo("/function-contracts/actual-native-catalogue.bin");
         assertThat(ActualNativeCatalogue.bytes()).isEqualTo(readResource());
         assertThat(ActualNativeCatalogue.inventory().getCapabilitiesCount()).isPositive();
+    }
+
+    @Test
+    void retainsCurrentMultiInputAndGeneratedValuesContracts() {
+        var inventory = ActualNativeCatalogue.inventory();
+        assertThat(inventory.getSupportedSubstraitRelTypesList()).contains("ExtensionMultiRel");
+        var generatedValues = inventory.getCapabilitiesList().stream()
+                .filter(descriptor -> descriptor.getRef().getCapabilityId()
+                        .equals(BuiltInCapabilityIdentifiers.GENERATED_VALUES_ARTIFACT_BUILD_ID))
+                .findFirst().orElseThrow();
+        assertThat(generatedValues.getRef()).isEqualTo(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef()
+                .toBuilder().setImplementationBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build());
+        assertThat(generatedValues.getSupportedArtifactFormatsList())
+                .containsExactly(BuiltInCapabilityCatalog.generatedValuesArtifactFormat());
+        assertThat(generatedValues.getArgumentsList()).extracting(SignatureArgument::getName)
+                .containsExactly("row_position", "generated_value", "model_input");
+        assertThat(generatedValues.getArgumentsList()).extracting(argument -> argument.getType().getCanonicalSql())
+                .containsExactly("BIGINT", "VECTOR<FLOAT>", "VARCHAR");
+        assertThat(generatedValues.getArgumentsList()).allSatisfy(argument -> {
+            assertThat(argument.getNullable()).isFalse();
+            assertThat(argument.getVariadic()).isFalse();
+        });
     }
 
     private static byte[] readResource() {

@@ -1,6 +1,8 @@
 """Unit contracts for read-only JMH resource evidence."""
 from pathlib import Path
 import runpy
+import os
+import json
 import subprocess
 import sys
 import unittest
@@ -37,6 +39,33 @@ class JmhResourceCaptureTest(unittest.TestCase):
             finally:
                 launcher.stdin.close()
                 launcher.wait(timeout=5)
+
+    def test_measurement_collector_excludes_all_smt_siblings(self):
+        topology = runpy.run_path(str(RECORDER))["measurement_topology"]
+        self.assertEqual(topology(0, [0, 1, 2, 3], lambda _: "0-1\n"), ([0, 1], [2]))
+        self.assertEqual(topology(4, [2, 4, 6], lambda _: "4,12\n"), ([4, 12], [2]))
+        for raw in (None, "", "not-a-list", "1", "0-9999999", "3-1", "0,0", "0-1,1"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                topology(0, [0, 1, 2, 3], lambda _: raw)
+        with self.assertRaisesRegex(ValueError, "no collector"):
+            topology(0, [0, 1], lambda _: "0-1")
+
+    def test_owned_child_can_pin_to_measurement_cpu_after_collector_pin(self):
+        allowed = sorted(os.sched_getaffinity(0))
+        if len(allowed) < 2:
+            topology = runpy.run_path(str(RECORDER))["measurement_topology"]
+            with self.assertRaisesRegex(ValueError, "no collector"):
+                topology(allowed[0], allowed, lambda _: str(allowed[0]))
+            return
+        measurement, collector = allowed[:2]
+        # A real owned Linux process affinity test, not physical-host attestation.
+        command = [sys.executable, "-c",
+                   "import os,sys,json,subprocess; m,c=map(int,sys.argv[1:]);"
+                   "os.sched_setaffinity(0,{c}); p=subprocess.check_output(['taskset','--cpu-list',str(m),"
+                   "sys.executable,'-c','import os,json; print(json.dumps(sorted(os.sched_getaffinity(0))))'],text=True);"
+                   "print(json.dumps([sorted(os.sched_getaffinity(0)),json.loads(p)]))",
+                   str(measurement), str(collector)]
+        self.assertEqual(json.loads(subprocess.check_output(command, text=True)), [[collector], [measurement]])
 
     def test_nested_output_keeps_benchmark_role_and_window(self):
         markers = runpy.run_path(str(RECORDER))["Markers"]()

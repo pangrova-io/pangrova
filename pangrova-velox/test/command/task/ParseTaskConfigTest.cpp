@@ -3761,6 +3761,41 @@ TEST(ParseTaskConfigTest,
   *background_read->mutable_capability() = pangrova::capability::generatedValuesBackgroundOverlayDescriptor().ref();
   EXPECT_NO_THROW(parseTaskConfig(serializeRaw(background)));
 
+  // The background-only input capability must not admit another role,
+  // descriptor, format or an unqualified remote artifact.
+  auto invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_capability()->set_signature_sha256(std::string(32, 'x'));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_capability()->set_semantic_version("unsupported");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_capability()->set_implementation_build_id("unsupported");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->clear_artifacts();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0)->set_artifact_type("VECTOR_INDEX");
+  signArtifact(invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  *invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0)->mutable_format() =
+      pangrova::capability::historicalGeneratedValuesArtifactFormat();
+  signArtifact(invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0)->mutable_split_objects(0)->set_opaque_uri(
+      "s3://bucket/unqualified-generated-values");
+  signArtifact(invalidBackground.mutable_operator_bindings(2)->mutable_artifacts(0));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_resources()->clear_fill_keys();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+  invalidBackground = background;
+  invalidBackground.mutable_operator_bindings(2)->mutable_resources()->set_object_store_write_bytes(1);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(invalidBackground)), std::runtime_error);
+
   auto remote_read = overlay;
   auto* read_binding = remote_read.mutable_operator_bindings(0);
   auto* read_artifact = read_binding->mutable_artifacts(0);

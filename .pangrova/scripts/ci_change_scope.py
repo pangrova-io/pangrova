@@ -121,6 +121,9 @@ def needs_runtime(paths):
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",
                 ".pangrova/scripts/linux-asan-stage.sh",
+                ".pangrova/scripts/linux-release-sdk-stage.sh",
+                ".pangrova/scripts/linux-sdk-install-identity.py",
+                ".pangrova/scripts/validate-linux-sdk-archive.py",
                 ".pangrova/scripts/tests/proto-descriptor-semantic-test.sh")):
             continue
         if name.startswith("config/checkstyle/") or name.startswith("config/spotbugs/"):

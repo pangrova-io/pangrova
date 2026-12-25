@@ -7,9 +7,11 @@ import json
 import threading
 import time
 import ssl
+import socket
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError, SqlArray
@@ -163,6 +165,58 @@ class ClientTest(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_owner_read_tls_handshake_timeout_reports_deadline_without_retry(self):
+        from pangrova._http import RestTransport
+
+        accepted = threading.Event()
+        release = threading.Event()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+
+            def stalled_handshake():
+                try:
+                    connection, _ = listener.accept()
+                    with connection:
+                        accepted.set()
+                        release.wait(3)
+                except OSError:
+                    return
+
+            thread = threading.Thread(target=stalled_handshake)
+            thread.start()
+            try:
+                origin = f"https://127.0.0.1:{listener.getsockname()[1]}"
+                transport = RestTransport(origin, None, None, None, None, False, 1024)
+                with self.assertRaisesRegex(ConnectionError, "deadline") as failure:
+                    transport.request("GET", "/v1/query/q/state", None, 0.15)
+                self.assertTrue(accepted.is_set())
+                reason = failure.exception.__cause__
+                self.assertIsInstance(reason.reason if isinstance(reason, URLError) else reason, TimeoutError)
+            finally:
+                release.set()
+                thread.join(4)
+            self.assertFalse(thread.is_alive())
+
+    def test_early_wrapped_timeout_distinguishes_elapsed_deadline(self):
+        from pangrova._http import RestTransport
+
+        transport = RestTransport("http://127.0.0.1:1", None, None, None, None, True, 1024)
+        with patch.object(transport._opener, "open", side_effect=URLError(TimeoutError("early timeout"))) as opening:
+            with self.assertRaisesRegex(ConnectionError, "timed out before its request deadline"):
+                transport.request("GET", "/v1/query/q/state", None, 10)
+        opening.assert_called_once()
+
+    def test_early_transport_error_is_not_mislabeled_as_elapsed_deadline(self):
+        from pangrova._http import RestTransport
+
+        transport = RestTransport("http://127.0.0.1:1", None, None, None, None, True, 1024)
+        with patch.object(transport._opener, "open", side_effect=URLError(OSError("unavailable"))) as opening:
+            with self.assertRaisesRegex(ConnectionError, "could not complete"):
+                transport.request("GET", "/v1/query/q/state", None, 10)
+        opening.assert_called_once()
 
     def test_next_version_observation_uses_real_owner_window_and_distinguishes_drain(self):
         fixture = CoordinatorFixture()

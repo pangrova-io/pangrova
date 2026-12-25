@@ -39,12 +39,31 @@ class TrustedRunnerTest(unittest.TestCase):
         for name in ('native-deps-baseline', 'native-production-cache'):
             with self.subTest(name=name):
                 source = workflow(name)
-                guard, writer = source.split('  warm:\n', 1)
+                if name == 'native-production-cache':
+                    guard, writer = source.split('  warm:\n', 1)
+                    self.assertIn('needs: trusted-ref', writer)
+                    self.assertIn('packages: write', writer)
+                    self.assertIn('persist-credentials: false', writer)
+                    self.assertIn('    concurrency:', writer)
+                else:
+                    guard, writer = source.split('  warm-linux:\n', 1)
+                    linux, macos = writer.split('  warm-macos:\n', 1)
+                    for job, child in ((linux, 'linux-release-sdk'), (macos, 'macos-native-sdk')):
+                        self.assertIn('needs: trusted-ref', job)
+                        self.assertIn(f'uses: ./.github/workflows/{child}.yml', job)
+                        self.assertIn('sdk-only: true', job)
+                        self.assertIn('persist-credentials: false', workflow(child))
+                    # The dependency warmup now publishes same-repository run
+                    # artifacts, not a GHCR image. Do not retain registry write access.
+                    self.assertNotIn('packages: write', source)
+                    linux_sdk = workflow('linux-release-sdk')
+                    self.assertNotIn('packages: write', linux_sdk)
+                    self.assertIn("steps.lookup.outputs.artifact_id == '' && github.ref == 'refs/heads/main'", linux_sdk)
+                    self.assertIn('.workflow_run.head_branch == "main"', linux_sdk)
+                    self.assertIn('.workflow_run.repository_id == .workflow_run.head_repository_id', linux_sdk)
+                    self.assertIn('digest-mismatch: error', (WORKFLOWS.parents[0] / 'actions/restore-linux-release-sdk/action.yml').read_text())
                 self.assertIn('permissions: {}', guard)
                 self.assertNotIn('packages: write', guard)
-                self.assertIn('needs: trusted-ref', writer)
-                self.assertIn('packages: write', writer)
-                self.assertIn('persist-credentials: false', writer)
                 program = step(source, 'Require the trusted main branch for shared dependency publishing')
                 for ref, default, allowed in [('refs/heads/main', 'main', True),
                                               ('refs/heads/topic', 'main', False),
@@ -52,8 +71,6 @@ class TrustedRunnerTest(unittest.TestCase):
                                               ('refs/heads/main', 'other', False)]:
                     result = shell(program, GITHUB_REF=ref, DEFAULT_BRANCH=default)
                     self.assertEqual(allowed, result.returncode == 0, (ref, default, result.stderr))
-        cache = workflow('native-production-cache')
-        self.assertIn('    concurrency:', cache.split('  warm:\n', 1)[1])
 
     def test_production_cache_watches_builder_script_inputs_on_main_only(self):
         cache = workflow('native-production-cache')

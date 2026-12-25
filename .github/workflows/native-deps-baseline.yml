@@ -2,7 +2,7 @@ name: Native dependency baseline
 
 # Warms the layered native caches that CI restores, so ordinary runs start from
 # a reviewed dependency prefix and Velox build layer instead of a cold rebuild.
-# On Linux the same prefixes can be published as an OCI image (opt-in).
+# Linux and macOS publish the exact compiled SDK for compatible consumers.
 
 on:
   schedule:
@@ -27,6 +27,10 @@ on:
       - '.github/workflows/native-deps-baseline.yml'
       - '.github/workflows/native-platform.yml'
       - '.github/workflows/macos-native-sdk.yml'
+      - '.github/workflows/linux-release-sdk.yml'
+      - '.pangrova/scripts/linux-release-sdk-stage.sh'
+      - '.pangrova/scripts/validate-linux-sdk-archive.py'
+      - '.pangrova/scripts/linux-sdk-install-identity.py'
 
 permissions:
   contents: read
@@ -51,91 +55,19 @@ jobs:
             exit 1
           fi
 
-  warm:
+  warm-linux:
     needs: trusted-ref
     name: Warm baseline (${{ matrix.platform.name }})
-    runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 360
-    env:
-      CCACHE_COMPILERCHECK: content
-    permissions:
-      contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
         platform:
           - { name: linux-x86_64, runner: ubuntu-24.04, os: linux }
           - { name: linux-aarch_64, runner: ubuntu-24.04-arm, os: linux }
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up function-contract Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Cache dependency archives
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ matrix.platform.runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
-
-      - name: Cache native dependency prefixes
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.pangrova/native-deps
-            ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-${{ matrix.platform.runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
-
-      - name: Cache Velox build layer
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.pangrova/velox/_build/release/_deps
-            ~/.pangrova/velox/_build/release/lib
-            ~/.pangrova/velox/_build/release/CMakeCache.txt
-          key: pangrova-v1-velox-${{ matrix.platform.runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
-
-      - name: Cache compiler results
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-${{ github.sha }}
-          restore-keys: |
-            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
-            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
-
-      - name: Install and verify the native toolchain
-        uses: ./.github/actions/setup-native-build
-        with:
-          recover-noble-gflags: ${{ matrix.platform.name == 'linux-x86_64' }}
-
-      - name: Build dependency prefix and Velox build layer
-        run: bash ./pangrova-velox/bin/setup-native-build-env.sh
-
-      - name: Publish Linux dependency prefix to GHCR
-        if: vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          revision="$(tr -d '\n' < pangrova-velox/dependency-versions.txt | sha256sum | cut -c1-16)"
-          image="ghcr.io/$owner/pangrova-native-deps:deps-${{ matrix.platform.name }}-$revision"
-          {
-            printf 'FROM scratch\n'
-            printf 'COPY . /opt/pangrova/native-deps/\n'
-            printf 'LABEL org.opencontainers.image.source="https://github.com/%s"\n' "$GITHUB_REPOSITORY"
-            printf 'LABEL org.opencontainers.image.revision="%s"\n' "$GITHUB_SHA"
-          } | docker build -t "$image" -f - "$HOME/.pangrova/native-deps"
-          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
-          printf '### Published `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/linux-release-sdk.yml
+    with:
+      platform: ${{ toJSON(matrix.platform) }}
+      sdk-only: true
 
   warm-macos:
     needs: trusted-ref

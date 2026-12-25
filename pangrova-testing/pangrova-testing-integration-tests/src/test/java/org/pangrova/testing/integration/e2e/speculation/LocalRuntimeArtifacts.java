@@ -23,7 +23,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                              Optional<Path> shuffleExecutable, Path manifestPath,
                              Optional<Path> coordinatorPlugins, Optional<Path> workerPlugins,
                              String manifestSha256, String nativeSha256) {
-    static final String HISTORICAL_BLOB_SOURCE = "c45fc83a43efd22dd7f4dcdeb48ade33f9196d55";
+    static final String HISTORICAL_BLOB_SOURCE = "191eb71a6e4e6a9e85d73a989c9982d01d0dec9b";
     private static final String HISTORICAL = "pangrova.e2e.historical.";
     private static final String ISOLATED_CANDIDATE = "pangrova.e2e.local.isolated-connector-candidate";
     private static final List<String> PRIVATE_CONNECTORS = List.of("iceberg", "lance", "paimon");

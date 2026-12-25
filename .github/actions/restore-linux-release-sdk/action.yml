@@ -1,0 +1,108 @@
+name: Restore exact Linux Release SDK
+description: Consume one verified same-run or trusted retained Release dependency SDK.
+inputs:
+  artifact-id:
+    description: Exact same-run SDK artifact ID
+    required: false
+  cached-id:
+    description: Exact trusted retained SDK artifact ID
+    required: false
+  cached-run:
+    description: Exact trusted producer run
+    required: false
+  cached-revision:
+    description: Exact trusted producer source
+    required: false
+outputs:
+  sdk-source:
+    description: Exact selected dependency build source (artifact or local)
+    value: ${{ steps.source.outputs.value }}
+runs:
+  using: composite
+  steps:
+    - name: Require an unambiguous Linux SDK handoff
+      shell: bash
+      env:
+        SDK_ID: ${{ inputs.artifact-id }}
+        CACHED_ID: ${{ inputs.cached-id }}
+        CACHED_RUN: ${{ inputs.cached-run }}
+        CACHED_REVISION: ${{ inputs.cached-revision }}
+      run: |
+        set -euo pipefail
+        if [[ "$SDK_ID" =~ ^[0-9]+$ && -z "$CACHED_ID$CACHED_RUN$CACHED_REVISION" ]]; then
+          exit 0
+        fi
+        if [[ -z "$SDK_ID" && "$CACHED_ID" =~ ^[0-9]+$ && "$CACHED_RUN" =~ ^[0-9]+$ && "$CACHED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+          exit 0
+        fi
+        echo "::error::Unexpected Linux SDK handoff"
+        exit 1
+
+    - name: Download exact same-run Linux SDK
+      if: inputs.artifact-id != ''
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        path: ${{ runner.temp }}/linux-release-sdk
+        digest-mismatch: error
+
+    - name: Download exact trusted cached Linux SDK
+      if: inputs.cached-id != ''
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.cached-id }}
+        run-id: ${{ inputs.cached-run }}
+        github-token: ${{ github.token }}
+        path: ${{ runner.temp }}/linux-release-sdk
+        digest-mismatch: error
+
+    - name: Align the original Linux SDK apt prerequisites
+      shell: bash
+      run: bash .pangrova/scripts/linux-release-sdk-stage.sh prepare-host
+
+    - name: Restore verified Linux Release SDK
+      uses: ./.github/actions/run-native-step
+      env:
+        SDK_ID: ${{ inputs.artifact-id }}
+        PANGROVA_SDK_PRODUCER_RUN: ${{ inputs.cached-run }}
+        PANGROVA_SDK_PRODUCER_REVISION: ${{ inputs.cached-revision }}
+      with:
+        log: linux-sdk-restore
+        title: Linux Release SDK restore failed
+        command: |
+          selected="$RUNNER_TEMP/linux-sdk-selected-source"
+          incompatibility="$RUNNER_TEMP/linux-sdk-incompatibility"
+          rm -f -- "$selected" "$incompatibility"
+          status=0
+          if [[ -n "$SDK_ID" ]]; then
+            bash .pangrova/scripts/linux-release-sdk-stage.sh restore "$RUNNER_TEMP/linux-release-sdk" || status=$?
+          else
+            bash .pangrova/scripts/linux-release-sdk-stage.sh restore-cached "$RUNNER_TEMP/linux-release-sdk" || status=$?
+          fi
+          if [[ "$status" == 0 ]]; then
+            source=artifact
+          else
+            # All archive/content/I/O failures are fatal; only the explicit
+            # verified pre-activation host identity mismatch is a local build.
+            [[ "$status" == 42 && -f "$incompatibility" ]] || exit "$status"
+            [[ "$(cat "$incompatibility")" == verified-host-incompatible-before-activation ]] || exit 1
+            echo "::notice::Foreign SDK is incompatible; building the original exact SDK on this runner."
+            # Reclaim only the verified download, never a local or global SDK.
+            rm -rf -- "${RUNNER_TEMP:?}/linux-release-sdk"
+            export SKIP_DEPS=0 SKIP_VELOX=0 PANGROVA_NATIVE_BUILD_PHASE=all
+            bash -x ./pangrova-velox/bin/setup-native-build-env.sh
+            bash .pangrova/scripts/linux-release-sdk-stage.sh verify-local
+            source=local
+          fi
+          printf '%s\n' "$source" > "$selected"
+          rm -f -- "$incompatibility"
+          rm -rf -- "${RUNNER_TEMP:?}/linux-release-sdk"
+
+    - name: Record the actual Linux SDK source
+      id: source
+      shell: bash
+      run: |
+        source=$(cat "$RUNNER_TEMP/linux-sdk-selected-source")
+        case "$source" in artifact|local) ;; *) exit 1 ;; esac
+        echo "value=$source" >> "$GITHUB_OUTPUT"
+        echo "Linux SDK source: $source" >> "$GITHUB_STEP_SUMMARY"

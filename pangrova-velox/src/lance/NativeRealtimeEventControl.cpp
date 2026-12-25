@@ -279,8 +279,10 @@ constexpr uint64_t kInitializationMetadataBytes = 8ULL * 1024 * 1024;
 void requireInitializationPreparation(const pb::PrepareRealtimeEventInitializationRequest& request) {
   const auto& source = request.source();
   const auto& accepted = source.accepted_snapshot();
-  require(pangrova::lance::closure_profile::legacy(accepted) && pangrova::lance::closure_profile::legacy(source.exact_receipts()),
-      "Extent-pack snapshot cannot initialize a legacy realtime event");
+  if (!pangrova::lance::closure_profile::legacy(accepted) ||
+      !pangrova::lance::closure_profile::legacy(source.exact_receipts())) {
+    throw std::invalid_argument("Extent-pack snapshot cannot initialize a legacy realtime event");
+  }
   const auto& owner = request.execution_owner();
   require(request.has_catalog() && request.has_security() && request.has_source() &&
       source.has_accepted_snapshot() && source.has_exact_receipts() && source.has_intent() &&

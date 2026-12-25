@@ -1,0 +1,32 @@
+{
+  "schema": 2,
+  "originalSourceCommit": "c45fc83a43efd22dd7f4dcdeb48ade33f9196d55",
+  "originalSourceTree": "fb120111e3e9a1ae230a4f3ad52fd1059e7a3123",
+  "sourceCommit": "191eb71a6e4e6a9e85d73a989c9982d01d0dec9b",
+  "sourceTree": "693f20a2c636ffdc19d7bb1306bef959d8da0292",
+  "purpose": "Historical qualification fixture only. Artifacts must be built from sourceCommit, checked against the original exact artifact verification and immutable lock. No artifact from either earlier source is relabeled.",
+  "derivations": [
+    {
+      "parentCommit": "c45fc83a43efd22dd7f4dcdeb48ade33f9196d55",
+      "sourceCommit": "588a7bf7926692ad07ca5c310f5bab46e7c29fb7",
+      "sourceTree": "20b729d69472d8b034b8e121cdcf88ddf33b9089",
+      "compileOnlyDelta": {
+        "path": "pangrova-velox/src/lance/LanceDatasetPublication.h",
+        "originalBlob": "090d4b6ed7a0c6e261a8b6c48602af8acacc85b7",
+        "sourceBlob": "d55475686a2fb0f3bd0bca47458cf0487c50c169",
+        "description": "Declare the two existing Lance Blob extent proof Protobuf types; no implementation, ABI or runtime behavior change."
+      }
+    },
+    {
+      "parentCommit": "588a7bf7926692ad07ca5c310f5bab46e7c29fb7",
+      "sourceCommit": "191eb71a6e4e6a9e85d73a989c9982d01d0dec9b",
+      "sourceTree": "693f20a2c636ffdc19d7bb1306bef959d8da0292",
+      "compileOnlyDelta": {
+        "path": "pangrova-velox/src/lance/NativeRealtimeEventControl.cpp",
+        "originalBlob": "14348feed88c527c3c4af9e489d3610cc97a7396",
+        "sourceBlob": "808dcdc6c253528379af056c335afeea71e68ab1",
+        "description": "Replace the ill-formed two-argument require call with the same short-circuit predicate and invalid_argument message; no ABI or test-gate change."
+      }
+    }
+  ]
+}
