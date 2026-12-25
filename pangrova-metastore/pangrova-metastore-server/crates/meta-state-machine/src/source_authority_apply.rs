@@ -32,6 +32,8 @@ fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev==0||rev>previous{return Err(err("source authority record revision outside pinned boundary"))}Ok(())}
 #[path="query_journal_apply.rs"]
 pub(crate) mod query_journal_apply;
+#[path="source_file_apply.rs"]
+mod source_file_apply;
 struct Selected<'a,'b>{view:&'a ReadView<'b>,generation:u64,previous:u64,raw:BTreeMap<(Family,Vec<u8>),Option<Vec<u8>>>,bytes:usize,max_records:usize,max_bytes:usize,exhausted:bool,membership:meta_protocol::storage_model::PersistedStoredMembership,applied:meta_protocol::storage_model::PersistedLogId}
 impl<'a,'b> Selected<'a,'b>{
  fn at_prior(view:&'a ReadView<'b>,generation:u64,prior:meta_protocol::storage_model::PersistedLogId,
@@ -681,6 +683,7 @@ pub fn qualify_source_transport(
   },
   // Dedicated pending root-admin entry is not an ordinary status/prepare.
   SourceIntent::ManagedFormat(i)=>{if managed_format_apply::select(&mut selected,i,target,now)?.is_none(){no!()}},
+  SourceIntent::FileSpace(_)|SourceIntent::StorageProfile(_)=>{if !source_file_apply::require_authority(&mut selected,target,now,intent)?{no!()}},
   SourceIntent::QualifyCatalogConfig(_)=>no!(),
   SourceIntent::QualifyNativeProofPolicy(i)=>{let _signature_only=managed_native_policy_apply::verify_signature_cut(&mut selected,i,target,now,provider)?;no!()},
  }
@@ -983,6 +986,34 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    }
    Mutation{changes,receipt,entered_now:plan.entered_now}
    }
+  }
+  SourceIntent::FileSpace(_)|SourceIntent::StorageProfile(_)=>{
+   if !source_file_apply::require_authority(&mut selected,&route,clock,&cmd.intent)?{deny!();}
+   let decision=gate_here!();
+   let old=old_receipt(&decision)?;
+   let (changes,receipt)=if let Some(existing)=old{
+    if existing.operation_id!=cmd.operation_id||existing.intent_sha256!=cmd.intent_sha256||existing.absolute_deadline!=cmd.absolute_deadline||cmd.intent.require_outcome(&existing.outcome).is_err(){deny!();}
+    (Vec::new(),existing.clone())
+   }else{
+    let planned=match source_file_apply::plan_new(&mut selected,g,&cmd.operation_id,clock,&cmd.intent)?{
+     Ok(v)=>v,Err(reason)=>{selected.compare(batch)?;return Ok(reject(reason));}
+    };
+    let (cells,deletes,outcome)=match planned{
+     source_file_apply::PlannedIntent::FileSpace(p)=>(p.cells,p.deletes,p.outcome),
+     source_file_apply::PlannedIntent::StorageProfile(p)=>(p.cells,p.deletes,p.outcome),
+    };
+    let mut changes=source_rows(g,revision,cells)?;
+    for key in deletes{changes.push(Change::Delete(key));}
+    for change in &changes{
+     if let Change::Put(key,_)=change{
+      if !selected.raw.contains_key(&(Family::State,key.clone()))&&selected.get(key.clone())?.is_some(){deny!();}
+     }
+    }
+    let receipt=SourceAuthorityReceipt{operation_id:cmd.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,absolute_deadline:cmd.absolute_deadline,outcome};
+    receipt.encode(64*1024).map_err(err)?;
+    (changes,receipt)
+   };
+   Mutation{changes,receipt,entered_now:false}
   }
   SourceIntent::Task(i)=>{
    use meta_protocol::source_task_model::{SourceTaskAction,CurrentSourceTask,CurrentTaskCommand,CurrentTaskRegistration,TaskFrameRole};

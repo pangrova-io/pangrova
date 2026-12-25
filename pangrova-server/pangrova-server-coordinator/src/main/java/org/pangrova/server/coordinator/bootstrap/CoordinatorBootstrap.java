@@ -468,6 +468,8 @@ public final class CoordinatorBootstrap {
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
                             query.taskTracker(), query.writeCommitTracker()));
+            query.configureMetaFileRegistry(new MetaFileSpaceRegistry(metaRuntime),
+                    new MetaStorageProfileRegistry(metaRuntime));
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -682,10 +684,14 @@ public final class CoordinatorBootstrap {
                 config.internalAuthSecret(),
                 new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(metadataDataSource,
                         new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(metadataDataSource)));
+        org.pangrova.file.api.space.FileSpaceLookup spaces = metaRuntime != null
+                ? new MetaFileSpaceRegistry(metaRuntime)
+                : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(metadataDataSource);
+        org.pangrova.file.api.profile.CurrentStorageProfile profiles = metaRuntime != null
+                ? new MetaStorageProfileRegistry(metaRuntime)
+                : new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(metadataDataSource);
         var access = new org.pangrova.file.access.FileSpaceAccessService(
-                new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(metadataDataSource),
-                new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(metadataDataSource),
-                security.accessControl(), context);
+                spaces, profiles, security.accessControl(), context);
         return new org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource(
                 access,
                 new org.pangrova.file.access.FileUrlService(access,

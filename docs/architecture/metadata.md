@@ -55,6 +55,38 @@ creation/replay/conflict, concurrent reservation capacity, cross-scope
 isolation, stale fences, leader failover with quorum loss/denial, and restart
 durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
+The Rust MetaServer's S29 FILE/Stage namespace slice uses the same
+`system/security-source-publication/v1` SourceAuthority scope rather than a new
+Meta service or Raft record family. It owns only the authoritative Volume/Stage
+namespace records (stable UUID incarnation, catalog/schema/name mapping,
+external/managed binding, location, managed prefix, directory flag, owner and
+comment) and immutable named storage-profile definitions/revisions (including a
+stable incarnation, canonical option ordering and historical revision lookup).
+Deterministic apply derives file-space UUIDs and profile incarnations from the
+original operation identity, validates credential-free canonical locations and
+external-location non-overlap, enforces unique type/catalog/schema/name and
+profile names, supports create/if-not-exists, alter, rename, drop, profile
+create-if-absent and unregister/recreate with retained revision history, and
+shares the existing receipt, archive-admission, budget and snapshot accounting.
+Only bounded namespace/profile cells reach Raft; file bytes, multipart state,
+directory pages, per-object versions and manifests remain in native formats and
+object storage, and provider credentials are never accepted or returned by Meta.
+
+The typed `SourceAuthorityService` mutation actions (intents 38/39) and
+`ReadFileRegistry` RPC expose recorded mutations and bounded point/list reads
+for an authenticated current Coordinator actor over the existing source route,
+with `ReadRoute` echo and applied/observed cuts; reads require no read-only
+fallback. The Java `FileRegistryAuthorityClient`/canonical intent codec bind the
+same bytes and receipt/cut checks. In Coordinator Meta mode,
+`MetaFileSpaceRegistry` and `MetaStorageProfileRegistry` replace the JDBC
+Volume/Stage and storage-profile lookups used by SQL DDL tasks,
+`FileSpaceAccessService`, `FileSpaceFilesResource` and
+`StageImportCurrentAuthority`. SQL authorization/tenant checks,
+`FileSpaceAuthority`, directory index/refresh, Stage import jobs, multipart
+`FILE` ingress and retention/cleanup ownership are still supplied by the
+existing legacy Java/PostgreSQL components in that mode; those S29 features
+and a live Java-to-Rust production Server end-to-end qualification remain open.
+
 The Rust MetaServer's S19 terminal receipt archive also admits the Source
 publication scope. Only completed single-Raft-apply Source outcomes are
 eligible for retirement (SQL session open/assignment/close, source

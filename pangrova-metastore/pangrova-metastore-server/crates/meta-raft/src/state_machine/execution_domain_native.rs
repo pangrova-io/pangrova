@@ -539,3 +539,92 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let rejected=closure.observe(&forged).unwrap_err();assert!(rejected.to_string().contains("historical original query admission mismatch"),"{rejected}");
  drop(closure);drop(view);drop(sm);drop(db);
 }
+
+#[tokio::test]
+async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
+ use meta_protocol::source_file_model::{FileSpaceAction,FileSpaceIntent,FileSpaceType,FileStorageType,FileSpaceMutation,StorageProfileAction,StorageProfileDefinition,StorageProfileIntent};
+ let folder=std::env::temp_dir().join(format!("meta-v17-file-registry-native-{}",std::process::id()));let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&folder).unwrap();let temp=Temp(fs::canonicalize(folder).unwrap());
+ let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+ let place=GroupPlacementIdentity{cluster_incarnation:b"actual-file-registry-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+ let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+ let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|1024;
+ let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
+ let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
+ let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
+ let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
+ let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+ let (db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
+ let initial=root::qualify_initial_root(&db,&mut sm,&place,member,apply_limits,snapshot).await;
+ let mut f=qualify_execution_domain(&db,&mut sm,&place,initial,member,snapshot,apply_limits,&provider).await;
+ let g=generation(&db);
+ let(_,source,_)=state_model::decode_route(&value(&db,Family::State,&state_model::route_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap();
+ let cert=f.certificate;let revision=f.enrollment_revision;
+ let file_intent=|action:FileSpaceAction|SourceIntent::FileSpace(Box::new(FileSpaceIntent{coordinator_certificate_sha256:cert,coordinator_enrollment_revision:revision,coordinator_id:"execution-coordinator".into(),coordinator_incarnation:"execution-inc".into(),action}));
+ let profile_intent=|action:StorageProfileAction|SourceIntent::StorageProfile(Box::new(StorageProfileIntent{coordinator_certificate_sha256:cert,coordinator_enrollment_revision:revision,coordinator_id:"execution-coordinator".into(),coordinator_incarnation:"execution-inc".into(),action}));
+ async fn send(db:&GroupDb,sm:&StateMachine,f:&mut QualifiedExecutionFixture,source:&MetaScopeRoute,intent:SourceIntent,op:&[u8],at:i64)->TypedResponse{
+  let transport=transport_for_fixture(db,f,RootActorRole::Coordinator,source,f.certificate);
+  let mut cmd=SourceAuthorityCommand{transport_actor:transport,route:source.clone(),operation_id:op.to_vec(),absolute_deadline:time(&f.root,200),
+   intent,intent_sha256:[0;32],observed_at:time(&f.root,at),activation_version:1,archive_evidence:Some(empty_evidence(db,SECURITY_SOURCE_PUBLICATION_SCOPE))};
+  cmd.intent_sha256=cmd.digest().unwrap();apply(sm,&mut f.root,TypedCommand::SourceAuthority(cmd)).await
+ }
+ let definition=StorageProfileDefinition{name:"media".into(),storage_type:FileStorageType::S3,bucket:"bucket".into(),prefix:"prefix".into(),endpoint:"https://s3.example".into(),region:"us-east-1".into(),
+  options:vec![("expected-bucket-owner".into(),"123456789012".into()),("path-style-access".into(),"false".into())]};
+ let response=send(&db,&sm,&mut f,&source,profile_intent(StorageProfileAction::CreateIfAbsent(definition.clone())),b"profile-create",5).await;
+ let TypedResponse::SourceAuthority(receipt)=response else{panic!("storage profile create: {response:?}")};
+ let SourceOutcome::StorageProfile{action,profile:Some(profile),changed}=&receipt.outcome else{panic!("storage profile outcome")};
+ assert_eq!((*action,*changed,profile.revision), (1,true,1));assert_eq!(profile.definition,definition);
+ let incarnation=profile.incarnation_id;let revision_key=meta_protocol::source_file_model::storage_profile_key(g,"media",&incarnation,1).unwrap();
+ assert!(db.read(Family::State,&revision_key).unwrap().is_some());
+ let replay=send(&db,&sm,&mut f,&source,profile_intent(StorageProfileAction::CreateIfAbsent(definition.clone())),b"profile-create",5).await;
+ assert_eq!(replay,TypedResponse::SourceAuthority(receipt.clone()));
+ let stage_action=FileSpaceAction::Create{space_type:FileSpaceType::Stage,catalog:"lake".into(),schema:"raw".into(),name:"events".into(),external:false,storage_profile:"media".into(),location:String::new(),directory_enabled:true,comment:"first".into(),owner:"writer".into(),if_not_exists:false};
+ let response=send(&db,&sm,&mut f,&source,file_intent(stage_action.clone()),b"stage-create",6).await;
+ let TypedResponse::SourceAuthority(receipt)=response else{panic!("stage create: {response:?}")};
+ let SourceOutcome::FileSpace{action,space:Some(stage),changed}=&receipt.outcome else{panic!("stage outcome")};
+ assert_eq!((*action,*changed), (1,true));
+ let stage_id=stage.id;assert_eq!(stage.created_at,time(&f.root,6));assert_eq!(stage.updated_at,time(&f.root,6));
+ assert_eq!(stage.managed_root,meta_protocol::source_file_model::managed_root(FileSpaceType::Stage,&stage_id));
+ let name_key=meta_protocol::source_file_model::file_space_name_key(g,FileSpaceType::Stage,"lake","raw","events").unwrap();
+ assert!(db.read(Family::State,&name_key).unwrap().is_some());
+ let duplicate=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Create{space_type:FileSpaceType::Stage,catalog:"lake".into(),schema:"raw".into(),name:"events".into(),external:false,storage_profile:"media".into(),location:String::new(),directory_enabled:true,comment:"first".into(),owner:"writer".into(),if_not_exists:true}),b"stage-create-if",7).await;
+ let TypedResponse::SourceAuthority(duplicate)=duplicate else{panic!("duplicate if not exists: {duplicate:?}")};
+ assert!(matches!(duplicate.outcome,SourceOutcome::FileSpace{action:1,changed:false,space:Some(ref s)} if s.id==stage_id));
+ let refused=send(&db,&sm,&mut f,&source,file_intent(stage_action),b"stage-create-conflict",7).await;
+ assert!(matches!(refused,TypedResponse::SourceAuthorityRejected{reason:meta_protocol::source_publication_model::SourceAuthorityRejection::Conflict,..}),"duplicate create must conflict: {refused:?}");
+ let response=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Alter{space_type:FileSpaceType::Stage,catalog:"lake".into(),schema:"raw".into(),name:"events".into(),mutation:FileSpaceMutation::SetComment("changed".into())}),b"stage-alter",8).await;
+ let TypedResponse::SourceAuthority(altered)=response else{panic!("stage alter: {response:?}")};
+ let SourceOutcome::FileSpace{action:2,space:Some(altered),changed:true}=&altered.outcome else{panic!("altered outcome")};
+ assert_eq!(altered.comment,"changed");assert_eq!(altered.created_at,time(&f.root,6));assert_eq!(altered.updated_at,time(&f.root,8));
+ let response=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Rename{space_type:FileSpaceType::Stage,catalog:"lake".into(),schema:"raw".into(),name:"events".into(),new_name:"renamed".into()}),b"stage-rename",9).await;
+ let TypedResponse::SourceAuthority(renamed)=response else{panic!("stage rename: {response:?}")};
+ let SourceOutcome::FileSpace{action:3,space:Some(renamed),changed:true}=&renamed.outcome else{panic!("renamed outcome")};
+ assert_eq!((renamed.id,renamed.name.as_str()), (stage_id,"renamed"));
+ assert!(db.read(Family::State,&name_key).unwrap().is_none());
+ let renamed_key=meta_protocol::source_file_model::file_space_name_key(g,FileSpaceType::Stage,"lake","raw","renamed").unwrap();
+ assert!(db.read(Family::State,&renamed_key).unwrap().is_some());
+ let external=FileSpaceAction::Create{space_type:FileSpaceType::Volume,catalog:"lake".into(),schema:"raw".into(),name:"ext".into(),external:true,storage_profile:"media".into(),location:"s3://bucket/prefix/ext".into(),directory_enabled:false,comment:String::new(),owner:"writer".into(),if_not_exists:false};
+ let response=send(&db,&sm,&mut f,&source,file_intent(external),b"volume-ext",10).await;
+ let TypedResponse::SourceAuthority(created_volume)=response else{panic!("external volume: {response:?}")};
+ let SourceOutcome::FileSpace{action:1,space:Some(volume),changed:true}=&created_volume.outcome else{panic!("external volume outcome")};
+ assert!(volume.external&&volume.managed_root.is_empty()&&volume.location=="s3://bucket/prefix/ext");
+ let overlap=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Create{space_type:FileSpaceType::Volume,catalog:"lake".into(),schema:"raw".into(),name:"ext-child".into(),external:true,storage_profile:"media".into(),location:"s3://bucket/prefix/ext/child".into(),directory_enabled:false,comment:String::new(),owner:"writer".into(),if_not_exists:false}),b"volume-overlap",11).await;
+ assert!(matches!(overlap,TypedResponse::SourceAuthorityRejected{reason:meta_protocol::source_publication_model::SourceAuthorityRejection::Conflict,..}),"overlapping location must conflict: {overlap:?}");
+ let response=send(&db,&sm,&mut f,&source,profile_intent(StorageProfileAction::Unregister{name:"media".into()}),b"profile-unregister",12).await;
+ let TypedResponse::SourceAuthority(removed)=response else{panic!("profile unregister: {response:?}")};
+ assert!(matches!(removed.outcome,SourceOutcome::StorageProfile{action:2,changed:true,profile:Some(_)}));
+ assert!(db.read(Family::State,&meta_protocol::source_file_model::storage_profile_current_key(g,"media").unwrap()).unwrap().is_none());
+ assert!(db.read(Family::State,&revision_key).unwrap().is_some());
+ let response=send(&db,&sm,&mut f,&source,profile_intent(StorageProfileAction::CreateIfAbsent(definition)),b"profile-recreate",13).await;
+ let TypedResponse::SourceAuthority(recreated)=response else{panic!("profile recreate: {response:?}")};
+ let SourceOutcome::StorageProfile{action:1,profile:Some(profile),changed:true}=&recreated.outcome else{panic!("recreated profile outcome")};
+ assert_eq!(profile.revision,1);assert_ne!(profile.incarnation_id,incarnation);
+ assert!(db.read(Family::State,&revision_key).unwrap().is_some());
+ let response=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Drop{space_type:FileSpaceType::Volume,catalog:"lake".into(),schema:"raw".into(),name:"ext".into(),if_exists:false}),b"volume-drop",14).await;
+ let TypedResponse::SourceAuthority(dropped)=response else{panic!("volume drop: {response:?}")};
+ assert!(matches!(dropped.outcome,SourceOutcome::FileSpace{action:4,changed:true,space:Some(_)}));
+ assert!(db.read(Family::State,&meta_protocol::source_file_model::file_space_key(g,&volume.id).unwrap()).unwrap().is_none());
+ let response=send(&db,&sm,&mut f,&source,file_intent(FileSpaceAction::Drop{space_type:FileSpaceType::Volume,catalog:"lake".into(),schema:"raw".into(),name:"ext".into(),if_exists:true}),b"volume-drop-missing",15).await;
+ let TypedResponse::SourceAuthority(dropped)=response else{panic!("volume drop missing: {response:?}")};
+ assert!(matches!(dropped.outcome,SourceOutcome::FileSpace{action:4,changed:false,space:None}));
+}

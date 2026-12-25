@@ -1218,6 +1218,7 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("SourceAuthorityService/ReadSourceSqlSession", source.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await);
     expect_mounted("SourceAuthorityService/ReadSourceCatalogAcl", source.read_source_catalog_acl(wire::ReadSourceCatalogAclRequest::default()).await);
     expect_mounted("SourceAuthorityService/RegisterOriginalSourceTask", source.register_original_source_task(wire::RegisterOriginalSourceTaskRequest::default()).await);
+    expect_mounted("SourceAuthorityService/ReadFileRegistry", source.read_file_registry(wire::ReadFileRegistryRequest::default()).await);
 
     // QueryJournalService (6)
     let mut journal = wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());

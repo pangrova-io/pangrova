@@ -95,7 +95,16 @@ final class StageImportRuntime implements AutoCloseable {
 
     record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                        TenantResolver tenants, HighAvailabilityCoordinationService coordination) {}
+                        TenantResolver tenants, HighAvailabilityCoordinationService coordination,
+                        org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
+                        org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles) {
+        Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
+                CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
+                TenantResolver tenants, HighAvailabilityCoordinationService coordination) {
+            this(source, catalogs, accessControl, config, workers, audit, tenants, coordination,
+                    null, null);
+        }
+    }
 
     /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
     static StageImportRuntime create(Dependencies deps, Optional<TrustedExactStageRelease> release,
@@ -182,8 +191,11 @@ final class StageImportRuntime implements AutoCloseable {
         Objects.requireNonNull(deps.coordination(), "Stage import requires durable execution ownership");
         String secret = deps.config().internalAuthSecret();
         if (secret == null || secret.isBlank()) throw new IllegalArgumentException("Stage import requires file grants");
-        var spaces = new JdbcFileSpaceRegistry(source);
-        var profiles = new JdbcStorageProfileRegistry(source);
+        org.pangrova.file.api.space.FileSpaceLookup spaces = deps.metaSpaces() != null
+                ? deps.metaSpaces() : new JdbcFileSpaceRegistry(source);
+        org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles =
+                deps.metaProfiles() != null ? deps.metaProfiles()
+                        : new JdbcStorageProfileRegistry(source);
         var subjects = new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(

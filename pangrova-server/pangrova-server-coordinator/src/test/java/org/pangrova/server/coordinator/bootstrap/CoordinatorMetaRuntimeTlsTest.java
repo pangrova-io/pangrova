@@ -751,6 +751,78 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
             out.onCompleted();
         }
+
+        @Override
+        public void mutateSourceAuthority(org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest request,
+                StreamObserver<org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse> out) {
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256())
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(7);
+            if (request.hasFileSpace()) {
+                receipt.setFileSpace(org.pangrova.protocol.meta.v1.SourceFileSpaceOutcome.newBuilder()
+                        .setAction(1).setChanged(true).setSpace(fileSpaceObservation()));
+            } else if (request.hasStorageProfile()) {
+                receipt.setStorageProfile(org.pangrova.protocol.meta.v1.SourceStorageProfileOutcome.newBuilder()
+                        .setAction(1).setChanged(true).setProfile(profileObservation()));
+            }
+            out.onNext(org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse.newBuilder()
+                    .setReceipt(receipt).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readFileRegistry(org.pangrova.protocol.meta.v1.ReadFileRegistryRequest request,
+                StreamObserver<org.pangrova.protocol.meta.v1.ReadFileRegistryResponse> out) {
+            var response = org.pangrova.protocol.meta.v1.ReadFileRegistryResponse.newBuilder()
+                    .setRoute(request.getRoute());
+            var cut = org.pangrova.protocol.meta.v1.FileRegistryCut.newBuilder()
+                    .setApplied(log(100)).setObservedAt(at(Instant.now().minusMillis(10)));
+            if (request.hasListFileSpaces()) {
+                response.setFileSpaces(org.pangrova.protocol.meta.v1.FileRegistryFileSpaceListObservation
+                        .newBuilder().addSpaces(fileSpaceObservation()).setCut(cut));
+            } else if (request.hasStorageProfileCurrent() || request.hasStorageProfileRevision()) {
+                response.setStorageProfile(org.pangrova.protocol.meta.v1.FileRegistryStorageProfileObservation
+                        .newBuilder().setProfile(profileObservation()).setCut(cut));
+            } else if (request.hasListStorageProfiles()) {
+                response.setStorageProfiles(org.pangrova.protocol.meta.v1.FileRegistryStorageProfileListObservation
+                        .newBuilder().addProfiles(profileObservation()).setCut(cut));
+            } else if (request.hasFileSpaceById() || request.hasFileSpaceByName()) {
+                response.setFileSpace(org.pangrova.protocol.meta.v1.FileRegistryFileSpaceObservation
+                        .newBuilder().setSpace(fileSpaceObservation()).setCut(cut));
+            } else {
+                response.setMissing(org.pangrova.protocol.meta.v1.FileRegistryMissing.newBuilder().setCut(cut));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        private static org.pangrova.protocol.meta.v1.FileRegistryFileSpace fileSpaceObservation() {
+            Instant created = Instant.ofEpochSecond(1_700_000_000L);
+            return org.pangrova.protocol.meta.v1.FileRegistryFileSpace.newBuilder()
+                    .setFileSpaceId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                            .putLong(SOURCE_FILE_SPACE_ID.getMostSignificantBits())
+                            .putLong(SOURCE_FILE_SPACE_ID.getLeastSignificantBits()).array()))
+                    .setSpaceType(2).setCatalog("lake").setSchema("raw").setName("events")
+                    .setExternal(false).setStorageProfile("").setLocation("")
+                    .setManagedRoot("managed/stages/" + SOURCE_FILE_SPACE_ID).setDirectoryEnabled(true)
+                    .setComment("first").setOwner("writer").setCreatedAt(at(created))
+                    .setUpdatedAt(at(created)).build();
+        }
+
+        private static org.pangrova.protocol.meta.v1.FileRegistryStorageProfile profileObservation() {
+            var id = java.util.UUID.fromString("11111111-2222-3333-4444-555555555555");
+            return org.pangrova.protocol.meta.v1.FileRegistryStorageProfile.newBuilder()
+                    .setName("media").setStorageType(2).setBucket("bucket").setPrefix("prefix")
+                    .setEndpoint("https://s3.example").setRegion("us-east-1")
+                    .addOptions(org.pangrova.protocol.meta.v1.FileRegistryStorageProfileOption.newBuilder()
+                            .setKey("expected-bucket-owner").setValue("123456789012"))
+                    .addOptions(org.pangrova.protocol.meta.v1.FileRegistryStorageProfileOption.newBuilder()
+                            .setKey("path-style-access").setValue("false"))
+                    .setIncarnationId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                            .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()))
+                    .setRevision(1).build();
+        }
     }
 
     private static final class JournalService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
@@ -1086,6 +1158,40 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.coordinator.events).containsExactly("register");
         }
     }
+
+    @Test
+    void fileRegistryAdaptersUseAuthenticatedCoordinatorEnrollmentAndExactSourceRoute() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var spaces = new MetaFileSpaceRegistry(fixture.runtime);
+            var profiles = new MetaStorageProfileRegistry(fixture.runtime);
+            var definition = new org.pangrova.file.api.space.FileSpaceDefinition(
+                    org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw", "events",
+                    false, "", "", true, "first", "writer");
+            var created = spaces.create(definition, false);
+            assertThat(created.id()).isEqualTo(SOURCE_FILE_SPACE_ID);
+            assertThat(created.managedRoot()).isEqualTo("managed/stages/" + SOURCE_FILE_SPACE_ID);
+            assertThat(spaces.find(org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw", "events"))
+                    .contains(created);
+            assertThat(spaces.find(created.id())).contains(created);
+            assertThat(spaces.list(org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw"))
+                    .containsExactly(created);
+            var profile = new org.pangrova.filesystem.api.profile.StorageProfile("media",
+                    StorageType.S3, "bucket", "prefix", "https://s3.example", "us-east-1", Map.of(),
+                    Map.of("expected-bucket-owner", "123456789012", "path-style-access", "false"));
+            assertThat(profiles.createIfAbsent(profile)).isTrue();
+            var current = profiles.getCurrentRevision("media").orElseThrow();
+            assertThat(current.revision()).isEqualTo(1);
+            assertThat(current.incarnationId()).isEqualTo("11111111-2222-3333-4444-555555555555");
+            assertThat(profiles.findRevision("media", current.incarnationId(), 1)).contains(current);
+            assertThat(profiles.get("media")).contains(profile);
+            assertThat(profiles.list()).containsExactly(profile);
+            assertThat(profiles.resolveByUrl("s3://bucket/prefix/object.parquet")).contains(profile);
+        }
+    }
+
+    private static final java.util.UUID SOURCE_FILE_SPACE_ID =
+            java.util.UUID.fromString("01010101-0202-0303-0404-050505050505");
 
     @Test
     void nonRootConfiguredScopeIsRejectedBeforeOpeningMetaEndpoint() throws Exception {

@@ -443,6 +443,20 @@ in PostgreSQL. No new attempt may infer success or delete that evidence.
 The generic multipart transfer SPI
 does not by itself supply this durable Native publication authority.
 
+## Meta-backed FILE/Stage namespace slice
+
+In Meta deployment mode, the shared `FileSpaceRegistry` and
+`StorageProfileRegistry` namespace/profile lookups are backed by the Rust
+MetaServer's SourceAuthority scope through the typed mTLS
+`FileRegistryAuthorityClient`: volume/stage definitions, renames, drops and
+immutable storage-profile revisions are recorded as bounded Meta cells, while
+provider credentials stay Worker-local. The Coordinator still composes the
+legacy security authority, tenant checks, directory index/refresh,
+`StageImportJob`/multipart FILE ingress, Worker grants and retention/cleanup
+owners from the existing File Server components; only the authoritative
+namespace/profile registry slice is moved. File bytes, part receipts, versions
+and directory pages are never stored in Meta Raft.
+
 ## Stage import retention foundation
 
 The application resolver `StageImportCurrentAuthority` belongs to

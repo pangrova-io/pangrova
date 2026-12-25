@@ -473,6 +473,22 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
      _=>return Err(err("source journal reservation mismatch")),
     }
    },
+   SourceRelativeValue::Source(SourceCell::FileSpace(v))=>{
+    v.validate().map_err(err)?;
+    let key=meta_protocol::source_file_model::file_space_name_key(self.generation,v.space_type,&v.catalog,&v.schema,&v.name).map_err(err)?;
+    let SourceCell::FileSpaceName(index)=self.source(key)? else{return Err(err("file space state lacks canonical name index"))};
+    if index.file_space_id!=v.id||index.space_type!=v.space_type||index.catalog!=v.catalog||index.schema!=v.schema||index.name!=v.name{return Err(err("file space state/name index mismatch"))}
+   },
+   SourceRelativeValue::Source(SourceCell::FileSpaceName(index))=>{
+    if index.file_space_id==[0;16]{return Err(err("file space name index lacks identity"))}
+    let SourceCell::FileSpace(state)=self.source(meta_protocol::source_file_model::file_space_key(self.generation,&index.file_space_id).map_err(err)?)? else{return Err(err("file space name index lacks canonical state"))};
+    if state.id!=index.file_space_id||state.space_type!=index.space_type||state.catalog!=index.catalog||state.schema!=index.schema||state.name!=index.name{return Err(err("file space name index/state mismatch"))}
+   },
+   SourceRelativeValue::Source(SourceCell::StorageProfile(v))=>{v.validate().map_err(err)?;},
+   SourceRelativeValue::Source(SourceCell::StorageProfileCurrent(index))=>{
+    let SourceCell::StorageProfile(state)=self.source(meta_protocol::source_file_model::storage_profile_key(self.generation,&index.name,&index.incarnation_id,index.revision).map_err(err)?)? else{return Err(err("storage profile current index lacks exact revision"))};
+    if state.definition.name!=index.name||state.incarnation_id!=index.incarnation_id||state.revision!=index.revision{return Err(err("storage profile current revision mismatch"))}
+   },
   }
   Ok(())
  }

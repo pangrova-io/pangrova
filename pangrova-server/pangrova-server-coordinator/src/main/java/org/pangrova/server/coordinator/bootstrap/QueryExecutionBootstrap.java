@@ -127,6 +127,19 @@ final class QueryExecutionBootstrap {
     private org.pangrova.coordinator.materialization.MaterializationKernelFactory
             materializationKernels;
 
+    private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
+    private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
+
+    void configureMetaFileRegistry(
+            org.pangrova.persistence.file.api.space.FileSpaceRegistry spaces,
+            org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles) {
+        if (metaFileSpaceRegistry != null) {
+            throw new IllegalStateException("Meta FILE registry already configured");
+        }
+        metaFileSpaceRegistry = java.util.Objects.requireNonNull(spaces, "spaces");
+        metaStorageProfileRegistry = java.util.Objects.requireNonNull(profiles, "profiles");
+    }
+
     // This internal composition root binds the exact optional execution owners.
     @SuppressWarnings("checkstyle:ParameterNumber")
     QueryExecutionBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
@@ -641,30 +654,33 @@ final class QueryExecutionBootstrap {
 
     }
 
-    private static void registerStorageProfileTasks(
+    private void registerStorageProfileTasks(
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            AccessControl accessControl, javax.sql.DataSource metadataDataSource) {
-        if (metadataDataSource == null) {
+            AccessControl authorization, javax.sql.DataSource source) {
+        org.pangrova.persistence.file.api.profile.StorageProfileRegistry registry =
+                metaStorageProfileRegistry != null ? metaStorageProfileRegistry
+                        : source == null ? null : new JdbcStorageProfileRegistry(source);
+        if (registry == null) {
             return;
         }
-        var registry = new JdbcStorageProfileRegistry(metadataDataSource);
         factory.registerTask(org.pangrova.parser.api.ast.statement.CreateStorageProfileStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.storage.CreateStorageProfileTask(registry));
         factory.registerTask(org.pangrova.parser.api.ast.statement.DropStorageProfileStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.storage.DropStorageProfileTask(registry));
         factory.registerTask(org.pangrova.parser.api.ast.statement.ShowStorageProfilesStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.storage.ShowStorageProfilesTask(
-                        registry, accessControl));
+                        registry, authorization));
     }
 
     private void registerFileSpaceTasks(
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
             AccessControl authorization, javax.sql.DataSource source,
             org.pangrova.security.audit.AuditEventEmitter auditOutput) {
-        if (source == null) {
+        if (metaFileSpaceRegistry == null && source == null) {
             return;
         }
-        var registry = new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(source);
+        var registry = metaFileSpaceRegistry != null ? metaFileSpaceRegistry
+                : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(source);
         var audit = new org.pangrova.coordinator.query.audit.FileSpaceAuditEmitter(auditOutput::emit);
         org.pangrova.coordinator.query.execution.dispatch.task.file.VolumeTasks.register(
                 factory, registry, authorization, audit);
@@ -672,7 +688,7 @@ final class QueryExecutionBootstrap {
         var client = access == null ? null
                 : org.pangrova.file.worker.WorkerFileClient
                         .create(config.internalAuthSecret());
-        var refresh = access == null ? null
+        var refresh = access == null || source == null ? null
                 : new org.pangrova.file.directory.StageDirectoryRefreshService(
                         new org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex(source),
                         access, client, authorization);
@@ -690,7 +706,7 @@ final class QueryExecutionBootstrap {
             org.pangrova.persistence.file.api.space.FileSpaceRegistry registry, AccessControl authorization,
             javax.sql.DataSource source,
             org.pangrova.security.audit.AuditEventEmitter auditOutput) {
-        if (authorization == null || config.internalAuthSecret() == null
+        if (authorization == null || source == null || config.internalAuthSecret() == null
                 || config.internalAuthSecret().isBlank()) {
             return null;
         }
@@ -704,9 +720,14 @@ final class QueryExecutionBootstrap {
                         new org.pangrova.file.access.FileGrantAudit(auditOutput::emit), config.internalAuthSecret(),
                         new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(source,
                                 new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source)));
+        org.pangrova.file.api.profile.CurrentStorageProfile profiles = metaStorageProfileRegistry != null
+                ? metaStorageProfileRegistry
+                : source == null ? null : new JdbcStorageProfileRegistry(source);
+        if (profiles == null) {
+            return null;
+        }
         return new org.pangrova.file.access.FileSpaceAccessService(registry,
-                new JdbcStorageProfileRegistry(source),
-                authorization, context);
+                profiles, authorization, context);
     }
 
     Consumer<String> buildWriteCompleteCallback(MaintenanceScheduler ms) {

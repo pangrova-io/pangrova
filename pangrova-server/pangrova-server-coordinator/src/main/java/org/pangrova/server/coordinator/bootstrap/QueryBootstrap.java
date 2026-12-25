@@ -134,6 +134,8 @@ final class QueryBootstrap {
 
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
+    private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
+    private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
     private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
@@ -150,6 +152,17 @@ final class QueryBootstrap {
 
     org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority() {
         return metaCatalogAuthority;
+    }
+
+    /** Selects the authoritative Meta FILE/Stage namespace and storage-profile registry before query startup. */
+    void configureMetaFileRegistry(
+            org.pangrova.persistence.file.api.space.FileSpaceRegistry spaces,
+            org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles) {
+        if (metaFileSpaceRegistry != null || queryManager != null) {
+            throw new IllegalStateException("Meta FILE registry must be bound before query startup");
+        }
+        metaFileSpaceRegistry = java.util.Objects.requireNonNull(spaces, "metaFileSpaceRegistry");
+        metaStorageProfileRegistry = java.util.Objects.requireNonNull(profiles, "metaStorageProfileRegistry");
     }
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
@@ -676,7 +689,8 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService),
+                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService,
+                metaFileSpaceRegistry, metaStorageProfileRegistry),
                 releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
@@ -805,6 +819,10 @@ final class QueryBootstrap {
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
             queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority);
+        }
+        if (metaFileSpaceRegistry != null) {
+            queryExecutionBootstrap.configureMetaFileRegistry(metaFileSpaceRegistry,
+                    metaStorageProfileRegistry);
         }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);

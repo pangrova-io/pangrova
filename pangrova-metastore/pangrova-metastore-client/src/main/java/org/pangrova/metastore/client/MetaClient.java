@@ -221,6 +221,12 @@ public final class MetaClient implements AutoCloseable {
         return new SourcePublicationAuthorityClient(channel, route);
     }
 
+    /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
+    public FileRegistryAuthorityClient fileRegistryAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new FileRegistryAuthorityClient(channel, route);
+    }
+
     /** Sole current AuthenticationIssuer source authority through this authenticated channel. */
     public SourceIssuerAuthorityClient sourceIssuerAuthority(MetaRoute route) {
         requireRoute(route);

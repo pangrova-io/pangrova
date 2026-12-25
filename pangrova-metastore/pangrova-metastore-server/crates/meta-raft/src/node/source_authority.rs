@@ -34,6 +34,7 @@ impl RunningGroup{
   if read.operation_id().map_err(|_|ReadFailure::PermissionDenied)?!=operation_id{return Err(ReadFailure::PermissionDenied)}
   self.cold_source_evidence(route,certificate,ReceiptAdmissionIntent::SourceAuthorityHistory{read},deadline,clock).await
  }
+ pub async fn read_file_registry(&self,route:meta_protocol::command_model::MetaScopeRoute,query:meta_protocol::source_file_model::FileRegistryQuery,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::state_machine::source_file_read::SelectedFileRegistryObservation,ReadFailure>{crate::state_machine::source_file_read::read_file_registry(&self.raft,route,query,certificate,deadline,clock).await}
  pub async fn mutate_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
   let(mut deadline,mut clock)=(deadline,clock);
   let mut original=original;

@@ -351,6 +351,14 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return providerClient.queryJournalAuthority(executionRoute);
     }
 
+    /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
+    synchronized org.pangrova.metastore.client.FileRegistryAuthorityClient fileRegistryAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.fileRegistryAuthority(sourceRoute);
+    }
+
     /** Original selected source publication/task client on the same authenticated channel. */
     synchronized SourcePublicationAuthorityClient sourcePublicationAuthority() {
         if (closed || retired) {

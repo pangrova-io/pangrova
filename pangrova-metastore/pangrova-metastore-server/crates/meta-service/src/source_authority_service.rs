@@ -3,7 +3,7 @@
 //! the genuinely new original operation; exact receipt replay cannot reenter.
 use std::sync::Arc;
 use sha2::{Digest,Sha256};
-use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty};
+use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty,source_file_model::{FileRegistryObservation,FileRegistryQuery,FileSpaceState,FileSpaceType,StorageProfileState}};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
 use super::{anchor_service::{invalid,required,route,time,wire_time,wire_route},peer_service::certificate};
@@ -26,7 +26,7 @@ fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOrigina
  use wire::source_authority_mutation_request::Action;
  let route=route(required(w.route,"original source route")?)?;
  let(tag,body)=match required(w.action,"exact original source action")?{
- Action::Accept(v)=>(22,v.canonical_original_body),Action::Revoke(v)=>(23,v.canonical_original_body),Action::Subject(v)=>(24,v.canonical_original_body),Action::Session(v)=>(25,v.canonical_original_body),Action::FreezeQuery(v)=>(26,v.canonical_original_body),Action::Catalog(v)=>(27,v.canonical_original_body),Action::Prepare(v)=>(28,v.canonical_original_body),Action::Stage(v)=>(29,v.canonical_original_body),Action::Task(v)=>(30,v.canonical_original_body),Action::Qualify(v)=>(31,v.canonical_original_body),Action::ManagedFormat(v)=>(37,v.canonical_original_body)};
+ Action::Accept(v)=>(22,v.canonical_original_body),Action::Revoke(v)=>(23,v.canonical_original_body),Action::Subject(v)=>(24,v.canonical_original_body),Action::Session(v)=>(25,v.canonical_original_body),Action::FreezeQuery(v)=>(26,v.canonical_original_body),Action::Catalog(v)=>(27,v.canonical_original_body),Action::Prepare(v)=>(28,v.canonical_original_body),Action::Stage(v)=>(29,v.canonical_original_body),Action::Task(v)=>(30,v.canonical_original_body),Action::Qualify(v)=>(31,v.canonical_original_body),Action::ManagedFormat(v)=>(37,v.canonical_original_body),Action::FileSpace(v)=>(38,v.canonical_original_body),Action::StorageProfile(v)=>(39,v.canonical_original_body)};
  let intent=SourceIntent::decode_body(tag,&body).map_err(|_|invalid("invalid canonical original source action body"))?;
  if matches!(&intent,SourceIntent::QualifyCatalogConfig(_)){return Err(invalid("pending qualifier requires dedicated source bootstrap action"))}
  let operation_id=w.operation_id;if meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(invalid("invalid original source operation identity"))}
@@ -35,6 +35,27 @@ fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOrigina
 fn wire_properties(v:meta_protocol::source_sql_session_model::SqlProperties)->Vec<wire::SourceSqlProperty>{
  use wire::source_sql_property::Value;
  v.0.into_iter().map(|p|wire::SourceSqlProperty{value:Some(match p{SqlProperty::Catalog(v)=>Value::Catalog(v),SqlProperty::Schema(v)=>Value::Schema(v),SqlProperty::Timezone(v)=>Value::Timezone(v),SqlProperty::Locale(v)=>Value::Locale(v)})}).collect()
+}
+fn wire_file_space(v:&FileSpaceState)->wire::FileRegistryFileSpace{
+ wire::FileRegistryFileSpace{file_space_id:v.id.to_vec(),space_type:v.space_type.as_u8().into(),catalog:v.catalog.clone(),schema:v.schema.clone(),name:v.name.clone(),external:v.external,storage_profile:v.storage_profile.clone(),location:v.location.clone(),managed_root:v.managed_root.clone(),directory_enabled:v.directory_enabled,comment:v.comment.clone(),owner:v.owner.clone(),created_at:Some(wire_time(v.created_at)),updated_at:Some(wire_time(v.updated_at))}
+}
+fn wire_storage_profile(v:&StorageProfileState)->wire::FileRegistryStorageProfile{
+ wire::FileRegistryStorageProfile{name:v.definition.name.clone(),storage_type:v.definition.storage_type.as_u8().into(),bucket:v.definition.bucket.clone(),prefix:v.definition.prefix.clone(),endpoint:v.definition.endpoint.clone(),region:v.definition.region.clone(),options:v.definition.options.iter().map(|(key,value)|wire::FileRegistryStorageProfileOption{key:key.clone(),value:value.clone()}).collect(),incarnation_id:v.incarnation_id.to_vec(),revision:v.revision}
+}
+fn wire_cut(applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue)->wire::FileRegistryCut{
+ wire::FileRegistryCut{applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)}),observed_at:Some(wire_time(observed))}
+}
+fn decode_file_query(query:wire::read_file_registry_request::Query)->Result<FileRegistryQuery,Status>{
+ use wire::read_file_registry_request::Query as Q;
+ let space_type=|value:u32|match value{1=>Ok(FileSpaceType::Volume),2=>Ok(FileSpaceType::Stage),_=>Err(invalid("exact file space type"))};
+ Ok(match query{
+  Q::FileSpaceById(v)=>{let id:[u8;16]=v.file_space_id.try_into().map_err(|_|invalid("exact file space identity"))?;if id==[0;16]{return Err(invalid("zero file space identity"))}FileRegistryQuery::FileSpaceById{file_space_id:id}},
+  Q::FileSpaceByName(v)=>{let t=space_type(v.space_type)?;meta_protocol::source_file_model::file_space_name_key(1,t,&v.catalog,&v.schema,&v.name).map_err(|_|invalid("exact file space name"))?;FileRegistryQuery::FileSpaceByName{space_type:t,catalog:v.catalog,schema:v.schema,name:v.name}},
+  Q::ListFileSpaces(v)=>{let t=space_type(v.space_type)?;for value in [&v.catalog,&v.schema].into_iter().flatten(){if value.is_empty()||value.chars().count()>meta_protocol::source_file_model::MAX_FILE_SPACE_NAME_CHARS||value.chars().any(|c|c=='\0'||c.is_control()){return Err(invalid("exact file space list filter"))}}FileRegistryQuery::ListFileSpaces{space_type:t,catalog:v.catalog,schema:v.schema}},
+  Q::StorageProfileCurrent(v)=>{meta_protocol::source_file_model::storage_profile_current_key(1,&v.name).map_err(|_|invalid("exact storage profile name"))?;FileRegistryQuery::StorageProfileCurrent{name:v.name}},
+  Q::StorageProfileRevision(v)=>{let id:[u8;16]=v.incarnation_id.try_into().map_err(|_|invalid("exact storage profile incarnation"))?;if id==[0;16]||v.revision==0{return Err(invalid("exact storage profile revision"))}meta_protocol::source_file_model::storage_profile_key(1,&v.name,&id,v.revision).map_err(|_|invalid("exact storage profile revision key"))?;FileRegistryQuery::StorageProfileRevision{name:v.name,incarnation_id:id,revision:v.revision}},
+  Q::ListStorageProfiles(_)=>FileRegistryQuery::ListStorageProfiles,
+ })
 }
 fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceipt,ReadFailure>{
  use wire::source_authority_mutation_receipt::Outcome as O;
@@ -55,6 +76,8 @@ fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceip
  SourceOutcome::Qualified{stable_scope_sha256,native_acceptance_sha256,frame_authority_sha256}=>O::Qualified(wire::SourceQualifiedOutcome{stable_scope_sha256:stable_scope_sha256.to_vec(),native_acceptance_sha256:native_acceptance_sha256.to_vec(),frame_authority_sha256:frame_authority_sha256.to_vec()}),
  SourceOutcome::CatalogConfigProgress{action,phase,transfer_sha256}=>O::CatalogConfigProgress(wire::SourceCatalogConfigProgressOutcome{action:Some(action.into()),phase:Some(phase.into()),transfer_sha256:transfer_sha256.to_vec()}),
  SourceOutcome::ManagedFormat{format,action,journal_sha256,head_sha256,effect_state_sha256}=>O::ManagedFormat(wire::ManagedFormatOutcome{format:format.tag().into(),action:Some(action.into()),journal_sha256:journal_sha256.to_vec(),head_sha256:head_sha256.to_vec(),effect_state_sha256:effect_state_sha256.map(|h|h.to_vec())}),
+ SourceOutcome::FileSpace{action,space,changed}=>O::FileSpace(wire::SourceFileSpaceOutcome{action:action.into(),space:space.as_deref().map(wire_file_space),changed}),
+ SourceOutcome::StorageProfile{action,profile,changed}=>O::StorageProfile(wire::SourceStorageProfileOutcome{action:action.into(),profile:profile.as_deref().map(wire_storage_profile),changed}),
  SourceOutcome::NativeProofPolicyQualified{policy_sha256,exclusive_namespace_sha256,custody_root_sha256}=>O::NativeProofPolicyQualified(wire::NativeProofPolicyQualifiedOutcome{policy_sha256:policy_sha256.to_vec(),exclusive_namespace_sha256:exclusive_namespace_sha256.to_vec(),custody_root_sha256:custody_root_sha256.to_vec()}),
  SourceOutcome::CatalogConfigQualified{..}|SourceOutcome::BootstrapPage{..}|SourceOutcome::BootstrapComplete{..}=>return Err(ReadFailure::PermissionDenied)
  };
@@ -254,6 +277,23 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   }.await.unwrap_or_else(|e|wire::ReadSourceCatalogAclResponse{result:Some(R::Unavailable(failure(e)))});
   Ok(Response::new(result))
  }
+ async fn read_file_registry(&self,request:Request<wire::ReadFileRegistryRequest>)->Result<Response<wire::ReadFileRegistryResponse>,Status>{
+  use wire::read_file_registry_response::Result as R;
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let w=request.into_inner();let target=route(required(w.route,"exact file registry route")?)?;let absolute=time(required(w.absolute_deadline,"file registry deadline")?)?;
+  let query=decode_file_query(required(w.query,"exact file registry query")?)?;
+  let route_for_response=wire_route(target.clone());
+  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_file_registry(target,query,certificate,d,self.clock.clone()).await?;let cut=wire_cut(v.applied,v.observed);
+   Ok(match v.observation{
+    FileRegistryObservation::FileSpace(Some(space))=>R::FileSpace(wire::FileRegistryFileSpaceObservation{space:Some(wire_file_space(&space)),cut:Some(cut)}),
+    FileRegistryObservation::FileSpace(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
+    FileRegistryObservation::FileSpaces(spaces)=>R::FileSpaces(wire::FileRegistryFileSpaceListObservation{spaces:spaces.iter().map(wire_file_space).collect(),cut:Some(cut)}),
+    FileRegistryObservation::StorageProfile(Some(profile))=>R::StorageProfile(wire::FileRegistryStorageProfileObservation{profile:Some(wire_storage_profile(&profile)),cut:Some(cut)}),
+    FileRegistryObservation::StorageProfile(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
+    FileRegistryObservation::StorageProfiles(profiles)=>R::StorageProfiles(wire::FileRegistryStorageProfileListObservation{profiles:profiles.iter().map(wire_storage_profile).collect(),cut:Some(cut)}),
+   })
+  }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadFileRegistryResponse{result:Some(result),route:Some(route_for_response)}))
+ }
  async fn register_original_source_task(&self,request:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
   use wire::source_authority_mutation_response::Result as R;
   use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding},
@@ -324,14 +364,17 @@ use std::{convert::Infallible,task::{Context,Poll}};
 use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
 use wire::source_authority_service_server::{SourceAuthorityService as SourceRpc,SourceAuthorityServiceServer};
 const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const FILE_REGISTRY_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFileRegistry";
 const SQL_SESSION_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
 const CATALOG_ACL_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceCatalogAcl";
 const REGISTER_TASK_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES:usize=16*1024;
-pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,catalog_acl:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
-impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone(),catalog_acl:self.catalog_acl.clone(),register:self.register.clone()}}}
+const FILE_REGISTRY_REPLY_BYTES:usize=4*1024*1024+64*1024;
+pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,file_registry:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,catalog_acl:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
+impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),file_registry:self.file_registry.clone(),source:self.source.clone(),catalog_acl:self.catalog_acl.clone(),register:self.register.clone()}}}
 impl<T:SourceRpc> SourceAuthorityTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
  ordinary:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
+ file_registry:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(FILE_REGISTRY_REPLY_BYTES),
  source:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
  catalog_acl:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
  register:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES).max_encoding_message_size(ORDINARY_BYTES),
@@ -340,7 +383,7 @@ impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'stat
 impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
- fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==CATALOG_ACL_READ_PATH{self.catalog_acl.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==FILE_REGISTRY_READ_PATH{self.file_registry.call(req)}else if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==CATALOG_ACL_READ_PATH{self.catalog_acl.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
 }
 #[cfg(test)]mod transport_tests{
  use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
@@ -354,6 +397,7 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
  async fn read_source_catalog_acl(&self,_:Request<wire::ReadSourceCatalogAclRequest>)->Result<Response<wire::ReadSourceCatalogAclResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceCatalogAclResponse{result:None}))}
  async fn register_original_source_task(&self,_:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::SourceAuthorityMutationResponse{result:None}))}
+ async fn read_file_registry(&self,_:Request<wire::ReadFileRegistryRequest>)->Result<Response<wire::ReadFileRegistryResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
  }
  #[tokio::test]async fn source_self_actor_ordinary_limit_precedes_generated_handler(){
   let entered=Arc::new(AtomicUsize::new(0));let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let(stop,stopped)=oneshot::channel();

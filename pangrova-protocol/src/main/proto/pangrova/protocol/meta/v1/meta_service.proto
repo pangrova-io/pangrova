@@ -2032,6 +2032,7 @@ service SourceAuthorityService {
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
 }
 message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
 message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
@@ -2042,6 +2043,8 @@ message SourceCatalogOperationIntent { bytes canonical_original_body = 1; }
 message SourcePrepareOperationIntent { bytes canonical_original_body = 1; }
 message SourceStageOperationIntent { bytes canonical_original_body = 1; }
 message SourceTaskOperationIntent { bytes canonical_original_body = 1; }
+message SourceFileSpaceOperationIntent { bytes canonical_original_body = 1; }
+message SourceStorageProfileOperationIntent { bytes canonical_original_body = 1; }
 message OriginalTaskFrameReference {
   uint32 provider = 1; // 1 = S3, 2 = OSS; no other provider.
   bytes scope_sha256 = 2;
@@ -2087,6 +2090,8 @@ message SourceAuthorityMutationRequest {
     SourceTaskOperationIntent task = 18;
     SourceQualificationOperationIntent qualify = 19;
     ManagedFormatOperationIntent managed_format = 20;
+    SourceFileSpaceOperationIntent file_space = 21;
+    SourceStorageProfileOperationIntent storage_profile = 22;
   }
 }
 message SourceAcceptedOutcome {
@@ -2168,6 +2173,47 @@ message NativeProofPolicyQualifiedOutcome {
   bytes exclusive_namespace_sha256 = 2;
   bytes custody_root_sha256 = 3;
 }
+message FileRegistryFileSpace {
+  bytes file_space_id = 1; // 16-byte stable namespace UUID
+  uint32 space_type = 2; // 1 = VOLUME, 2 = STAGE
+  string catalog = 3;
+  string schema = 4;
+  string name = 5;
+  bool external = 6;
+  string storage_profile = 7;
+  string location = 8;
+  string managed_root = 9;
+  bool directory_enabled = 10;
+  string comment = 11;
+  string owner = 12;
+  AnchorInstant created_at = 13;
+  AnchorInstant updated_at = 14;
+}
+message FileRegistryStorageProfileOption {
+  string key = 1;
+  string value = 2;
+}
+message FileRegistryStorageProfile {
+  string name = 1;
+  uint32 storage_type = 2; // 1 = LOCAL, 2 = S3, 3 = OSS, 4 = GCS, 5 = ADLS
+  string bucket = 3;
+  string prefix = 4;
+  string endpoint = 5;
+  string region = 6;
+  repeated FileRegistryStorageProfileOption options = 7;
+  bytes incarnation_id = 8; // 16-byte immutable incarnation UUID
+  uint64 revision = 9;
+}
+message SourceFileSpaceOutcome {
+  uint32 action = 1; // 1 = CREATE, 2 = ALTER, 3 = RENAME, 4 = DROP
+  optional FileRegistryFileSpace space = 2;
+  bool changed = 3;
+}
+message SourceStorageProfileOutcome {
+  uint32 action = 1; // 1 = CREATE_IF_ABSENT, 2 = UNREGISTER
+  optional FileRegistryStorageProfile profile = 2;
+  bool changed = 3;
+}
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -2188,6 +2234,8 @@ message SourceAuthorityMutationReceipt {
     SourceCatalogConfigProgressOutcome catalog_config_progress = 21;
     ManagedFormatOutcome managed_format = 22;
     NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
+    SourceFileSpaceOutcome file_space = 24;
+    SourceStorageProfileOutcome storage_profile = 25;
   }
 }
 message SourceAuthorityEntered {
@@ -3107,3 +3155,67 @@ message ReadTaskWindowResponse {
     TaskWindowKnownAbsent absent = 3;
   }
 }
+
+message ReadFileRegistryRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  oneof query {
+    FileRegistryFileSpaceById file_space_by_id = 10;
+    FileRegistryFileSpaceByName file_space_by_name = 11;
+    FileRegistryListFileSpaces list_file_spaces = 12;
+    FileRegistryStorageProfileCurrent storage_profile_current = 13;
+    FileRegistryStorageProfileRevision storage_profile_revision = 14;
+    FileRegistryListStorageProfiles list_storage_profiles = 15;
+  }
+}
+message FileRegistryFileSpaceById { bytes file_space_id = 1; }
+message FileRegistryFileSpaceByName {
+  uint32 space_type = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+}
+message FileRegistryListFileSpaces {
+  uint32 space_type = 1;
+  optional string catalog = 2;
+  optional string schema = 3;
+}
+message FileRegistryStorageProfileCurrent { string name = 1; }
+message FileRegistryStorageProfileRevision {
+  string name = 1;
+  bytes incarnation_id = 2;
+  uint64 revision = 3;
+}
+message FileRegistryListStorageProfiles {}
+message FileRegistryCut {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+}
+message ReadFileRegistryResponse {
+  oneof result {
+    FileRegistryFileSpaceObservation file_space = 1;
+    FileRegistryFileSpaceListObservation file_spaces = 2;
+    FileRegistryStorageProfileObservation storage_profile = 3;
+    FileRegistryStorageProfileListObservation storage_profiles = 4;
+    FileRegistryMissing missing = 5;
+    SourceAuthorityUnavailable unavailable = 6;
+  }
+  ReadRoute route = 7; // exact selected source route echoed for client binding
+}
+message FileRegistryFileSpaceObservation {
+  FileRegistryFileSpace space = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryFileSpaceListObservation {
+  repeated FileRegistryFileSpace spaces = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryStorageProfileObservation {
+  FileRegistryStorageProfile profile = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryStorageProfileListObservation {
+  repeated FileRegistryStorageProfile profiles = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryMissing { FileRegistryCut cut = 1; }
