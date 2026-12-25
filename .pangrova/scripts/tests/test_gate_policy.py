@@ -1522,7 +1522,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         body, aggregate = self.workflow.split('  validation:\n', 1)
         jobs = re.findall(r'^  ([a-z][a-z0-9-]*):$', body.split('\njobs:\n', 1)[1], re.MULTILINE)
         needs = re.search(r'needs: \[([^\]]+)\]', aggregate).group(1)
+        # The sole explicitly non-qualifying job runs after the mandatory
+        # benchmark aggregate and cannot delay or supply its result. Every
+        # other direct job is still mandatory and checked missing below.
+        optional = 'jmh-instability-diagnostics'
+        self.assertEqual(jobs.count(optional), 1)
+        diagnostic = body.split('  ' + optional + ':\n', 1)[1].split('  lint:', 1)[0]
+        self.assertIn('needs: [jmh-benchmarks, jmh-harnesses]', diagnostic)
+        self.assertRegex(diagnostic, r'(?m)^    continue-on-error: true$')
+        jobs.remove(optional)
         self.assertCountEqual([name.strip() for name in needs.split(',')], jobs)
+        self.assertNotIn(optional, aggregate)
         concurrency = body.split('\nconcurrency:\n', 1)[1].split('\nenv:\n', 1)[0]
         main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
         self.assertIn(main_push + " && format('{0}-{1}-latest', github.workflow, github.ref)", concurrency)
