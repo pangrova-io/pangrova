@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -119,10 +120,21 @@ public final class PaimonRowConverter {
     private GenericMap toMap(Object value, MapType type, String column) {
         Map<?, ?> entries = (Map<?, ?>) value;
         Map<Object, Object> converted = new LinkedHashMap<>(entries.size());
+        // The SDK requires byte[] keys, but Java arrays use reference equality. Track
+        // binary content separately without changing the keys passed to the native writer.
+        Map<Object, Object> binaryKeys = switch (type.getKeyType().getTypeRoot()) {
+            case BINARY, VARBINARY -> new HashMap<>(entries.size());
+            default -> null;
+        };
         for (Map.Entry<?, ?> entry : entries.entrySet()) {
-            ExactValueCoercion.putUniqueMapEntry(converted,
-                    convertValue(entry.getKey(), type.getKeyType(), column + "[key]"),
-                    convertValue(entry.getValue(), type.getValueType(), column + "[value]"), column);
+            Object key = convertValue(entry.getKey(), type.getKeyType(), column + "[key]");
+            Object convertedValue = convertValue(entry.getValue(), type.getValueType(), column + "[value]");
+            if (binaryKeys != null && key instanceof byte[] bytes) {
+                ExactValueCoercion.putUniqueMapEntry(binaryKeys, ByteBuffer.wrap(bytes), null, column);
+                converted.put(key, convertedValue);
+            } else {
+                ExactValueCoercion.putUniqueMapEntry(converted, key, convertedValue, column);
+            }
         }
         return new GenericMap(converted);
     }
