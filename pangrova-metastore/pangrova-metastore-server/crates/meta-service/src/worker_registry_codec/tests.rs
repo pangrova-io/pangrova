@@ -43,11 +43,11 @@ fn registration_wire_roundtrip_preserves_disabled_endpoints_and_capabilities() {
     let mut original = capabilities();
     original.stage = None;
     original.copy_tls_port = 0;
-    let encoded = wr(original.clone()).encode_to_vec();
+    let encoded = encode_registration(original.clone()).encode_to_vec();
     let decoded = wire::WorkerRegistration::decode(encoded.as_slice()).unwrap();
     assert_eq!((decoded.result_port, decoded.copy_tls_port), (Some(0), Some(0)));
     assert_eq!(decoded.cdc_ingest_supported, Some(false));
-    assert!(registration(decoded).unwrap() == original);
+    assert!(decode_registration(decoded).unwrap() == original);
 }
 
 #[test]
@@ -55,38 +55,38 @@ fn explicit_zero_is_not_a_substitute_for_a_missing_field_or_an_overflow() {
     let mut original = capabilities();
     original.stage = None;
     original.copy_tls_port = 0;
-    let valid = wr(original);
+    let valid = encode_registration(original);
     let mut missing_result = valid.clone();
     missing_result.result_port = None;
-    assert_invalid(registration(missing_result));
+    assert_invalid(decode_registration(missing_result));
     let mut missing_copy = valid.clone();
     missing_copy.copy_tls_port = None;
-    assert_invalid(registration(missing_copy));
+    assert_invalid(decode_registration(missing_copy));
     let mut missing_cdc = valid.clone();
     missing_cdc.cdc_ingest_supported = None;
-    assert_invalid(registration(missing_cdc));
+    assert_invalid(decode_registration(missing_cdc));
     let mut highest = valid;
     highest.result_port = Some(u32::from(u16::MAX));
-    assert_eq!(registration(highest.clone()).unwrap().result_port, u16::MAX);
+    assert_eq!(decode_registration(highest.clone()).unwrap().result_port, u16::MAX);
     highest.result_port = Some(u32::from(u16::MAX) + 1);
-    assert_invalid(registration(highest));
+    assert_invalid(decode_registration(highest));
 }
 
 #[test]
 fn unknown_modes_and_mismatched_shuffle_fields_are_not_defaulted() {
-    let original = wr(capabilities());
+    let original = encode_registration(capabilities());
     let mut unknown_stage = original.clone();
     unknown_stage.stage.as_mut().unwrap().mode = i32::MAX;
-    assert_invalid(registration(unknown_stage));
+    assert_invalid(decode_registration(unknown_stage));
     let mut unknown_shuffle = original.clone();
     unknown_shuffle.shuffle.as_mut().unwrap().mode = i32::MAX;
-    assert_invalid(registration(unknown_shuffle));
+    assert_invalid(decode_registration(unknown_shuffle));
     let mut missing_remote_provider = original.clone();
     missing_remote_provider.shuffle.as_mut().unwrap().provider = None;
-    assert_invalid(registration(missing_remote_provider));
+    assert_invalid(decode_registration(missing_remote_provider));
     let mut unexpected_provider = original;
     unexpected_provider.shuffle.as_mut().unwrap().mode = wire::worker_shuffle_deployment::Mode::Local as i32;
-    assert_invalid(registration(unexpected_provider));
+    assert_invalid(decode_registration(unexpected_provider));
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn original_register_bytes_decode_to_the_same_intent_and_digest() {
         route: Some(wire_route(route.clone())), operation_id: intent.operation_id.clone(),
         intent_sha256: digest.to_vec(), absolute_deadline: Some(wire_time(intent.absolute_deadline)),
         action: Some(wire::worker_mutation_request::Action::Register(wire::RegisterWorker {
-            registration: Some(wr(original)), lease_millis: Some(10_000),
+            registration: Some(encode_registration(original)), lease_millis: Some(10_000),
         })),
     };
     let bytes = request.encode_to_vec();
