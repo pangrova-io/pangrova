@@ -54,7 +54,7 @@ final class PostgresReadPolicySnapshot extends JdbcPolicyStoreBase {
                    p.policy_id, p.policy_name, p.filter_expression, p.priority,
                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
             FROM row_policy p CROSS JOIN policy_scope t
-            WHERE p.enabled AND (p.table_id=t.table_id OR (p.table_id IS NULL
+            WHERE p.enabled AND (p.table_id=t.table_id OR ((p.table_id IS NULL OR t.table_id IS NULL)
                 AND p.catalog_name=t.catalog_name AND p.schema_name=t.schema_name AND p.table_name=t.table_name))
             UNION ALL
             SELECT t.target_ordinal, 2, m.table_id, NULL, NULL, NULL, NULL, NULL, NULL,

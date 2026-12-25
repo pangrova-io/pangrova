@@ -15,7 +15,8 @@ public interface IdentityRowPolicyStore extends RowPolicyStore {
 
     /**
      * Reads enabled policies for the captured identity and unbound policies at the current name
-     * in one snapshot. A null identity returns only the unbound policies.
+     * in one snapshot. Without an identity, returns all enabled policies at the exact name.
+     * That evidence may deny an operation; it must never authorize a replacement table.
      */
     List<RowPolicy> getPoliciesForCurrentTable(String catalog, String schema, String table, UUID tableId);
 }

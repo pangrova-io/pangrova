@@ -84,7 +84,8 @@ class PostgresReadPolicySnapshotTest {
         var external = readPolicies.read(Set.of(orders)).get(orders);
         assertThat(external.identity()).isEmpty();
         assertThat(external.bindings()).isEmpty();
-        assertThat(external.rows()).extracting(RowPolicy::filterExpression).containsExactly("id > 20");
+        assertThat(external.rows()).extracting(RowPolicy::filterExpression)
+                .containsExactlyInAnyOrder("id > 10", "id > 20");
         assertThat(external.masks()).isEqualTo(managed.masks());
         assertThat(batch.get(absent).identity()).isEmpty();
         assertThat(batch.get(absent).rows()).isEmpty();
