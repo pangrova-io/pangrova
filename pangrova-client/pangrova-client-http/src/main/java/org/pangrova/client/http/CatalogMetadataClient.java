@@ -10,6 +10,7 @@ import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
 import org.pangrova.filesystem.api.profile.StorageLocationUri;
 
 import java.nio.charset.StandardCharsets;
@@ -428,12 +429,23 @@ public final class CatalogMetadataClient {
         String writeDefault = row.value(3) == null ? null : string(row, 3);
         Object value = row.value(2);
         if (value == null) return new ExtendedColumnDescription(name, type, null, writeDefault);
-        if (!(value instanceof String storage) || !"STRUCT".equals(type)) throw CatalogMetadataPlan.invalid();
+        if (!(value instanceof String storage) || !fileRowDeclaration(name, type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
             case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED, writeDefault);
             case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL, writeDefault);
             default -> throw CatalogMetadataPlan.invalid();
         };
+    }
+
+    private static boolean fileRowDeclaration(String name, String type) {
+        // A connector without a parameterized declaration may publish only the STRUCT family.
+        if ("STRUCT".equals(type)) return true;
+        try {
+            // ROW and MAP both use JDBC OTHER; classify only the fully parsed canonical declaration.
+            return CanonicalTypeDeclarations.describe(name, type).sqlTypeName().startsWith("ROW(");
+        } catch (IllegalArgumentException invalidDeclaration) {
+            return false;
+        }
     }
 
     private static String text(ResultCursor row, int index) {

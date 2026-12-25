@@ -479,6 +479,7 @@ class CatalogMetadataClientFlightTest {
         private volatile boolean leaveOpen;
         private volatile boolean failAfterStream;
         private volatile boolean wrongSchema;
+        volatile Data extendedDescribeOverride;
         private volatile boolean emptyFileSpaces;
         private volatile boolean emptyTableControls;
         volatile boolean failNativeRelation;
@@ -569,7 +570,8 @@ class CatalogMetadataClientFlightTest {
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\"" -> new Data(List.of("column_name", "data_type"),
                         List.of(List.of("id", "BIGINT"), List.of("media", "STRUCT")));
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\" EXTENDED" ->
-                    new Data(List.of("column_name", "data_type", "file_storage", "write_default"),
+                    extendedDescribeOverride != null ? extendedDescribeOverride
+                            : new Data(List.of("column_name", "data_type", "file_storage", "write_default"),
                             List.of(java.util.Arrays.asList("id", "BIGINT", null, "42"),
                                     java.util.Arrays.asList("media", "STRUCT", "MANAGED", null),
                                     java.util.Arrays.asList("label", "VARCHAR", null, "")));
