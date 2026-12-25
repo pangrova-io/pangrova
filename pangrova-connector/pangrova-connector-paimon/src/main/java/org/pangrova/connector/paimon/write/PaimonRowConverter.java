@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon.write;
 import org.pangrova.batch.api.reader.ReadableBatch;
 import org.pangrova.batch.api.reader.ColumnOrdinalIndex;
 import org.pangrova.connector.api.write.ExactValueCoercion;
+import org.pangrova.protocol.substrait.generated.GeneratedTypeLayoutNaming;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.data.BinaryString;
@@ -130,9 +131,17 @@ public final class PaimonRowConverter {
         List<DataField> nestedFields = type.getFields();
         GenericRow converted = new GenericRow(nestedFields.size());
         if (value instanceof Map<?, ?> entries) {
+            // Arrow's StructVector exposes computed ROW positions as generated names.
+            // Use that shape only when exact named binding does not apply.
+            boolean named = hasNamedMembers(entries, nestedFields);
+            if (!named && !hasCanonicalPositions(entries, nestedFields.size())) {
+                throw new IllegalArgumentException(
+                        "Paimon ROW source fields do not match target names or canonical positions in " + column);
+            }
             for (int i = 0; i < nestedFields.size(); i++) {
                 DataField field = nestedFields.get(i);
-                converted.setField(i, convertValue(entries.get(field.name()), field.type(),
+                String source = named ? field.name() : GeneratedTypeLayoutNaming.anonymousComputedField(i);
+                converted.setField(i, convertValue(entries.get(source), field.type(),
                         column + "." + field.name()));
             }
         } else {
@@ -143,6 +152,30 @@ public final class PaimonRowConverter {
             }
         }
         return converted;
+    }
+
+    private static boolean hasNamedMembers(Map<?, ?> source, List<DataField> fields) {
+        int found = 0;
+        for (DataField field : fields) {
+            if (source.containsKey(field.name())) {
+                found++;
+            } else if (!field.type().isNullable()) {
+                return false;
+            }
+        }
+        return found == source.size();
+    }
+
+    private static boolean hasCanonicalPositions(Map<?, ?> source, int fieldCount) {
+        if (source.size() != fieldCount) {
+            return false;
+        }
+        for (int i = 0; i < fieldCount; i++) {
+            if (!source.containsKey(GeneratedTypeLayoutNaming.anonymousComputedField(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static BinaryString toBinaryString(Object value) {
