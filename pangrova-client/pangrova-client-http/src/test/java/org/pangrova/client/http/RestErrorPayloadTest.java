@@ -12,6 +12,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -74,6 +75,35 @@ class RestErrorPayloadTest {
                     .isInstanceOf(PangrovaProtocolException.class)
                     .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
                             .isEqualTo("UNEXPECTED_HTTP_STATUS"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void catalogListingDoesNotFlattenNestedNamespaces() throws Exception {
+        var response = new AtomicReference<>("{\"namespaces\":[[\"lake\"],[\"read-only\"]]}");
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/namespaces", exchange -> {
+            try (exchange) {
+                byte[] payload = response.get().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        });
+        server.start();
+        try (var client = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(server.getAddress().getPort()).retryPolicy(RetryPolicy.NONE).build()) {
+            assertThat(client.listCatalogs()).containsExactly("lake", "read-only");
+            response.set("{\"namespaces\":[[\"lake\"],[\"other\",\"bronze\"]]}");
+            assertThatThrownBy(client::listCatalogs)
+                    .isInstanceOfSatisfying(PangrovaProtocolException.class, error -> {
+                        assertThat(error.errorCode()).isEqualTo("INVALID_CATALOG_METADATA_RESPONSE");
+                        assertThat(error.httpStatusCode()).isEqualTo(200);
+                    });
+            response.set("{\"namespaces\":[]}");
+            assertThat(client.listCatalogs()).isEmpty();
         } finally {
             server.stop(0);
         }
