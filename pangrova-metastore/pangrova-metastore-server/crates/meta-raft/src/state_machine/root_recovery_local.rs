@@ -150,7 +150,7 @@ fn read_root_authority(inner:&Inner,view:&ReadView<'_>,selected:&Selected,placem
   expires_at=expires_at.min(selected_roster.minimum_expiry).min(floor.effective_deadline());for g in &selected_roster.grants{scope_grants.push(GrantFact{identity:SnapshotGrantIdentity{route:g.route.clone(),actor:g.actor.clone(),credential_sha256:g.credential,revision:g.revision,sha256:g.sha256},issued:g.issued,target:g.target.clone()});}
   floor_roster=Some(selected_roster);selected_floor=Some(floor);
  }else{
- let grants_ok=if released_floor||known_ack_recovery{meta_state_machine::require_floor_read_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,&mut grant_rows)?}else{meta_state_machine::require_capture_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,target,&mut grant_rows)?};
+ let grants_ok=if released_floor||known_ack_recovery{meta_state_machine::require_floor_read_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,target,&mut grant_rows)?}else{meta_state_machine::require_capture_grants(view,selected.generation,applied,&route,now,clock_floor,&authority,&anchor,&role,&facts,ready.ready_at,target,&mut grant_rows)?};
  if !grants_ok{return Err(err("root recovery exact current all-voter grant unavailable"))}
  for ((_,raw),member) in grant_rows.into_iter().zip(facts.group.replica_nodes.iter().filter(|n|n.voter)){
   let cell=RecoveryGrantSlots::decode(&raw).map_err(err)?;let version=cell.current.as_ref().ok_or_else(||err("root selected grant absent"))?;let grant=&version.record;

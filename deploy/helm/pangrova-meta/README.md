@@ -15,11 +15,32 @@ qualification or cutover mechanism**.
   `/usr/local/bin/meta-server`, a POSIX shell, `install`, `cat`, and `wc`.
   The chart does not invent an image or build/sign a binary. Image construction,
   release attestation and actual host wiring remain separate acceptance work.
-- An explicit one-, three-, or five-voter topology. One voter requires
-  `allowSingleVoter: true` and is development/edge only. Three or five voters
-  require separate Kubernetes nodes, independent persistent storage, and
-  appropriately separated storage/failure domains. Pod labels and names are
-  routing/scheduling details, **not** signed membership or process identity.
+- An explicit one-, three-, or five-voter topology for one homogeneous host
+  profile per release: `profile: root` (default) or `profile: remote`. One
+  release may not mix profiles because its PDB and NetworkPolicy select one
+  group. One voter requires `allowSingleVoter: true` and is
+  development/edge only. Three or five voters require separate Kubernetes
+  nodes, independent persistent storage, and appropriately separated
+  storage/failure domains. Pod labels and names are routing/scheduling
+  details, **not** signed membership or process identity.
+- For `profile: remote` (standalone non-root target-group hosts), the voter
+  credential Secret contains exactly `config.json`, `group-id.hex`,
+  `process-incarnation.hex`, `peer-ca.pem`, `peer-cert.pem`, `peer-key.pem`.
+  The leader's non-root target config already names `authority.kind: remote`,
+  its pinned `root_seeds`, and `operator_signer_sha256_hex`; no root user,
+  provider-admin or backup-provider credentials are mounted and no user
+  listener port is exposed. Modes are `serve`, `fresh-target` and
+  `resume-target`. `fresh-target` and `resume-target` additionally require
+  `bootstrapTargetSecret` (a Secret separate from credentials) with keys
+  `signed-target-bootstrap`, `root-created-term`, `root-created-node` and
+  `root-created-index`; the chart passes the decimal term/node/index as the
+  exact `meta-server` arguments and fails closed on malformed values. Because
+  these hosts have no root voter in the release, `rootPeers.cidrs` (explicit
+  host `/32` or `/128` only) and `rootPeers.port` are required and admit only
+  the root peer host endpoints for both the activation witness ingress and
+  root-seed egress. Root-profile releases reject `rootPeers` and remote-profile
+  releases reject provider CIDRs/callback selectors; qualify the actual CNI
+  source/destination addresses before use.
 - One unique per-voter credentials Secret. The operator must prepare the
   exact existing Rust `OperatorConfig` JSON and original issued
   process-incarnation and peer/user/admin certificate/key files. Reference
@@ -38,6 +59,8 @@ qualification or cutover mechanism**.
   `fresh-root` and `resume-root` require the actual immutable original
   signed manifest, canonical genesis, operator public key, and independently provisioned public signer
   hash in the immutable approved Helm input (never from the manifest Secret); the chart does not create or automatically re-sign them.
+  Remote-profile `fresh-target`/`resume-target` use the separate
+  `bootstrapTargetSecret` layout above and never mount root bootstrap inputs.
   `root-recover` is explicit recovery, never an automatic fallback.
   Fresh/resume inputs reside in separate named immutable bootstrap Secrets.
   The operator must switch to ordinary serve only after actual committed
@@ -73,7 +96,8 @@ service. A listening socket or `--version` is not cluster readiness.
 Helm 1/3/5 render checks (Python 3 and PyYAML). It does not install a chart
 or contact a Kubernetes cluster. It tests exact role topology, unique
 credential Secrets, independent PVCs, majority protection, peer-only
-routing, strict explicit mode/qualification and rejected unsafe inputs.
+routing, strict explicit mode/qualification, the standalone remote-only
+profile input/target secret layout and rejected unsafe inputs.
 The local test pin is official Helm v3.22.2 linux-amd64 SHA-256
 `ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd`
 ([official release](https://github.com/helm/helm/releases/tag/v3.22.2)).

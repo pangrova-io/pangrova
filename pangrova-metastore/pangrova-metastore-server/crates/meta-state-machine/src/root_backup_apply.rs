@@ -116,8 +116,8 @@ pub fn require_capture_grants(view:&ReadView<'_>,generation:u64,previous:Persist
  require_grants(view,generation,previous,route,clock,floor,actor,anchor,role,facts,ready_at,captured,true,selected)
 }
 #[allow(clippy::too_many_arguments)]
-pub fn require_floor_read_grants(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&MetaScopeRoute,clock:InstantValue,floor:InstantValue,actor:&ArchiveAuthority,anchor:&AnchorState,role:&SnapshotArchiveAdminRole,facts:&RootAdminFacts,ready_at:PersistedLogId,selected:&mut Vec<(Vec<u8>,Vec<u8>)>)->io::Result<bool>{
- require_grants(view,generation,previous,route,clock,floor,actor,anchor,role,facts,ready_at,previous,false,selected)
+pub fn require_floor_read_grants(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&MetaScopeRoute,clock:InstantValue,floor:InstantValue,actor:&ArchiveAuthority,anchor:&AnchorState,role:&SnapshotArchiveAdminRole,facts:&RootAdminFacts,ready_at:PersistedLogId,incoming:PersistedLogId,selected:&mut Vec<(Vec<u8>,Vec<u8>)>)->io::Result<bool>{
+ require_grants(view,generation,previous,route,clock,floor,actor,anchor,role,facts,ready_at,incoming,false,selected)
 }
 #[allow(clippy::too_many_arguments)]
 fn require_grants(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&MetaScopeRoute,clock:InstantValue,floor:InstantValue,actor:&ArchiveAuthority,anchor:&AnchorState,role:&SnapshotArchiveAdminRole,facts:&RootAdminFacts,ready_at:PersistedLogId,captured:PersistedLogId,initial:bool,selected:&mut Vec<(Vec<u8>,Vec<u8>)>)->io::Result<bool>{

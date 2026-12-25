@@ -112,6 +112,11 @@ defines the release target. The [operator configuration model](https://github.co
 defines the accepted fields. Containers use the same executable and authority
 contract; the [isolated Helm candidate](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/deploy/helm/pangrova-meta/README.md)
 is an alternative packaging surface, not a dependency or proof of readiness.
+Its `remote` host profile ships the exact non-root `group-id.hex`/peer-TLS
+secret layout, `fresh-target`/`resume-target` signed-target bootstrap input
+layout and explicit root-peer network allowlist, while keeping root and
+remote profiles in separate releases.
+
 
 ## Decide whether the requested profile fits
 

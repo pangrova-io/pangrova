@@ -7,12 +7,22 @@ allowSingleVoter: false
 operatorSignerSha256Hex: ""
 # Each voter has a unique, explicitly issued credential/config Secret.
 # No cluster membership or process identity is derived from a Pod ordinal.
-# mode: serve, fresh-root, resume-root, root-recover (explicit operator choice).
+# profile: root (default) or remote for standalone non-root target-group hosts.
+# mode: root serve, fresh-root, resume-root, root-recover; remote serve,
+# fresh-target, resume-target (explicit operator choice).
+# fresh/resume-target also require bootstrapTargetSecret with the signed target
+# bootstrap and decimal root-created term/node/index inputs.
 voters: []
 # Every provider destination must be explicitly admitted at network layer.
+# Used only by root profile releases.
 provider:
   cidrs: []
   port: 443
+# Root peer hosts reachable by a standalone remote-only profile release.
+# Explicit host /32 or /128 entries only; required for profile: remote.
+rootPeers:
+  cidrs: []
+  port: 9402
 dns:
   namespace: kube-system
   podLabels:

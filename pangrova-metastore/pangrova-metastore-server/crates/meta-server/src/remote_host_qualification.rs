@@ -295,19 +295,22 @@ fn root_config(
 
 fn target_config(
     dir: &Path,
+    node_id: u64,
     peer: SocketAddr,
+    certificate_name: &str,
+    storage_name: &str,
     root_peer: SocketAddr,
     root_peer_leaf: [u8; 32],
     operator_pin: [u8; 32],
 ) -> OperatorConfig {
     let mut j = super::config_model::tests::fixture();
-    j["storage_root"] = serde_json::json!(dir.join("node-target"));
+    j["storage_root"] = serde_json::json!(dir.join(storage_name));
     j["cluster_incarnation_hex"] = serde_json::json!(hex(CLUSTER));
     j["peer_bind"] = serde_json::json!(peer.to_string());
     j["tls"] = serde_json::json!({
         "ca_pem": dir.join("ca.pem"),
-        "certificate_pem": dir.join("target-peer-0.pem"),
-        "private_key_pem": dir.join("target-peer-0.key")
+        "certificate_pem": dir.join(format!("{certificate_name}.pem")),
+        "private_key_pem": dir.join(format!("{certificate_name}.key"))
     });
     j["authority"] = serde_json::json!({
         "kind": "remote",
@@ -323,7 +326,7 @@ fn target_config(
         }]
     });
     j["groups"][0]["group_id_hex"] = serde_json::json!(hex(TARGET_GROUP));
-    j["groups"][0]["node_id"] = serde_json::json!(0);
+    j["groups"][0]["node_id"] = serde_json::json!(node_id);
     j["groups"][0]["storage_generation"] = serde_json::json!(1);
     j["groups"][0]["directory_component"] = serde_json::json!("group-data");
     j["host"]["max_groups"] = serde_json::json!(2);
@@ -338,9 +341,81 @@ fn target_config(
     j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
-    j["groups"][0]["raft"]["heartbeat_ms"] = serde_json::json!(5);
-    j["groups"][0]["raft"]["heartbeat_min_ms"] = serde_json::json!(1);
+    j["groups"][0]["raft"]["election_min_ms"] = serde_json::json!(500);
+    j["groups"][0]["raft"]["election_max_ms"] = serde_json::json!(1000);
+    j["groups"][0]["raft"]["heartbeat_ms"] = serde_json::json!(200);
+    j["groups"][0]["raft"]["heartbeat_min_ms"] = serde_json::json!(50);
     OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_pending_voter(
+    dir: PathBuf,
+    node: usize,
+    peers: Vec<SocketAddr>,
+    certificate_names: Vec<String>,
+    storage_names: Vec<String>,
+    processes: Vec<Vec<u8>>,
+    root_peer: SocketAddr,
+    root_peer_leaf: [u8; 32],
+    operator_pin: [u8; 32],
+    signed_path: PathBuf,
+    root_created: PersistedLogId,
+    clock: Arc<dyn TrustedReadClock>,
+    crypto: Arc<rustls::crypto::CryptoProvider>,
+) -> std::io::Result<runtime::PendingTargetHost> {
+    let config = target_config(
+        &dir,
+        node as u64,
+        peers[node],
+        &certificate_names[node],
+        &storage_names[node],
+        root_peer,
+        root_peer_leaf,
+        operator_pin,
+    )
+    .validate()
+    .unwrap();
+    runtime::start_pending_target(
+        config,
+        TARGET_GROUP,
+        &processes[node],
+        &signed_path,
+        root_created,
+        TargetStart::Fresh,
+        clock,
+        crypto,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_active_voter(
+    dir: PathBuf,
+    node: usize,
+    peers: Vec<SocketAddr>,
+    certificate_names: Vec<String>,
+    storage_names: Vec<String>,
+    processes: Vec<Vec<u8>>,
+    root_peer: SocketAddr,
+    root_peer_leaf: [u8; 32],
+    operator_pin: [u8; 32],
+    clock: Arc<dyn TrustedReadClock>,
+    crypto: Arc<rustls::crypto::CryptoProvider>,
+) -> std::io::Result<runtime::RemoteRunningHost> {
+    let config = target_config(
+        &dir,
+        node as u64,
+        peers[node],
+        &certificate_names[node],
+        &storage_names[node],
+        root_peer,
+        root_peer_leaf,
+        operator_pin,
+    )
+    .validate()
+    .unwrap();
+    runtime::start_remote_host(config, &processes[node], clock, crypto).await
 }
 
 async fn admin_channel(root: &Path, address: SocketAddr, cert_name: &str) -> Channel {
@@ -690,26 +765,43 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
 }
 
 
-#[test]
-fn actual_remote_host_startup_pending_activation_and_denials() {
+fn run_qualification<F, Fut>(name: &'static str, run: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
     std::thread::Builder::new()
-        .name("meta-remote-host-qualification".into())
+        .name(name.into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(8)
                 .thread_stack_size(64 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(actual_remote_host_startup_pending_activation_and_denials_inner());
+                .block_on(run());
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
+#[test]
+fn actual_remote_host_startup_pending_activation_and_denials() {
+    run_qualification("meta-remote-host-qualification-1v", || {
+        actual_remote_host_scenario_inner(1)
+    });
+}
+
+#[test]
+fn actual_three_voter_pending_target_activation_restart_and_denials() {
+    run_qualification("meta-remote-host-qualification-3v", || {
+        actual_remote_host_scenario_inner(3)
+    });
+}
+
+async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = std::env::temp_dir().join(format!(
         "pangrova-remote-host-qual-{}-{}",
@@ -724,15 +816,28 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
     let root_peer_leaf = pki::issue_cert(dir, "peer-0");
     let _root_user_leaf = pki::issue_cert(dir, "user-0");
     let provider_leaf = pki::issue_cert(dir, "provider");
-    let target_peer_leaf = pki::issue_cert(dir, "target-peer-0");
+    let target_cert_names: Vec<String> =
+        (0..voter_count).map(|node| format!("target-peer-{node}")).collect();
+    let target_leaves: Vec<[u8; 32]> = target_cert_names
+        .iter()
+        .map(|name| pki::issue_cert(dir, name))
+        .collect();
+    let target_processes: Vec<Vec<u8>> = (0..voter_count)
+        .map(|node| format!("target-proc-{node}").into_bytes())
+        .collect();
+    let target_storage_names: Vec<String> = (0..voter_count)
+        .map(|node| format!("node-target-{node}"))
+        .collect();
     let operator_pub = pki::operator_key(dir);
     let operator_pin: [u8; 32] = Sha256::digest(operator_pub).into();
     assert_eq!(pem_leaf(&dir.join("admin.pem")), admin_leaf);
-    assert_eq!(pem_leaf(&dir.join("target-peer-0.pem")), target_peer_leaf);
+    for (name, leaf) in target_cert_names.iter().zip(&target_leaves) {
+        assert_eq!(pem_leaf(&dir.join(format!("{name}.pem"))), *leaf);
+    }
 
-    let addrs = reserve_addrs(4);
-    let (root_peer, root_user, provider_addr, target_peer) =
-        (addrs[0], addrs[1], addrs[2], addrs[3]);
+    let addrs = reserve_addrs(3 + voter_count);
+    let (root_peer, root_user, provider_addr) = (addrs[0], addrs[1], addrs[2]);
+    let target_peers: Vec<SocketAddr> = addrs[3..].to_vec();
     let system_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let base = InstantValue {
         epoch_second: i64::try_from(system_now.as_secs()).unwrap(),
@@ -1090,22 +1195,24 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
     let target_descriptor = GroupDescriptor {
         cluster_incarnation: CLUSTER.to_vec(),
         group_id: TARGET_GROUP.to_vec(),
-        replica_nodes: vec![ReplicaNode {
-            placement: GroupPlacementIdentity {
-                cluster_incarnation: CLUSTER.to_vec(),
-                group_id: TARGET_GROUP.to_vec(),
-                node_id: 0,
-                storage_generation: 1,
-            },
-            voter: true,
-            failure_domain: "zone-target".into(),
-            peer_endpoint: format!("https://{target_peer}"),
-            peer_certificate_sha256: target_peer_leaf,
-            process_incarnation: b"target-proc".to_vec(),
-        }],
-        voter_configs: vec![vec![0]],
+        replica_nodes: (0..voter_count)
+            .map(|node| ReplicaNode {
+                placement: GroupPlacementIdentity {
+                    cluster_incarnation: CLUSTER.to_vec(),
+                    group_id: TARGET_GROUP.to_vec(),
+                    node_id: node as u64,
+                    storage_generation: 1,
+                },
+                voter: true,
+                failure_domain: format!("zone-target-{node}"),
+                peer_endpoint: format!("https://{}", target_peers[node]),
+                peer_certificate_sha256: target_leaves[node],
+                process_incarnation: target_processes[node].clone(),
+            })
+            .collect(),
+        voter_configs: vec![(0..voter_count as u64).collect()],
         membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
-        minimum_distinct_voter_domains: 1,
+        minimum_distinct_voter_domains: voter_count as u8,
         capability_set: FEATURES,
     };
     let membership_limits = MembershipLimits {
@@ -1172,24 +1279,46 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
     // Negative: ordinary active remote serve cannot treat a pending witness
     // as an active placement, and a tampered signed manifest is rejected
     // before any target DB creation.
-    private(&dir.join("node-target"));
-    let denied = runtime::start_remote_host(
-        target_config(dir, target_peer, root_peer, root_peer_leaf, operator_pin)
+    for storage_name in &target_storage_names {
+        private(&dir.join(storage_name));
+    }
+    for node in 0..voter_count {
+        let denied = runtime::start_remote_host(
+            target_config(
+                dir,
+                node as u64,
+                target_peers[node],
+                &target_cert_names[node],
+                &target_storage_names[node],
+                root_peer,
+                root_peer_leaf,
+                operator_pin,
+            )
             .validate()
             .unwrap(),
-        b"target-proc",
-        clock.clone(),
-        crypto.clone(),
-    )
-    .await;
-    assert!(denied.is_err(), "pending placement was served as active");
-    assert!(!dir.join("node-target").join("group-data").exists());
+            &target_processes[node],
+            clock.clone(),
+            crypto.clone(),
+        )
+        .await;
+        assert!(denied.is_err(), "pending placement {node} was served as active");
+        assert!(!dir.join(&target_storage_names[node]).join("group-data").exists());
+    }
     let tampered_result = runtime::start_pending_target(
-        target_config(dir, target_peer, root_peer, root_peer_leaf, operator_pin)
-            .validate()
-            .unwrap(),
+        target_config(
+            dir,
+            0,
+            target_peers[0],
+            &target_cert_names[0],
+            &target_storage_names[0],
+            root_peer,
+            root_peer_leaf,
+            operator_pin,
+        )
+        .validate()
+        .unwrap(),
         TARGET_GROUP,
-        b"target-proc",
+        &target_processes[0],
         &tampered_path,
         PersistedLogId { term: 1, node_id: 0, index: 999_999 },
         TargetStart::Fresh,
@@ -1198,7 +1327,7 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
     )
     .await;
     assert!(tampered_result.is_err(), "tampered target manifest accepted");
-    assert!(!dir.join("node-target").join("group-data").exists());
+    assert!(!dir.join(&target_storage_names[0]).join("group-data").exists());
 
     // Provision the pending group through the real public root service.
     let provision_intent = RootGroupIntent {
@@ -1252,27 +1381,115 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
         other => panic!("root group status unavailable: {other:?}"),
     }
 
-    // Boot the real target Raft owner and commit the original target bootstrap.
-    let target = runtime::start_pending_target(
-        target_config(dir, target_peer, root_peer, root_peer_leaf, operator_pin)
-            .validate()
-            .unwrap(),
+    // A foreign local process identity is denied against the current pending
+    // root witness before the target creates any physical DB.
+    let pending_foreign = runtime::start_pending_target(
+        target_config(
+            dir,
+            0,
+            target_peers[0],
+            &target_cert_names[0],
+            &target_storage_names[0],
+            root_peer,
+            root_peer_leaf,
+            operator_pin,
+        )
+        .validate()
+        .unwrap(),
         TARGET_GROUP,
-        b"target-proc",
+        b"foreign-proc",
         &signed_path,
         root_created,
         TargetStart::Fresh,
         clock.clone(),
         crypto.clone(),
     )
-    .await
-    .unwrap();
-    assert!(target.peer_running());
-    let active = target.await_activated(Duration::from_secs(30)).await.unwrap();
-    assert_eq!(active.descriptor.group_id, TARGET_GROUP.to_vec());
-    assert_eq!(active.descriptor.replica_nodes[0].placement.node_id, 0);
-    assert_eq!(active.descriptor.replica_nodes[0].peer_certificate_sha256, target_peer_leaf);
-    assert_eq!(active.qualified.initial_membership, target_descriptor.membership_log_id);
+    .await;
+    assert!(pending_foreign.is_err(), "foreign pending target process accepted");
+    assert!(!dir.join(&target_storage_names[0]).join("group-data").exists());
+
+    let spawn_pending = |node: usize| {
+        tokio::spawn(start_pending_voter(
+            dir.to_path_buf(),
+            node,
+            target_peers.clone(),
+            target_cert_names.clone(),
+            target_storage_names.clone(),
+            target_processes.clone(),
+            root_peer,
+            root_peer_leaf,
+            operator_pin,
+            signed_path.clone(),
+            root_created,
+            clock.clone(),
+            crypto.clone(),
+        ))
+    };
+    let await_started = |handles: Vec<tokio::task::JoinHandle<std::io::Result<runtime::PendingTargetHost>>>| async move {
+        let mut started = Vec::with_capacity(handles.len());
+        for handle in handles {
+            started.push(handle.await.unwrap().unwrap());
+        }
+        started
+    };
+
+    // Boot the real target Raft owners concurrently. A three-voter target
+    // commits its original bootstrap only with a quorum of target voters, but
+    // the root collector must still observe every voter before activation.
+    let initial_handles = if voter_count == 3 {
+        vec![spawn_pending(0), spawn_pending(1)]
+    } else {
+        vec![spawn_pending(0)]
+    };
+    let mut targets = await_started(initial_handles).await;
+    for (node, target) in targets.iter().enumerate() {
+        assert!(target.peer_running(), "target voter {node} peer listener inactive");
+    }
+    if voter_count == 3 {
+        let held = targets[0]
+            .await_activated(Duration::from_millis(1_100))
+            .await
+            .expect_err("root activated target before all three voter witnesses existed");
+        assert!(
+            held.to_string().contains("pending target activation deadline"),
+            "unexpected premature activation error: {held}"
+        );
+        let status_reply = groups_client
+            .read_root_group_status(wire::ReadRootGroupStatusRequest {
+                root_route: Some(wire_route(&root_route)),
+                group_id: TARGET_GROUP.to_vec(),
+                absolute_deadline: Some(deadline(20)),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match status_reply.result {
+            Some(wire::read_root_group_status_response::Result::Observation(obs)) => match obs.state {
+                Some(wire::root_group_observation::State::Pending(_)) => {}
+                other => panic!("expected pending status without third voter witness: {other:?}"),
+            },
+            other => panic!("root group status unavailable: {other:?}"),
+        }
+        targets.extend(await_started(vec![spawn_pending(2)]).await);
+    }
+    let mut activations = Vec::with_capacity(voter_count);
+    for (node, target) in targets.iter().enumerate() {
+        assert!(target.peer_running(), "target voter {node} peer listener inactive before activation");
+        let active = target.await_activated(Duration::from_secs(30)).await.unwrap();
+        assert_eq!(active.descriptor, target_descriptor);
+        assert_eq!(active.descriptor.replica_nodes.len(), voter_count);
+        assert_eq!(active.descriptor.replica_nodes[node].placement.node_id, node as u64);
+        assert_eq!(active.descriptor.replica_nodes[node].peer_certificate_sha256, target_leaves[node]);
+        assert_eq!(active.descriptor.replica_nodes[node].process_incarnation, target_processes[node]);
+        assert_eq!(active.qualified.initial_membership, target_descriptor.membership_log_id);
+        activations.push(active);
+    }
+    let qualified = activations
+        .first()
+        .expect("at least one target activation")
+        .qualified
+        .clone();
+    assert!(activations.iter().all(|active| active.qualified == qualified));
     let status_reply = groups_client
         .read_root_group_status(wire::ReadRootGroupStatusRequest {
             root_route: Some(wire_route(&root_route)),
@@ -1285,48 +1502,112 @@ async fn actual_remote_host_startup_pending_activation_and_denials_inner() {
     match status_reply.result {
         Some(wire::read_root_group_status_response::Result::Observation(obs)) => match obs.state {
             Some(wire::root_group_observation::State::Qualified(q)) => {
-                assert_eq!(q.bootstrap_committed, Some(wire_log(active.qualified.bootstrap_committed)));
+                assert_eq!(q.created, Some(wire_log(root_created)));
+                assert_eq!(q.bootstrap_committed, Some(wire_log(qualified.bootstrap_committed)));
+                assert_eq!(
+                    q.initial_membership.map(|id| from_wire_log(&id)),
+                    Some(target_descriptor.membership_log_id)
+                );
+                assert_eq!(q.activated.map(|id| from_wire_log(&id)), Some(qualified.activated));
+                assert_eq!(q.manifest_sha256, bootstrap_manifest.digest().unwrap().to_vec());
+                assert_eq!(q.descriptor_sha256, descriptor_sha256.to_vec());
+                assert_eq!(q.proof_sha256, qualified.proof_sha256.to_vec());
             }
             other => panic!("expected qualified group status: {other:?}"),
         },
         other => panic!("root group status unavailable: {other:?}"),
     }
-    let owner = target.weak_owner_for_test().unwrap();
-    target.shutdown().await.unwrap();
-    assert!(owner.upgrade().is_none(), "stopped pending target retained physical owner");
+    let owners: Vec<_> = targets
+        .iter()
+        .map(|target| target.weak_owner_for_test().unwrap())
+        .collect();
+    for target in targets {
+        target.shutdown().await.unwrap();
+    }
+    for (node, owner) in owners.iter().enumerate() {
+        assert!(owner.upgrade().is_none(), "stopped pending target {node} retained physical owner");
+    }
 
-    // Active serve startup reopens the same target through Qualified root
-    // authority and serves the peer listener without signed pending input.
-    let active_host = runtime::start_remote_host(
-        target_config(dir, target_peer, root_peer, root_peer_leaf, operator_pin)
-            .validate()
-            .unwrap(),
-        b"target-proc",
-        clock.clone(),
-        crypto.clone(),
-    )
-    .await
-    .unwrap();
-    assert!(active_host.peer_running());
-    assert_eq!(active_host.group_count(), 1);
-    let owner = active_host
-        .group(TARGET_GROUP)
-        .map(|group| Arc::downgrade(&group))
-        .unwrap();
-    active_host.shutdown().await.unwrap();
-    assert!(owner.upgrade().is_none(), "stopped active remote host retained physical owner");
+    // Active serve startup reopens every target through the same Qualified
+    // root authority and serves the peer listener without signed pending input.
+    let spawn_active = |node: usize| {
+        tokio::spawn(start_active_voter(
+            dir.to_path_buf(),
+            node,
+            target_peers.clone(),
+            target_cert_names.clone(),
+            target_storage_names.clone(),
+            target_processes.clone(),
+            root_peer,
+            root_peer_leaf,
+            operator_pin,
+            clock.clone(),
+            crypto.clone(),
+        ))
+    };
+    let await_active = |handles: Vec<tokio::task::JoinHandle<std::io::Result<runtime::RemoteRunningHost>>>| async move {
+        let mut started = Vec::with_capacity(handles.len());
+        for handle in handles {
+            started.push(handle.await.unwrap().unwrap());
+        }
+        started
+    };
+    let handles = (0..voter_count).map(|node| spawn_active(node)).collect();
+    let mut active_hosts = await_active(handles).await;
+    for (node, active_host) in active_hosts.iter().enumerate() {
+        assert!(active_host.peer_running(), "active target voter {node} peer inactive");
+        assert_eq!(active_host.group_count(), 1);
+        let group = active_host.group(TARGET_GROUP).expect("active target group");
+        assert_eq!(group.placement().node_id, node as u64);
+    }
+    let owners: Vec<_> = active_hosts
+        .iter()
+        .map(|host| Arc::downgrade(&host.group(TARGET_GROUP).unwrap()))
+        .collect();
+    // Restart one active voter through ordinary serve while the remaining
+    // target quorum stays live, then prove the restarted owner converges.
+    let restarted_node = voter_count - 1;
+    let restarted_owner = owners[restarted_node].clone();
+    active_hosts.pop().unwrap().shutdown().await.unwrap();
+    assert!(restarted_owner.upgrade().is_none(), "stopped active target retained physical owner");
+    let restarted = await_active(vec![spawn_active(restarted_node)]).await.pop().unwrap();
+    assert!(restarted.peer_running(), "restarted active target peer inactive");
+    assert_eq!(restarted.group_count(), 1);
+    assert_eq!(restarted.group(TARGET_GROUP).unwrap().placement().node_id, restarted_node as u64);
+    let restarted_owner = Arc::downgrade(&restarted.group(TARGET_GROUP).unwrap());
+    restarted.shutdown().await.unwrap();
+    assert!(restarted_owner.upgrade().is_none(), "restarted active target retained physical owner");
+    for host in active_hosts {
+        host.shutdown().await.unwrap();
+    }
+    for (node, owner) in owners.iter().enumerate() {
+        if node != restarted_node {
+            assert!(owner.upgrade().is_none(), "stopped active target {node} retained physical owner");
+        }
+    }
 
     // Wrong local process identity is denied by active remote startup.
-    let wrong_process = runtime::start_remote_host(
-        target_config(dir, target_peer, root_peer, root_peer_leaf, operator_pin)
+    for node in 0..voter_count {
+        let wrong_process = runtime::start_remote_host(
+            target_config(
+                dir,
+                node as u64,
+                target_peers[node],
+                &target_cert_names[node],
+                &target_storage_names[node],
+                root_peer,
+                root_peer_leaf,
+                operator_pin,
+            )
             .validate()
             .unwrap(),
-        b"foreign-proc",
-        clock.clone(),
-        crypto.clone(),
-    )
-    .await;
-    assert!(wrong_process.is_err(), "foreign remote process accepted");
+            b"foreign-proc",
+            clock.clone(),
+            crypto.clone(),
+        )
+        .await;
+        assert!(wrong_process.is_err(), "foreign remote process {node} accepted");
+    }
 
     let _ = provider_stop.send(());
     provider_task.await.unwrap();

@@ -57,7 +57,8 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
   // Repeat exact read-only bucket qualification for the actual still
   // Reserved slot, including after host restart; never dispatch unknown.
   let preflight_permit=self.permit(deadline).await?;
-  self.upload.preflight(wire::MetaBackupPreflightRequest{claim:Some(wire_slot(&slot)),expected_applied:Some(wire_log(plan.applied()))},deadline).await?;
+  let expected_applied=plan.active().map_or(plan.applied(),|attempt|attempt.capture.applied);
+  self.upload.preflight(wire::MetaBackupPreflightRequest{claim:Some(wire_slot(&slot)),expected_applied:Some(wire_log(expected_applied))},deadline).await?;
   drop(preflight_permit);
   let started_at=self.commit(plan,RootBackupAction::Start{sequence,kind,absolute_deadline:slot.absolute_deadline},deadline).await?;
   let started=wire::MetaBackupStartedClaim{claim:Some(wire_slot(&slot)),started_at:Some(wire_log(started_at))};
