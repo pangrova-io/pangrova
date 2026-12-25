@@ -1,16 +1,16 @@
 //! Sole generated Worker Registry service over actual selected owners. List
 //! continuations are one-use; watches never retain a Raft writer or a cache.
 use std::{collections::BTreeMap,io,sync::{Arc,Mutex}};
-use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute,InstantValue,TypedResponse},worker_model::WORKER_REGISTRY_SCOPE,watch_model::WatchChange};
+use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute,InstantValue,TypedResponse},worker_model::WORKER_REGISTRY_SCOPE,worker_telemetry_model::WorkerSoftTelemetryStamp,watch_model::WatchChange};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,WorkerPoint,WorkerPointRequest,WorkerListRequest,WorkerListLimits,WorkerListSession,WorkerWatchRequest,WorkerOperationStatus,WorkerTelemetryRequest,WorkerPrivatePeerRequest,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use prost::Message;
 use tonic::{Request,Response,Status};
 use tokio::sync::{Semaphore,mpsc};
-use super::{anchor_service::{required,invalid,route,time},worker_registry_codec as c,read_cursor_seal::ReadCursorSeal};
+use super::{anchor_service::{required,invalid,route,time},worker_registry_codec as c,worker_soft_telemetry::WorkerSoftTelemetryStore,read_cursor_seal::ReadCursorSeal};
 const WIRE_MAX:usize=8*1024*1024;
 const WIRE_OVERHEAD:usize=16*1024;
 struct SavedList{session:WorkerListSession,certificate:[u8;32],requested_deadline:InstantValue,max_members:usize,max_bytes:usize}
-pub struct WorkerRegistryService{root:Arc<RunningGroup>,groups:Arc<BTreeMap<Vec<u8>,Arc<RunningGroup>>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_slots:Arc<Semaphore>,lists:Arc<Mutex<BTreeMap<[u8;32],SavedList>>>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>}
+pub struct WorkerRegistryService{root:Arc<RunningGroup>,groups:Arc<BTreeMap<Vec<u8>,Arc<RunningGroup>>>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_slots:Arc<Semaphore>,lists:Arc<Mutex<BTreeMap<[u8;32],SavedList>>>,telemetry:Mutex<WorkerSoftTelemetryStore>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>}
 impl WorkerRegistryService{
  pub fn new(root:Arc<RunningGroup>,groups:Vec<Arc<RunningGroup>>,max_groups:usize,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,list_max:usize,scan_bytes:usize,seal:Arc<ReadCursorSeal>)->io::Result<Self>{
   if groups.is_empty()||groups.len()>max_groups||list_max==0||list_max>1024||scan_bytes==0||admission.is_closed(){return Err(io::Error::other("invalid Worker service capacity"))}
@@ -18,7 +18,7 @@ impl WorkerRegistryService{
   if group_map.get(&root.placement().group_id).is_none_or(|g|!Arc::ptr_eq(g,&root)){return Err(io::Error::other("Worker root is not exact actual host owner"))}
   let lists=Arc::new(Mutex::new(BTreeMap::<[u8;32],SavedList>::new()));let weak=Arc::downgrade(&lists);let trusted=clock.clone();
   let _reaper=tokio::runtime::Handle::try_current().map_err(|_|io::Error::other("Worker session reaper runtime unavailable"))?.spawn(async move{let mut interval=tokio::time::interval(std::time::Duration::from_millis(250));loop{interval.tick().await;let Some(active)=weak.upgrade()else{break};if let Ok(mut m)=active.lock(){match trusted.now(){Err(_)=>m.clear(),Ok(now)=>m.retain(|_,v|v.session.cursor_deadline().check(now,None).is_ok())}};}});
-  Ok(Self{root,groups:Arc::new(group_map),clock,admission,list_slots:Arc::new(Semaphore::new(list_max)),lists,list_max,scan_bytes,seal})
+  Ok(Self{root,groups:Arc::new(group_map),clock,admission,list_slots:Arc::new(Semaphore::new(list_max)),lists,telemetry:Mutex::new(WorkerSoftTelemetryStore::new()),list_max,scan_bytes,seal})
  }
  fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.clock.now().map_err(|_|ReadFailure::Unavailable)?,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
  fn target(&self,r:&MetaScopeRoute)->Result<Arc<RunningGroup>,ReadFailure>{if r.scope_id!=WORKER_REGISTRY_SCOPE||r.cluster_incarnation!=self.root.placement().cluster_incarnation{return Err(ReadFailure::StaleRoute)}self.groups.get(&r.group_id).cloned().ok_or(ReadFailure::StaleRoute)}
@@ -55,6 +55,49 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=self.deadline(absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;let request=WorkerPointRequest{route:r,worker_id:worker_id.clone(),expected,minimum};let v=target.read_worker_point(&self.root,&coordinator,request,cert,d,self.clock.clone()).await?;
    let value=match v.point{WorkerPoint::KnownAbsent=>V::Absent(wire::WorkerKnownAbsent{}),WorkerPoint::Fenced{expected}=>V::Fenced(c::fenced(expected)),WorkerPoint::Member(o)=>V::Member(c::member(o.member,o.transport_fenced).map_err(|_|ReadFailure::Unavailable)?)};Ok(R::Observation(wire::WorkerPointObservation{cut:Some(c::cut(v.revision)),worker_id,value:Some(value)}))
   }.await.unwrap_or_else(|e|R::Unavailable(c::unavailable(e)));Ok(Response::new(wire::GetWorkerResponse{result:Some(result)}))
+ }
+ async fn report_worker_soft_telemetry(&self,request:Request<wire::ReportWorkerSoftTelemetryRequest>)->Result<Response<wire::ReportWorkerSoftTelemetryResponse>,Status>{
+  use wire::report_worker_soft_telemetry_response::Result as R;
+  let cert=super::peer_service::certificate(&request)?;let w=request.into_inner();
+  let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
+  let expected=c::fence(required(w.expected,"expected Worker fence")?)?;
+  let sample=c::decode_soft_telemetry(required(w.sample,"worker soft telemetry")?)?;
+  let worker_id=expected.identity.worker_id.clone();
+  let result=async{
+   let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
+   let d=self.deadline(absolute)?;let target=self.target(&r)?;
+   let binding=target.report_worker_soft_telemetry(&self.root,r,worker_id,expected,cert,d,self.clock.clone()).await?;
+   let accepted={let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;store.accept(&binding,&sample)};
+   if !accepted{return Err(ReadFailure::Unavailable)}
+   Ok(R::Accepted(wire::WorkerSoftTelemetryAccepted{}))
+  }.await.unwrap_or_else(|e|R::Unavailable(c::unavailable(e)));
+  Ok(Response::new(wire::ReportWorkerSoftTelemetryResponse{result:Some(result)}))
+ }
+ async fn read_worker_soft_telemetry(&self,request:Request<wire::ReadWorkerSoftTelemetryRequest>)->Result<Response<wire::ReadWorkerSoftTelemetryResponse>,Status>{
+  use wire::read_worker_soft_telemetry_response::Result as R;
+  let cert=super::peer_service::certificate(&request)?;let w=request.into_inner();
+  let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
+  let worker_id=w.worker_id;
+  if worker_id.is_empty()||meta_protocol::worker_model::registration_key_by_id(1,WORKER_REGISTRY_SCOPE,&worker_id).is_err(){return Err(invalid("invalid Worker identity"))}
+  let result=async{
+   let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
+   let d=self.deadline(absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;
+   let auth=target.read_worker_soft_telemetry(&self.root,&coordinator,r,worker_id.clone(),cert,d,self.clock.clone()).await?;
+   let cut=c::cut(auth.revision.clone());
+   match auth.member{
+    None=>{self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?.remove(&worker_id);Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(cut),worker_id}))},
+    Some(member)=>{
+     let binding=WorkerSoftTelemetryStamp{route:auth.revision.route.clone(),generation:auth.revision.generation,activation_version:auth.revision.activation_version,applied:auth.revision.applied,observed_at:auth.revision.observed_at,expires_at:auth.revision.expires_at,worker_id:worker_id.clone(),fence:member.lease.fence.clone(),static_revision:member.lease.registration_revision,static_record_sha256:member.lease.registration_record_sha256,lease_revision:member.lease.revision,lease_expires_at:member.lease.expires_at};
+     binding.validate().map_err(|_|ReadFailure::Unavailable)?;
+     let sample={let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;store.current(&binding)};
+     match sample{
+      Some(sample)=>Ok(R::Observation(wire::WorkerSoftTelemetryObservation{cut:Some(cut),lease:Some(c::lease(member.lease)),worker_id,sample:Some(c::encode_soft_telemetry(&sample).map_err(|_|ReadFailure::Unavailable)?)})),
+      None=>Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(cut),worker_id})),
+     }
+    }
+   }
+  }.await.unwrap_or_else(|e|R::Unavailable(c::unavailable(e)));
+  Ok(Response::new(wire::ReadWorkerSoftTelemetryResponse{result:Some(result)}))
  }
  async fn verify_worker_telemetry_peer(&self,request:Request<wire::VerifyWorkerTelemetryPeerRequest>)->Result<Response<wire::VerifyWorkerTelemetryPeerResponse>,Status>{
   use wire::verify_worker_telemetry_peer_response::Result as R;let cert=super::peer_service::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;

@@ -6,7 +6,11 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerLifecycle;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
+import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
@@ -153,6 +157,35 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
             if (fence.isPresent() && metaAbsent) {
                 throw new IllegalArgumentException("Meta absence cannot carry a predecessor fence");
             }
+        }
+    }
+
+    /**
+     * Report one bounded advisory sample for the exact same ongoing Ready lease.
+     * Failures are surfaced to the advisory sender, never to hard fencing or admission.
+     */
+    public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(sample, "sample");
+        var current = requireHard().requireSameMembership(expected);
+        if (current.getLifecycle() != WorkerLifecycle.WORKER_READY) {
+            throw new IllegalStateException("Worker hard Meta lease is not Ready for soft telemetry");
+        }
+        var request = ReportWorkerSoftTelemetryRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(workers))
+                .setExpected(current.getFence())
+                .setAbsoluteDeadline(at(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .setSample(sample)
+                .build();
+        var response = client.reportWorkerSoftTelemetry(workers, request);
+        if (response.hasUnavailable()) {
+            var reason = response.getUnavailable().getReason();
+            var status = reason == WorkerUnavailable.Reason.PERMISSION_DENIED
+                    ? io.grpc.Status.PERMISSION_DENIED : io.grpc.Status.UNAVAILABLE;
+            throw status.withDescription("Worker soft telemetry not accepted: " + reason).asRuntimeException();
+        }
+        if (!response.hasAccepted()) {
+            throw new IllegalStateException("Worker soft telemetry returned no acceptance");
         }
     }
 

@@ -1146,12 +1146,14 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("ExecutionOwnerService/MutateExecutionOwner", execution.mutate_execution_owner(wire::ExecutionOwnerMutationRequest::default()).await);
     expect_mounted("ExecutionOwnerService/ResolveExecutionOwner", execution.resolve_execution_owner(wire::ResolveExecutionOwnerRequest::default()).await);
 
-    // WorkerRegistryService (8)
+    // WorkerRegistryService (10)
     let mut workers = wire::worker_registry_service_client::WorkerRegistryServiceClient::new(channel.clone());
     expect_mounted("WorkerRegistryService/MutateWorker", workers.mutate_worker(wire::WorkerMutationRequest::default()).await);
     expect_mounted("WorkerRegistryService/MutateWorkerRegistration", workers.mutate_worker_registration(wire::WorkerMutationRequest::default()).await);
     expect_mounted("WorkerRegistryService/ResolveWorkerOperation", workers.resolve_worker_operation(wire::ResolveWorkerOperationRequest::default()).await);
     expect_mounted("WorkerRegistryService/GetWorker", workers.get_worker(wire::GetWorkerRequest::default()).await);
+    expect_mounted("WorkerRegistryService/ReportWorkerSoftTelemetry", workers.report_worker_soft_telemetry(wire::ReportWorkerSoftTelemetryRequest::default()).await);
+    expect_mounted("WorkerRegistryService/ReadWorkerSoftTelemetry", workers.read_worker_soft_telemetry(wire::ReadWorkerSoftTelemetryRequest::default()).await);
     expect_mounted("WorkerRegistryService/VerifyWorkerTelemetryPeer", workers.verify_worker_telemetry_peer(wire::VerifyWorkerTelemetryPeerRequest::default()).await);
     expect_mounted("WorkerRegistryService/VerifyWorkerPrivatePeer", workers.verify_worker_private_peer(wire::VerifyWorkerPrivatePeerRequest::default()).await);
     expect_mounted("WorkerRegistryService/ListWorkers", workers.list_workers(wire::ListWorkersRequest::default()).await);

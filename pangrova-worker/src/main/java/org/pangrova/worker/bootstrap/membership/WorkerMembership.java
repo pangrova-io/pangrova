@@ -1,6 +1,8 @@
 package org.pangrova.worker.bootstrap.membership;
 
+import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 
@@ -17,6 +19,12 @@ public interface WorkerMembership extends TaskAdmissionAuthority, AutoCloseable 
     void startRenewal(Runnable permanentFence);
 
     boolean admissionOpen();
+
+    /** Exact current Ready lease/fence, or throws when not Ready/live. */
+    WorkerLease currentReadyLease();
+
+    /** Advisory bounded soft telemetry for the exact current Ready lease/fence. */
+    void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample);
 
     void requireLive();
 

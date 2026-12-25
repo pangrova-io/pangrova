@@ -10,6 +10,10 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryResponse;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
@@ -99,6 +103,20 @@ public final class MetaClient implements AutoCloseable {
     public GetWorkerResponse getWorker(MetaRoute route, GetWorkerRequest request) {
         requireRoute(route);
         return registryClient.get(route, request);
+    }
+
+    /** Reports one bounded advisory soft sample by the exact current Ready Worker fence. */
+    public ReportWorkerSoftTelemetryResponse reportWorkerSoftTelemetry(MetaRoute route,
+                                                                       ReportWorkerSoftTelemetryRequest request) {
+        requireRoute(route);
+        return registryClient.reportSoftTelemetry(route, request);
+    }
+
+    /** Coordinator-authorized read of one bounded current soft sample; absence stays explicit. */
+    public ReadWorkerSoftTelemetryResponse readWorkerSoftTelemetry(MetaRoute route,
+                                                                   ReadWorkerSoftTelemetryRequest request) {
+        requireRoute(route);
+        return registryClient.readSoftTelemetry(route, request);
     }
 
     /** Starts one bounded server-owned fixed-cut roster. */

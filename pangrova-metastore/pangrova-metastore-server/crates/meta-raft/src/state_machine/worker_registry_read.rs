@@ -6,7 +6,7 @@ use std::{io,sync::{Arc,mpsc}};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::GroupDescriptor,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::{self,APPLIED_MEMBERSHIP_KEY},worker_model::{WorkerFence,WORKER_REGISTRY_SCOPE},watch_model::WatchCursor};
 use meta_storage::{Family,GroupDb};
 use tokio::sync::{OwnedSemaphorePermit,oneshot};
-use super::{StateMachine,authority_read::{authorize_live as authorize,exact_membership,VerifiedActorContext},current_anchor_read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::{ReadDeadline,DeadlineFailure},worker_read::{WorkerReadSession,WorkerReadError,WorkerReadRevision,WorkerPoint,WorkerListLimits,WorkerPage,WorkerWatchPage}};
+use super::{StateMachine,authority_read::{authorize_live as authorize,authorize_worker_self,exact_membership,root_actor_role,short_deadline_until,worker_self_unchanged,VerifiedActorContext,VerifiedWorkerSelfContext},current_anchor_read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::{ReadDeadline,DeadlineFailure},worker_read::{WorkerReadSession,WorkerReadError,WorkerReadRevision,WorkerPoint,WorkerListLimits,WorkerPage,WorkerWatchPage}};
 use crate::codec::MetaConfig;
 type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -23,19 +23,53 @@ impl WorkerReadActorIdentity{
 fn unchanged(before:&VerifiedActorContext,after:&VerifiedActorContext,observed:InstantValue)->bool{before.cut==after.cut&&before.fence==after.fence&&before.member_revision==after.member_revision&&before.credential_revision==after.credential_revision&&before.member_expires_at==after.member_expires_at&&before.root_applied.at_or_before(after.root_applied)&&before.registry_applied.at_or_before(after.registry_applied)&&after.observed>=observed}
 fn short_deadline(deadline:ReadDeadline,actor:&VerifiedActorContext,clock:&dyn TrustedReadClock)->Result<ReadDeadline,ReadFailure>{let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;deadline.shorten_to(now,actor.authority_expires_at()).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::PermissionDenied,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
 #[derive(Clone,Debug)]pub struct WorkerPointRequest{pub route:MetaScopeRoute,pub worker_id:String,pub expected:Option<WorkerFence>,pub minimum:Option<PersistedLogId>}
-#[derive(Clone,Debug)]pub struct WorkerAuthorizedPoint{pub revision:WorkerReadRevision,pub point:WorkerPoint,pub actor:WorkerReadActorIdentity}
+#[derive(Clone,Debug)]
+pub enum WorkerPointAuthorization{Coordinator(WorkerReadActorIdentity),WorkerSelf(VerifiedWorkerSelfContext)}
+#[derive(Clone,Debug)]pub struct WorkerAuthorizedPoint{pub revision:WorkerReadRevision,pub point:WorkerPoint,pub authorization:WorkerPointAuthorization}
 pub(crate) async fn read_worker_point(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,request:WorkerPointRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<WorkerAuthorizedPoint,ReadFailure>{
  if request.route.scope_id!=WORKER_REGISTRY_SCOPE||request.worker_id.is_empty(){return Err(ReadFailure::StaleRoute)}
- let before=authorize(root,coordinator,request.route.clone(),certificate,deadline,clock.clone()).await?;let deadline=short_deadline(deadline,&before,clock.as_ref())?;
- let lookup=before.clone();let route=request.route.clone();let c=clock.clone();let selected=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
-  if observed<lookup.observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&lookup.cut.target_group,cluster,group,applied){return Ok(Err(e))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&route)?{return Ok(Err(e))}
-  if request.minimum.is_some_and(|min|!min.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
+ let role=root_actor_role(root,certificate,deadline,clock.clone()).await?;
+ enum PointActor{Coordinator(VerifiedActorContext),WorkerSelf(VerifiedWorkerSelfContext)}
+ let before=match role{
+  meta_protocol::root_directory_model::RootActorRole::Coordinator=>PointActor::Coordinator(authorize(root,coordinator,request.route.clone(),certificate,deadline,clock.clone()).await?),
+  meta_protocol::root_directory_model::RootActorRole::Worker=>{
+   if request.expected.is_some()||request.minimum.is_some(){return Err(ReadFailure::PermissionDenied)}
+   PointActor::WorkerSelf(authorize_worker_self(root,worker,request.route.clone(),request.worker_id.clone(),certificate,deadline,clock.clone()).await?)
+  },
+  _=>return Err(ReadFailure::PermissionDenied),
+ };
+ let (target_group,before_observed,expiry)=match &before{
+  PointActor::Coordinator(v)=>(v.cut.target_group.clone(),v.observed,v.authority_expires_at()),
+  PointActor::WorkerSelf(v)=>(v.cut.target_group.clone(),v.observed,v.authority_expires_at()),
+ };
+ let deadline=short_deadline_until(deadline,expiry,clock.as_ref())?;
+ let route=request.route.clone();let c=clock.clone();let worker_id=request.worker_id.clone();let expected=request.expected.clone();let minimum=request.minimum;
+ let selected=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
+  if observed<before_observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&target_group,cluster,group,applied){return Ok(Err(e))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&route)?{return Ok(Err(e))}
+  if minimum.is_some_and(|min|!min.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
   let raw=view.read(Family::State,&state_model::route_key(selected.generation,&route.scope_id).map_err(err)?).map_err(err)?.ok_or_else(||err("exact worker route missing"))?;let(_,_,activation)=state_model::decode_route(&raw).map_err(err)?;
   let mut trusted=||now(c.as_ref());let session=match WorkerReadSession::open_after_shared_read_index(view,&route,activation,applied,observed,deadline,&mut trusted){Ok(s)=>s,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};
-  let point=match session.point(&request.worker_id,request.expected.as_ref(),&mut trusted){Ok(p)=>p,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};Ok(Ok((session.revision().clone(),point)))
+  let point=match session.point(&worker_id,expected.as_ref(),&mut trusted){Ok(p)=>p,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};Ok(Ok((session.revision().clone(),point)))
  }).await?;
- let after=authorize(root,coordinator,before.cut.target.clone(),certificate,deadline,clock.clone()).await?;if !unchanged(&before,&after,selected.observed){return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;
- Ok(WorkerAuthorizedPoint{revision:selected.value.0,point:selected.value.1,actor:WorkerReadActorIdentity::from_context(&after)})
+ let after=match before{
+  PointActor::Coordinator(prev)=>{
+   let after=authorize(root,coordinator,prev.cut.target.clone(),certificate,deadline,clock.clone()).await?;
+   if !unchanged(&prev,&after,selected.observed){return Err(ReadFailure::Unavailable)}
+   WorkerPointAuthorization::Coordinator(WorkerReadActorIdentity::from_context(&after))
+  },
+  PointActor::WorkerSelf(prev)=>{
+   let after=authorize_worker_self(root,worker,prev.cut.target.clone(),request.worker_id.clone(),certificate,deadline,clock.clone()).await?;
+   if !worker_self_unchanged(&prev,&after,selected.observed){return Err(ReadFailure::Unavailable)}
+   if let WorkerPoint::Member(observation)=&selected.value.1{
+    if after.cut.enrollment.worker_admission_domain_id.as_deref()!=Some(observation.member.fence.identity.admission_domain_id.as_str()){
+     return Err(ReadFailure::PermissionDenied)
+    }
+   }
+   WorkerPointAuthorization::WorkerSelf(after)
+  },
+ };
+ deadline_check(deadline,clock.as_ref(),Some(selected.observed))?;
+ Ok(WorkerAuthorizedPoint{revision:selected.value.0,point:selected.value.1,authorization:after})
 }
 #[derive(Clone,Debug)]pub struct WorkerListRequest{pub route:MetaScopeRoute,pub minimum:Option<PersistedLogId>,pub limits:WorkerListLimits}
 #[derive(Debug)]pub struct WorkerRegistryPage{pub page:WorkerPage,pub completed_watch:Option<WatchCursor>}

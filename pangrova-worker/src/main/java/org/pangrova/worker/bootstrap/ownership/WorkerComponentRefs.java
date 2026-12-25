@@ -112,6 +112,8 @@ public final class WorkerComponentRefs {
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
+    private AutoCloseable softTelemetrySender;
+    private ScheduledExecutorService softTelemetryExecutor;
     private ScheduledExecutorService metricsExecutor;
     private PangrovaWorker worker;
     private WorkerRegistrationClient registrationClient;
@@ -698,6 +700,22 @@ public final class WorkerComponentRefs {
 
     public void setHeartbeatExecutor(ScheduledExecutorService v) {
         this.heartbeatExecutor = v;
+    }
+
+    public AutoCloseable softTelemetrySender() {
+        return softTelemetrySender;
+    }
+
+    public void setSoftTelemetrySender(AutoCloseable v) {
+        this.softTelemetrySender = v;
+    }
+
+    public ScheduledExecutorService softTelemetryExecutor() {
+        return softTelemetryExecutor;
+    }
+
+    public void setSoftTelemetryExecutor(ScheduledExecutorService v) {
+        this.softTelemetryExecutor = v;
     }
 
     public ScheduledExecutorService metricsExecutor() {

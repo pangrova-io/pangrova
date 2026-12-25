@@ -6,7 +6,9 @@ import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.metastore.client.WorkerExecutionAuthorityClient;
 import org.pangrova.metastore.client.WorkerMetaMembershipDeployment;
 import org.pangrova.server.bootstrap.MetaClientDeployment;
+import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
@@ -65,6 +67,16 @@ final class WorkerMetaMembership implements WorkerMembership {
     @Override
     public boolean admissionOpen() {
         return membership.admissionOpen();
+    }
+
+    @Override
+    public WorkerLease currentReadyLease() {
+        return membership.currentReadyLease();
+    }
+
+    @Override
+    public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+        membership.reportSoftTelemetry(expected, sample);
     }
 
     @Override

@@ -379,6 +379,18 @@ impl RootActorEnrollment{
  pub fn permits_coordinator_read(&self,root:&MetaScopeRoute,registry:&MetaScopeRoute,target:&MetaScopeRoute,cert:[u8;32])->bool{
   self.active&&self.role==RootActorRole::Coordinator&&self.certificate_sha256==cert&&self.cluster_incarnation==root.cluster_incarnation&&self.cluster_incarnation==registry.cluster_incarnation&&self.cluster_incarnation==target.cluster_incarnation&&self.root_authority_epoch==root.authority_epoch&&self.registry_authority_epoch==registry.authority_epoch&&self.allowed_scopes.binary_search(&target.scope_id).is_ok()
  }
+ /// Narrow self-read grant for one active enrolled Worker's own exact
+ /// current-member point. It grants no List/Watch/peer or other Worker access.
+ pub fn permits_worker_self_read(&self,root:&MetaScopeRoute,target:&MetaScopeRoute,cert:[u8;32],worker_id:&str)->bool{
+  cert!=[0;32]&&root.validate().is_ok()&&target.validate().is_ok()
+   &&self.active&&self.role==RootActorRole::Worker&&self.certificate_sha256==cert
+   &&self.cluster_incarnation==root.cluster_incarnation&&self.cluster_incarnation==target.cluster_incarnation
+   &&root.scope_id==ROOT_DIRECTORY_SCOPE
+   &&self.root_authority_epoch==root.authority_epoch&&self.registry_authority_epoch==target.authority_epoch
+   &&target.scope_id==crate::worker_model::WORKER_REGISTRY_SCOPE
+   &&self.allowed_scopes.as_slice()==[crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()]
+   &&self.worker_admission_domain_id.is_some()&&self.logical_id==worker_id
+ }
 }
 pub fn actor_enrollment_key(generation:u64,certificate:[u8;32])->Result<Vec<u8>,CodecError>{nonzero(&certificate)?;directory_key(generation,28,&certificate)}
 pub fn actor_enrollment_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let start=actor_enrollment_prefix(generation)?;let mut end=start.clone();let i=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;end[i]=end[i].checked_add(1).ok_or(CodecError::Bounds)?;end.truncate(i+1);Ok((start,end))}
@@ -451,6 +463,27 @@ mod tests{
   let mut revoked=actor.clone();revoked.active=false;assert!(!revoked.permits_coordinator_read(&root,&registry,&r,[2;32]));
   let mut worker=actor.clone();worker.role=RootActorRole::Worker;assert!(worker.encode(3).is_err());worker.process_incarnation="01234567-89ab-cdef-0123-456789abcdef".into();worker.worker_admission_domain_id=Some("abcdef01-2345-6789-abcd-ef0123456789".into());assert!(worker.encode(3).is_err());worker.allowed_scopes=vec![crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()];assert!(worker.encode(3).is_ok());assert!(!worker.permits_coordinator_read(&root,&registry,&r,[2;32]));
   let key=actor_enrollment_key(1,[2;32]).unwrap();assert!(validate_directory_relative_record(false,&key[9..],&bytes).is_ok());let wrong=actor_enrollment_key(1,[3;32]).unwrap();assert!(validate_directory_relative_record(false,&wrong[9..],&bytes).is_err());
+ }
+ #[test]fn worker_self_read_requires_exact_active_worker_certificate_scope_route_and_epochs(){
+  let mut root=route().binding().unwrap();root.scope_id=ROOT_DIRECTORY_SCOPE.to_vec();
+  let mut target=route().binding().unwrap();target.scope_id=crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
+  let cert=[8;32];let worker_id="worker-a";
+  let worker=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:root.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Worker,logical_id:worker_id.into(),process_incarnation:"01234567-89ab-cdef-0123-456789abcdef".into(),worker_admission_domain_id:Some("abcdef01-2345-6789-abcd-ef0123456789".into()),root_authority_epoch:root.authority_epoch,registry_authority_epoch:target.authority_epoch,active:true,allowed_scopes:vec![target.scope_id.clone()]};
+  assert!(worker.encode(3).is_ok());
+  assert!(worker.permits_worker_self_read(&root,&target,cert,worker_id));
+  let mut inactive=worker.clone();inactive.active=false;assert!(!inactive.permits_worker_self_read(&root,&target,cert,worker_id));
+  let mut coordinator=worker.clone();coordinator.role=RootActorRole::Coordinator;coordinator.worker_admission_domain_id=None;assert!(!coordinator.permits_worker_self_read(&root,&target,cert,worker_id));
+  assert!(!worker.permits_worker_self_read(&root,&target,[9;32],worker_id));
+  assert!(!worker.permits_worker_self_read(&root,&target,[0;32],worker_id));
+  assert!(!worker.permits_worker_self_read(&root,&target,cert,"worker-b"));
+  let mut foreign_cluster=root.clone();foreign_cluster.cluster_incarnation=b"other".to_vec();assert!(!worker.permits_worker_self_read(&foreign_cluster,&target,cert,worker_id));
+  let mut foreign_target_cluster=target.clone();foreign_target_cluster.cluster_incarnation=b"other".to_vec();assert!(!worker.permits_worker_self_read(&root,&foreign_target_cluster,cert,worker_id));
+  let mut wrong_root_epoch=root.clone();wrong_root_epoch.authority_epoch+=1;assert!(!worker.permits_worker_self_read(&wrong_root_epoch,&target,cert,worker_id));
+  let mut wrong_registry_epoch=target.clone();wrong_registry_epoch.authority_epoch+=1;assert!(!worker.permits_worker_self_read(&root,&wrong_registry_epoch,cert,worker_id));
+  let mut wrong_scope=target.clone();wrong_scope.scope_id=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec();assert!(!worker.permits_worker_self_read(&root,&wrong_scope,cert,worker_id));
+  let mut wrong_root_scope=root.clone();wrong_root_scope.scope_id=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec();assert!(!worker.permits_worker_self_read(&wrong_root_scope,&target,cert,worker_id));
+  let mut widened=worker.clone();widened.allowed_scopes.push(ROOT_DIRECTORY_SCOPE.to_vec());widened.allowed_scopes.sort();assert!(!widened.permits_worker_self_read(&root,&target,cert,worker_id));
+  let mut missing_domain=worker.clone();missing_domain.worker_admission_domain_id=None;assert!(!missing_domain.permits_worker_self_read(&root,&target,cert,worker_id));
  }
  fn g(id:u8)->GroupDescriptor{let cluster=b"cluster".to_vec();let group=vec![id];GroupDescriptor{cluster_incarnation:cluster.clone(),group_id:group.clone(),replica_nodes:(0..3).map(|node|ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:group.clone(),node_id:node,storage_generation:1},voter:true,failure_domain:format!("zone-{node}"),peer_endpoint:format!("node-{node}:7443"),peer_certificate_sha256:[(node+1) as u8;32],process_incarnation:format!("inc-{node}").into_bytes()}).collect(),voter_configs:vec![vec![0,1,2]],membership_log_id:PersistedLogId{term:0,node_id:0,index:0},minimum_distinct_voter_domains:3,capability_set:7}}
  fn route()->ScopeRoute{ScopeRoute{cluster_incarnation:b"cluster".to_vec(),stable_scope_id:b"tenant-scope".to_vec(),parent_id:None,coverage:CoverageRange::Bounded{lower:b"a".to_vec(),upper:b"z".to_vec()},home_group_id:vec![1],owner_epoch:1,directory_revision:1,authority_epoch:1,state:RouteState::Active,transfer_id:None}}

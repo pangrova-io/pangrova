@@ -12,6 +12,7 @@ pub mod root_backup_supervisor;
 pub mod remote_directory_client;
 
 pub mod worker_registry_service;
+mod worker_soft_telemetry;
 mod worker_registry_codec;
 pub mod read_cursor_seal;
 pub mod coordinator_membership_service;

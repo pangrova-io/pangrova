@@ -108,6 +108,13 @@ import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerReadCut;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
+import org.pangrova.protocol.meta.v1.WorkerMemoryPressure;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetryAbsent;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetryObservation;
+import org.pangrova.protocol.meta.v1.WorkerTenantUsage;
 import org.pangrova.protocol.meta.v1.WorkerRegistryServiceGrpc;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
@@ -144,7 +151,7 @@ final class CoordinatorMetaRuntimeTlsTest {
     private static final WorkerShuffleDeployment NATIVE = new WorkerShuffleDeployment("NATIVE", null);
     private static final CoordinatorMetaRuntime.Tuning TUNING = new CoordinatorMetaRuntime.Tuning(
             Duration.ofSeconds(5), Duration.ofMillis(200), Duration.ofMillis(100),
-            Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(1),
+            Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(5),
             new CoordinatorCatalogBaselineClient.Limits(128, 1_048_576, 1024, 16L * 1024 * 1024));
 
     @TempDir Path temporary;
@@ -170,7 +177,30 @@ final class CoordinatorMetaRuntimeTlsTest {
                             "00000000-0000-0000-0000-000000000001",
                             "00000000-0000-0000-0000-000000000002"));
             assertThat(worker.capabilityInventory().getProtocol().getMajor()).isEqualTo(2);
+            // Absence of Meta soft telemetry keeps the fail-closed empty sample.
+            assertThat(worker.memoryPressure()).isEqualTo(org.pangrova.common.enums.MemoryPressure.NONE);
+            assertThat(worker.availableMemoryBytes()).isZero();
+            assertThat(worker.cacheSummary()).isNull();
             assertThat(active).hasValue(1);
+            // A bounded Coordinator Meta read populates WorkerInfo without a local sample.
+            fixture.workers.softSample = WorkerSoftTelemetry.newBuilder()
+                    .setMemoryPressure(WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_HIGH)
+                    .setCpuUtilization(0.4).setInFlightTaskCount(3).setAvailableMemoryBytes(123456)
+                    .addCachedFilePaths("/data/warm.parquet")
+                    .addTenantUsage(WorkerTenantUsage.newBuilder().setTenantId("tenant-a")
+                            .setMemoryBytes(4096).setActiveQueries(2))
+                    .setSampleSequence(1).build();
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+                assertThat(fixture.runtime.workerRegistry().activeWorkerInfos()).isNotEmpty();
+                WorkerInfo current = fixture.runtime.workerRegistry().activeWorkerInfos().get(0);
+                assertThat(current.memoryPressure())
+                        .isEqualTo(org.pangrova.common.enums.MemoryPressure.HIGH);
+                assertThat(current.cpuUtilization()).isEqualTo(0.4);
+                assertThat(current.inFlightTaskCount()).isEqualTo(3);
+                assertThat(current.availableMemoryBytes()).isEqualTo(123456);
+                assertThat(current.cacheSummary().cachedFilePaths()).containsExactly("/data/warm.parquet");
+            });
+            fixture.workers.softSample = null;
             assertThat(fixture.coordinator.events).containsExactly("register", "markReady");
             assertThat(fixture.coordinator.baselines).hasValue(1);
 
@@ -945,6 +975,28 @@ final class CoordinatorMetaRuntimeTlsTest {
     private static final class WorkerService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
         volatile boolean unavailable;
         volatile boolean includeWorker = true;
+        volatile WorkerSoftTelemetry softSample;
+        final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20));
+
+        @Override
+        public void readWorkerSoftTelemetry(ReadWorkerSoftTelemetryRequest request,
+                StreamObserver<ReadWorkerSoftTelemetryResponse> out) {
+            Instant now = Instant.now();
+            var cut = WorkerReadCut.newBuilder().setRoute(request.getRoute()).setGeneration(1)
+                    .setActivationVersion(1).setApplied(log(5))
+                    .setObservedAt(at(now.minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline()).build();
+            var response = ReadWorkerSoftTelemetryResponse.newBuilder();
+            if (softSample == null) {
+                response.setAbsent(WorkerSoftTelemetryAbsent.newBuilder().setCut(cut)
+                        .setWorkerId(request.getWorkerId()));
+            } else {
+                response.setObservation(WorkerSoftTelemetryObservation.newBuilder().setCut(cut)
+                        .setLease(member(now).getLease()).setWorkerId(request.getWorkerId())
+                        .setSample(softSample));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
 
         @Override
         public void listWorkers(ListWorkersRequest request, StreamObserver<ListWorkersResponse> out) {
@@ -969,7 +1021,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
-        private static WorkerMemberObservation member(Instant now) {
+        private WorkerMemberObservation member(Instant now) {
             WorkerRegistration registration = WorkerRegistration.newBuilder()
                     .setIdentity(WorkerProcessIdentity.newBuilder().setWorkerId("worker-a")
                             .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
@@ -983,7 +1035,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .build();
             WorkerProcessFence fence = WorkerProcessFence.newBuilder()
                     .setIdentity(registration.getIdentity()).setGeneration(1).setFencingToken(1).build();
-            AnchorInstant registeredAt = at(now.minusMillis(20));
+            AnchorInstant registeredAt = memberRegisteredAt;
             ByteString digest = staticRecordDigest(fence, 5, registeredAt, registration);
             WorkerLease lease = WorkerLease.newBuilder().setFence(fence).setRevision(5)
                     .setRegistrationRevision(5).setRegistrationRecordSha256(digest)

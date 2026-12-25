@@ -4,7 +4,9 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
@@ -97,6 +99,16 @@ class WorkerMetaAdmissionFenceTest {
         @Override
         public boolean admissionOpen() {
             return true;
+        }
+
+        @Override
+        public WorkerLease currentReadyLease() {
+            throw new IllegalStateException("not ready in admission fence fixture");
+        }
+
+        @Override
+        public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+            events.add("reportSoftTelemetry");
         }
 
         @Override

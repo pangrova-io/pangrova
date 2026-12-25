@@ -5,17 +5,22 @@ use meta_protocol::rpc::worker_registry_service_server::{WorkerRegistryService,W
 use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
 pub const ORDINARY_BYTES:usize=16*1024;
 pub const LARGE_BYTES:usize=8*1024*1024;
+pub const SOFT_TELEMETRY_BYTES:usize=128*1024;
 const REGISTRATION:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/MutateWorkerRegistration";
 const GET:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/GetWorker";
 const LIST:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/ListWorkers";
 const WATCH:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/WatchWorkers";
+const REPORT_TELEMETRY:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/ReportWorkerSoftTelemetry";
+const READ_TELEMETRY:&str="/pangrova.protocol.meta.v1.WorkerRegistryService/ReadWorkerSoftTelemetry";
 pub struct WorkerRegistryTransport<T:WorkerRegistryService>{
  ordinary:WorkerRegistryServiceServer<T>,
  registration:WorkerRegistryServiceServer<T>,
  roster_read:WorkerRegistryServiceServer<T>,
+ telemetry_report:WorkerRegistryServiceServer<T>,
+ telemetry_read:WorkerRegistryServiceServer<T>,
 }
 impl<T:WorkerRegistryService> Clone for WorkerRegistryTransport<T>{
- fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),registration:self.registration.clone(),roster_read:self.roster_read.clone()}}
+ fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),registration:self.registration.clone(),roster_read:self.roster_read.clone(),telemetry_report:self.telemetry_report.clone(),telemetry_read:self.telemetry_read.clone()}}
 }
 impl<T:WorkerRegistryService> WorkerRegistryTransport<T>{
  pub fn new(service:T)->Self{
@@ -23,7 +28,9 @@ impl<T:WorkerRegistryService> WorkerRegistryTransport<T>{
   Self{
    ordinary:WorkerRegistryServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
    registration:WorkerRegistryServiceServer::from_arc(inner.clone()).max_decoding_message_size(LARGE_BYTES).max_encoding_message_size(ORDINARY_BYTES),
-   roster_read:WorkerRegistryServiceServer::from_arc(inner).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(LARGE_BYTES),
+   roster_read:WorkerRegistryServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(LARGE_BYTES),
+   telemetry_report:WorkerRegistryServiceServer::from_arc(inner.clone()).max_decoding_message_size(SOFT_TELEMETRY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
+   telemetry_read:WorkerRegistryServiceServer::from_arc(inner).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(SOFT_TELEMETRY_BYTES),
   }
  }
 }
@@ -35,7 +42,7 @@ where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
  fn call(&mut self,req:http::Request<B>)->Self::Future{
-  match req.uri().path(){REGISTRATION=>self.registration.call(req),GET|LIST|WATCH=>self.roster_read.call(req),_=>self.ordinary.call(req)}
+  match req.uri().path(){REGISTRATION=>self.registration.call(req),GET|LIST|WATCH=>self.roster_read.call(req),REPORT_TELEMETRY=>self.telemetry_report.call(req),READ_TELEMETRY=>self.telemetry_read.call(req),_=>self.ordinary.call(req)}
  }
 }
 
@@ -53,6 +60,8 @@ mod tests{
   async fn mutate_worker_registration(&self,_:Request<wire::WorkerMutationRequest>)->Result<Response<wire::WorkerMutationResponse>,Status>{self.registration.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::WorkerMutationResponse{result:None}))}
   async fn resolve_worker_operation(&self,_:Request<wire::ResolveWorkerOperationRequest>)->Result<Response<wire::ResolveWorkerOperationResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn get_worker(&self,_:Request<wire::GetWorkerRequest>)->Result<Response<wire::GetWorkerResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn report_worker_soft_telemetry(&self,_:Request<wire::ReportWorkerSoftTelemetryRequest>)->Result<Response<wire::ReportWorkerSoftTelemetryResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn read_worker_soft_telemetry(&self,_:Request<wire::ReadWorkerSoftTelemetryRequest>)->Result<Response<wire::ReadWorkerSoftTelemetryResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn verify_worker_telemetry_peer(&self,_:Request<wire::VerifyWorkerTelemetryPeerRequest>)->Result<Response<wire::VerifyWorkerTelemetryPeerResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn verify_worker_private_peer(&self,_:Request<wire::VerifyWorkerPrivatePeerRequest>)->Result<Response<wire::VerifyWorkerPrivatePeerResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn list_workers(&self,_:Request<wire::ListWorkersRequest>)->Result<Response<wire::ListWorkersResponse>,Status>{Err(Status::unimplemented("transport probe only"))}

@@ -1,7 +1,9 @@
 package org.pangrova.worker.bootstrap;
 
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -54,6 +56,10 @@ class WorkerMetaMembershipLifecycleTest {
             WorkerHeartbeatBootstrap.deregister(refs, config.workerId());
             assertThat(membership.events)
                     .containsExactly("register", "startRenewal", "fence", "beginDrain", "unregisterAfterDrain");
+            assertThat(refs.softTelemetrySender()).isNotNull();
+            WorkerHeartbeatBootstrap.stopHeartbeat(refs);
+            assertThat(refs.softTelemetrySender()).isNull();
+            assertThat(refs.softTelemetryExecutor()).isNull();
         }
     }
 
@@ -117,6 +123,16 @@ class WorkerMetaMembershipLifecycleTest {
         @Override
         public boolean admissionOpen() {
             return true;
+        }
+
+        @Override
+        public WorkerLease currentReadyLease() {
+            throw new IllegalStateException("not ready in lifecycle fixture");
+        }
+
+        @Override
+        public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+            events.add("reportSoftTelemetry");
         }
 
         @Override

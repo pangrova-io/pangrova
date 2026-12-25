@@ -15,6 +15,10 @@ import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryResponse;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
@@ -269,6 +273,48 @@ final class RegistryReplyCodec {
         require(Instant.now().isBefore(expiry) && time(member.getCut().getObservedAt()).isBefore(expiry)
                 && !time(member.getCut().getExpiresAt()).isAfter(expiry),
                 "private Worker peer hard lease is not live");
+    }
+
+    static ReportWorkerSoftTelemetryResponse reportSoftTelemetry(ReportWorkerSoftTelemetryRequest request,
+            ReportWorkerSoftTelemetryResponse response) {
+        if (response.hasUnavailable()) {
+            unavailable(response.getUnavailable());
+            return response;
+        }
+        require(response.hasAccepted(), "missing Worker soft telemetry acceptance");
+        return response;
+    }
+
+    static ReadWorkerSoftTelemetryResponse readSoftTelemetry(ReadWorkerSoftTelemetryRequest request,
+            ReadWorkerSoftTelemetryResponse response) {
+        if (response.hasUnavailable()) {
+            unavailable(response.getUnavailable());
+            return response;
+        }
+        if (response.hasAbsent()) {
+            var absent = response.getAbsent();
+            require(absent.hasCut() && absent.getWorkerId().equals(request.getWorkerId()),
+                    "different Worker soft telemetry absence");
+            requireCut(absent.getCut(), request.getRoute(), request.getAbsoluteDeadline());
+            return response;
+        }
+        require(response.hasObservation(), "missing Worker soft telemetry observation");
+        var observation = response.getObservation();
+        require(observation.hasCut() && observation.hasLease() && observation.hasSample()
+                && observation.getWorkerId().equals(request.getWorkerId()),
+                "incomplete or foreign Worker soft telemetry observation");
+        requireCut(observation.getCut(), request.getRoute(), request.getAbsoluteDeadline());
+        var lease = observation.getLease();
+        requireLease(lease);
+        Instant expiry = time(lease.getCommittedExpiresAt());
+        require(lease.getLifecycle() == WorkerLifecycle.WORKER_READY
+                && lease.getFence().getIdentity().getWorkerId().equals(request.getWorkerId())
+                && Long.compareUnsigned(lease.getRevision(), observation.getCut().getApplied().getIndex()) <= 0
+                && Instant.now().isBefore(expiry)
+                && time(observation.getCut().getObservedAt()).isBefore(expiry),
+                "Worker soft telemetry lease is not current live Ready");
+        WorkerSoftTelemetryCodec.requireSample(observation.getSample());
+        return response;
     }
 
     static GetWorkerResponse point(GetWorkerRequest request, GetWorkerResponse response) {

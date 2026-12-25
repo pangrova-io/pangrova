@@ -71,9 +71,11 @@ pub(crate) mod execution_domain_native;
 pub(crate) use root_recovery_local::tests as root_native_fixture;
 
 pub(crate) mod worker_registry_read;
+pub(crate) mod worker_telemetry_read;
 pub(crate) mod worker_peer_read;
-pub use worker_registry_read::{WorkerReadActorIdentity,WorkerPointRequest,WorkerAuthorizedPoint,WorkerListRequest,WorkerListSession,WorkerRegistryPage,WorkerWatchRequest,WorkerAuthorizedWatch};
+pub use worker_registry_read::{WorkerReadActorIdentity,WorkerPointRequest,WorkerPointAuthorization,WorkerAuthorizedPoint,WorkerListRequest,WorkerListSession,WorkerRegistryPage,WorkerWatchRequest,WorkerAuthorizedWatch};
 pub use worker_peer_read::{WorkerTelemetryRequest,WorkerPrivatePeerRequest,WorkerPeerIdentityObservation};
+pub use worker_telemetry_read::{WorkerTelemetryReadAuthorization,WorkerTelemetryReadMember};
 pub use worker_read::{WorkerReadRevision,WorkerPoint,WorkerObservation,WorkerListLimits,WorkerPage,WorkerWatchPage};
 pub(crate) mod worker_mutation_read;
 pub use worker_mutation_read::WorkerOperationStatus;

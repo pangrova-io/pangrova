@@ -90,6 +90,15 @@ public final class WorkerRegistryWatchProjection {
                 throw new IllegalArgumentException("invalid exact Worker fence");
             }
         }
+        /** Returns the exact generated fence for bounded point/telemetry requests. */
+        public org.pangrova.protocol.meta.v1.WorkerProcessFence wireFence() {
+            return org.pangrova.protocol.meta.v1.WorkerProcessFence.newBuilder()
+                    .setIdentity(org.pangrova.protocol.meta.v1.WorkerProcessIdentity.newBuilder()
+                            .setWorkerId(identity.workerId())
+                            .setAdmissionDomainId(identity.admissionDomainId())
+                            .setIncarnationId(identity.incarnationId()))
+                    .setGeneration(generation).setFencingToken(token).build();
+        }
     }
 
     public record Lease(Fence fence, long revision, long staticRevision, ByteString staticSha256,

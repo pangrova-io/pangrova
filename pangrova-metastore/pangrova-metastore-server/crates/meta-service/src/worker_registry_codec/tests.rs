@@ -128,3 +128,70 @@ fn original_register_bytes_decode_to_the_same_intent_and_digest() {
     decoded.operation_id.push(1);
     assert_invalid(mutation(decoded));
 }
+
+fn soft_sample() -> wire::WorkerSoftTelemetry {
+    wire::WorkerSoftTelemetry {
+        memory_pressure: wire::WorkerMemoryPressure::Low as i32,
+        cpu_utilization: 0.25,
+        in_flight_task_count: 2,
+        available_memory_bytes: 4096,
+        cached_file_paths: vec!["/cache/a".into()],
+        tenant_usage: vec![wire::WorkerTenantUsage {
+            tenant_id: "tenant-a".into(), memory_bytes: 128, active_queries: 1,
+        }],
+        sample_sequence: 1,
+    }
+}
+
+#[test]
+fn soft_telemetry_wire_roundtrip_and_strict_bounds_rejection() {
+    let good = soft_sample();
+    let decoded = decode_soft_telemetry(good.clone()).unwrap();
+    assert_eq!(encode_soft_telemetry(&decoded).unwrap(), good);
+    assert_eq!(decoded.sample_sequence, 1);
+    for bad in [
+        wire::WorkerSoftTelemetry { memory_pressure: 0, ..soft_sample() },
+        wire::WorkerSoftTelemetry { memory_pressure: 99, ..soft_sample() },
+        wire::WorkerSoftTelemetry { cpu_utilization: f64::NAN, ..soft_sample() },
+        wire::WorkerSoftTelemetry { cpu_utilization: f64::INFINITY, ..soft_sample() },
+        wire::WorkerSoftTelemetry { cpu_utilization: -0.01, ..soft_sample() },
+        wire::WorkerSoftTelemetry { cpu_utilization: 1.01, ..soft_sample() },
+        wire::WorkerSoftTelemetry { sample_sequence: 0, ..soft_sample() },
+        wire::WorkerSoftTelemetry { in_flight_task_count: i32::MAX as u32 + 1, ..soft_sample() },
+        wire::WorkerSoftTelemetry { available_memory_bytes: -1, ..soft_sample() },
+        wire::WorkerSoftTelemetry { cached_file_paths: vec!["/x".into(); 257], ..soft_sample() },
+        wire::WorkerSoftTelemetry { cached_file_paths: vec![" ".into()], ..soft_sample() },
+        wire::WorkerSoftTelemetry { cached_file_paths: vec!["x".repeat(1025)], ..soft_sample() },
+        wire::WorkerSoftTelemetry {
+            cached_file_paths: (0..256).map(|i| format!("{i:02}-{}", "x".repeat(180))).collect(),
+            ..soft_sample()
+        },
+        wire::WorkerSoftTelemetry {
+            tenant_usage: vec![wire::WorkerTenantUsage {
+                tenant_id: "tenant-a".into(), memory_bytes: 0, active_queries: 0,
+            }; 257],
+            ..soft_sample()
+        },
+        wire::WorkerSoftTelemetry {
+            tenant_usage: vec![
+                wire::WorkerTenantUsage { tenant_id: "tenant-a".into(), memory_bytes: 0, active_queries: 0 },
+                wire::WorkerTenantUsage { tenant_id: "tenant-a".into(), memory_bytes: 0, active_queries: 0 },
+            ],
+            ..soft_sample()
+        },
+        wire::WorkerSoftTelemetry {
+            tenant_usage: vec![wire::WorkerTenantUsage {
+                tenant_id: "tenant-a".into(), memory_bytes: -1, active_queries: 0,
+            }],
+            ..soft_sample()
+        },
+        wire::WorkerSoftTelemetry {
+            tenant_usage: vec![wire::WorkerTenantUsage {
+                tenant_id: "tenant-a".into(), memory_bytes: 0, active_queries: i32::MAX as u32 + 1,
+            }],
+            ..soft_sample()
+        },
+    ] {
+        assert_invalid(decode_soft_telemetry(bad));
+    }
+}

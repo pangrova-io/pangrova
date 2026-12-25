@@ -61,9 +61,21 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
         try {
             Snapshot snapshot = discovery.resync(Objects.requireNonNull(deadline, "deadline"));
             Instant now = Instant.now();
+            // Advisory telemetry reads use at most half of the remaining
+            // selected view lifetime so a slow read cannot consume the
+            // authoritative roster cut before publication.
+            Instant telemetryDeadline = deadline;
+            Duration remaining = Duration.between(now, deadline);
+            if (remaining.isNegative() || remaining.isZero() || remaining.dividedBy(2).isZero()) {
+                telemetryDeadline = now;
+            } else if (remaining.dividedBy(2).compareTo(Duration.ofMillis(1)) < 0) {
+                telemetryDeadline = now.plusMillis(1);
+            } else {
+                telemetryDeadline = now.plus(remaining.dividedBy(2)).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            }
             List<CachedWorker> converted = new ArrayList<>(snapshot.members().size());
             for (Member member : snapshot.members().values()) {
-                convert(member, now).ifPresent(worker ->
+                convert(member, now, telemetryDeadline).ifPresent(worker ->
                         converted.add(new CachedWorker(worker, member.lease().expiresAt())));
             }
             List<CachedWorker> published = List.copyOf(converted);
@@ -147,7 +159,7 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
         return 0;
     }
 
-    private Optional<WorkerInfo> convert(Member member, Instant now) {
+    private Optional<WorkerInfo> convert(Member member, Instant now, Instant deadline) {
         var lease = member.lease();
         if (lease.lifecycle() != Lifecycle.READY || member.transportFenced()
                 || !lease.expiresAt().isAfter(now)) {
@@ -165,7 +177,7 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
             throw new IllegalArgumentException("Meta Worker capability inventory cannot be decoded", invalid);
         }
         CapabilityInventoryCodec.validate(inventory);
-        SoftSample sample = telemetry(member).orElse(SoftSample.empty());
+        SoftSample sample = telemetry(member, deadline).orElse(SoftSample.empty());
         return Optional.of(new WorkerInfo(
                 member.workerId(), registration.getHost(), registration.getHttpPort(),
                 registration.getTransportPort(), registration.getResultPort(),
@@ -217,15 +229,15 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
                 stage.getMaxSourceBytes(), Set.copyOf(stage.getAllowedMimeTypesList()));
     }
 
-    private Optional<SoftSample> telemetry(Member member) {
-        Optional<HeartbeatRequest> current = discovery.currentWorkerTelemetry(member.workerId());
-        if (current.isEmpty()) {
-            return Optional.empty();
-        }
-        HeartbeatRequest sample = current.orElseThrow();
-        WorkerRegistration registration = member.registration().registration();
-        var protoIdentity = sample.workerExecutionIdentity();
+    private Optional<SoftSample> telemetry(Member member, Instant deadline) {
         try {
+            Optional<HeartbeatRequest> current = discovery.readWorkerTelemetry(member, deadline);
+            if (current.isEmpty()) {
+                return Optional.empty();
+            }
+            HeartbeatRequest sample = current.orElseThrow();
+            WorkerRegistration registration = member.registration().registration();
+            var protoIdentity = sample.workerExecutionIdentity();
             if (!sample.workerId().equals(member.workerId())
                     || !protoIdentity.admissionDomainId().equals(registration.getIdentity().getAdmissionDomainId())
                     || !protoIdentity.incarnationId().equals(registration.getIdentity().getIncarnationId())
@@ -239,7 +251,7 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
             return Optional.of(new SoftSample(MemoryPressure.valueOf(sample.memoryPressure()),
                     sample.cpuUtilization(), sample.inFlightTaskCount(),
                     sample.availableMemoryBytes(), cache));
-        } catch (IllegalArgumentException invalid) {
+        } catch (RuntimeException invalid) {
             LOG.warn("event=meta_worker_telemetry_ignored workerId={} reason={}",
                     member.workerId(), invalid.getMessage());
             return Optional.empty();

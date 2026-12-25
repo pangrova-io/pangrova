@@ -2,7 +2,7 @@
 //! No bearer authorization, watch/cache fallback or arbitrary storage lookup.
 use super::{StateMachine,apply_core::{Inner,Selected},current_anchor_read::{ReadRequest,ReadOutcome,ReadFailure,TrustedReadClock,with_verified_view,exact_scope,deadline_check,read_current_anchor_checked},read_deadline::{ReadDeadline,DeadlineFailure}};
 use crate::codec::{MetaConfig,stored_from_library};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId,worker_model::WORKER_REGISTRY_SCOPE};
 use meta_storage::{Family,ReadView};
 use sha2::Digest;
 use openraft::Raft;
@@ -16,6 +16,81 @@ pub(super) struct DirectoryCut{pub(super) enrollment_revision:u64,pub(super) enr
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(super) struct VerifiedActorContext{pub(super) certificate:[u8;32],pub(super) fence:CoordinatorFence,pub(super) member_revision:u64,pub(super) credential_revision:u64,pub(super) member_expires_at:InstantValue,pub(super) cut:DirectoryCut,pub(super) root_applied:PersistedLogId,pub(super) registry_applied:PersistedLogId,pub(super) observed:InstantValue}
 
+/// Exact active Worker self-authorization for one own current-member point.
+/// This is never a CoordinatorFence or a grant to read another Worker.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct WorkerSelfCut{
+ pub(crate) enrollment_revision:u64,pub(crate) enrollment:RootActorEnrollment,pub(crate) permanent_process_sha256:[u8;32],
+ pub(crate) root:MetaScopeRoute,pub(crate) target:MetaScopeRoute,pub(crate) root_group:GroupDescriptor,pub(crate) target_group:GroupDescriptor,
+ pub(crate) ordinary_floor:(PersistedLogId,InstantValue),
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct VerifiedWorkerSelfContext{
+ pub(crate) certificate:[u8;32],pub(crate) cut:WorkerSelfCut,pub(crate) root_applied:PersistedLogId,pub(crate) worker_applied:PersistedLogId,pub(crate) observed:InstantValue,
+}
+impl VerifiedWorkerSelfContext{
+ pub(crate) fn authority_expires_at(&self)->InstantValue{self.cut.ordinary_floor.1}
+}
+pub(super) fn worker_self_unchanged(before:&VerifiedWorkerSelfContext,after:&VerifiedWorkerSelfContext,observed:InstantValue)->bool{
+ before.certificate==after.certificate&&before.cut==after.cut&&before.root_applied.at_or_before(after.root_applied)
+  &&before.worker_applied.at_or_before(after.worker_applied)&&after.observed>=observed&&after.observed>=before.observed
+}
+/// Role dispatch probe from one fresh ready root view. It grants no authority
+/// by itself; the chosen exact authorization below still requires its full path.
+pub(super) async fn root_actor_role(root:&ActualRaft,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootActorRole,ReadFailure>{
+ if certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
+ let result=with_verified_view(root,deadline,clock,move|inner,view,selected,_,_,applied,_observed|{
+  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  let Some(raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+  if revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root actor enrollment key/revision mismatch")}
+  Ok(Ok(enrollment.role))
+ }).await?;Ok(result.value)
+}
+/// Root-side Worker self-enrollment/route/floor authorization. Reused by the
+/// point self-read and the separate soft-telemetry authorization paths.
+pub(super) async fn authorize_worker_self_root(root:&ActualRaft,target:MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(WorkerSelfCut,PersistedLogId,InstantValue),ReadFailure>{
+ if certificate==[0;32]||worker_id.is_empty()||target.scope_id!=WORKER_REGISTRY_SCOPE{return Err(ReadFailure::PermissionDenied)}
+ let root_cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  let Some(root_scope)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let root_route=root_scope.binding().map_err(err)?;
+  if root_scope.state!=root_directory_model::RouteState::Active||root_scope.transfer_id.is_some()||root_route.group_id!=group||root_route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::Unavailable))}
+  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
+  let Some(root_group)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  if let Err(e)=exact_membership(selected,&root_group,cluster,group,applied){return Ok(Err(e))}
+  if target.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
+  let Some(target_scope)=decode_scope(inner,view,selected,&target.scope_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+  if !target_scope.permits_ordinary(&target).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
+  let Some(target_group)=decode_group(inner,view,selected,&target.group_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+  let Some(enrollment_raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let(enrollment_revision,enrollment)=RootActorEnrollment::decode(&enrollment_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+  if enrollment_revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root actor enrollment key/revision mismatch")}
+  let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
+  let Some(process_raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{return inner.corrupt("root actor missing exact process index")};
+  let(pr,index)=RootActorProcess::decode(&process_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+  if pr>applied.index||index!=process{return inner.corrupt("root actor process index mismatch")}
+  if !enrollment.permits_worker_self_read(&root_route,&target,certificate,&worker_id){return Ok(Err(ReadFailure::PermissionDenied))}
+  if let Err(e)=require_qualified_scope(inner,view,selected,&target_scope,applied)?{return Ok(Err(e))}
+  let ordinary_floor=match require_live_ordinary_floor(inner,view,observed)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  Ok(Ok(WorkerSelfCut{enrollment_revision,enrollment,permanent_process_sha256:sha2::Sha256::digest(&process_raw).into(),root:root_route,target,root_group,target_group,ordinary_floor}))
+ }).await?;Ok((root_cut.value,root_cut.applied,root_cut.observed))
+}
+pub(super) async fn authorize_worker_self(root:&ActualRaft,worker:&ActualRaft,target:MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedWorkerSelfContext,ReadFailure>{
+ let(cut,root_applied,root_observed)=authorize_worker_self_root(root,target,worker_id,certificate,deadline,clock.clone()).await?;
+ let lookup=cut.clone();
+ let worker_view=with_verified_view(worker,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if observed<root_observed{return Ok(Err(ReadFailure::Unavailable))}
+  if let Err(e)=exact_membership(selected,&lookup.target_group,cluster,group,applied){return Ok(Err(e))}
+  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&lookup.target)?{return Ok(Err(e))}
+  Ok(Ok(()))
+ }).await?;
+ Ok(VerifiedWorkerSelfContext{certificate,cut,root_applied,worker_applied:worker_view.applied,observed:worker_view.observed})
+}
+pub(super) fn short_deadline_until(deadline:ReadDeadline,expiry:InstantValue,clock:&dyn TrustedReadClock)->Result<ReadDeadline,ReadFailure>{
+ let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;
+ deadline.shorten_to(now,expiry).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::PermissionDenied,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})
+}
 pub(super) fn exact_membership(selected:&Selected,expected:&GroupDescriptor,cluster:&[u8],group:&[u8],applied:PersistedLogId)->Result<(),ReadFailure>{
  if expected.cluster_incarnation!=cluster||expected.group_id!=group{return Err(ReadFailure::StaleRoute)}
  let membership=stored_from_library(&selected.applied.1);

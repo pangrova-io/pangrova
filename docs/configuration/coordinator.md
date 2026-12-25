@@ -87,7 +87,15 @@ Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
 List projection on a bounded interval and replaces the Coordinator `WorkerManager`
 topology without any registry write. Only Workers with a live Ready lease,
 matching installed shuffle deployment and an un-fenced transport become active.
-An unavailable or expired Meta view yields an empty active roster. HTTP
+An unavailable or expired Meta view yields an empty active roster. For each
+active Ready Worker the Coordinator also reads the current bounded soft
+telemetry sample from Meta through the same selected channel and validates the
+exact identity, fence, static record digest, current lease, live read cut,
+sample bounds and freshness before populating the Worker's pressure, CPU,
+in-flight, available-memory and cache summary. Absence, expiry, a stale or
+foreign observation, or an unavailable telemetry read keeps the fail-closed
+empty sample; the Coordinator retains no local soft sample cache or per-sample
+history and never falls back to HTTP. HTTP
 `/v1/workers/register`, `/v1/workers/refresh`, `/v1/worker/heartbeat` and worker
 withdrawal return `409` with action `meta-managed`; Workers in Meta mode must not
 send HTTP registration or heartbeat traffic.

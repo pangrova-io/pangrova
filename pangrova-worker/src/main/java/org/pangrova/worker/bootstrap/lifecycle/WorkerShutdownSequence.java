@@ -36,6 +36,18 @@ public final class WorkerShutdownSequence {
         }
     }
 
+    /** Stops the bounded Meta soft telemetry sender and its scheduler. */
+    public static void stopSoftTelemetry(AutoCloseable sender, ScheduledExecutorService executor) {
+        if (sender != null) {
+            try {
+                sender.close();
+            } catch (Exception closeFailure) {
+                throw new IllegalStateException("Failed to stop Worker soft telemetry sender", closeFailure);
+            }
+        }
+        stopExecutor(executor, false);
+    }
+
     /** Stops the heartbeat sender and its scheduler. */
     public static void stopHeartbeat(HeartbeatSender sender, ScheduledExecutorService executor) {
         // An interrupted HTTP send can leave the Coordinator writing an ACK

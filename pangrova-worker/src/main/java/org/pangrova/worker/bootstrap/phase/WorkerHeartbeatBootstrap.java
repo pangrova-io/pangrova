@@ -41,7 +41,19 @@ public final class WorkerHeartbeatBootstrap {
                     refs.taskManager().fenceAdmission();
                 }
             });
-            LOG.info("event=phase_started phase=heartbeat authority=MetaServer workerId={}", config.workerId());
+            ScheduledExecutorService telemetryExecutor =
+                    ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-soft-telemetry");
+            try {
+                var sender = new WorkerSoftTelemetrySender(config, refs, meta, telemetryExecutor);
+                sender.start();
+                refs.setSoftTelemetryExecutor(telemetryExecutor);
+                refs.setSoftTelemetrySender(sender);
+            } catch (RuntimeException failure) {
+                telemetryExecutor.shutdownNow();
+                throw failure;
+            }
+            LOG.info("event=phase_started phase=heartbeat authority=MetaServer softTelemetry=true workerId={}",
+                    config.workerId());
             return;
         }
         String coordinatorUrl = config.coordinatorUrl();
@@ -174,6 +186,9 @@ public final class WorkerHeartbeatBootstrap {
      */
     public static void stopHeartbeat(WorkerComponentRefs refs) {
         WorkerShutdownSequence.stopHeartbeat(refs.heartbeatSender(), refs.heartbeatExecutor());
+        WorkerShutdownSequence.stopSoftTelemetry(refs.softTelemetrySender(), refs.softTelemetryExecutor());
+        refs.setSoftTelemetrySender(null);
+        refs.setSoftTelemetryExecutor(null);
     }
 
     static HeartbeatRequest collectHeartbeatRequest(WorkerBootstrapConfig config,

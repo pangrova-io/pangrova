@@ -737,6 +737,61 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "WorkerTenantUsage"
+    field { name: "tenant_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenantId" }
+    field { name: "memory_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "memoryBytes" }
+    field { name: "active_queries" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "activeQueries" }
+  }
+  message_type {
+    name: "WorkerSoftTelemetry"
+    field { name: "memory_pressure" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.WorkerMemoryPressure" json_name: "memoryPressure" }
+    field { name: "cpu_utilization" number: 2 label: LABEL_OPTIONAL type: TYPE_DOUBLE json_name: "cpuUtilization" }
+    field { name: "in_flight_task_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "inFlightTaskCount" }
+    field { name: "available_memory_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "availableMemoryBytes" }
+    field { name: "cached_file_paths" number: 5 label: LABEL_REPEATED type: TYPE_STRING json_name: "cachedFilePaths" }
+    field { name: "tenant_usage" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerTenantUsage" json_name: "tenantUsage" }
+    field { name: "sample_sequence" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sampleSequence" }
+  }
+  message_type {
+    name: "ReportWorkerSoftTelemetryRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "expected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "expected" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "sample" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerSoftTelemetry" json_name: "sample" }
+  }
+  message_type { name: "WorkerSoftTelemetryAccepted" }
+  message_type {
+    name: "ReportWorkerSoftTelemetryResponse"
+    field { name: "accepted" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerSoftTelemetryAccepted" oneof_index: 0 json_name: "accepted" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadWorkerSoftTelemetryRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "worker_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "WorkerSoftTelemetryObservation"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "worker_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "sample" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerSoftTelemetry" json_name: "sample" }
+  }
+  message_type {
+    name: "WorkerSoftTelemetryAbsent"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "worker_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+  }
+  message_type {
+    name: "ReadWorkerSoftTelemetryResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerSoftTelemetryObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "absent" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerSoftTelemetryAbsent" oneof_index: 0 json_name: "absent" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "VerifyWorkerTelemetryPeerRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "original_leaf_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeafSha256" }
@@ -3453,6 +3508,15 @@ file {
     value { name: "WORKER_RETIRED" number: 4 }
   }
   enum_type {
+    name: "WorkerMemoryPressure"
+    value { name: "WORKER_MEMORY_PRESSURE_UNSPECIFIED" number: 0 }
+    value { name: "WORKER_MEMORY_PRESSURE_NONE" number: 1 }
+    value { name: "WORKER_MEMORY_PRESSURE_LOW" number: 2 }
+    value { name: "WORKER_MEMORY_PRESSURE_MEDIUM" number: 3 }
+    value { name: "WORKER_MEMORY_PRESSURE_HIGH" number: 4 }
+    value { name: "WORKER_MEMORY_PRESSURE_CRITICAL" number: 5 }
+  }
+  enum_type {
     name: "RootEnrollmentRole"
     value { name: "ROOT_ENROLLMENT_ROLE_UNSPECIFIED" number: 0 }
     value { name: "ROOT_ENROLLMENT_ROLE_COORDINATOR" number: 1 }
@@ -3653,6 +3717,8 @@ file {
     method { name: "MutateWorkerRegistration" input_type: ".pangrova.protocol.meta.v1.WorkerMutationRequest" output_type: ".pangrova.protocol.meta.v1.WorkerMutationResponse" }
     method { name: "ResolveWorkerOperation" input_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationResponse" }
     method { name: "GetWorker" input_type: ".pangrova.protocol.meta.v1.GetWorkerRequest" output_type: ".pangrova.protocol.meta.v1.GetWorkerResponse" }
+    method { name: "ReportWorkerSoftTelemetry" input_type: ".pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest" output_type: ".pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryResponse" }
+    method { name: "ReadWorkerSoftTelemetry" input_type: ".pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest" output_type: ".pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse" }
     method { name: "VerifyWorkerTelemetryPeer" input_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest" output_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse" }
     method { name: "VerifyWorkerPrivatePeer" input_type: ".pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest" output_type: ".pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse" }
     method { name: "ListWorkers" input_type: ".pangrova.protocol.meta.v1.ListWorkersRequest" output_type: ".pangrova.protocol.meta.v1.ListWorkersResponse" }

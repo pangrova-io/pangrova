@@ -22,7 +22,13 @@ import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
 import org.pangrova.protocol.meta.v1.RegisterWorker;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryResponse;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
+import org.pangrova.protocol.meta.v1.WorkerTenantUsage;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
@@ -69,7 +75,9 @@ import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -199,6 +207,11 @@ final class RegistryClientTlsTest {
         final CountDownLatch releaseTelemetry = new CountDownLatch(1);
         volatile int privateMode;
         final AtomicInteger privateReads = new AtomicInteger();
+        final AtomicInteger softReports = new AtomicInteger();
+        final AtomicInteger softReads = new AtomicInteger();
+        volatile WorkerSoftTelemetry softSample;
+        volatile int softReportMode;
+        volatile int softReadMode;
 
         @Override
         public void mutateWorkerRegistration(WorkerMutationRequest request,
@@ -374,6 +387,63 @@ final class RegistryClientTlsTest {
                         .setCoordinator(privateMode == 7 ? privateCoordinator().toBuilder().setToken(2).build()
                                 : privateCoordinator())
                         .setPurposeValue(privateMode == 8 ? 2 : request.getPurposeValue()));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void reportWorkerSoftTelemetry(ReportWorkerSoftTelemetryRequest request,
+                StreamObserver<ReportWorkerSoftTelemetryResponse> out) {
+            softReports.incrementAndGet();
+            var response = ReportWorkerSoftTelemetryResponse.newBuilder();
+            if (softReportMode == 1) {
+                response.setUnavailable(WorkerUnavailable.newBuilder()
+                        .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+            } else if (softReportMode == 2) {
+                out.onError(Status.UNAVAILABLE.withDescription("fixture advisory failure").asRuntimeException());
+                return;
+            } else {
+                softSample = request.getSample();
+                response.setAccepted(org.pangrova.protocol.meta.v1.WorkerSoftTelemetryAccepted.getDefaultInstance());
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readWorkerSoftTelemetry(ReadWorkerSoftTelemetryRequest request,
+                StreamObserver<ReadWorkerSoftTelemetryResponse> out) {
+            softReads.incrementAndGet();
+            var response = ReadWorkerSoftTelemetryResponse.newBuilder();
+            var cut = cut(request.getAbsoluteDeadline(), 10);
+            if (softReadMode == 1) {
+                response.setUnavailable(WorkerUnavailable.newBuilder()
+                        .setReason(WorkerUnavailable.Reason.UNAVAILABLE));
+            } else if (softReadMode == 2 || softSample == null) {
+                response.setAbsent(org.pangrova.protocol.meta.v1.WorkerSoftTelemetryAbsent.newBuilder()
+                        .setCut(cut).setWorkerId(request.getWorkerId()));
+            } else {
+                var r = registration(request.getWorkerId(), 2);
+                var ready = lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY);
+                if (softReadMode == 3) {
+                    r = registration("foreign", 2);
+                    ready = lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY);
+                } else if (softReadMode == 4) {
+                    ready = ready.toBuilder().setCommittedExpiresAt(at(Instant.now().minusMillis(5))).build();
+                } else if (softReadMode == 5) {
+                    ready = ready.toBuilder().setLifecycle(WorkerLifecycle.WORKER_DRAINING).build();
+                }
+                var observation = org.pangrova.protocol.meta.v1.WorkerSoftTelemetryObservation.newBuilder()
+                        .setCut(softReadMode == 6 ? cut.toBuilder().setObservedAt(at(Instant.now().minusSeconds(2))).build() : cut)
+                        .setLease(ready).setWorkerId(request.getWorkerId()).setSample(softSample);
+                if (softReadMode == 7) {
+                    observation.setSample(softSample.toBuilder().setCpuUtilization(Double.NaN).build());
+                }
+                if (softReadMode == 8) {
+                    observation.setWorkerId("foreign");
+                }
+                response.setObservation(observation);
             }
             out.onNext(response.build());
             out.onCompleted();
@@ -1526,4 +1596,138 @@ final class RegistryClientTlsTest {
             return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
         }
     }
+
+    @Test void strictSoftTelemetryWireCanonicalRejectAndBounds() {
+        var sample = WorkerSoftTelemetry.newBuilder()
+                .setMemoryPressure(org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                .setCpuUtilization(0.25).setInFlightTaskCount(2).setAvailableMemoryBytes(4096)
+                .addCachedFilePaths("/cache/a")
+                .addTenantUsage(WorkerTenantUsage.newBuilder().setTenantId("tenant-a")
+                        .setMemoryBytes(128).setActiveQueries(1))
+                .setSampleSequence(1).build();
+        WorkerSoftTelemetryCodec.requireSample(sample);
+        // Duplicate scalar field is not canonical even if protobuf could merge it.
+        byte[] duplicate = new byte[]{0x38, 1, 0x38, 2};
+        assertThrows(IllegalArgumentException.class,
+                () -> MetaWireCodec.parseCanonical(duplicate, WorkerSoftTelemetry.parser(), 1024));
+        // Unknown field is rejected by the strict canonical boundary.
+        byte[] unknown = new byte[]{0x78, 1};
+        assertThrows(IllegalArgumentException.class,
+                () -> MetaWireCodec.parseCanonical(unknown, WorkerSoftTelemetry.parser(), 1024));
+        for (WorkerSoftTelemetry bad : java.util.List.of(
+                sample.toBuilder().setSampleSequence(0).build(),
+                sample.toBuilder().setCpuUtilization(Double.NaN).build(),
+                sample.toBuilder().setCpuUtilization(Double.POSITIVE_INFINITY).build(),
+                sample.toBuilder().setCpuUtilization(1.01).build(),
+                sample.toBuilder().setAvailableMemoryBytes(-1).build(),
+                sample.toBuilder().clearCachedFilePaths().addAllCachedFilePaths(
+                        java.util.Collections.nCopies(257, "/x")).build(),
+                sample.toBuilder().clearCachedFilePaths().addCachedFilePaths("x".repeat(1025)).build(),
+                sample.toBuilder().clearTenantUsage().addTenantUsage(WorkerTenantUsage.newBuilder()
+                        .setTenantId("a").setMemoryBytes(0).setActiveQueries(0)).addTenantUsage(
+                        WorkerTenantUsage.newBuilder().setTenantId("a").setMemoryBytes(0)
+                                .setActiveQueries(0)).build())) {
+            assertThrows(IllegalArgumentException.class, () -> WorkerSoftTelemetryCodec.requireSample(bad));
+        }
+    }
+
+    @Test void softTelemetryReportAndCoordinatorReadStayOnTheSelectedMetaChannel() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(4))) {
+            var view = discovery.resync(Instant.now().plusSeconds(4));
+            var member = view.members().get("a");
+            var sample = WorkerSoftTelemetry.newBuilder()
+                    .setMemoryPressure(org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                    .setCpuUtilization(0.25).setInFlightTaskCount(2).setAvailableMemoryBytes(4096)
+                    .addCachedFilePaths("/cache/a")
+                    .addTenantUsage(WorkerTenantUsage.newBuilder().setTenantId("tenant-a")
+                            .setMemoryBytes(128).setActiveQueries(1))
+                    .setSampleSequence(1).build();
+            var recorded = f.client.reportWorkerSoftTelemetry(ROUTE, ReportWorkerSoftTelemetryRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setExpected(member.lease().fence().wireFence())
+                    .setAbsoluteDeadline(expires()).setSample(sample).build());
+            assertTrue(recorded.hasAccepted());
+            assertEquals(1, f.service.softReports.get());
+            assertEquals(sample, f.service.softSample);
+            var heartbeat = discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).orElseThrow();
+            assertEquals("a", heartbeat.workerId());
+            assertEquals("LOW", heartbeat.memoryPressure());
+            assertEquals(0.25, heartbeat.cpuUtilization());
+            assertEquals(2, heartbeat.inFlightTaskCount());
+            assertEquals(4096, heartbeat.availableMemoryBytes());
+            assertEquals(List.of("/cache/a"), heartbeat.cachedFilePaths());
+            assertEquals(1, heartbeat.tenantUsage().size());
+            assertEquals(1, f.service.softReads.get());
+            // Absence and unavailable are explicit empty samples, never synthetic data.
+            f.service.softReadMode = 2;
+            assertTrue(discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).isEmpty());
+            f.service.softReadMode = 1;
+            assertTrue(discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).isEmpty());
+            f.service.softReadMode = 0;
+            // Foreign/expired/non-Ready/oversized responses fail closed at the wire boundary.
+            for (int mode : new int[]{3, 4, 5, 7, 8}) {
+                f.service.softReadMode = mode;
+                var failure = assertThrows(RuntimeException.class,
+                        () -> discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)));
+                assertNotNull(failure);
+            }
+            f.service.softReadMode = 0;
+            // Stale observed cut fails freshness validation and never publishes a sample.
+            f.service.softReadMode = 6;
+            assertThrows(RuntimeException.class,
+                    () -> discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)));
+            f.service.softReadMode = 0;
+            assertEquals(Optional.of(heartbeat), discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)));
+            // Invalid request sample never reaches the service.
+            int before = f.service.softReports.get();
+            assertThrows(IllegalArgumentException.class, () -> f.client.reportWorkerSoftTelemetry(ROUTE,
+                    ReportWorkerSoftTelemetryRequest.newBuilder().setRoute(WIRE_ROUTE)
+                            .setExpected(member.lease().fence().wireFence()).setAbsoluteDeadline(expires())
+                            .setSample(sample.toBuilder().setSampleSequence(0).build()).build()));
+            assertEquals(before, f.service.softReports.get());
+        }
+    }
+
+    @Test void workerHostReportsExactReadyFenceSoftTelemetryWithoutFencingOnAdvisoryFailure() throws Exception {
+        try (var f = new Fixture()) {
+            var path = Files.createDirectory(temporary.resolve("soft-telemetry-worker-process"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = new MetaRoute(new byte[]{1}, new byte[]{2},
+                        "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                var local = process.identity();
+                var request = new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest("a", "worker.example",
+                        8090, 8091, 0, 2, null, List.of(), "NATIVE",
+                        org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
+                                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()), 0,
+                        new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                                local.ownershipDomainId(), local.incarnationId()));
+                var ready = host.register(request, java.util.Optional.empty());
+                var sample = WorkerSoftTelemetry.newBuilder()
+                        .setMemoryPressure(org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_HIGH)
+                        .setCpuUtilization(0.5).setInFlightTaskCount(1).setAvailableMemoryBytes(1024)
+                        .addCachedFilePaths("/cache/a").setSampleSequence(1).build();
+                host.reportSoftTelemetry(ready, sample);
+                assertEquals(1, f.service.softReports.get());
+                assertEquals(sample, f.service.softSample);
+                f.service.softReportMode = 1;
+                assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                        () -> host.reportSoftTelemetry(ready, sample)).getStatus().getCode());
+                f.service.softReportMode = 2;
+                assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                        () -> host.reportSoftTelemetry(ready, sample)).getStatus().getCode());
+                assertTrue(host.admissionOpen());
+                host.beginDrain();
+                host.unregisterAfterDrain();
+                host.close();
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
 }

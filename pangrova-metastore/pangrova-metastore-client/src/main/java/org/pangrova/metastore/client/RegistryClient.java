@@ -14,6 +14,10 @@ import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryResponse;
 import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
 import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
 import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest;
@@ -44,6 +48,7 @@ final class RegistryClient {
     private static final Duration WATCH_CALL_CAP = Duration.ofSeconds(30);
     private static final int MAX_REGISTRATION_REQUEST = 5 * 1024 * 1024;
     private static final int MAX_CONTROL_FRAME = 16_384;
+    private static final int MAX_SOFT_TELEMETRY_FRAME = 128 * 1024;
     static final int MAX_CHANNEL_MESSAGE_BYTES = RegistryReplyCodec.MAX_PAGE_BYTES;
 
     private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE_REGISTRATION =
@@ -62,6 +67,14 @@ final class RegistryClient {
                     VerifyWorkerPrivatePeerResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<GetWorkerRequest, GetWorkerResponse> GET = MetaWireCodec.strict(
             WorkerRegistryServiceGrpc.getGetWorkerMethod(), GetWorkerResponse.parser(), MAX_CHANNEL_MESSAGE_BYTES);
+    private static final MethodDescriptor<ReportWorkerSoftTelemetryRequest, ReportWorkerSoftTelemetryResponse>
+            REPORT_SOFT_TELEMETRY = MetaWireCodec.strict(
+            WorkerRegistryServiceGrpc.getReportWorkerSoftTelemetryMethod(),
+            ReportWorkerSoftTelemetryResponse.parser(), MAX_CONTROL_FRAME);
+    private static final MethodDescriptor<ReadWorkerSoftTelemetryRequest, ReadWorkerSoftTelemetryResponse>
+            READ_SOFT_TELEMETRY = MetaWireCodec.strict(
+            WorkerRegistryServiceGrpc.getReadWorkerSoftTelemetryMethod(),
+            ReadWorkerSoftTelemetryResponse.parser(), MAX_SOFT_TELEMETRY_FRAME);
     private static final MethodDescriptor<ListWorkersRequest, ListWorkersResponse> LIST = MetaWireCodec.strict(
             WorkerRegistryServiceGrpc.getListWorkersMethod(), ListWorkersResponse.parser(), MAX_CHANNEL_MESSAGE_BYTES);
     private static final MethodDescriptor<WatchWorkersRequest, WatchWorkersResponse> WATCH = MetaWireCodec.strict(
@@ -141,13 +154,38 @@ final class RegistryClient {
         return new WorkerPrivatePeerVerification.Verified(observation, deadline);
     }
 
+    ReportWorkerSoftTelemetryResponse reportSoftTelemetry(MetaRoute route, ReportWorkerSoftTelemetryRequest request) {
+        var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
+        var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
+        requireWire(request, MAX_SOFT_TELEMETRY_FRAME);
+        require(request.hasExpected() && request.hasSample(),
+                "Worker soft telemetry requires exact fence and sample");
+        WorkerRegistryIntentCodec.requireFence(request.getExpected());
+        WorkerSoftTelemetryCodec.requireSample(request.getSample());
+        return unary(REPORT_SOFT_TELEMETRY, request, deadline,
+                response -> RegistryReplyCodec.reportSoftTelemetry(request, response));
+    }
+
+    ReadWorkerSoftTelemetryResponse readSoftTelemetry(MetaRoute route, ReadWorkerSoftTelemetryRequest request) {
+        var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
+        var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
+        requireWire(request, MAX_CONTROL_FRAME);
+        requireWorkerId(request.getWorkerId());
+        return unary(READ_SOFT_TELEMETRY, request, deadline,
+                response -> RegistryReplyCodec.readSoftTelemetry(request, response));
+    }
+
+    private static void requireWorkerId(String id) {
+        require(!id.isBlank() && id.codePointCount(0, id.length()) <= 128 && id.indexOf(0) < 0
+                && StandardCharsets.UTF_8.newEncoder().canEncode(id), "invalid Worker point identity");
+    }
+
     GetWorkerResponse get(MetaRoute route, GetWorkerRequest request) {
         var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
         var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
         requireWire(request, MAX_CONTROL_FRAME);
         String id = request.getWorkerId();
-        require(!id.isBlank() && id.codePointCount(0, id.length()) <= 128 && id.indexOf(0) < 0
-                && StandardCharsets.UTF_8.newEncoder().canEncode(id), "invalid Worker point identity");
+        requireWorkerId(id);
         if (request.hasExpected()) {
             WorkerRegistryIntentCodec.requireFence(request.getExpected());
             require(request.getExpected().getIdentity().getWorkerId().equals(id), "different expected Worker identity");

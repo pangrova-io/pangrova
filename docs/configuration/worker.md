@@ -228,8 +228,8 @@ When `meta.client.*` is configured, `PangrovaWorkerMain` installs the hard
 Meta membership authority: Register, MarkReady, Renew, BeginDrain and
 Unregister use the one typed mTLS `WorkerRegistryService` channel described in
 [Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md).
-HTTP registration and the Worker heartbeat sender are not started in this
-mode. The Worker still requires `worker.coordinator-url` and
+HTTP registration and the legacy HTTP Worker heartbeat sender are not started
+in this mode. The Worker still requires `worker.coordinator-url` and
 `worker.internal-auth-secret` for task status reporting and result delivery.
 
 The Worker selects the exact `system/worker-registry/v1` route from the
@@ -244,11 +244,30 @@ admission, keeps the hard lease alive while physical tasks drain, then
 unregisters the exact incarnation. Missing, partial or malformed `meta.client.*`
 values fail startup; there is no plaintext or HTTP fallback.
 
-Meta hard registration carries no soft resource metrics and Meta mode does not
-start the legacy HTTP heartbeat sender. A Coordinator using Meta Worker
-discovery therefore receives no weight, CPU, in-flight or available-memory
-telemetry, and placement that requires a positive memory estimate fails closed
-until a soft telemetry transport is provisioned.
+Meta mode does not start the legacy HTTP heartbeat sender. In its place,
+`WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
+`worker.heartbeat-interval` on the same selected mTLS channel while the exact
+current hard lease is Ready and live. Each report carries one monotonic sample
+sequence bound to the exact current Ready fence and includes memory pressure,
+finite CPU utilization,
+non-negative in-flight task count, available memory bytes, bounded cached file
+paths and bounded tenant usage (at most 256 paths and tenants, 1,024
+characters per text value and a 64 KiB retained sample bound). Reports are
+advisory: a rejected, unavailable or malformed report never fences the hard
+lease, degrades task admission or falls back to HTTP. The sender stops with the
+Meta membership cleanup path, and fails closed without sending when no exact
+Ready lease is exposed.
+
+Soft telemetry has no durable history: the Meta service keeps one bounded
+current entry per Worker only in memory, replaces it for a newer sequence or
+current fence/static/lease revision, and removes it on expiry, retirement,
+replacement or process restart/failover. The Worker's own `GetWorker` self-read
+is authorized only for its exact active enrolled logical Worker, certificate,
+route, scope and authority epochs; it grants no access to another Worker or to
+List, Watch or peer verification. A Coordinator using Meta Worker discovery
+reads the current sample through `ReadWorkerSoftTelemetry`; absence remains a
+fail-closed empty sample for placement that requires a positive memory
+estimate.
 
 With Meta hard membership installed, the Worker verifies each original canonical task
 through the selected Meta task-selection authority on the same channel using its

@@ -6,6 +6,7 @@ import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
@@ -254,6 +255,58 @@ public final class RegistryDiscovery implements AutoCloseable {
         }
     }
 
+    /**
+     * Fresh Coordinator-only Meta read of one bounded current sample. The
+     * observation must bind the exact selected member, fence, static record,
+     * current lease, live cut and bounded sample; absence or unavailable is
+     * explicit empty rather than a synthetic sample.
+     */
+    public Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> readWorkerTelemetry(
+            Member member, Instant deadline) {
+        Objects.requireNonNull(member);
+        Objects.requireNonNull(deadline);
+        synchronized (this) {
+            requireOpen();
+            if (selected().isEmpty()) return Optional.empty();
+        }
+        var response = client.readWorkerSoftTelemetry(route, ReadWorkerSoftTelemetryRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setWorkerId(member.workerId())
+                .setAbsoluteDeadline(at(deadline)).build());
+        if (response.hasUnavailable() || response.hasAbsent()) return Optional.empty();
+        var observation = response.getObservation();
+        synchronized (this) {
+            requireOpen();
+            var view = selected().orElse(null);
+            if (view == null) return Optional.empty();
+            var current = view.members().get(member.workerId());
+            if (current == null || !current.equals(member) || current.transportFenced()) {
+                return Optional.empty();
+            }
+            Cut cut = cut(observation.getCut());
+            Lease lease = lease(observation.getLease());
+            if (!cut.route().equals(view.cut().route())
+                    || cut.generation() != view.cut().generation()
+                    || cut.activation() != view.cut().activation()
+                    || !LogCoverage.covers(view.cut().applied(), cut.applied())
+                    || cut.observedAt().isBefore(view.cut().observedAt())
+                    || !lease.fence().equals(current.lease().fence())
+                    || lease.staticRevision() != current.lease().staticRevision()
+                    || !lease.staticSha256().equals(current.lease().staticSha256())
+                    || lease.lifecycle() != Lifecycle.READY
+                    || Long.compareUnsigned(lease.revision(), current.lease().revision()) < 0
+                    || Long.compareUnsigned(lease.revision(), cut.applied().index()) > 0
+                    || !lease.expiresAt().isAfter(Instant.now())
+                    || !cut.observedAt().isBefore(lease.expiresAt())) {
+                throw new IllegalArgumentException(
+                        "Worker soft telemetry differs from exact selected member, lease or cut");
+            }
+            var registration = current.registration().registration();
+            return Optional.of(WorkerSoftTelemetryCodec.toHeartbeat(observation.getSample(),
+                    member.workerId(), registration.getIdentity().getAdmissionDomainId(),
+                    registration.getIdentity().getIncarnationId()));
+        }
+    }
+
     /** Latest local, advisory sample only if its hard topology and original time budget still match. */
     public synchronized Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> currentWorkerTelemetry(
             String workerId) {
@@ -384,6 +437,15 @@ public final class RegistryDiscovery implements AutoCloseable {
     private synchronized void leave() {
         active = null;
         busy.set(false);
+    }
+
+    private static final class LogCoverage {
+        static boolean covers(LogId old, LogId next) {
+            return old.equals(next) || Long.compareUnsigned(next.index(), old.index()) > 0
+                    && (Long.compareUnsigned(next.term(), old.term()) > 0
+                    || Long.compareUnsigned(next.term(), old.term()) == 0
+                    && Long.compareUnsigned(next.node(), old.node()) >= 0);
+        }
     }
 
     @Override
