@@ -73,25 +73,6 @@ impl RenewalCase{
 }
 
 
-// The existing streamed positive currently has an independently documented
-// root retention/learner qualification prerequisite. Preserve its original
-// controlled seed and every assertion, without a synthetic release or bypass.
-// This is deliberately not an alternate application or production path.
-pub(super) fn unreleased_stream_fixture(cluster:&[u8],group:&[u8])->io::Result<LogicalState>{
- use meta_protocol::command_model::{MetaScopeRoute,AnchorReceipt};
- let route=MetaScopeRoute{cluster_incarnation:cluster.to_vec(),group_id:group.to_vec(),scope_id:EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:7,directory_revision:9,authority_epoch:11};
- let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:2,max_bytes:1024*1024,used_count:0,used_bytes:0};
- let time=|seconds|InstantValue{epoch_second:seconds,nano:0};
- let anchor=AnchorState{anchor:AnchorReceipt{execution_id:"execution-a".into(),owner_id:"coordinator-a".into(),owner_incarnation:"incarnation-a".into(),fencing_token:42,acquired_at:time(1000),expires_at:time(1011)},version:1,recovery_drain_state:0,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
- let a=&anchor.anchor;
- let mut rows=vec![(SnapshotFamily::State,state_model::route_key(1,&route.scope_id).map_err(err)?,state_model::encode_route(&route,1,0).map_err(err)?),
- (SnapshotFamily::State,state_model::clock_key(1,&route.scope_id).map_err(err)?,state_model::encode_clock(time(1000),0).map_err(err)?),
- (SnapshotFamily::State,state_model::receipt_budget_key(1,&route.scope_id).map_err(err)?,budget.encode(0).map_err(err)?),
- (SnapshotFamily::State,state_model::authoritative_anchor_key(1,&a.execution_id).map_err(err)?,anchor.encode(0).map_err(err)?),
- (SnapshotFamily::Auxiliary,state_model::authoritative_owner_index_key(1,&a.owner_id,&a.owner_incarnation,&a.execution_id).map_err(err)?,OwnerIndex{token:a.fencing_token,version:anchor.version}.encode(0).map_err(err)?)];
- rows.extend(crate::state_machine::archive_fixture::records(&route,time(1000),&budget,0));
- rows.sort_by(|a,b|(a.0,&a.1).cmp(&(b.0,&b.1)));Ok(rows.into_iter().map(|(f,k,v)|(f,relative(k),v)).collect())
-}
 #[cfg(test)]
 mod tests{
  #[tokio::test(flavor="multi_thread",worker_threads=2)]

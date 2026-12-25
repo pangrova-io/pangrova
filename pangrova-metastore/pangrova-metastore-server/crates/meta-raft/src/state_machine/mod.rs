@@ -20,8 +20,6 @@ pub use current_anchor_read::{ReadFailure,ReadOutcome,ReadRequest,TrustedReadClo
 #[cfg(test)]
 mod worker_state_native_qualification;
 
-#[cfg(test)]
-pub(crate) mod archive_fixture;
 mod worker_read;
 
 mod authority_read;

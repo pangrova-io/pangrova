@@ -601,7 +601,10 @@ pub(crate) mod tests{
   let future=qualify_initial_root_with_manifest(db,sm,place,copies,member,apply,snapshot,base,operator_pin,max_groups,[8;32],false);assert!(std::mem::size_of_val(&future)<=64);future.await
  }
  pub(crate) fn fixture_genesis_body(place:&GroupPlacementIdentity,member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32])->RootGenesisBody{
-  let(_,_,_,_,_,entries)=ready_fixture(&[place.clone()],member,apply,snapshot,base,operator_pin,1,[8;32]);
+  fixture_genesis_body_for_places(&[place.clone()],member,apply,snapshot,base,operator_pin)
+ }
+ pub(crate) fn fixture_genesis_body_for_places(places:&[GroupPlacementIdentity],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32])->RootGenesisBody{
+  let(_,_,_,_,_,entries)=ready_fixture(places,member,apply,snapshot,base,operator_pin,1,[8;32]);
   let openraft::entry::EntryPayload::Normal(TypedCommand::RootGenesis(command))=&entries[1].payload else{panic!("canonical fixture genesis")};command.body().unwrap()
  }
  #[allow(clippy::too_many_arguments)]

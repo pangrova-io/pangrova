@@ -319,9 +319,17 @@ mod concrete {
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_streamed_snapshot_exact_bytes_and_original_local_selection(){
-        use crate::state_machine::{SnapshotGrantIdentity,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin};
-        use meta_protocol::{receipt_archive_model::transfer::ArchiveActor,state_model::{self},storage_model::PersistedLogId,root_directory_model::FEATURE_ROOT_DIRECTORY};
+        let future=actual_streamed_snapshot_body();assert!(std::mem::size_of_val(&future)<=64);future.await;
+    }
+    #[inline(never)]
+    fn actual_streamed_snapshot_body()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(async move{
+        use crate::state_machine::{SnapshotGrantIdentity,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
+        use crate::{live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+        use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::{InstantValue,TypedCommand},execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome},state_model::{self,ReceiptBudget},storage_model::PersistedLogId,root_directory_model::{self,FEATURE_ROOT_DIRECTORY,ROOT_DIRECTORY_SCOPE},receipt_archive_model::retention::ArchiveRetentionPolicy,snapshot_admin_role::{RoleAction,RoleIntent,ScopedAdminRoleCommand,GrantAction,GrantIntent,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,ScopedArchiveAuthority}};
+        use meta_storage::Family;
         use openraft::RaftSnapshotBuilder;
+        use sha2::{Digest,Sha256};
+        const CHUNK:usize=1024;
         let mut c=config();c.entry.supported_features|=FEATURE_ROOT_DIRECTORY;c.snapshot.supported_features=c.entry.supported_features;
         c.snapshot.max_records=256;c.snapshot.max_stream_bytes=4*1024*1024;c.runtime.max_inactive_records=512;c.runtime.max_inactive_bytes=8*1024*1024;c.runtime.uniqueness_records=512;c.runtime.uniqueness_bytes=4*1024*1024;c.runtime.artifact_bytes=16*1024*1024;
         // Original root-enabled configuration really failed before opening
@@ -334,45 +342,120 @@ mod concrete {
             let failure=rejected.build_fresh().await.err().expect("old root fixture capacity must be denied");
             assert!(failure.to_string().contains("snapshot configuration cannot cover canonical admitted state and complete uniqueness proof"));
         }
-        c=root_fixture_caps(c);
-        let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
-        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
-        let(cluster,group)=builder.fixture_scope();
-        let(_leader_guard,_leader_log,mut leader)=builder.build().await.unwrap();
-        let(_target_guard,_target_log,mut target)=builder.build().await.unwrap();
-        let records=super::super::renewal_case::unreleased_stream_fixture(cluster,group).unwrap();
-        let (route,anchor)={let mut route=None;let mut anchor=None;for(f,k,v)in &records{let rec=state_model::validate_relative_record(*f==meta_protocol::snapshot_model::SnapshotFamily::Auxiliary,k,v,32768,16).unwrap();match rec.value{state_model::RelativeValue::Route{binding,..}=>route=Some(binding),state_model::RelativeValue::Anchor(a)=>anchor=Some(a),_=>()}}(route.unwrap(),anchor.unwrap())};
-        let actor=ArchiveActor{execution_id:anchor.anchor.execution_id.clone(),owner_id:anchor.anchor.owner_id.clone(),owner_incarnation:anchor.anchor.owner_incarnation.clone(),fencing_token:anchor.anchor.fencing_token};
-        let destination=target.qualification_placement();let source_place=leader.qualification_placement();
-        let seed=admin::seed(records,&[source_place.clone(),destination.clone()],route,actor,10,admin::t(1000),admin::t(1011)).unwrap();
-        let permit_seed=leader.fixture_snapshot(Some(admin::id(10)),seed.membership.clone(),seed.records.clone()).await.unwrap();leader.install_snapshot(&permit_seed.meta,permit_seed.snapshot).await.unwrap();
-        let(identities,prior)=admin::issue(&leader,&seed.routes,&destination,11,admin::t(1001),admin::t(1010),20).await;
-        let prior_id=admin::id(prior);let id=admin::id(prior+1);
-        let blank=EntryOf::<MetaConfig>{log_id:id,payload:openraft::entry::EntryPayload::Blank};leader.apply(futures_util::stream::iter([Ok((blank,None))])).await.unwrap();
-        let mut built=leader.get_snapshot_builder().await;built.build_snapshot().await.unwrap();drop(built);
-        let peer=crate::peer::VerifiedPeer{placement:source_place,process_incarnation:b"fixture-peer".to_vec(),role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:1,index:3}};
-        let make_deadline=||crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1000),admin::t(2000),std::time::Duration::from_secs(120)).unwrap();
-        let authority=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:identities.clone(),clock:admin::t(1002),expire_on_sample:None});
-        let receiver=target.snapshot_receiver(16).await.unwrap();let foreign=leader.snapshot_receiver(16).await.unwrap();assert!(!receiver.same_owner(&foreign));
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta.clone();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
+        // Use the existing complete signed execution-domain fixture capacity.
+        let original_root_caps=root_fixture_caps(c);let c=application_config();assert!(c.snapshot.max_stream_bytes>=original_root_caps.snapshot.max_stream_bytes);let root=SuiteDirectory::fresh().unwrap();
+        let cluster=root.0.file_name().unwrap().to_str().unwrap().as_bytes().to_vec();
+        let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:b"streamed-original-root".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
+        let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let base=admin::t(1000);
+        // RFC8032 public test signer, the same actual original signing helper.
+        let signer:[u8;32]=[0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a];
+        let pin:[u8;32]=Sha256::digest(signer).into();
+        let body=qualified::fixture_genesis_body_for_places(&places,c.entry.membership,c.apply,c.snapshot,base,pin);
+        let signed=RootBootstrapManifest{descriptor:body.group.clone(),initializer_node_id:1,root_genesis_sha256:body.digest().unwrap(),unreleased_max_log_entries:body.unreleased_max_log_entries,unreleased_max_log_bytes:body.unreleased_max_log_bytes,not_before:base,expires_at:admin::t(1200)};
+        let mut wire=signed.canonical_bytes().unwrap();wire.extend(domain::fixture_sign(&crypto,&wire));
+        let verified=VerifiedRootBootstrap::verify(&wire,&signer,pin,&crypto,base).unwrap();
+        let (leader_dir,second_dir,third_dir)=(root.child(1).unwrap(),root.child(2).unwrap(),root.child(3).unwrap());
+        let (db1,mut leader)=signed_stream_replica(&leader_dir,&places[0],c,&verified,base,crypto.clone()).await;
+        let (db2,mut second)=signed_stream_replica(&second_dir,&places[1],c,&verified,base,crypto.clone()).await;
+        let (db3,mut third)=signed_stream_replica(&third_dir,&places[2],c,&verified,base,crypto.clone()).await;
+        let mut copies=[(places[1].clone(),&mut second),(places[2].clone(),&mut third)];
+        let (initial,mut entries)=qualified::qualify_initial_root_with_manifest(&db1,&mut leader,&places[0],&mut copies,c.entry.membership,c.apply,c.snapshot,base,pin,1,verified.body_sha256(),true).await;
+        let mut execution=domain::qualify_execution_domain_replicated(&db1,&mut leader,&places[0],&mut copies,&mut entries,initial,c.entry.membership,c.snapshot,c.apply,&crypto).await;
+        assert!(matches!(execution.operation_replicated(&db1,&leader,&copies,&mut entries,b"stream-original-anchor","stream-execution",ExecutionAction::AcquireFresh{lease_millis:60_000},5,100).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
+        let before_grants=entries.len();let preceding=entries.last().unwrap().log_id;
+        let generation=state_model::decode_active_generation(&db1.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+        let actor=execution.root.actor.actor.clone();let credential=execution.root.actor.credential_sha256;
+        let next_target=PersistedLogId{term:1,node_id:1,index:10_000};let destination=places[2].clone();
+        let mut routes=execution.root.active_scopes.clone();routes.sort_by(|a,b|a.scope_id.cmp(&b.scope_id));
+        let mut identities=Vec::new();
+        for route in routes{
+            let root_scope=route.scope_id==ROOT_DIRECTORY_SCOPE;
+            let witness=if root_scope{None}else{
+                let q=ScopeRecoveryQualified::decode(&db1.read(Family::State,&scope_recovery_qualified_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+                let current=root_directory_model::ScopeRoute::decode(&db1.read(Family::State,&root_directory_model::scope_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+                let (_,policy)=ArchiveRetentionPolicy::decode(&db1.read(Family::State,&state_model::archive_retention_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+                let (_,budget)=ReceiptBudget::decode(&db1.read(Family::State,&state_model::receipt_budget_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+                let prior=crate::codec::log_from_library(&leader.applied_state().await.unwrap().0.unwrap());
+                Some((ScopedArchiveAuthority::from_selected(&q,&current,&policy,&budget,prior).unwrap(),<[u8;32]>::from(Sha256::digest(db1.read(Family::State,&state_model::archive_retention_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()))))
+            };
+            let existing=RecoveryRoleSlots::decode(&db1.read(Family::State,&meta_protocol::snapshot_admin_role::role_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+            let expected=existing.ordinary.as_ref().map(|v|v.record_sha256().unwrap());
+            let role_action=match &witness{None=>RoleAction::Issue{actor:actor.clone(),capabilities:INSTALL|RETENTION,expires_at:admin::t(1190)},Some((w,policy_sha))=>RoleAction::IssueScopedArchive{actor:actor.clone(),capabilities:INSTALL|RETENTION,expires_at:admin::t(1190),witness:w.clone(),expected_policy_sha256:*policy_sha}};
+            let command=ScopedAdminRoleCommand::new(RoleIntent{route:route.clone(),issuer_credential:credential,expected_role:expected,deadline:admin::t(1190),action:role_action},admin::t(1010),1).unwrap();
+            let states=[&leader,&*copies[0].1,&*copies[1].1];
+            let reply=qualified::apply_replicated(&states,&mut entries,execution.root.next_index,TypedCommand::SnapshotArchiveAdminRole(command)).await;execution.root.next_index+=1;
+            let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256:role_sha,..},..}=reply else{panic!("actual ordinary snapshot role: {reply:?}")};
+            let existing=RecoveryGrantSlots::decode(&db1.read(Family::State,&meta_protocol::snapshot_install_grant::grant_key(generation,&route.scope_id,destination.node_id).unwrap()).unwrap().unwrap()).unwrap();
+            let expected=existing.ordinary.as_ref().map(|v|v.record_sha256().unwrap());
+            let grant_action=match &witness{None=>GrantAction::Issue{maximum_target:next_target,expires_at:admin::t(1190)},Some((w,_))=>GrantAction::IssueScopedArchive{maximum_target:next_target,expires_at:admin::t(1190),witness:w.clone()}};
+            let command=GrantSnapshotInstallCommand::new(GrantIntent{route:route.clone(),target:destination.clone(),actor:actor.clone(),credential,expected_role:role_sha,expected_grant:expected,deadline:admin::t(1190),action:grant_action},admin::t(1010),1).unwrap();
+            let reply=qualified::apply_replicated(&states,&mut entries,execution.root.next_index,TypedCommand::SnapshotInstallGrant(command)).await;execution.root.next_index+=1;
+            let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_revision,record_sha256},..}=reply else{panic!("actual ordinary snapshot grant: {reply:?}")};
+            identities.push(SnapshotGrantIdentity{route,actor:actor.clone(),credential_sha256:credential,revision:record_revision,sha256:record_sha256});
+        }
+        let after_grants=entries.len();let prior_id=entries.last().unwrap().log_id;
+        let backup=qualified::qualify_floor_advance_replicated(&db1,&mut leader,&places[0],&mut copies,&mut entries,c.entry.membership,c.snapshot,&mut execution.root,admin::t(1030),admin::t(1240),admin::t(1300),admin::t(1190),&[]).await;
+        let captured_id=crate::codec::log_to_library(backup.applied());let leader_current=leader.applied_state().await.unwrap().0.unwrap();
+        assert!(prior_id.index<captured_id.index&&captured_id.index<leader_current.index);
+        let leader_current_rows=leader.qualification_records().await.unwrap();
+        drop(copies);drop(third);drop(db3);drop(third_dir); // no concurrent owner for destination identity
+        struct Clock;impl crate::state_machine::TrustedReadClock for Clock{fn now(&self)->io::Result<InstantValue>{Ok(admin::t(1031))}}
+        let runtime=GroupRecoveryRuntime{placement:places[0].clone(),clock:Arc::new(Clock),crypto:crypto.clone(),authority:execution.root.qualification_archive_authority(),local:execution.root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
+        leader.arm_live(db1.clone(),LiveHorizon::new(10_000,100).unwrap(),runtime).await.unwrap();
+        let make_deadline=||crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1030),admin::t(1300),std::time::Duration::from_secs(120)).unwrap();
+        let hydration=leader.plan_floor_hydration(make_deadline()).await.unwrap().unwrap();let prepared=hydration.execute().await.unwrap();leader.publish_floor_hydration(prepared).await.unwrap();
+        {let mut b=leader.get_snapshot_builder().await;let selected=b.build_snapshot().await.unwrap();assert_eq!(selected.meta.last_log_id,Some(captured_id));}
+        let peer=execution.root.peer.clone();
+        let authority=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:identities.clone(),clock:admin::t(1031),expire_on_sample:None});
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta.clone();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
+        assert!(bytes>CHUNK as u64);backup.require_selected_manifest(&manifest,c.snapshot).unwrap();
+        // Preserve the original pristine-target denial, on a real empty
+        // diagnostic owner only. Never seed it or activate it.
+        let empty_dir=root.child(4).unwrap();let directory=GroupDirectory::new(&empty_dir.0,OsStr::new("data")).unwrap();
+        let (empty_db,mut empty)=StateMachine::create_new(&directory,&destination,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,Arc::new(Semaphore::new(2)),crypto.clone()).await.unwrap();
+        let receiver=empty.snapshot_receiver(CHUNK as u64).await.unwrap();let foreign=leader.snapshot_receiver(CHUNK as u64).await.unwrap();assert!(!receiver.same_owner(&foreign));drop(foreign);
         let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
-        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(target.applied_state().await.unwrap().0,None);
-        let permit_seed=target.fixture_snapshot(Some(admin::id(10)),seed.membership,seed.records).await.unwrap();target.install_snapshot(&permit_seed.meta,permit_seed.snapshot).await.unwrap();
-        let(genuine,target_prior)=admin::issue(&target,&seed.routes,&destination,11,admin::t(1001),admin::t(1010),20).await;assert_eq!(target_prior,prior);assert_eq!(genuine,identities);
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(empty.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(empty.applied_state().await.unwrap().0,None);
+        drop(receiver);drop(empty);drop(empty_db);drop(empty_dir);
+        // A real historical target, individually replayed from the exact
+        // signed original Genesis and committed typed log prefix.
+        let target_dir=root.child(5).unwrap();
+        let (target_db,mut target)=signed_stream_replica(&target_dir,&destination,c,&verified,base,crypto.clone()).await;
+        capture_setup_replay(&mut target,&entries[..before_grants]).await;assert_eq!(target.applied_state().await.unwrap().0,Some(preceding));
+        let receiver=target.snapshot_receiver(CHUNK as u64).await.unwrap();
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
+        let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("snapshot exact selected grant absent"));assert_eq!(target.applied_state().await.unwrap().0,Some(preceding));
+        capture_setup_replay(&mut target,&entries[before_grants..after_grants]).await;assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();
         assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();let(_,chunk)=source.next_chunk().unwrap().unwrap();assert!(broken.chunk(1,chunk.clone()).await.is_err());
         let mut wrong=digest;wrong[0]^=1;let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();receive=receive.chunk(0,chunk).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
         assert!(receive.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         let mut stale=identities.clone();stale[0]=SnapshotGrantIdentity{sha256:[9;32],..stale[0].clone()};
-        for(scope_grants,clock,expire,reason)in[(stale,admin::t(1002),None,"grant preimage changed"),(identities.clone(),admin::t(1010),None,"Inconsistent"),(identities.clone(),admin::t(1002),Some((3,admin::t(1010))),"expired before physical selector commit")]{
+        for(scope_grants,clock,expire,reason)in[(stale,admin::t(1031),None,"snapshot exact selected grant absent"),(identities.clone(),admin::t(1190),None,"unavailable"),(identities.clone(),admin::t(1031),Some((3,admin::t(1190))),"expired before physical selector commit")]{
             let auth=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:scope_grants,clock,expire_on_sample:expire});
-            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
             let owned=receive.finish(destination.clone(),peer.clone(),auth,make_deadline()).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         }
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        let owned=receive.finish(destination,peer,authority,make_deadline()).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
-        assert_eq!(target.applied_state().await.unwrap().0,Some(id));assert_eq!(leader.qualification_records().await.unwrap(),target.qualification_records().await.unwrap());assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
-    }
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,CHUNK).unwrap();let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+        let owned=receive.finish(destination.clone(),peer,authority,make_deadline()).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
+        assert_eq!(target.applied_state().await.unwrap().0,Some(captured_id));assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
+        let installed_rows=target.qualification_records().await.unwrap();drop(receiver);drop(target);drop(target_db);drop(target_dir);
+        // Independently replay the same original typed commands to the
+        // captured (pre-release) full LogId on a fresh physical destination.
+        // The live leader legitimately has later release bookkeeping.
+        let oracle_dir=root.child(6).unwrap();let(oracle_db,mut oracle)=signed_stream_replica(&oracle_dir,&destination,c,&verified,base,crypto.clone()).await;
+        let capture_end=entries.iter().position(|e|e.log_id==captured_id).unwrap()+1;
+        capture_setup_replay(&mut oracle,&entries[..capture_end]).await;
+        assert_eq!(oracle.applied_state().await.unwrap().0,Some(captured_id));assert_eq!(oracle.qualification_records().await.unwrap(),installed_rows);
+        assert_eq!(leader.applied_state().await.unwrap().0,Some(leader_current));assert_eq!(leader.qualification_records().await.unwrap(),leader_current_rows);
+        drop(oracle);drop(oracle_db);drop(second);drop(db2);drop(leader);drop(db1);
+    })}
+    #[inline(never)]
+    fn signed_stream_replica<'a>(dir:&'a SuiteDirectory,place:&'a GroupPlacementIdentity,c:Config,verified:&'a meta_protocol::bootstrap_model::VerifiedRootBootstrap,base:meta_protocol::command_model::InstantValue,crypto:Arc<rustls::crypto::CryptoProvider>)->std::pin::Pin<Box<dyn Future<Output=(GroupDb,StateMachine)>+Send+'a>>{Box::pin(async move{
+        let directory=GroupDirectory::new(&dir.0,OsStr::new("data")).unwrap();let actual=verified.manifest().descriptor.replica_nodes.iter().find(|n|n.placement==*place).unwrap();
+        StateMachine::create_new_root(&directory,place,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,Arc::new(Semaphore::new(2)),verified,actual.peer_certificate_sha256,&actual.process_incarnation,base,crypto).await.unwrap()
+    })}
 
     impl ApplicationCase<StateMachine> for RenewalCase {
         type State=LogicalState;
