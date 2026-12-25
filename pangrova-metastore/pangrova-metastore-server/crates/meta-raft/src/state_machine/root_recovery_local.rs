@@ -266,23 +266,49 @@ pub(crate) async fn root_backup_session_cut(raft:&Raft<MetaConfig,StateMachine>,
 
 /// Provider read counting independent of the provider's own version, deadline
 /// and range enforcement; never allocate declared payload length in RAM.
-struct BoundedReader{inner:Box<dyn RootRecoveryBackupReader>,size:u64,pos:u64,total:u64,cap:u64}
+/// Sequential verification code reads many small frame headers; bounded
+/// read-ahead coalesces them into fewer exact authorized provider ranges while
+/// charging every fetched provider byte to the same cumulative cap.
+const PROVIDER_READ_AHEAD:usize=64*1024;
+struct BoundedReader{inner:Box<dyn RootRecoveryBackupReader>,size:u64,pos:u64,total:u64,cap:u64,pending:Vec<u8>}
 impl Read for BoundedReader{
  fn read(&mut self,out:&mut[u8])->io::Result<usize>{
   if self.pos>self.size{return Err(err("root recovery provider read beyond original object"))}
+  if out.is_empty(){return Ok(0)}
   let len=out.len().min(usize::try_from(self.size-self.pos).unwrap_or(usize::MAX));
   if len==0{let cap=out.len().min(1);return self.inner.read(&mut out[..cap]).and_then(|n|if n==0{Ok(0)}else{Err(err("root recovery provider trailing bytes"))})}
-  if self.total.checked_add(len as u64).is_none_or(|v|v>self.cap){return Err(err("root recovery cumulative provider byte bound"))}
-  let n=self.inner.read(&mut out[..len])?;
-  if n>len{return Err(err("root recovery provider read length mismatch"))}
-  self.total+=n as u64;self.pos+=n as u64;Ok(n)
+  let take=self.pending.len().min(len);
+  if take>0{
+   out[..take].copy_from_slice(&self.pending[..take]);self.pending.drain(..take);self.pos+=take as u64;
+  }
+  if take==len{return Ok(len)}
+  let want=len-take;
+  if self.total.checked_add(want as u64).is_none_or(|v|v>self.cap){return Err(err("root recovery cumulative provider byte bound"))}
+  let remaining=usize::try_from(self.size-self.pos).unwrap_or(usize::MAX);
+  let desired=want.max(PROVIDER_READ_AHEAD).min(remaining);
+  let fetch=desired.min(usize::try_from(self.cap.saturating_sub(self.total)).unwrap_or(usize::MAX));
+  if fetch<want{return Err(err("root recovery cumulative provider byte bound"))}
+  let mut buffer=vec![0u8;fetch];let mut got=0usize;
+  while got<fetch{
+   let n=self.inner.read(&mut buffer[got..])?;
+   if n==0{break}
+   if n>fetch-got{return Err(err("root recovery provider read length mismatch"))}
+   got+=n;
+  }
+  if got<want{return Err(err("root recovery provider read ended before exact object"))}
+  self.total=self.total.checked_add(got as u64).ok_or_else(||err("root recovery cumulative provider byte bound"))?;
+  if self.total>self.cap{return Err(err("root recovery cumulative provider byte bound"))}
+  out[take..len].copy_from_slice(&buffer[..want]);
+  if got>want{self.pending=buffer[want..got].to_vec();}
+  self.pos+=want as u64;Ok(len)
  }
 }
 impl Seek for BoundedReader{
  fn seek(&mut self,pos:SeekFrom)->io::Result<u64>{
   let next=match pos{SeekFrom::Start(v)=>Some(i128::from(v)),SeekFrom::End(n)=>i128::from(self.size).checked_add(i128::from(n)),SeekFrom::Current(n)=>i128::from(self.pos).checked_add(i128::from(n))}.ok_or_else(||err("root recovery provider seek overflow"))?;
   let next=u64::try_from(next).map_err(err)?;
-  if next>self.size||self.inner.seek(SeekFrom::Start(next))?!=next{return Err(err("root recovery provider seek outside exact object"))}self.pos=next;Ok(next)
+  if next>self.size||self.inner.seek(SeekFrom::Start(next))?!=next{return Err(err("root recovery provider seek outside exact object"))}
+  self.pending.clear();self.pos=next;Ok(next)
  }
 }
 // Delegate the existing one archive verifier to the SAME fixed root recovery
@@ -358,7 +384,7 @@ fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementI
   if first.observed_at<now||second.observed_at<now{return Err(err("root recovery retention observation stale before this session"))}
   let cap=manifest.content.bytes.checked_mul(4).ok_or_else(||err("root recovery cumulative backup byte overflow"))?;
   let reader=session.open_exact_backup(content_ref,cap,deadline)?;
-  let mut source=BoundedReader{inner:reader,size:manifest.content.bytes,pos:0,total:0,cap};
+  let mut source=BoundedReader{inner:reader,size:manifest.content.bytes,pos:0,total:0,cap,pending:Vec::new()};
   let verified=VerifiedBackupCoverage::verify(manifest_bytes,&placement.cluster_incarnation,&placement.group_id,manifest_ref.clone(),first,&original_manifest,content_ref.clone(),second,&mut source,until,current,limits,facts.verify_max_receipt,facts.verify_max_anchors)?;
   if verified.minimum_retained_through()<backup.minimum_retained_through(){return Err(err("root recovery provider COMPLIANCE horizon regressed"))}
   let max_hot=limits.max_records.min(snapshot_proof::MAX_HOT_PROOF_ROWS);
@@ -551,10 +577,42 @@ pub(crate) mod tests{
   fn open_exact_backup(&mut self,o:&ImmutableObjectRef,max:u64,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryBackupReader>>{if o!=self.proof.original_refs().1||max<(self.content.len() as u64){return Err(err("fixture original content mismatch"))}Ok(Box::new(io::Cursor::new(self.content.clone())))}
  }
  #[test]fn root_backup_reader_exact_cumulative_bound_and_no_extra_seek(){
-  let mut r=BoundedReader{inner:Box::new(io::Cursor::new(vec![1,2,3])),size:3,pos:0,total:0,cap:6};
+  let mut r=BoundedReader{inner:Box::new(io::Cursor::new(vec![1,2,3])),size:3,pos:0,total:0,cap:6,pending:Vec::new()};
   let mut out=Vec::new();r.read_to_end(&mut out).unwrap();assert_eq!(out,[1,2,3]);r.seek(SeekFrom::Start(0)).unwrap();out.clear();r.read_to_end(&mut out).unwrap();r.seek(SeekFrom::Start(0)).unwrap();assert!(r.read(&mut [0;1]).is_err());assert!(r.seek(SeekFrom::Start(4)).is_err());
-  let mut extra=BoundedReader{inner:Box::new(io::Cursor::new(vec![1,2,3,4])),size:3,pos:0,total:0,cap:6};assert!(extra.read_to_end(&mut Vec::new()).is_err());
+  let mut extra=BoundedReader{inner:Box::new(io::Cursor::new(vec![1,2,3,4])),size:3,pos:0,total:0,cap:6,pending:Vec::new()};assert!(extra.read_to_end(&mut Vec::new()).is_err());
  }
+ struct CountingBackupReader{inner:io::Cursor<Vec<u8>>,reads:std::sync::Arc<std::sync::atomic::AtomicUsize>}
+ impl Read for CountingBackupReader{
+  fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+   if !out.is_empty(){self.reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+   self.inner.read(out)
+  }
+ }
+ impl Seek for CountingBackupReader{
+  fn seek(&mut self,pos:SeekFrom)->io::Result<u64>{self.inner.seek(pos)}
+ }
+ #[test]fn root_backup_reader_coalesces_small_sequential_provider_ranges_within_bound(){
+  use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+  let data:Vec<u8>=(0..9000u32).map(|v|(v%251) as u8).collect();
+  let reads=Arc::new(AtomicUsize::new(0));
+  let mut r=BoundedReader{inner:Box::new(CountingBackupReader{inner:io::Cursor::new(data.clone()),reads:reads.clone()}),
+   size:data.len() as u64,pos:0,total:0,cap:(data.len() as u64)*2,pending:Vec::new()};
+  let mut position=0usize;
+  while position<data.len(){
+   let width=(data.len()-position).min(if position%2==0{9}else{28});
+   let mut out=vec![0u8;width];assert_eq!(r.read(&mut out).unwrap(),width);
+   assert_eq!(&out[..],&data[position..position+width]);position+=width;
+  }
+  assert_eq!(reads.load(Ordering::Relaxed),1);
+  assert_eq!(r.total,data.len() as u64);
+  r.seek(SeekFrom::Start(100)).unwrap();
+  let mut small=[0u8;5];assert_eq!(r.read(&mut small).unwrap(),5);assert_eq!(&small[..],&data[100..105]);
+  assert_eq!(reads.load(Ordering::Relaxed),2);
+  let mut rest=Vec::new();r.read_to_end(&mut rest).unwrap();
+  assert_eq!(&rest[..],&data[105..]);
+  assert_eq!(r.read(&mut [0u8;4]).unwrap(),0);
+ }
+
  pub(crate) struct QualifiedRootFixture{
   pub(crate) route:MetaScopeRoute,pub(crate) actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,
   pub(crate) evidence:meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
@@ -744,7 +802,7 @@ pub(crate) mod tests{
   let(_,state)=RootBackupTransfer::decode(&db.read(Family::State,&backup_key).unwrap().unwrap()).unwrap();assert_eq!(state.completed.unwrap().proof,proof);
   let(_,transfer)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),1024*1024).unwrap();assert!(transfer.active.is_idle());assert_eq!(transfer.highwater,1);
   let current=facts_completed(sm,place,t(4),member).await.unwrap();assert_eq!(current.completed.as_ref().unwrap().proof,proof);
-  let m=SnapshotManifest::decode(&manifest,snapshot).unwrap();let mut input=BoundedReader{inner:Box::new(io::Cursor::new(content.clone())),size:content.len() as u64,pos:0,total:0,cap:content.len() as u64};require_backup_rows(&mut input,&m,&current,snapshot).unwrap();
+  let m=SnapshotManifest::decode(&manifest,snapshot).unwrap();let mut input=BoundedReader{inner:Box::new(io::Cursor::new(content.clone())),size:content.len() as u64,pos:0,total:0,cap:content.len() as u64,pending:Vec::new()};require_backup_rows(&mut input,&m,&current,snapshot).unwrap();
   // Explicit local fixture provider owns only the exact immutable refs and
   // bytes. The production private verification + final acknowledgement code
   // above is reused; no fabricated release marker or selector write.
