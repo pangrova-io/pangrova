@@ -27,7 +27,7 @@ pub fn error_class(error: &io::Error) -> &'static str {
         io::ErrorKind::TimedOut => "deadline_exceeded",
         io::ErrorKind::WouldBlock => "unavailable",
         io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable => "network_bind",
-        io::ErrorKind::StorageFull => "capacity_exhausted",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "capacity_exhausted",
         _ => "runtime_error",
     }
 }
@@ -42,6 +42,7 @@ mod tests {
         assert_eq!(error_class(&io::Error::new(io::ErrorKind::PermissionDenied, "denied")), "permission_denied");
         assert_eq!(error_class(&io::Error::new(io::ErrorKind::TimedOut, "timeout")), "deadline_exceeded");
         assert_eq!(error_class(&io::Error::new(io::ErrorKind::StorageFull, "full")), "capacity_exhausted");
+        assert_eq!(error_class(&io::Error::new(io::ErrorKind::QuotaExceeded, "quota")), "capacity_exhausted");
         assert_eq!(error_class(&io::Error::other("other")), "runtime_error");
     }
 }
