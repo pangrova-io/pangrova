@@ -1,0 +1,137 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
+import org.pangrova.protocol.meta.v1.WorkerStagePreparation;
+import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ScheduledExecutorService;
+
+/** Actual Worker listener registration through a single selected root Meta connection. */
+@Internal
+public final class WorkerMetaMembershipDeployment implements AutoCloseable {
+    private static final ByteString WORKERS = ByteString.copyFromUtf8("system/worker-registry/v1");
+    private final MetaClient client;
+    private final ProcessIncarnationStore process;
+    private final MetaRoute workers;
+    private final Duration lease;
+    private final Duration cap;
+    private final Duration renewal;
+    private final ScheduledExecutorService scheduler;
+    private volatile WorkerHardMembership hard;
+
+    /** Resolve only this original Worker registry on the sole already authenticated connection. */
+    public WorkerMetaMembershipDeployment(MetaClient client, MetaRoute root, ProcessIncarnationStore process,
+            Duration lease, Duration cap, Duration renewal, ScheduledExecutorService scheduler) {
+        this.client = Objects.requireNonNull(client);
+        this.process = Objects.requireNonNull(process);
+        this.lease = Objects.requireNonNull(lease);
+        this.cap = Objects.requireNonNull(cap);
+        this.renewal = Objects.requireNonNull(renewal);
+        this.scheduler = Objects.requireNonNull(scheduler);
+        if (cap.isZero() || cap.isNegative() || cap.compareTo(Duration.ofSeconds(5)) > 0) {
+            throw new IllegalArgumentException("Invalid Worker control cap");
+        }
+        Instant deadline = Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS);
+        workers = client.resolveScopeRoute(root, WORKERS, deadline);
+    }
+
+    /** Exact physical local process and actual published listeners. No old HTTP request is sent. */
+    public synchronized WorkerLease register(WorkerRegistrationRequest original, Optional<WorkerProcessFence> prior) {
+        return registerSelected(project(original), prior);
+    }
+
+    synchronized WorkerLease registerSelected(WorkerRegistration registration, Optional<WorkerProcessFence> prior) {
+        if (hard != null) throw new IllegalStateException("Original Worker host already registered");
+        var local = process.identity();
+        if (!registration.getIdentity().getAdmissionDomainId().equals(local.ownershipDomainId())
+                || !registration.getIdentity().getIncarnationId().equals(local.incarnationId())) {
+            throw new IllegalArgumentException("Worker registration differs from actual local process");
+        }
+        if (prior.isPresent()) {
+            var predecessor = prior.orElseThrow();
+            var id = predecessor.getIdentity();
+            if (!id.getWorkerId().equals(registration.getIdentity().getWorkerId())
+                    || !process.isRetired(new ProcessIncarnationStore.Identity(
+                            id.getAdmissionDomainId(), id.getIncarnationId()))
+                    || !predecessor.hasGeneration() || !predecessor.hasFencingToken()
+                    || predecessor.getGeneration() == 0 || predecessor.getFencingToken() <= 0) {
+                throw new IllegalArgumentException("No exact independently supplied retired local predecessor");
+            }
+        } else if (!process.retiredIncarnations().isEmpty()) {
+            throw new IllegalArgumentException("Prior local process exists; exact Meta predecessor recovery required");
+        }
+        var session = client.workerMembership(workers, registration, lease);
+        // Preserve same entered session on unknown startup; never construct a new one to retry Register.
+        hard = new WorkerHardMembership(session, lease, cap, renewal, scheduler);
+        return hard.registerReady(prior);
+    }
+
+    public void startRenewal(Runnable permanentFence) { requireHard().startRenewal(permanentFence); }
+    public boolean admissionOpen() {
+        var value = hard;
+        return value != null && value.admissionOpen();
+    }
+    public void requireLive() { requireHard().requireLive(); }
+    public void beginDrain() {
+        var value = hard;
+        if (value != null) value.beginDrain();
+    }
+    public void unregisterAfterDrain() {
+        var value = hard;
+        if (value != null) value.unregisterAfterDrain();
+    }
+    @Override public void close() {
+        var value = hard;
+        if (value != null) value.close();
+    }
+
+    private WorkerHardMembership requireHard() {
+        var value = hard;
+        if (value == null) throw new IllegalStateException("Original Worker hard Meta registration not ready");
+        return value;
+    }
+
+    static WorkerRegistration project(WorkerRegistrationRequest original) {
+        var identity = original.workerExecutionIdentity();
+        var registration = WorkerRegistration.newBuilder().setIdentity(WorkerProcessIdentity.newBuilder()
+                .setWorkerId(original.workerId()).setAdmissionDomainId(identity.admissionDomainId())
+                .setIncarnationId(identity.incarnationId())).setHost(original.httpHost())
+                .setHttpPort(original.httpPort()).setTransportPort(original.transportPort())
+                .setResultPort(original.resultServerPort()).setCopyTlsPort(original.copyTaskTlsPort())
+                .setProtocolVersion(original.protocolVersion()).setCdcIngestSupported(original.cdcIngestSupported())
+                .setCapabilityInventory(ByteString.copyFrom(
+                        Base64.getDecoder().decode(original.capabilityInventory())));
+        if (original.rackId() != null) registration.setRackId(original.rackId());
+        if (original.dataLocality() != null) registration.addAllDataLocality(original.dataLocality());
+        if (original.shuffleMode() != null) {
+            var shuffle = WorkerShuffleDeployment.newBuilder()
+                    .setMode(WorkerShuffleDeployment.Mode.valueOf(original.shuffleMode()));
+            if (original.shuffleProvider() != null) shuffle.setProvider(original.shuffleProvider());
+            registration.setShuffle(shuffle);
+        }
+        if (original.stagePreparation() != null) {
+            var stage = original.stagePreparation();
+            registration.setStage(WorkerStagePreparation.newBuilder()
+                    .setMode(WorkerStagePreparation.Mode.valueOf(stage.mode().name()))
+                    .setBackendScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(stage.backendSha256())))
+                    .setMaxSourceBytes(stage.maxSourceBytes())
+                    .addAllAllowedMimeTypes(stage.allowedMimeTypes().stream().sorted().toList()));
+        }
+        return registration.build();
+    }
+}

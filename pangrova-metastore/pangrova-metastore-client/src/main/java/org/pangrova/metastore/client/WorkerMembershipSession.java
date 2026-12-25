@@ -31,6 +31,10 @@ public final class WorkerMembershipSession {
     private final WorkerRegistration registration;
     private final long leaseMillis;
     private WorkerMutationRequest pending;
+    private Instant pendingStartWall;
+    private Instant pendingLatestWall;
+    private long pendingStartNanos;
+    private boolean pendingClockFailed;
     private WorkerLease current;
     private Optional<String> admittedPool = Optional.empty();
     private MetaCallDeadline leaseDeadline;
@@ -102,6 +106,7 @@ public final class WorkerMembershipSession {
     /** Only the exact entered operation may be resolved. Missing and unavailable are both suspended. */
     public synchronized Optional<WorkerLease> resolvePending(Instant deadline) {
         if (pending == null || terminal) throw new IllegalStateException("no unresolved Worker operation");
+        samplePendingClock();
         var response = client.resolveWorkerOperation(route, ResolveWorkerOperationRequest.newBuilder()
                 .setRoute(pending.getRoute()).setOperationId(pending.getOperationId())
                 .setIntentSha256(pending.getIntentSha256()).setAbsoluteDeadline(at(deadline)).build());
@@ -123,11 +128,26 @@ public final class WorkerMembershipSession {
         }
     }
 
+    /** Same original committed lease cut, including when a renewal outcome is unresolved. */
+    public synchronized boolean currentLeaseLive() {
+        if (leaseDeadline == null || terminal) return false;
+        try {
+            leaseDeadline.requireLive();
+            return true;
+        } catch (RuntimeException expired) {
+            return false;
+        }
+    }
+
     public synchronized Optional<WorkerLease> current() { return Optional.ofNullable(current); }
     public synchronized boolean unresolved() { return pending != null; }
     public synchronized boolean terminal() { return terminal; }
 
     private WorkerLease enter(WorkerMutationRequest.Builder request) {
+        pendingStartWall = Instant.now();
+        pendingLatestWall = pendingStartWall;
+        pendingStartNanos = System.nanoTime();
+        pendingClockFailed = false;
         pending = client.prepareWorkerMutation(route, request.build());
         admissionDeadline = null;
         var response = client.mutateWorker(route, pending);
@@ -164,11 +184,17 @@ public final class WorkerMembershipSession {
             throw new IllegalStateException("Worker receipt has foreign or nonprogressing process fence");
         }
         // A recovered historic positive never extends a previous same expiry.
+        samplePendingClock();
         Instant expiry = CurrentAnchorReplyCodec.decodeInstant(next.getCommittedExpiresAt());
-        if (current == null || !next.getCommittedExpiresAt().equals(current.getCommittedExpiresAt())) {
+        if (pendingClockFailed) {
             leaseDeadline = null;
-            if (expiry.isAfter(Instant.now())) {
-                leaseDeadline = MetaCallDeadline.start(expiry, Duration.ofMillis(leaseMillis));
+        } else if (current == null || !next.getCommittedExpiresAt().equals(current.getCommittedExpiresAt())) {
+            leaseDeadline = null;
+            try {
+                leaseDeadline = MetaCallDeadline.fromOriginalSample(expiry, Duration.ofMillis(leaseMillis),
+                        pendingStartWall, pendingStartNanos, pendingLatestWall, Instant::now, System::nanoTime);
+            } catch (RuntimeException expired) {
+                // Positive historical receipt remains known, but no lease admission is restored.
             }
         }
         current = next;
@@ -179,6 +205,13 @@ public final class WorkerMembershipSession {
             admissionDeadline = leaseDeadline;
         }
         return current;
+    }
+
+    private void samplePendingClock() {
+        Instant now = Instant.now();
+        if (pendingLatestWall == null || now.isBefore(pendingLatestWall)
+                || System.nanoTime() - pendingStartNanos < 0) pendingClockFailed = true;
+        if (pendingLatestWall == null || now.isAfter(pendingLatestWall)) pendingLatestWall = now;
     }
 
     private WorkerMutationRequest.Builder base(Instant deadline) {

@@ -55,6 +55,22 @@ final class MetaCallDeadlineTest {
         assertEquals(Duration.ofSeconds(10).toNanos(), farFuture.remainingNanos());
     }
 
+    @Test
+    void originalReceiptSampleNeverReanchorsDelayedKnownLease() {
+        var wall = new AtomicReference<>(Instant.EPOCH.plusSeconds(7));
+        var mono = new AtomicLong(Duration.ofSeconds(7).toNanos());
+        var deadline = MetaCallDeadline.fromOriginalSample(Instant.EPOCH.plusSeconds(20), Duration.ofSeconds(10),
+                Instant.EPOCH, 0, wall.get(), wall::get, mono::get);
+        assertEquals(Duration.ofSeconds(3).toNanos(), deadline.remainingNanos());
+        mono.set(Duration.ofSeconds(11).toNanos());
+        assertExpired(deadline);
+        wall.set(Instant.EPOCH.plusSeconds(5));
+        mono.set(Duration.ofSeconds(6).toNanos());
+        assertThrows(StatusRuntimeException.class, () -> MetaCallDeadline.fromOriginalSample(
+                Instant.EPOCH.plusSeconds(20), Duration.ofSeconds(10), Instant.EPOCH, 0,
+                Instant.EPOCH.plusSeconds(6), wall::get, mono::get));
+    }
+
     private static void assertExpired(MetaCallDeadline deadline) {
         assertEquals(Status.Code.DEADLINE_EXCEEDED,
                 assertThrows(StatusRuntimeException.class, deadline::remainingNanos).getStatus().getCode());

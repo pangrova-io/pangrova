@@ -413,11 +413,35 @@ final class RegistryClientTlsTest {
         }
     }
 
+    private static final class RootFixture extends org.pangrova.protocol.meta.v1.RootDirectoryReadServiceGrpc.RootDirectoryReadServiceImplBase {
+        final AtomicInteger reads = new AtomicInteger();
+
+        @Override public void resolveScopeRoute(org.pangrova.protocol.meta.v1.ResolveScopeRouteRequest request,
+                StreamObserver<org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse> out) {
+            reads.incrementAndGet();
+            var scope = request.getScopeId();
+            if (!scope.equals(SCOPE)) {
+                out.onNext(org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse.newBuilder()
+                        .setUnavailable(org.pangrova.protocol.meta.v1.WorkerUnavailable.newBuilder()
+                                .setReason(org.pangrova.protocol.meta.v1.WorkerUnavailable.Reason.PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
+            var route = WIRE_ROUTE.toBuilder().setScopeId(scope).build();
+            var selected = org.pangrova.protocol.meta.v1.ResolvedScopeRoute.newBuilder().setRoute(route)
+                    .setRootApplied(log(12)).setGroupMembership(RaftLogId.newBuilder().setTerm(0).setNodeId(0).setIndex(0))
+                    .setObservedAt(at(Instant.now().minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline());
+            out.onNext(org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse.newBuilder().setRoute(selected).build());
+            out.onCompleted();
+        }
+    }
+
     private final class Fixture implements AutoCloseable {
         final TestTlsAuthority authority;
         final io.grpc.Server server;
         final MetaClient client;
         final FixtureService service = new FixtureService();
+        final RootFixture root = new RootFixture();
 
         Fixture() throws Exception {
             authority = new TestTlsAuthority(temporary);
@@ -427,7 +451,7 @@ final class RegistryClientTlsTest {
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).addService(service).build().start();
+                    .sslContext(ssl).addService(service).addService(root).build().start();
             client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
@@ -712,6 +736,107 @@ final class RegistryClientTlsTest {
             assertTrue(session.terminal());
             assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
             assertEquals(5, f.service.mutations.get());
+        }
+    }
+
+    @Test void actualWorkerHostSelectsRootAndRegistersOriginalListenerWithoutHttpAuthority() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("original-worker-process"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = new MetaRoute(new byte[]{1}, new byte[]{2},
+                        "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                assertFalse(host.admissionOpen());
+                var local = process.identity();
+                var actual = new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest("a", "worker.example",
+                        8090, 8091, 0, 2, null, java.util.List.of(), "NATIVE",
+                        org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
+                                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()), 0,
+                        new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(local.ownershipDomainId(), local.incarnationId()));
+                assertEquals(WorkerLifecycle.WORKER_READY, host.register(actual, java.util.Optional.empty()).getLifecycle());
+                assertTrue(host.admissionOpen());
+                assertEquals(1, f.root.reads.get());
+                assertThrows(RuntimeException.class, () -> f.client.resolveScopeRoute(root,
+                        ByteString.copyFromUtf8("system/execution-owner/v1"), Instant.now().plusSeconds(4)));
+                assertEquals(2, f.root.reads.get());
+                assertEquals(1, f.service.registrationMutations.get());
+                assertEquals(local.incarnationId(), f.service.memberRegistration.getIdentity().getIncarnationId());
+                assertEquals(8091, f.service.memberRegistration.getTransportPort());
+                host.beginDrain();
+                assertFalse(host.admissionOpen());
+                host.unregisterAfterDrain();
+                host.close();
+                process.closeAfterDrain(() -> {});
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    var current = reopened.identity();
+                    var reg = f.service.memberRegistration.toBuilder().setIdentity(WorkerProcessIdentity.newBuilder()
+                            .setWorkerId("a").setAdmissionDomainId(current.ownershipDomainId()).setIncarnationId(current.incarnationId())).build();
+                    assertThrows(IllegalArgumentException.class, () -> next.registerSelected(reg, java.util.Optional.empty()));
+                    assertFalse(next.admissionOpen());
+                    assertTrue(reopened.isRetired(local));
+                    assertEquals(1, f.service.registrationMutations.get());
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test void delayedLostKnownWorkerLeaseNeverReanchorsAdmission() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofMillis(100));
+            f.service.loseAck = true;
+            assertThrows(RuntimeException.class, () -> session.register(java.util.Optional.empty(), Instant.now().plusSeconds(4)));
+            assertFalse(new CountDownLatch(1).await(150, TimeUnit.MILLISECONDS));
+            assertEquals(WorkerLifecycle.WORKER_REGISTERED,
+                    session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow().getLifecycle());
+            assertFalse(session.currentLeaseLive());
+            assertFalse(session.admissionOpen());
+            assertThrows(RuntimeException.class, () -> session.markReady(Instant.now().plusSeconds(4)));
+            assertEquals(1, f.service.registrationMutations.get());
+        }
+    }
+
+    @Test void originalHardWorkerHostResolvesLostRegistrationAndFencesWhileRenewing() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            var host = new WorkerHardMembership(session, Duration.ofSeconds(30), Duration.ofSeconds(3),
+                    Duration.ofMillis(100), executor);
+            try {
+                assertFalse(host.admissionOpen());
+                f.service.loseAck = true;
+                assertEquals(WorkerLifecycle.WORKER_READY, host.registerReady(java.util.Optional.empty()).getLifecycle());
+                assertEquals(2, f.service.mutations.get());
+                assertTrue(host.admissionOpen());
+                f.service.loseAck = false;
+                f.service.blockRenew = true;
+                host.startRenewal(() -> {});
+                assertTrue(f.service.renewEntered.await(2, TimeUnit.SECONDS));
+                assertFalse(host.admissionOpen());
+                f.service.releaseRenew.countDown();
+                f.service.blockRenew = false;
+                host.beginDrain();
+                assertFalse(host.admissionOpen());
+                host.unregisterAfterDrain();
+                assertTrue(session.terminal());
+                assertEquals(1, f.service.registrationMutations.get());
+                assertThrows(IllegalStateException.class, host::requireLive);
+                host.close();
+            } finally {
+                f.service.releaseRenew.countDown();
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
         }
     }
 

@@ -32,6 +32,26 @@ public final class MetaCallDeadline {
         budget = (remaining.compareTo(cap) > 0 ? cap : remaining).toNanos();
     }
 
+    /** An exact known receipt uses the original local request sample, not response time. */
+    static MetaCallDeadline fromOriginalSample(Instant absolute, Duration cap, Instant originalWall,
+            long originalNanos, Instant latestWall, Supplier<Instant> wallClock, LongSupplier monotonicClock) {
+        return new MetaCallDeadline(absolute, cap, originalWall, originalNanos, latestWall, wallClock, monotonicClock);
+    }
+
+    private MetaCallDeadline(Instant absolute, Duration cap, Instant originalWall, long originalNanos,
+            Instant latestWall, Supplier<Instant> wallClock, LongSupplier monotonicClock) {
+        this.absolute = Objects.requireNonNull(absolute);
+        this.wallClock = Objects.requireNonNull(wallClock);
+        this.monotonicClock = Objects.requireNonNull(monotonicClock);
+        started = originalNanos;
+        lastWall = Objects.requireNonNull(latestWall);
+        Duration remaining = Duration.between(originalWall, absolute);
+        if (latestWall.isBefore(originalWall) || remaining.isNegative() || remaining.isZero()
+                || cap.isNegative() || cap.isZero()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+        budget = (remaining.compareTo(cap) > 0 ? cap : remaining).toNanos();
+        requireLive();
+    }
+
     /** One actual absolute deadline and monotonic cap. */
     public static MetaCallDeadline start(Instant absolute, Duration cap) {
         return new MetaCallDeadline(absolute, cap, Instant::now, System::nanoTime);
