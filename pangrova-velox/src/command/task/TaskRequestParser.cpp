@@ -2046,6 +2046,7 @@ bool isSupportedNativeCapability(
         pangrova::capability::isIvfPqArtifactBuild(capability) ||
         pangrova::capability::isBm25ArtifactBuild(capability) ||
         pangrova::capability::isGeneratedValuesArtifactBuild(capability) ||
+        pangrova::capability::isGeneratedValuesBackgroundOverlay(capability) ||
         pangrova::capability::isAnyTabularExport(capability) ||
         pangrova::capability::isAiEmbedding(capability);
   }
@@ -2646,6 +2647,20 @@ void validateOperatorBindings(
     const auto& policy = binding.execution_policy();
     const auto& resources = binding.resources();
     const bool governed_model = binding.has_model();
+    if (background_artifact &&
+        pangrova::capability::isGeneratedValuesBackgroundOverlay(binding.capability()) &&
+        (binding.artifacts_size() != 1 ||
+         binding.artifacts(0).artifact_type() != "GENERATED_COLUMN_VALUES" ||
+         governed_model || binding.policies_size() != 0 ||
+         binding.has_output_artifact() ||
+         resources.fill_keys() == 0 ||
+         resources.object_store_read_bytes() == 0 ||
+         resources.candidate_rows() != 0 ||
+         resources.candidate_bytes() != 0 ||
+         resources.object_store_write_bytes() != 0)) {
+      throw std::runtime_error(
+          "Background generated overlay requires one bounded read-only generated-values artifact");
+    }
     const bool common_policy_valid =
         policy.coverage_policy() ==
             proto::COVERAGE_POLICY_REQUIRE_COMPLETE &&

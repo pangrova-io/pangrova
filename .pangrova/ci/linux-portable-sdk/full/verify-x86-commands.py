@@ -30,6 +30,27 @@ def unexpected_m_flag(line):
     return None
 
 
+def first_rejection(line):
+    for rule, pattern in (
+        ("native-target", NATIVE),
+        ("above-contract-target", ABOVE),
+        ("unsupported-dispatch", DISPATCH),
+        ("rust-target", RUST_NATIVE),
+    ):
+        match = pattern.search(line)
+        if match:
+            return rule, match.group().strip(" \t'\"")
+    flag = unexpected_m_flag(line)
+    return ("unexpected-m-option", flag) if flag else None
+
+
+def rejection_detail(flag):
+    # Only report bounded compiler option text, never the full command line.
+    if len(flag) <= 128 and re.fullmatch(r"[-A-Za-z0-9_+.=, ]+", flag):
+        return flag
+    return "<noncanonical compiler option omitted>"
+
+
 def main():
     data = Path(sys.argv[1]).read_text(errors="strict")
     if not data.strip():
@@ -39,10 +60,14 @@ def main():
         lines = [line for line in lines if COMPILER.search(line)]
         if not lines:
             raise SystemExit("no actual compiler execve records")
-    for line in lines:
-        if (NATIVE.search(line) or ABOVE.search(line) or DISPATCH.search(line)
-                or RUST_NATIVE.search(line) or unexpected_m_flag(line)):
-            raise SystemExit("unqualified host-selected compiler argument: " + line[:500])
+    for index, line in enumerate(lines, 1):
+        rejected = first_rejection(line)
+        if rejected:
+            rule, flag = rejected
+            raise SystemExit(
+                f"unqualified host-selected compiler argument (record {index}, "
+                f"{rule}): {rejection_detail(flag)}"
+            )
     print(f"checked {len(lines)} compiler command records; no unqualified host-selected x86 target")
 
 
