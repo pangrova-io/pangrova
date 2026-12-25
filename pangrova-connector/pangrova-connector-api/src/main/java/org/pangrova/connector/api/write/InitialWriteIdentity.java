@@ -12,6 +12,8 @@ public record InitialWriteIdentity(String sha256) {
     public InitialWriteIdentity {
         Sha256Digests.requireSha256(sha256, "initial write identity");
         sha256 = sha256.toLowerCase(java.util.Locale.ROOT);
-        if (sha256.equals("0".repeat(64))) throw new IllegalArgumentException("Initial write identity must be nonzero");
+        if (Sha256Digests.equalSha256(sha256, "0".repeat(64))) {
+            throw new IllegalArgumentException("Initial write identity must be nonzero");
+        }
     }
 }
