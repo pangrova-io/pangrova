@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
@@ -17,6 +18,12 @@ import java.util.Set;
 /** Creates a persistent Lance catalog with a connector-owned warehouse and Native control port. */
 public final class LanceConnectorFactory implements ConnectorFactory {
     private static final int MAX_URI_LENGTH = 8192;
+
+    @Override
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return Map.of();
+    }
 
     @Override
     public int apiVersion() {

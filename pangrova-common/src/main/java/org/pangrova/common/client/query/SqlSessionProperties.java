@@ -1,4 +1,6 @@
-package org.pangrova.query.api.session;
+package org.pangrova.common.client.query;
+
+import org.pangrova.common.api.annotation.Experimental;
 
 import java.time.ZoneId;
 import java.util.Locale;
@@ -7,6 +9,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /** The qualified durable SQL session defaults; arbitrary query or internal authority flags are not persisted. */
+@Experimental
 public final class SqlSessionProperties {
     private static final int MAX_VALUE_CHARS = 256;
 

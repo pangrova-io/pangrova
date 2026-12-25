@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
@@ -33,6 +34,12 @@ public class IcebergConnectorFactory implements ConnectorFactory {
 
     private static final String CATALOG_TYPE_KEY = "catalog-type";
     private static final String CATALOG_TYPE_REST = "rest";
+
+    @Override
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return bounds.eagerFirstStripeDeclaration();
+    }
 
     @Override
     public int apiVersion() {

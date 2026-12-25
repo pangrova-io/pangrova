@@ -3,7 +3,7 @@ package org.pangrova.persistence.query.postgresql.session;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.query.api.exception.SqlSessionException;
-import org.pangrova.query.api.session.SqlSessionProperties;
+import org.pangrova.common.client.query.SqlSessionProperties;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionStore;
 

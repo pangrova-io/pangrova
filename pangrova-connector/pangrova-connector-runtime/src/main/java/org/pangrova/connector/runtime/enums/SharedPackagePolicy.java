@@ -73,6 +73,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.common.cdc.CdcSourceIncarnation",
             "org.pangrova.common.cdc.CdcSourceInventory",
             "org.pangrova.common.cdc.CdcWatermarkPolicy",
+            "org.pangrova.common.client.query.PublicQuerySettingSchema",
             "org.pangrova.common.client.result.ResultEndpoint",
             "org.pangrova.common.concurrency.NotThreadSafe",
             "org.pangrova.common.concurrency.ThreadSafe",

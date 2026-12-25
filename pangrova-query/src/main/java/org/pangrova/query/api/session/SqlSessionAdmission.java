@@ -1,5 +1,6 @@
 package org.pangrova.query.api.session;
 
+import org.pangrova.common.client.query.SqlSessionProperties;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.api.annotation.Experimental;

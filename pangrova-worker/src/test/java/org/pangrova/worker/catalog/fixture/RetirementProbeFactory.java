@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog.fixture;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -29,6 +30,12 @@ public sealed class RetirementProbeFactory implements ConnectorFactory
     public static final String PROVIDER = "retirement-probe";
 
     @Override public String getName() { return PROVIDER; }
+    @Override
+    public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return java.util.Map.of();
+    }
+
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.WORKER); }
     @Override public ConnectorStorageContract storageContract() { return ConnectorStorageContract.unscoped(PROVIDER); }
