@@ -225,7 +225,12 @@ impl PaimonAccepted{
 impl PaimonHead{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.identity.append(p)?;if self.head_revision==0||self.head_revision>i64::MAX as u64||self.snapshot_id>i64::MAX as u64||self.schema_id>i64::MAX as u64{return Err(CodecError::Bounds)}nonzero(&self.schema_fingerprint)?;
-  self.identity.require_original_object(&self.initial_schema,MAX_PAIMON_WIRE_BYTES)?;p.extend(self.head_revision.to_be_bytes());self.reference_revision.append(p)?;p.extend(self.snapshot_id.to_be_bytes());p.extend(self.schema_id.to_be_bytes());p.extend(self.schema_fingerprint);self.initial_schema.append(p,MAX_PAIMON_WIRE_BYTES)?;
+  // The qualified Paimon SDK selects the main branch's precise schema by ID.
+  // Its unparsed JSON and native fingerprint remain independently verified by the connector.
+  let (_,_,prefix)=canonical_root(&self.identity.table_root)?;
+  self.identity.require_original_object(&self.initial_schema,MAX_PAIMON_WIRE_BYTES)?;
+  if self.initial_schema.object_key!=format!("{prefix}/schema/schema-{}",self.schema_id){return Err(CodecError::Inconsistent)}
+  p.extend(self.head_revision.to_be_bytes());self.reference_revision.append(p)?;p.extend(self.snapshot_id.to_be_bytes());p.extend(self.schema_id.to_be_bytes());p.extend(self.schema_fingerprint);self.initial_schema.append(p,MAX_PAIMON_WIRE_BYTES)?;
   match &self.accepted{None if self.snapshot_id==0=>p.push(0),Some(a) if self.snapshot_id>0&&a.reference_revision==self.reference_revision&&a.snapshot_id==self.snapshot_id=>{p.push(1);a.append(p,&self.identity)?},_=>return Err(CodecError::Inconsistent)}Ok(())
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let identity=ManagedFormatIdentity::read(r)?;let head_revision=r.u64()?;let reference_revision=PaimonReferenceRevision::read(r)?;let snapshot_id=r.u64()?;let schema_id=r.u64()?;let schema_fingerprint=hash(r)?;let initial_schema=ImmutableObjectRef::read(r,MAX_PAIMON_WIRE_BYTES)?;let accepted=match r.u8()?{0=>None,1=>Some(PaimonAccepted::read(r,&identity)?),_=>return Err(CodecError::Kind)};let v=Self{identity,head_revision,reference_revision,snapshot_id,schema_id,schema_fingerprint,initial_schema,accepted};v.append(&mut Vec::new())?;Ok(v)}
@@ -317,6 +322,22 @@ impl ManagedFormatHead{
   let mut raw=Vec::new();published.append(&mut raw).unwrap();let mut r=Cursor::new(&raw);assert_eq!(IcebergHead::read(&mut r).unwrap(),published);r.finish().unwrap();
   // Original tag/feature/envelope bytes are independent of the new heap owner.
   let mut original=vec![15];original.extend(&raw);let expected=crate::storage_model::encode(crate::storage_model::Kind::SourcePublicationState,2,MANAGED_SOURCE_FEATURES,&original,64*1024).unwrap();let cell=crate::source_publication_model::SourceCell::IcebergHead(Box::new(published));assert_eq!(cell.encode(2).unwrap(),expected);assert_eq!(crate::source_publication_model::SourceCell::decode(&expected).unwrap(),(2,cell));
+ }
+ #[test]fn paimon_head_points_to_the_exact_main_branch_sdk_schema_object(){
+  let id=identity("tenant");
+  let mut head=PaimonHead{identity:id.clone(),head_revision:1,reference_revision:PaimonReferenceRevision::from_sequence(2).unwrap(),snapshot_id:0,
+   schema_id:0,schema_fingerprint:[5;32],initial_schema:object(&id,"schema/schema-0",[6;32]),accepted:None};
+  assert!(head.commitment().is_ok());
+  for bad in ["manifest/manifest-0","schema/schema-1","schema/schema-00","schema/schema-0.data","branch/branch_other/schema/schema-0"] {
+   let mut wrong=head.clone();wrong.initial_schema=object(&id,bad,[6;32]);assert!(wrong.commitment().is_err(),"unexpected schema reference: {bad}");
+  }
+  head.schema_id=27;assert!(head.commitment().is_err());
+  head.initial_schema=object(&id,"schema/schema-27",[6;32]);assert!(head.commitment().is_ok());
+  let mut wrong=head.clone();wrong.initial_schema.provider=ObjectProvider::Oss;assert!(wrong.commitment().is_err());
+  let mut wrong=head.clone();wrong.initial_schema.scope_sha256=[9;32];assert!(wrong.commitment().is_err());
+  let mut wrong=head.clone();wrong.initial_schema.size_bytes=0;assert!(wrong.commitment().is_err());
+  let mut wrong=head.clone();wrong.initial_schema.size_bytes=i64::try_from(MAX_PAIMON_WIRE_BYTES+1).unwrap();assert!(wrong.commitment().is_err());
+  head.identity.table_root="oss://bucket/db/t".into();head.initial_schema.provider=ObjectProvider::Oss;assert!(head.commitment().is_ok());
  }
  #[test]fn managed_format_journal_exact_prepared_candidate_and_accepted_reference(){
   use crate::storage_model::PersistedLogId;
