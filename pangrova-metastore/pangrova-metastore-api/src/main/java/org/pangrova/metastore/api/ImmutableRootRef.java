@@ -162,11 +162,22 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         private final int wireTag;
         private final long maxMembers;
 
-        NativeFormat(int wireTag, long maxMembers) { this.wireTag = wireTag; this.maxMembers = maxMembers; }
+        NativeFormat(int wireTag, long maxMembers) {
+            this.wireTag = wireTag;
+            this.maxMembers = maxMembers;
+        }
+
         public int wireTag() { return wireTag; }
+
         public long maxMembers() { return maxMembers; }
+
+        /** Returns the exact native format bound to a persisted wire tag. */
         public static NativeFormat fromWireTag(int tag) {
-            return switch (tag) { case 1 -> ICEBERG; case 2 -> PAIMON; default -> throw invalid(); };
+            return switch (tag) {
+                case 1 -> ICEBERG;
+                case 2 -> PAIMON;
+                default -> throw invalid();
+            };
         }
     }
 
@@ -185,7 +196,8 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
     private static void requireSourceOwner(ScopeId scope, String digest) {
         Objects.requireNonNull(scope);
         requireDigest(digest);
-        if (digest.equals("0".repeat(64)) || !Arrays.equals(scope.bytes(), SOURCE_PUBLICATION_SCOPE.getBytes(StandardCharsets.US_ASCII))) {
+        byte[] sourceScope = SOURCE_PUBLICATION_SCOPE.getBytes(StandardCharsets.US_ASCII);
+        if (digest.equals("0".repeat(64)) || !Arrays.equals(scope.bytes(), sourceScope)) {
             throw invalid();
         }
     }

@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Meta hard membership replaces HTTP registration and heartbeat without loading Native. */
-class WorkerMetaMembershipWiringTest {
+class WorkerMetaMembershipLifecycleTest {
     @Test
     void metaMembershipOwnsRegistrationRenewalDrainAndUnregister() {
         var refs = new WorkerComponentRefs();

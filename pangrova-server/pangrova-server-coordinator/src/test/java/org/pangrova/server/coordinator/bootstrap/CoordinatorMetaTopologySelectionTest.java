@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Meta-mode wiring selection and authoritative topology synchronization without registry writes. */
-final class CoordinatorMetaWiringTest {
+final class CoordinatorMetaTopologySelectionTest {
     private static final WorkerShuffleDeployment NATIVE = new WorkerShuffleDeployment("NATIVE", null);
 
     @Test
