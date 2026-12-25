@@ -19,6 +19,7 @@ mod user_admission;
 #[cfg(test)] mod registry_membership_qualification;
 #[cfg(test)] mod remote_host_qualification;
 #[cfg(test)] mod root_backup_recovery_qualification;
+#[cfg(test)] mod clock_uncertainty_qualification;
 
 pub mod root_emergency_operator;
 pub mod observability;

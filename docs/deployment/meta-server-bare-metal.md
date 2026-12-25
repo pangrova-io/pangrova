@@ -158,6 +158,41 @@ identities/directories/ports, or no genuine readiness checks leave the profile
 **not qualified**. Report which prerequisite is missing; do not change the
 profile or advertise the service as ready.
 
+## Storage exhaustion, stalled I/O and clock behavior
+
+- **Storage exhaustion fails closed.** A synchronous RocksDB/WAL write that
+  fails because the filesystem or an OS allocation limit is exhausted returns
+  no committed receipt. The live group handle is quarantined: later reads and
+  writes on the same process fail until the supervisor restarts it, and
+  readiness probes fail closed. When a failed synchronous write left only a
+  partial WAL tail, the store restores that WAL to its exact pre-write length
+  before returning the error, so previously committed state remains readable
+  after space is restored. An operation whose log entry was already committed
+  before its state apply failed may resolve as the exact original receipt
+  after restart; never assume a timeout or error means the operation is
+  absent. Resolve the original operation with its original bytes and ID.
+- **Stalled or slow storage does not extend deadlines.** Ordinary reads and
+  writes are bounded by the request deadline and a bounded local monotonic
+  execution cap. A request that the server observes only after its deadline
+  expired is rejected, and a client timeout or cancellation is never evidence
+  that a submitted mutation was rejected or committed. Use the original
+  operation ID to observe the durable result once storage is responsive.
+- **Wall-clock regression fails closed.** The production `SystemReadClock`
+  rejects backward wall-time movement; while the clock regresses, time-bounded
+  reads and writes report unavailable instead of accepting stale authority.
+  Persisted scope clock floors also reject a restarted process whose clock is
+  behind already committed state. Forward skew can only shorten deadlines and
+  cannot extend an issued root-recovery lease. Keep voter hosts synchronized
+  to their approved time source; do not restart with a rolled-back clock to
+  regain liveness.
+- **Lifecycle diagnostics on stderr** use structured JSON events:
+  `startup_begin`, `listener_ready`, `shutdown_begin` and `shutdown_complete`.
+  Every returned startup error after `startup_begin` and before
+  `listener_ready` emits `startup_failed` with an `error_class`
+  (`capacity_exhausted`, `permission_denied`, `deadline_exceeded`,
+  `invalid_input`, `unavailable`, `network_bind` or `runtime_error`). A failed
+  startup never emits `listener_ready`.
+
 ## Acceptance: record each gate separately
 
 | Gate | Required observation |

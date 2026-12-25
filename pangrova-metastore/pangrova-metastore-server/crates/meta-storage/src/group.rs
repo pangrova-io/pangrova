@@ -4,7 +4,9 @@ use crate::{
 };
 use rocksdb::{ColumnFamily, DBRawIteratorWithThreadMode, DBRecoveryMode, Options, Snapshot, WriteBatch, WriteOptions, DB};
 use std::{
+    collections::BTreeMap,
     fmt, fs, io,
+    path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Mutex},
 };
 
@@ -25,6 +27,7 @@ pub enum GroupError {
     CommitAdmissionRejected,
     CommitOutcomeUnknown,
     IoUncertain(rocksdb::Error),
+    IoRollbackFailed { write: rocksdb::Error, rollback: io::Error },
     DirectoryIo(io::Error),
 }
 impl fmt::Display for GroupError {
@@ -45,6 +48,10 @@ impl fmt::Display for GroupError {
             Self::CommitAdmissionRejected => f.write_str("local pre-WAL admission no longer valid; no write attempted"),
             Self::CommitOutcomeUnknown => f.write_str("atomic write may be durable; resolve through original recovery owner, never retry blindly"),
             Self::IoUncertain(err) => write!(f, "RocksDB I/O outcome uncertain: {err}"),
+            Self::IoRollbackFailed { write, rollback } => write!(
+                f,
+                "RocksDB I/O outcome uncertain: {write}; incomplete WAL rollback failed: {rollback}"
+            ),
             Self::DirectoryIo(err) => write!(f, "group storage directory I/O: {err}"),
         }
     }
@@ -104,6 +111,57 @@ fn synchronous_write_options() -> WriteOptions {
     opts.set_sync(true);
     opts.disable_wal(false);
     opts
+}
+
+/// Exact live RocksDB WAL files and their committed byte lengths in this one
+/// operator-owned group directory. Only numeric `<log>.log` files are WALs;
+/// diagnostic LOG/LOCK/MANIFEST/CURRENT/SST files are never touched.
+fn wal_sizes(directory: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
+    let mut sizes = BTreeMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(stem) = name.strip_suffix(".log") else { continue; };
+        if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_file() && !metadata.file_type().is_symlink() {
+            sizes.insert(path, metadata.len());
+        }
+    }
+    Ok(sizes)
+}
+
+/// A synchronous RocksDB `WriteBatch` may fail after the OS accepted only a
+/// prefix of a WAL record (for example ENOSPC or RLIMIT_FSIZE with a partial
+/// write). The failed batch was never acknowledged, but `AbsoluteConsistency`
+/// recovery would otherwise reject the torn trailing record forever and make
+/// the previously committed prefix unreadable. Restore every WAL that grew
+/// during this one serialized failed write to its exact pre-write length.
+fn rollback_partial_wal(
+    directory: &Path,
+    before: &BTreeMap<PathBuf, u64>,
+) -> io::Result<()> {
+    for (path, size) in wal_sizes(directory)? {
+        let old = before.get(&path).copied().unwrap_or(0);
+        if size > old {
+            let file = match fs::OpenOptions::new().write(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            file.set_len(old)?;
+            file.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 fn require_roster(directory: &GroupDirectory) -> Result<(), GroupError> {
@@ -350,7 +408,20 @@ impl GroupDb {
             return Err(GroupError::CommitAdmissionRejected);
         }
         self.require_healthy()?;
-        self.0.db.write_opt(native, &synchronous_write_options()).map_err(|err| self.mark_io(err))?;
+        let wal_before = match wal_sizes(&self.0.directory.path()) {
+            Ok(sizes) => sizes,
+            Err(error) => {
+                self.0.failed.store(true, Ordering::Release);
+                return Err(GroupError::DirectoryIo(error));
+            }
+        };
+        if let Err(err) = self.0.db.write_opt(native, &synchronous_write_options()) {
+            if let Err(rollback) = rollback_partial_wal(&self.0.directory.path(), &wal_before) {
+                self.0.failed.store(true, Ordering::Release);
+                return Err(GroupError::IoRollbackFailed { write: err, rollback });
+            }
+            return Err(self.mark_io(err));
+        }
         if self.require_healthy().is_err() {
             return Err(GroupError::CommitOutcomeUnknown);
         }
@@ -612,6 +683,39 @@ mod tests {
 
     fn directory(root: &TestRoot, name: &str) -> GroupDirectory {
         GroupDirectory::new(&root.0, std::ffi::OsStr::new(name)).unwrap()
+    }
+
+    #[test]
+    fn failed_wal_prefix_rollback_restores_only_grown_numeric_wals() {
+        use std::io::Write as _;
+        let root = TestRoot::new("wal-rollback");
+        let committed = b"exact-committed-wal-prefix";
+        let wal = root.0.join("000003.log");
+        fs::write(&wal, committed).unwrap();
+        fs::write(root.0.join("LOG"), b"diagnostic-log").unwrap();
+        fs::write(root.0.join("MANIFEST-000001"), b"manifest").unwrap();
+        let before = wal_sizes(&root.0).unwrap();
+        assert_eq!(before.get(&wal).copied(), Some(committed.len() as u64));
+
+        // Model a short/partial WAL write plus a rotation file created during
+        // the failed call. Diagnostics must never be truncated.
+        let mut file = fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        file.write_all(b"torn-unacknowledged-tail").unwrap();
+        file.sync_all().unwrap();
+        let rotated = root.0.join("000004.log");
+        fs::write(&rotated, b"torn-new-wal").unwrap();
+        let mut log = fs::OpenOptions::new().append(true).open(root.0.join("LOG")).unwrap();
+        log.write_all(b"-grown").unwrap();
+        log.sync_all().unwrap();
+
+        rollback_partial_wal(&root.0, &before).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), committed);
+        assert_eq!(fs::read(&rotated).unwrap(), b"");
+        assert_eq!(fs::read(root.0.join("LOG")).unwrap(), b"diagnostic-log-grown");
+        assert_eq!(fs::read(root.0.join("MANIFEST-000001")).unwrap(), b"manifest");
+        // A disappeared old WAL is not an error.
+        fs::remove_file(&wal).unwrap();
+        rollback_partial_wal(&root.0, &before).unwrap();
     }
 
     #[test]

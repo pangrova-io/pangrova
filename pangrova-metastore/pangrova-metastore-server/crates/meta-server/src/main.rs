@@ -50,10 +50,17 @@ async fn serve()->io::Result<()>{
   println!();return Ok(())
  }
  if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
- let mode=args[0].as_str();
+ let mode_arg=args[0].clone();
+ let mode=mode_arg.as_str();
  if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root"|"fresh-target"|"resume-target")||
   (matches!(mode,"fresh-root"|"resume-root"|"fresh-target"|"resume-target")!=(args.len()==8)){return Err(invalid())}
  meta_server::observability::emit("startup_begin",mode,&args[2],"starting",None,None);
+ let event_mode=mode_arg.clone();
+ let event_group=args[2].clone();
+ let ready_flag=Arc::new(std::sync::atomic::AtomicBool::new(false));
+ let ready_probe=ready_flag.clone();
+ let startup:io::Result<()>=async move{
+ let mode=mode_arg.as_str();
  let mut signals=shutdown_signal::ShutdownSignals::install()?;
  // Exactly the qualified one product provider; no alternative crypto
  // fallback. Also used by tonic standard handshake and signed bootstrap.
@@ -70,6 +77,7 @@ async fn serve()->io::Result<()>{
   if !matches!(mode,"serve"|"fresh-target"|"resume-target"){return Err(invalid())}
   let result=if mode=="serve"{
    let host=runtime::start_remote_host(config,&process,clock.clone(),provider).await?;
+   ready_probe.store(true,std::sync::atomic::Ordering::Release);
    meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,None);
    signals.wait().await?;
    meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
@@ -97,7 +105,6 @@ async fn serve()->io::Result<()>{
     Some(Ok(placement))=>Some(placement.root_applied.index),
     Some(Err(error))=>{
      let stop=end(shutdown)?;let _=signals.drain(target.shutdown(),stop).await;
-     meta_server::observability::emit("startup_failed",mode,&args[2],"error",Some(meta_server::observability::error_class(&error)),None);
      return Err(error)
     }
     None=>{
@@ -111,6 +118,7 @@ async fn serve()->io::Result<()>{
      return outcome
     }
    };
+   ready_probe.store(true,std::sync::atomic::Ordering::Release);
    meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,applied);
    signals.wait().await?;
    meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
@@ -133,7 +141,7 @@ async fn serve()->io::Result<()>{
   let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
    input.verified,input.command,&process,current,clock.clone(),provider.clone()).await?;
   tokio::select!{
-   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;meta_server::observability::emit("startup_failed",mode,&args[2],"error",Some(meta_server::observability::error_class(&e)),None);return Err(e)}},
+   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;return Err(e)}},
    signal=signals.wait()=>{signal?;return signals.drain(boot.shutdown(),end(shutdown)?).await}
   }
   let index=match boot.status().await?{meta_raft::node::RootBootstrapStatus::Committed(id)=>Some(id.index),_=>None};
@@ -142,6 +150,7 @@ async fn serve()->io::Result<()>{
   (runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?,None)
  };
  let mut host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
+ ready_probe.store(true,std::sync::atomic::Ordering::Release);
  meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,genesis_index);
  if mode=="root-recover"{
   let result=tokio::select!{
@@ -167,4 +176,11 @@ async fn serve()->io::Result<()>{
   Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
  }
  outcome
+}.await;
+if let Err(error)=&startup{
+ if !ready_flag.load(std::sync::atomic::Ordering::Acquire){
+  meta_server::observability::emit("startup_failed",&event_mode,&event_group,"error",Some(meta_server::observability::error_class(error)),None);
+ }
+}
+startup
 }
