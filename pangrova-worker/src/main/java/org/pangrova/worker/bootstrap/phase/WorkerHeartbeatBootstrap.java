@@ -90,6 +90,7 @@ public final class WorkerHeartbeatBootstrap {
     public static void register(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
         var meta = refs.metaMembership();
         if (meta != null) {
+            // The selected Meta deployment resolves the exact retired local predecessor when needed.
             meta.register(registrationRequest(config, refs), java.util.Optional.empty());
             LOG.info("event=registration_sent authority=MetaServer workerId={}", config.workerId());
             return;

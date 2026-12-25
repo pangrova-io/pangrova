@@ -131,10 +131,14 @@ final class RegistryClientTlsTest {
     }
     private static WorkerLease lease(WorkerRegistration r, AnchorInstant registered, long revision, long stat,
                                      WorkerLifecycle lifecycle, java.util.Optional<String> pool) {
-        var f = fence(r);
-        return WorkerLease.newBuilder().setFence(f).setRevision(revision).setRegistrationRevision(stat)
+        return lease(r, fence(r), registered, revision, stat, lifecycle, pool);
+    }
+    private static WorkerLease lease(WorkerRegistration r, WorkerProcessFence fence, AnchorInstant registered,
+                                     long revision, long stat, WorkerLifecycle lifecycle,
+                                     java.util.Optional<String> pool) {
+        return WorkerLease.newBuilder().setFence(fence).setRevision(revision).setRegistrationRevision(stat)
                 .setRegistrationRecordSha256(WorkerRegistryIntentCodec.sha256(
-                        WorkerRegistryIntentCodec.staticRecord(f, stat, registered, r, pool)))
+                        WorkerRegistryIntentCodec.staticRecord(fence, stat, registered, r, pool)))
                 .setLifecycle(lifecycle).setCommittedExpiresAt(at(Instant.now().plusSeconds(30)
                         .truncatedTo(ChronoUnit.MICROS))).build();
     }
@@ -184,6 +188,10 @@ final class RegistryClientTlsTest {
         volatile int cutMode;
         volatile boolean changedStatic;
         volatile boolean wrongStatic;
+        volatile boolean allowReplace;
+        volatile WorkerProcessFence replacedPredecessor;
+        volatile WorkerUnavailable.Reason pointUnavailable;
+        volatile GetWorkerRequest lastPoint;
         final AtomicInteger points = new AtomicInteger();
         volatile int telemetryMode;
         volatile boolean pauseTelemetry;
@@ -200,7 +208,7 @@ final class RegistryClientTlsTest {
                 return;
             }
             registrationMutations.incrementAndGet();
-            if (request.hasRefresh() || request.hasReplace()) {
+            if (request.hasRefresh() || request.hasReplace() && !allowReplace) {
                 // Routing fixture only: a real durable replacement/refresh is qualified by the Meta state machine.
                 out.onError(Status.FAILED_PRECONDITION.withDescription("No durable transition in this fixture")
                         .asRuntimeException());
@@ -222,10 +230,21 @@ final class RegistryClientTlsTest {
         private void applyMutation(WorkerMutationRequest request, StreamObserver<WorkerMutationResponse> out) {
             mutations.incrementAndGet();
             assertEquals(request.getIntentSha256(), WorkerRegistryIntentCodec.intentDigest(request));
-            var reg = request.hasRegister() ? request.getRegister().getRegistration() : memberRegistration;
+            var reg = request.hasRegister() ? request.getRegister().getRegistration()
+                    : request.hasReplace() ? request.getReplace().getRegistration() : memberRegistration;
             var next = switch (request.getActionCase()) {
                 case REGISTER -> lease(reg, registered, 1, 1, WorkerLifecycle.WORKER_REGISTERED,
                         java.util.Optional.ofNullable(qualifiedPool));
+                case REPLACE -> {
+                    var expected = request.getReplace().getExpectedPredecessor();
+                    replacedPredecessor = expected;
+                    long revision = memberLease == null ? 1 : memberLease.getRevision() + 1;
+                    var replacement = expected.toBuilder().setIdentity(reg.getIdentity())
+                            .setGeneration(expected.getGeneration() + 1)
+                            .setFencingToken(expected.getFencingToken() + 1).build();
+                    yield lease(reg, replacement, registered, revision, revision,
+                            WorkerLifecycle.WORKER_REGISTERED, java.util.Optional.ofNullable(qualifiedPool));
+                }
                 case MARK_READY -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
                         .setLifecycle(WorkerLifecycle.WORKER_READY).build();
                 case RENEW -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
@@ -363,6 +382,13 @@ final class RegistryClientTlsTest {
         @Override
         public void getWorker(GetWorkerRequest request, StreamObserver<GetWorkerResponse> out) {
             points.incrementAndGet();
+            lastPoint = request;
+            if (pointUnavailable != null) {
+                out.onNext(GetWorkerResponse.newBuilder().setUnavailable(
+                        WorkerUnavailable.newBuilder().setReason(pointUnavailable)).build());
+                out.onCompleted();
+                return;
+            }
             var observation = WorkerPointObservation.newBuilder().setCut(
                     observedCut(request.getAbsoluteDeadline(), changedStatic ? 12 : 10))
                     .setWorkerId(request.getWorkerId());
@@ -372,6 +398,13 @@ final class RegistryClientTlsTest {
                         .setRegisteredAt(registered).setLease(lease(r, registered, 12, 11, WorkerLifecycle.WORKER_DRAINING)));
             } else if (request.hasExpected()) {
                 observation.setFenced(WorkerFenced.newBuilder().setExpected(request.getExpected()));
+            } else if (memberRegistration != null && memberLease != null) {
+                var current = WorkerMemberObservation.newBuilder().setTransportFenced(false)
+                        .setRegistration(memberRegistration).setRegisteredAt(registered).setLease(memberLease);
+                if (qualifiedPool != null) {
+                    current.setQualifiedWorkerPoolId(qualifiedPool);
+                }
+                observation.setMember(current);
             } else {
                 observation.setAbsent(WorkerKnownAbsent.newBuilder());
             }
@@ -849,6 +882,225 @@ final class RegistryClientTlsTest {
                     assertFalse(next.admissionOpen());
                     assertTrue(reopened.isRetired(local));
                     assertEquals(1, f.service.registrationMutations.get());
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    private static MetaRoute rootRoute() {
+        return new MetaRoute(new byte[]{1}, new byte[]{2},
+                "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
+    }
+
+    private static org.pangrova.protocol.rest.worker.WorkerRegistrationRequest workerRequest(
+            String workerId, org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity local) {
+        return new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest(workerId, "worker.example",
+                8090, 8091, 0, 2, null, java.util.List.of(), "NATIVE",
+                org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
+                        org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()), 0,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        local.ownershipDomainId(), local.incarnationId()));
+    }
+
+    private static void retireOriginalWorker(WorkerMetaMembershipDeployment host) {
+        host.beginDrain();
+        host.unregisterAfterDrain();
+        host.close();
+    }
+
+    @Test void restartedWorkerUsesExactMetaCurrentFenceForReplacement() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("restarted-replacement"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = rootRoute();
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                var local = process.identity();
+                assertEquals(WorkerLifecycle.WORKER_READY,
+                        host.register(workerRequest("a", local), java.util.Optional.empty()).getLifecycle());
+                assertEquals(0, f.service.points.get());
+                retireOriginalWorker(host);
+                process.closeAfterDrain(() -> {});
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    f.service.allowReplace = true;
+                    var current = reopened.identity();
+                    var ready = next.register(workerRequest("a", current), java.util.Optional.empty());
+                    assertEquals(WorkerLifecycle.WORKER_READY, ready.getLifecycle());
+                    assertEquals(1, f.service.points.get());
+                    assertFalse(f.service.lastPoint.hasExpected());
+                    assertEquals("a", f.service.lastPoint.getWorkerId());
+                    assertEquals(local.incarnationId(), f.service.replacedPredecessor.getIdentity().getIncarnationId());
+                    assertEquals(1, f.service.replacedPredecessor.getGeneration());
+                    assertEquals(1, f.service.replacedPredecessor.getFencingToken());
+                    assertEquals(current.incarnationId(), ready.getFence().getIdentity().getIncarnationId());
+                    assertEquals(2, ready.getFence().getGeneration());
+                    assertEquals(2, ready.getFence().getFencingToken());
+                    assertEquals(2, f.service.registrationMutations.get());
+                    assertTrue(reopened.isRetired(local));
+                    assertTrue(next.admissionOpen());
+                    retireOriginalWorker(next);
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test void restartPredecessorKnownAbsentAllowsInitialMetaRegistration() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("restarted-absent"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = rootRoute();
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                var local = process.identity();
+                host.register(workerRequest("a", local), java.util.Optional.empty());
+                retireOriginalWorker(host);
+                process.closeAfterDrain(() -> {});
+                f.service.memberRegistration = null;
+                f.service.memberLease = null;
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    var current = reopened.identity();
+                    var ready = next.register(workerRequest("a", current), java.util.Optional.empty());
+                    assertEquals(WorkerLifecycle.WORKER_READY, ready.getLifecycle());
+                    assertEquals(1, f.service.points.get());
+                    assertFalse(f.service.lastPoint.hasExpected());
+                    assertEquals(current.incarnationId(), ready.getFence().getIdentity().getIncarnationId());
+                    assertEquals(1, ready.getFence().getGeneration());
+                    assertEquals(1, ready.getFence().getFencingToken());
+                    assertEquals(2, f.service.registrationMutations.get());
+                    assertTrue(reopened.isRetired(local));
+                    retireOriginalWorker(next);
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test void restartPredecessorUnavailableFailsClosed() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("restarted-unavailable"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = rootRoute();
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                host.register(workerRequest("a", process.identity()), java.util.Optional.empty());
+                retireOriginalWorker(host);
+                process.closeAfterDrain(() -> {});
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    int reads = 0;
+                    for (var reason : java.util.List.of(WorkerUnavailable.Reason.PERMISSION_DENIED,
+                            WorkerUnavailable.Reason.UNAVAILABLE, WorkerUnavailable.Reason.STALE_ROUTE,
+                            WorkerUnavailable.Reason.DEADLINE_EXCEEDED, WorkerUnavailable.Reason.CAPACITY)) {
+                        f.service.pointUnavailable = reason;
+                        var failure = assertThrows(IllegalStateException.class,
+                                () -> next.register(workerRequest("a", reopened.identity()),
+                                        java.util.Optional.empty()));
+                        assertTrue(failure.getMessage().contains(reason.name()));
+                        reads++;
+                        assertEquals(reads, f.service.points.get());
+                        assertEquals(1, f.service.registrationMutations.get());
+                        assertFalse(next.admissionOpen());
+                    }
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test void restartPredecessorMalformedMemberFailsClosed() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("restarted-malformed"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = rootRoute();
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                host.register(workerRequest("a", process.identity()), java.util.Optional.empty());
+                retireOriginalWorker(host);
+                process.closeAfterDrain(() -> {});
+                f.service.memberLease = f.service.memberLease.toBuilder()
+                        .setRegistrationRecordSha256(ByteString.copyFrom(new byte[32])).build();
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                            () -> next.register(workerRequest("a", reopened.identity()),
+                                    java.util.Optional.empty())).getStatus().getCode());
+                    assertEquals(1, f.service.points.get());
+                    assertEquals(1, f.service.registrationMutations.get());
+                    assertFalse(next.admissionOpen());
+                } finally {
+                    reopened.closeAfterDrain(() -> {});
+                }
+            } finally {
+                executor.shutdownNow();
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test void restartPredecessorForeignMetaMemberFailsClosed() throws Exception {
+        try (var f = new Fixture()) {
+            var path = java.nio.file.Files.createDirectory(temporary.resolve("restarted-foreign"));
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try {
+                var root = rootRoute();
+                var host = new WorkerMetaMembershipDeployment(f.client, root, process, Duration.ofSeconds(30),
+                        Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                var local = process.identity();
+                host.register(workerRequest("a", local), java.util.Optional.empty());
+                retireOriginalWorker(host);
+                process.closeAfterDrain(() -> {});
+                var foreign = registration("a", 2).toBuilder().setIdentity(WorkerProcessIdentity.newBuilder()
+                        .setWorkerId("a").setAdmissionDomainId(local.ownershipDomainId())
+                        .setIncarnationId(java.util.UUID.randomUUID().toString())).build();
+                f.service.memberRegistration = foreign;
+                f.service.memberLease = lease(foreign, f.service.registered, 1, 1, WorkerLifecycle.WORKER_READY);
+                var reopened = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path);
+                try {
+                    var next = new WorkerMetaMembershipDeployment(f.client, root, reopened, Duration.ofSeconds(30),
+                            Duration.ofSeconds(4), Duration.ofSeconds(2), executor);
+                    assertThrows(IllegalArgumentException.class,
+                            () -> next.register(workerRequest("a", reopened.identity()),
+                                    java.util.Optional.empty()));
+                    assertEquals(1, f.service.points.get());
+                    assertEquals(1, f.service.registrationMutations.get());
+                    assertFalse(next.admissionOpen());
                 } finally {
                     reopened.closeAfterDrain(() -> {});
                 }

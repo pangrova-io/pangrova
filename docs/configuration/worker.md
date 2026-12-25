@@ -234,12 +234,21 @@ mode. The Worker still requires `worker.coordinator-url` and
 
 The Worker selects the exact `system/worker-registry/v1` route from the
 configured root on startup and derives its Meta identity from the durable local
-process incarnation. A fresh process registers directly; a process directory
-that already contains retired incarnations fails registration until exact
-Meta predecessor recovery is wired. Drain fences local task admission, keeps
-the hard lease alive while physical tasks drain, then unregisters the exact
-incarnation. Missing, partial or malformed `meta.client.*` values fail startup;
-there is no plaintext or HTTP fallback.
+process incarnation. A fresh process registers directly. A restarted process
+whose durable admission directory already contains retired incarnations reads
+its exact current Meta member fence through `GetWorker` on the same selected
+channel and supplies that fence as the `ReplaceWorker` predecessor. Known
+absence permits an initial registration; an unauthorized, unavailable, malformed,
+fenced or non-local predecessor fails startup closed. Drain fences local task
+admission, keeps the hard lease alive while physical tasks drain, then
+unregisters the exact incarnation. Missing, partial or malformed `meta.client.*`
+values fail startup; there is no plaintext or HTTP fallback.
+
+Meta hard registration carries no soft resource metrics and Meta mode does not
+start the legacy HTTP heartbeat sender. A Coordinator using Meta Worker
+discovery therefore receives no weight, CPU, in-flight or available-memory
+telemetry, and placement that requires a positive memory estimate fails closed
+until a soft telemetry transport is provisioned.
 
 With Meta hard membership installed, the Worker verifies each original canonical task
 through the selected Meta task-selection authority on the same channel using its

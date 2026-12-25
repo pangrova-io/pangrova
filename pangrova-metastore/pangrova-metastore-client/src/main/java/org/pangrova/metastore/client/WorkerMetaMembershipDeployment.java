@@ -4,7 +4,10 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
@@ -55,10 +58,23 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
 
     /** Exact physical local process and actual published listeners. No old HTTP request is sent. */
     public synchronized WorkerLease register(WorkerRegistrationRequest original, Optional<WorkerProcessFence> prior) {
-        return registerSelected(project(original), prior);
+        Objects.requireNonNull(original, "original");
+        Objects.requireNonNull(prior, "prior");
+        var registration = project(original);
+        if (hard != null) throw new IllegalStateException("Original Worker host already registered");
+        if (prior.isPresent() || process.retiredIncarnations().isEmpty()) {
+            return registerInternal(registration, prior, false);
+        }
+        var resolved = resolveMetaPredecessor(registration);
+        return registerInternal(registration, resolved.fence(), resolved.metaAbsent());
     }
 
     synchronized WorkerLease registerSelected(WorkerRegistration registration, Optional<WorkerProcessFence> prior) {
+        return registerInternal(registration, prior, false);
+    }
+
+    private WorkerLease registerInternal(WorkerRegistration registration, Optional<WorkerProcessFence> prior,
+            boolean metaAbsent) {
         if (hard != null) throw new IllegalStateException("Original Worker host already registered");
         var local = process.identity();
         if (!registration.getIdentity().getAdmissionDomainId().equals(local.ownershipDomainId())
@@ -75,13 +91,69 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
                     || predecessor.getGeneration() == 0 || predecessor.getFencingToken() <= 0) {
                 throw new IllegalArgumentException("No exact independently supplied retired local predecessor");
             }
-        } else if (!process.retiredIncarnations().isEmpty()) {
+        } else if (!process.retiredIncarnations().isEmpty() && !metaAbsent) {
             throw new IllegalArgumentException("Prior local process exists; exact Meta predecessor recovery required");
         }
         var session = client.workerMembership(workers, registration, lease);
         // Preserve same entered session on unknown startup; never construct a new one to retry Register.
         hard = new WorkerHardMembership(session, lease, cap, renewal, scheduler);
         return hard.registerReady(prior);
+    }
+
+    /**
+     * Exact selected Meta current-member fence for a restarted local Worker directory.
+     * Known absence is authoritative and permits an initial registration; every member,
+     * malformed response, denial or outage must resolve to a retired local predecessor or fail closed.
+     * The selected MetaServer must authorize this Worker's own current-member point read.
+     */
+    private ResolvedPredecessor resolveMetaPredecessor(WorkerRegistration registration) {
+        var response = client.getWorker(workers, GetWorkerRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(workers))
+                .setWorkerId(registration.getIdentity().getWorkerId())
+                .setAbsoluteDeadline(at(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .build());
+        if (response.hasUnavailable()) {
+            throw new IllegalStateException("Meta current Worker member read unavailable: "
+                    + response.getUnavailable().getReason());
+        }
+        if (!response.hasObservation()) {
+            throw new IllegalStateException("Meta current Worker member read returned no observation");
+        }
+        return switch (response.getObservation().getValueCase()) {
+            case ABSENT -> new ResolvedPredecessor(Optional.empty(), true);
+            case MEMBER -> new ResolvedPredecessor(
+                    Optional.of(exactPredecessor(response.getObservation().getMember(), registration)), false);
+            case FENCED -> throw new IllegalStateException("Meta current Worker member read was fenced");
+            default -> throw new IllegalStateException("Meta current Worker member read is incomplete");
+        };
+    }
+
+    private WorkerProcessFence exactPredecessor(WorkerMemberObservation member, WorkerRegistration registration) {
+        var fence = member.getLease().getFence();
+        var id = fence.getIdentity();
+        var local = process.identity();
+        if (!id.getWorkerId().equals(registration.getIdentity().getWorkerId())
+                || !id.getAdmissionDomainId().equals(local.ownershipDomainId())
+                || !process.isRetired(new ProcessIncarnationStore.Identity(
+                        id.getAdmissionDomainId(), id.getIncarnationId()))
+                || !fence.hasGeneration() || !fence.hasFencingToken()
+                || fence.getGeneration() == 0 || fence.getFencingToken() <= 0) {
+            throw new IllegalArgumentException("Meta current Worker is not an exact retired local predecessor");
+        }
+        return fence;
+    }
+
+    private static AnchorInstant at(Instant value) {
+        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
+    }
+
+    private record ResolvedPredecessor(Optional<WorkerProcessFence> fence, boolean metaAbsent) {
+        private ResolvedPredecessor {
+            Objects.requireNonNull(fence, "fence");
+            if (fence.isPresent() && metaAbsent) {
+                throw new IllegalArgumentException("Meta absence cannot carry a predecessor fence");
+            }
+        }
     }
 
     public void startRenewal(Runnable permanentFence) { requireHard().startRenewal(permanentFence); }
