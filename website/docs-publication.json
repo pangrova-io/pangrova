@@ -357,6 +357,11 @@
       "purpose": "Choose a deployment model and follow the production acceptance path"
     },
     {
+      "path": "deployment/meta-server-bare-metal.md",
+      "audience": "operators",
+      "purpose": "Standalone Rust MetaServer host requirements, resource sizing, deployment profiles, and acceptance criteria"
+    },
+    {
       "path": "deployment/planning.md",
       "audience": "operators",
       "purpose": "Deployment topology selection, sizing guidance, and prerequisites"

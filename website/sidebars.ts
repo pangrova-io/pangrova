@@ -21,6 +21,7 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'deployment/helm-kubernetes', label: 'Helm / Kubernetes'},
         {type: 'doc', id: 'deployment/planning', label: 'Planning'},
         {type: 'doc', id: 'deployment/distributed', label: 'Distributed'},
+        {type: 'doc', id: 'deployment/meta-server-bare-metal', label: 'MetaServer on Bare Metal'},
         {type: 'doc', id: 'deployment/production-checklist', label: 'Production Checklist'},
       ],
     },
