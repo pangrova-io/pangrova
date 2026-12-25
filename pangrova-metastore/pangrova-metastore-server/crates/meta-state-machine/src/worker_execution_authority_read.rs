@@ -55,8 +55,34 @@ pub fn read_worker_execution_authority(view:&ReadView<'_>,g:u64,applied:Persiste
   coordinator_certificate_sha256:p.coordinator_certificate_sha256,coordinator_enrollment_revision:p.coordinator_enrollment_revision};
  if current.require_worker(&plan,&task.worker,&worker.current(source_route,now),true).is_err()||s.exhausted{return Ok(None)}
  let expires=InstantValue{epoch_second:i64::try_from(task.deadline_epoch_ms/1000).map_err(err)?,nano:(task.deadline_epoch_ms%1000)as u32*1_000_000};expires.validate().map_err(err)?;
- let expires_at=expires.min(anchor.anchor.expires_at).min(coordinator_expires).min(worker.member.expires_at).min(subject.admission.expires_at);
- if expires_at<=now{return Ok(None)}
+ let Some(expires_at)=live_worker_read_expiry(now,expires,anchor.anchor.expires_at,coordinator_expires,
+  worker.member.expires_at,subject.admission.expires_at,subject.subject.expires_at)else{return Ok(None)};
  Ok(Some(SelectedWorkerExecutionProof{expires_at,task_revision,worker_enrollment_revision:worker.enrollment_revision,
   worker_registration_revision:worker.member.registration_revision,execution_route:actual_execution,worker_fence:worker.member.fence}))
+}
+
+// A current role4 Subject may deliberately expire earlier than the original admitted query.
+fn live_worker_read_expiry(now:InstantValue, task:InstantValue, anchor:InstantValue, coordinator:InstantValue,
+ worker:InstantValue, admission:InstantValue, subject:InstantValue)->Option<InstantValue>{
+ let expires=task.min(anchor).min(coordinator).min(worker).min(admission).min(subject);
+ (now<expires).then_some(expires)
+}
+
+#[cfg(test)]
+mod worker_read_expiry_tests{
+ use super::{InstantValue,live_worker_read_expiry};
+ fn t(nano:u32)->InstantValue{InstantValue{epoch_second:123,nano}}
+ #[test]fn original_subject_deadline_bounds_reply_even_while_admission_lives(){
+  assert_eq!(live_worker_read_expiry(t(3),t(90),t(70),t(80),t(60),t(50),t(12)),Some(t(12)));
+  assert_eq!(live_worker_read_expiry(t(12),t(90),t(70),t(80),t(60),t(50),t(12)),None);
+  assert_eq!(live_worker_read_expiry(t(13),t(90),t(70),t(80),t(60),t(50),t(12)),None);
+ }
+ #[test]fn new_subject_bound_never_widens_shorter_existing_owner(){
+  for i in 0..6{
+   let mut values=[t(90);6];values[i]=t(7);
+   let [a,b,c,d,e,f]=values;
+   assert_eq!(live_worker_read_expiry(t(6),a,b,c,d,e,f),Some(t(7)));
+   assert_eq!(live_worker_read_expiry(t(7),a,b,c,d,e,f),None);
+  }
+ }
 }
