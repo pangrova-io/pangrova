@@ -64,7 +64,16 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    admitted store and must not create one on error. Preserve the original
    directories and identities across a restart. The supervisor must allow the
    configured shutdown window to complete. Deployment or restart must not
-   automatically change voter membership.
+   automatically change voter membership. After `fresh-root`, only the enrolled
+   root Administrator over pinned mTLS may call `RootRecoveryControlService`
+   through the typed Java client (`MetaClient.rootRecoveryAuthority`):
+   `readAdministrator` returns the exact applied enrollment revision,
+   `enroll`/`revoke` manage actor identities, and `provisionScope` creates new
+   scope routes pending recovery qualification. Before root retention release,
+   only the BackupProvider role may be enrolled; other roles require their
+   scope route to be provisioned and recovery-qualified first. Keep the original
+   operation ID and deadline when retrying an operator mutation so MetaServer
+   returns the exact committed receipt.
 
 The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
 defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)

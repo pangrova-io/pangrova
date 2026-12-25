@@ -48,7 +48,7 @@ A cell records the strongest verified status plus the evidence anchor.
 | S10 | P1 | P2 | Snapshot/compaction/backup | E | `snapshot_artifact`, `snapshot_install_*`, snapshot retention; real backup/restore qualification open |
 | S11 | P1 | P2 | 1/3/5 consensus, ReadIndex, membership | V | `crates/meta-server/tests/bare_metal_process_qualification.rs` (1/3/5 voter real `--release` OS processes, passed on `05e77b2e4d`; rerun needed at final SHA); S1 perf recorded there |
 | S12 | P1 | P2 | Storage/fault qualification | E | `meta-storage` tests; disk/crash/long-run qualification open |
-| S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 113/113 tests (JDK 17) + Checkstyle clean at `177d4ca9e5`; live interop test |
+| S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 114/114 tests (JDK 17) + Checkstyle 0; live Java<->Rust mTLS interop now also proves root `readAdministrator` + `enroll` (exact replay, pre-release non-provider denial, unenrolled leaf denial) |
 | S14 | P1 | P2 | List/Watch/replay | E | `RegistryDiscovery`, watch projection in Java/Meta protocol; live Rust+Java watch qualification open |
 | S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing; Meta-side execution owner/query journal admission not wired |
 

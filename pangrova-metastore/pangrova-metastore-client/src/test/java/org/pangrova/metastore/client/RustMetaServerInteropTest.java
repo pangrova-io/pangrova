@@ -8,6 +8,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.RootEnrollActor;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.BufferedReader;
@@ -171,6 +174,86 @@ final class RustMetaServerInteropTest {
                         assertArrayEquals(GROUP, resolved.groupId());
                         assertArrayEquals(ROOT_SCOPE.toByteArray(), resolved.scopeId());
                         assertEquals(genesisRev, resolved.directoryRevision());
+
+                        // 2b. Operator root provisioning over the real Rust mTLS listener
+                        RootRecoveryAuthorityClient rootAdmin =
+                                adminClient.rootRecoveryAuthority(rootRoute, genesisRev);
+                        Instant readDeadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+                        var current = rootAdmin.readAdministrator(readDeadline,
+                                MetaCallDeadline.start(readDeadline, Duration.ofSeconds(10)));
+                        assertTrue(current instanceof RootRecoveryAuthorityClient.Administrator,
+                                "Expected current root administrator observation: " + current);
+                        var administrator = (RootRecoveryAuthorityClient.Administrator) current;
+                        assertArrayEquals(HexFormat.of().parseHex(adminLeafHex),
+                                administrator.certificateSha256());
+                        assertEquals(genesisRev, administrator.enrollmentRevision());
+                        assertEquals("admin", administrator.logicalId());
+                        assertEquals("admin-inc", administrator.processIncarnation());
+
+                        byte[] backupOperation = "enroll-backup-provider-1".getBytes(StandardCharsets.UTF_8);
+                        byte[] providerLeaf = HexFormat.of().parseHex(providerLeafHex);
+                        var backupActor = RootEnrollActor.newBuilder()
+                                .setCertificateSha256(ByteString.copyFrom(providerLeaf))
+                                .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER)
+                                .setLogicalId("backup-provider")
+                                .setProcessIncarnation("provider-inc")
+                                .addAllowedScopeIds(ROOT_SCOPE)
+                                .setRegistryAuthorityEpoch(1)
+                                .build();
+                        Instant enrollDeadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+                        var enrolled = rootAdmin.enroll(backupOperation, backupActor, enrollDeadline,
+                                MetaCallDeadline.start(enrollDeadline, Duration.ofSeconds(10)));
+                        assertTrue(enrolled instanceof RootRecoveryAuthorityClient.ActorReceipt,
+                                "Expected enrolled backup provider receipt: " + enrolled);
+                        var actorReceipt = (RootRecoveryAuthorityClient.ActorReceipt) enrolled;
+                        assertArrayEquals(backupOperation, actorReceipt.operationId());
+                        assertTrue(actorReceipt.active());
+                        assertArrayEquals(providerLeaf, actorReceipt.certificateSha256());
+                        assertTrue(actorReceipt.appliedRevision() > genesisRev);
+                        assertEquals(32, actorReceipt.intentSha256().length);
+
+                        // Exact operator replay returns the identical committed receipt.
+                        var replayed = rootAdmin.enroll(backupOperation, backupActor, enrollDeadline,
+                                MetaCallDeadline.start(enrollDeadline, Duration.ofSeconds(10)));
+                        assertTrue(replayed instanceof RootRecoveryAuthorityClient.ActorReceipt,
+                                "Expected exact root enrollment replay: " + replayed);
+                        var actorReplay = (RootRecoveryAuthorityClient.ActorReceipt) replayed;
+                        assertEquals(actorReceipt.appliedRevision(), actorReplay.appliedRevision());
+                        assertArrayEquals(actorReceipt.intentSha256(), actorReplay.intentSha256());
+
+                        // Before root retention release, a non-provider role is explicitly denied.
+                        byte[] workerOperation = "enroll-worker-before-release".getBytes(StandardCharsets.UTF_8);
+                        byte[] unregisteredLeaf = HexFormat.of().parseHex(leafSha256Hex(backupAdminId.certificateChain()));
+                        var workerActor = RootEnrollActor.newBuilder()
+                                .setCertificateSha256(ByteString.copyFrom(unregisteredLeaf))
+                                .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER)
+                                .setLogicalId("worker-1")
+                                .setProcessIncarnation("worker-inc")
+                                .addAllowedScopeIds(ByteString.copyFromUtf8("system/worker-registry/v1"))
+                                .setRegistryAuthorityEpoch(1)
+                                .build();
+                        Instant deniedDeadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+                        var deniedEnroll = rootAdmin.enroll(workerOperation, workerActor, deniedDeadline,
+                                MetaCallDeadline.start(deniedDeadline, Duration.ofSeconds(10)));
+                        assertTrue(deniedEnroll instanceof RootRecoveryAuthorityClient.Unavailable,
+                                "Expected pre-release Worker enrollment denial: " + deniedEnroll);
+                        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
+                                ((RootRecoveryAuthorityClient.Unavailable) deniedEnroll).reason());
+
+                        // A valid CA leaf with no Administrator enrollment cannot read root controls.
+                        try (var unenrolledClient = new MetaClient(new MetaClientConfig("localhost", userPort,
+                                CLUSTER, GROUP, authority.root(), unauthId.certificateChain(),
+                                unauthId.privateKey(), userLeafHex))) {
+                            var unenrolledRoot = unenrolledClient.rootRecoveryAuthority(rootRoute, genesisRev);
+                            Instant unenrolledDeadline = Instant.now().plusSeconds(5)
+                                    .truncatedTo(ChronoUnit.MICROS);
+                            var unenrolledRead = unenrolledRoot.readAdministrator(unenrolledDeadline,
+                                    MetaCallDeadline.start(unenrolledDeadline, Duration.ofSeconds(10)));
+                            assertTrue(unenrolledRead instanceof RootRecoveryAuthorityClient.Unavailable);
+                            assertEquals(
+                                    RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
+                                    ((RootRecoveryAuthorityClient.Unavailable) unenrolledRead).reason());
+                        }
 
                         // 3. QueryJournalService is live on the Rust listener (returns PERMISSION_DENIED, never UNIMPLEMENTED)
                         MetaRoute execRoute = new MetaRoute(CLUSTER, GROUP,

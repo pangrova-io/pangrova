@@ -209,6 +209,13 @@ public final class MetaClient implements AutoCloseable {
         return new SourceIssuerAuthorityClient(channel, route);
     }
 
+    /** Operator root provisioning through the sole authenticated selected channel. */
+    public RootRecoveryAuthorityClient rootRecoveryAuthority(MetaRoute route, long administratorEnrollmentRevision) {
+        requireRoute(route);
+        return new RootRecoveryAuthorityClient(channel, route, actualLocalLeafSha256,
+                administratorEnrollmentRevision);
+    }
+
     private void requireRoute(MetaRoute route) {
         if (closed.get() || !config.matches(route)) {
             throw new IllegalStateException("Meta endpoint is closed or not the exact directory group");
