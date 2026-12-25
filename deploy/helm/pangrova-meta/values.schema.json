@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["candidateOnly","image","allowSingleVoter","operatorSignerSha256Hex","voters","provider","dns","providerCallback","resources","storage","terminationGracePeriodSeconds"],
+  "properties": {
+    "candidateOnly": {"type":"boolean"},
+    "image": {"type":"string"},
+    "allowSingleVoter": {"type":"boolean"},
+    "operatorSignerSha256Hex":{"type":"string"},
+    "voters": {"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["name","secretName","mode"],"properties":{"name":{"type":"string","minLength":1,"maxLength":12},"secretName":{"type":"string","minLength":1},"mode":{"enum":["serve","fresh-root","resume-root","root-recover"]},"bootstrapManifestSecret":{"type":"string","minLength":1},"bootstrapGenesisSecret":{"type":"string","minLength":1}}}},
+    "provider":{"type":"object","additionalProperties":false,"required":["cidrs","port"],"properties":{"cidrs":{"type":"array","maxItems":32,"uniqueItems":true,"items":{"type":"string"}},"port":{"type":"integer","minimum":1,"maximum":65535}}},
+    "dns":{"$ref":"#/definitions/selector"},
+    "providerCallback":{"$ref":"#/definitions/selector"},
+    "resources":{"type":"object","additionalProperties":false,"required":["requests","limits"],"properties":{"requests":{"$ref":"#/definitions/resources"},"limits":{"$ref":"#/definitions/resources"}}},
+    "storage":{"type":"object","additionalProperties":false,"required":["size","storageClassName"],"properties":{"size":{"type":"string","minLength":1},"storageClassName":{"type":"string"}}},
+    "terminationGracePeriodSeconds":{"type":"integer","minimum":60,"maximum":3600}
+  },
+  "definitions": {
+    "selector":{"type":"object","additionalProperties":false,"required":["namespace","podLabels"],"properties":{"namespace":{"type":"string"},"podLabels":{"type":"object","additionalProperties":{"type":"string"}}}},
+    "resources":{"type":"object","additionalProperties":false,"required":["cpu","memory"],"properties":{"cpu":{"type":"string","minLength":1},"memory":{"type":"string","minLength":1}}}
+  }
+}

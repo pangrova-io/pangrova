@@ -1,0 +1,292 @@
+{{- if not .Values.candidateOnly }}{{ fail "explicit candidateOnly=true is required; production cutover is not qualified" }}{{ end }}
+{{- if not (regexMatch "^[^[:space:]@]+@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "exact immutable Meta image digest required" }}{{ end }}
+{{- $n := len .Values.voters }}
+{{- if not (or (eq $n 3) (eq $n 5) (and (eq $n 1) .Values.allowSingleVoter)) }}{{ fail "choose 3 or 5 voters, or explicit single-voter development" }}{{ end }}
+{{- if or (empty .Values.providerCallback.namespace) (empty .Values.providerCallback.podLabels) }}{{ fail "explicit provider-admin namespace and workload selector required" }}{{ end }}
+{{- if or (empty .Values.dns.namespace) (empty .Values.dns.podLabels) }}{{ fail "explicit DNS workload selector required" }}{{ end }}
+{{- if empty .Values.provider.cidrs }}{{ fail "explicit narrowly scoped provider CIDRs required" }}{{ end }}
+{{- range .Values.provider.cidrs }}
+{{- if not (regexMatch "^[0-9a-fA-F:.]+/[1-9][0-9]{0,2}$" .) }}{{ fail "unbounded or malformed provider CIDR" }}{{ end }}
+{{- $mask := int (last (splitList "/" .)) }}
+{{- if or (and (contains ":" .) (ne $mask 128)) (and (not (contains ":" .)) (ne $mask 32)) }}{{ fail "candidate provider allowlist requires explicit host /32 or /128" }}{{ end }}
+{{- end }}
+{{- if or (lt (int .Values.provider.port) 1) (gt (int .Values.provider.port) 65535) }}{{ fail "invalid provider port" }}{{ end }}
+{{- if lt (int .Values.terminationGracePeriodSeconds) 60 }}{{ fail "termination grace must cover actual configured graceful shutdown" }}{{ end }}
+{{- if gt (len .Release.Name) 30 }}{{ fail "release name too long for stable voter DNS" }}{{ end }}
+{{- $root := . }}
+{{- $names := dict }}
+{{- $secrets := dict }}
+{{- range $v := .Values.voters }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.name) }}{{ fail "invalid exact voter name" }}{{ end }}
+{{- if gt (len $v.name) 12 }}{{ fail "voter name too long" }}{{ end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $v.secretName) }}{{ fail "invalid explicitly issued voter secret reference" }}{{ end }}
+{{- if or (hasKey $names $v.name) (hasKey $secrets $v.secretName) }}{{ fail "duplicate voter or shared credential Secret" }}{{ end }}
+{{- $_ := set $names $v.name true }}
+{{- $_ := set $secrets $v.secretName true }}
+{{- if not (has $v.mode (list "serve" "fresh-root" "resume-root" "root-recover")) }}{{ fail "explicit supported Meta runtime mode is required" }}{{ end }}
+{{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+{{- if not (regexMatch "^[a-f0-9]{64}$" $root.Values.operatorSignerSha256Hex) }}{{ fail "independently supplied operator signer pin required" }}{{ end }}
+{{- if or (empty $v.bootstrapManifestSecret) (empty $v.bootstrapGenesisSecret) }}{{ fail "explicit original signed manifest and genesis Secrets required for fresh/resume" }}{{ end }}
+{{- if or (eq $v.bootstrapManifestSecret $v.secretName) (eq $v.bootstrapGenesisSecret $v.secretName) (eq $v.bootstrapManifestSecret $v.bootstrapGenesisSecret) }}{{ fail "bootstrap inputs and private voter credentials require separate Secret objects" }}{{ end }}
+{{- else }}
+{{- if or $v.bootstrapManifestSecret $v.bootstrapGenesisSecret }}{{ fail "ordinary serve/recovery never mounts fresh bootstrap inputs" }}{{ end }}
+{{- end }}
+{{- $name := printf "%s-%s" $root.Release.Name $v.name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-peer
+  labels:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+    pangrova.io/voter: {{ $v.name | quote }}
+  ports:
+    - name: peer
+      port: 9402
+      targetPort: peer
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+spec:
+  serviceName: {{ $name }}-peer
+  replicas: 1
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+      pangrova.io/voter: {{ $v.name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pangrova-meta
+        app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+        pangrova.io/voter: {{ $v.name | quote }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $root.Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if gt $n 1 }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: pangrova-meta
+                  app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      initContainers:
+        - name: stage-private-input
+          image: {{ $root.Values.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              # Kubernetes projected files are symlinks: copy only the exact
+              # named per-voter inputs into an owner-only real tmpfs directory.
+              for name in config.json root-group.hex process-incarnation.hex peer-ca.pem peer-cert.pem peer-key.pem user-ca.pem user-cert.pem user-key.pem provider-ca.pem provider-admin-cert.pem provider-admin-key.pem; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 1048576
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              for name in signed-manifest canonical-genesis; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 524288
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              test "$(wc -c < /input/raw-operator-key)" -eq 32
+              install -m 0600 /input/raw-operator-key /pangrova-meta-input/raw-operator-key
+              {{- end }}
+          volumeMounts:
+            - name: issued-input
+              mountPath: /input
+              readOnly: true
+            - name: private-input
+              mountPath: /pangrova-meta-input
+      containers:
+        - name: meta
+          image: {{ $root.Values.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              root="$(cat /pangrova-meta-input/root-group.hex)"
+              process="$(cat /pangrova-meta-input/process-incarnation.hex)"
+              for value in "$root" "$process"; do
+                test "${#value}" -le 256 && test "$(( ${#value} % 2 ))" -eq 0
+                case "$value" in ''|*[!0123456789abcdef]*) exit 1;; esac
+              done
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              pin={{ $root.Values.operatorSignerSha256Hex | quote }}
+              test "${#pin}" -eq 64
+              case "$pin" in *[!0123456789abcdef]*) exit 1;; esac
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$root" "$process" /pangrova-meta-input/signed-manifest /pangrova-meta-input/canonical-genesis /pangrova-meta-input/raw-operator-key "$pin"
+              {{- else }}
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$root" "$process"
+              {{- end }}
+          ports:
+            - name: peer
+              containerPort: 9402
+            - name: user
+              containerPort: 9403
+          # This chart is an isolated candidate. Do not promote listener liveness
+          # to business readiness; the genuine authenticated readiness probe +
+          # S35/S36 owner integration are mandatory before enabling client traffic.
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "exit 1"]
+            periodSeconds: 10
+          resources:
+            {{- toYaml $root.Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: private-input
+              mountPath: /pangrova-meta-input
+              readOnly: true
+            - name: data
+              mountPath: /pangrova-meta-data
+      volumes:
+        - name: issued-input
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ $v.secretName | quote }}
+                  items:
+                    {{- range (list "config.json" "root-group.hex" "process-incarnation.hex" "peer-ca.pem" "peer-cert.pem" "peer-key.pem" "user-ca.pem" "user-cert.pem" "user-key.pem" "provider-ca.pem" "provider-admin-cert.pem" "provider-admin-key.pem") }}
+                    - key: {{ . | quote }}
+                      path: {{ . | quote }}
+                    {{- end }}
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              - secret:
+                  name: {{ $v.bootstrapManifestSecret | quote }}
+                  items:
+                    - key: signed-manifest
+                      path: signed-manifest
+                    - key: raw-operator-key
+                      path: raw-operator-key
+              - secret:
+                  name: {{ $v.bootstrapGenesisSecret | quote }}
+                  items:
+                    - key: canonical-genesis
+                      path: canonical-genesis
+              {{- end }}
+        - name: private-input
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if $root.Values.storage.storageClassName }}
+        storageClassName: {{ $root.Values.storage.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $root.Values.storage.size | quote }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-meta
+spec:
+  minAvailable: {{ add (div $n 2) 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-meta
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pangrova-meta
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - protocol: TCP
+          port: 9402
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.providerCallback.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.providerCallback.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9403
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pangrova-meta
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - protocol: TCP
+          port: 9402
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- range .Values.provider.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.provider.port }}

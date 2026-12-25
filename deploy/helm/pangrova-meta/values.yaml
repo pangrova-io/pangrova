@@ -1,0 +1,35 @@
+# This independent candidate chart never switches the existing Pangrova runtime.
+candidateOnly: false
+# Exact independently qualified Meta container artifact, not a mutable tag.
+image: ""
+allowSingleVoter: false
+# Independently provisioned public trust anchor, not read from manifest Secret.
+operatorSignerSha256Hex: ""
+# Each voter has a unique, explicitly issued credential/config Secret.
+# No cluster membership or process identity is derived from a Pod ordinal.
+# mode: serve, fresh-root, resume-root, root-recover (explicit operator choice).
+voters: []
+# Every provider destination must be explicitly admitted at network layer.
+provider:
+  cidrs: []
+  port: 443
+dns:
+  namespace: kube-system
+  podLabels:
+    k8s-app: kube-dns
+# Exact provider-admin callback workload only; general client I/O is not enabled.
+# Actual mTLS/application role is still required on the user/admin listener.
+providerCallback:
+  namespace: ""
+  podLabels: {}
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+storage:
+  size: 20Gi
+  storageClassName: ""
+terminationGracePeriodSeconds: 180
