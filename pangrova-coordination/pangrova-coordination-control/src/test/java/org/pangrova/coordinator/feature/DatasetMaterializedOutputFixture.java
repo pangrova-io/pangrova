@@ -115,7 +115,7 @@ final class DatasetMaterializedOutputFixture {
                     job.sourceSnapshot()).orElseThrow();
             assertThat(manifest.rowCount()).isEqualTo(3);
             assertThat(jobs.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactly(output);
-            executions.ownership("qualification-publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+            executions.ownership("qualification-publisher").release(publisher);
             return output;
         }
     }

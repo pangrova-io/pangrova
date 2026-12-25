@@ -84,11 +84,18 @@ final class QueryRuntimeFactory {
         var modules = dependencies.moduleBootstrap();
         // A SQL session is not an authentication session and cannot be installed
         // for the process-local compatibility or NOOP deployment.
-        if (!durableStatementOwner || dependencies.metadataDataSource() == null
+        if (!durableStatementOwner
                 || !config.securityEnabled() || !config.tenantEnabled() || config.securityConfig() == null
                 || !config.securityConfig().authenticatesClients() || config.securityConfig().queryPeerKey() == null
                 || modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null
                 || journal.durableRetirement().isEmpty()) {
+            return null;
+        }
+        if (dependencies.metaSqlSessionStore().isPresent()) {
+            LOG.info("event=sql_session_store_selected type=MetaServer");
+            return dependencies.metaSqlSessionStore().orElseThrow();
+        }
+        if (dependencies.metadataDataSource() == null) {
             return null;
         }
         return new JdbcSqlSessionStore(dependencies.metadataDataSource());
@@ -182,7 +189,23 @@ final class QueryRuntimeFactory {
             ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
             QueryAuditService queryAuditService,
-            OperatorStatsSource operatorStats) {
+            OperatorStatsSource operatorStats,
+            java.util.Optional<SqlSessionStore> metaSqlSessionStore) {
+        Dependencies {
+            java.util.Objects.requireNonNull(metaSqlSessionStore, "metaSqlSessionStore");
+        }
+
+        Dependencies(
+                CoordinatorBootstrapConfig config,
+                TracingProvider tracingProvider,
+                MetricsProvider metricsProvider,
+                ModuleIntegrationBootstrap moduleBootstrap,
+                DataSource metadataDataSource,
+                QueryAuditService queryAuditService,
+                OperatorStatsSource operatorStats) {
+            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
+                    queryAuditService, operatorStats, java.util.Optional.empty());
+        }
     }
 
     record QueryManagerResult(

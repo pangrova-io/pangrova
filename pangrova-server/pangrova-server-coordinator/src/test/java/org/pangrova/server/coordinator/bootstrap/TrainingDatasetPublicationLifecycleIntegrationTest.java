@@ -21,6 +21,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -246,7 +247,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             lifecycle.retire(key, now);
             assertThat(lifecycle.claimSourceReleases(key, expired)).isEmpty();
             assertThat(lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEmpty();
-            executions.ownership("oss-publisher").release(new GenerationJobKey(tenant, job.jobId()));
+            executions.ownership("oss-publisher").release(publisher);
             assertThat(lifecycle.claimSourceReleases(key, now)).isEmpty();
             var releases = lifecycle.claimSourceReleases(key, expired);
             assertThat(releases).hasSize(2);
@@ -785,7 +786,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 assertThat(jobs.failPage(failed, "second Worker failed before reporting output", Instant.now())).isTrue();
                 assertThat(jobs.findJob(id.tenantId(), job.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.FAILED);
                 lifecycle.retire(key, now);
-                executions.ownership("dispatcher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+                executions.ownership("dispatcher").release(anchor);
                 var release = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
                 lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61));
                 var receipts = lifecycle.artifactReclaimCandidates(key, 2, now.plusSeconds(61), Optional.empty());
@@ -814,7 +815,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 assertThat(jobs.cancelPublicationClaim(claim, "publisher", 2, "cancel pending publish", now)).isTrue();
                 assertThat(jobs.findJob(id.tenantId(), job.jobId()).orElseThrow().state())
                         .isEqualTo(GenerationJobState.CANCELLED);
-                retireCohort(lifecycle, key, job, executions, now);
+                retireCohort(lifecycle, key, job, executions, now, publisher);
                 var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
                 assertThat(receipts).singleElement().satisfies(receipt ->
                         assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
@@ -855,7 +856,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 if (cohort == Cohort.BOUNDED) {
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
                     verifyOrdinaryBoundedIndexedRanges(lifecycle, key, manifest, intent, expected, now);
-                    executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+                    executions.ownership("publisher").release(publisher);
                     DatasetRetentionPollOracle.verify(ds, lifecycle, jobs, key, manifest, now);
                     return;
                 }
@@ -872,7 +873,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                             .isEqualTo(fixtureArrowSchema());
                     assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now.plusSeconds(61)))
                             .isInstanceOf(RuntimeException.class);
-                    retireCohort(lifecycle, key, job, executions, now);
+                    retireCohort(lifecycle, key, job, executions, now, publisher);
                     assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now))
                             .isInstanceOf(RuntimeException.class);
                     var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
@@ -883,7 +884,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                             now.plusSeconds(61))).isTrue();
                     assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
                 } else {
-                    retireCohort(lifecycle, key, job, executions, now);
+                    retireCohort(lifecycle, key, job, executions, now, publisher);
                     verifyHistoricalReclaim(ds, catalogVersion, definition, hold, intent,
                             lifecycle.find(key).orElseThrow().export().orElseThrow(), manifest, now);
                 }
@@ -958,7 +959,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
                     .hasMessageContaining("no longer readable");
             assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
-            executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+            executions.ownership("publisher").release(publisher);
             var releases = lifecycle.claimSourceReleases(key, now.plusSeconds(61));
             assertThat(releases).hasSize(snapshots.size());
             assertThat(lifecycle.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
@@ -1124,9 +1125,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     }
 
     private static void retireCohort(TrainingDatasetLifecycleStore lifecycle, Key key, GenerationJob job,
-            CoordinatorGenerationExecutionFixtures executions, Instant now) {
+            CoordinatorGenerationExecutionFixtures executions, Instant now, ExecutionAnchor publisher) {
         lifecycle.retire(key, now);
-        executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+        executions.ownership("publisher").release(publisher);
         var claim = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
         lifecycle.acknowledgeSourceRelease(claim, now.plusSeconds(61));
     }

@@ -93,7 +93,8 @@ final class ImmutableRootRefCodec {
                 case 1 -> new DatasetOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)),
                         readDataset(in));
                 case 2 -> new ArchiveOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)));
-                case 3 -> new ImmutableRootRef.ManagedFormatOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)),
+                case 3 -> new ImmutableRootRef.ManagedFormatOwner(
+                        new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)),
                         ImmutableRootRef.NativeFormat.fromWireTag(in.readUnsignedByte()), readDigest(in));
                 case 4 -> new ObjectVersionCustodyOwner(new ScopeId(readFrame(in, ImmutableRootRef.MAX_SCOPE_BYTES)));
                 case 5 -> new ImmutableRootRef.NativePhysicalNamesOwner(

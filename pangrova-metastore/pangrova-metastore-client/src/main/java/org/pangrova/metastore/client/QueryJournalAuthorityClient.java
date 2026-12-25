@@ -65,6 +65,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Internal
 public final class QueryJournalAuthorityClient {
     private static final int MAX_FRAME = 16 * 1024;
+    private static final int ACK_ACTION = 4;
+    private static final int COMMIT_ACTION = 6;
+    private static final int ACK_TERMINAL_ACTION = 9;
     private static final int COMMIT_TERMINAL_ACTION = 11;
     private static final ByteString EXECUTION_SCOPE = ByteString.copyFromUtf8("system/execution-owner/v1");
     private static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
@@ -206,7 +209,7 @@ public final class QueryJournalAuthorityClient {
     private static boolean receiptOnly(EncodedJournalIntent original) {
         // Initial/terminal ACK and COMMIT can only return a receipt, never a new START token.
         return switch (original.action()) {
-            case 4, 6, 9, 11 -> true;
+            case ACK_ACTION, COMMIT_ACTION, ACK_TERMINAL_ACTION, COMMIT_TERMINAL_ACTION -> true;
             default -> false;
         };
     }
