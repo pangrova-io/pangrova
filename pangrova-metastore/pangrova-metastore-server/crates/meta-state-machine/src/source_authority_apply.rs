@@ -632,23 +632,17 @@ pub fn prepare_original_task_selection(
  membership:meta_protocol::storage_model::PersistedStoredMembership,
  limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
 )->io::Result<Option<(meta_protocol::source_task_model::OriginalSourceTaskPlan,meta_protocol::source_task_model::OriginalSourceTask)>>{
- use meta_protocol::original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding,write_output_binding::Binding};
+ use meta_protocol::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
  use meta_protocol::source_publication_model::SourceIdentity;
  use meta_protocol::source_acl_model::TableIdentity;
  use meta_protocol::source_task_model::{OriginalTaskOwner,OriginalTaskSource,OriginalSourceTaskPlan,TaskFrameRole,CurrentSourceTask};
  use meta_protocol::worker_model::{WorkerIdentity,WorkerRegistrationRecord,WorkerLeaseRecord};
- use prost::Message; use sha2::Digest;
+ use sha2::Digest;
  macro_rules! no{()=>{return Ok(None)}}
  if request.validate_selector().is_err(){no!()}
- let max_frame=meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES;
- if request.raw_request.is_empty()||request.raw_request.len() as u64>max_frame||
-  request.raw_seal.is_empty()||request.raw_seal.len()>64*1024||
-  request.raw_write_binding.is_empty()||request.raw_write_binding.len() as u64>max_frame{no!()}
- let raw_request=TaskRequest::decode(request.raw_request.as_slice()).map_err(|_| err("noncanonical original task request bytes"))?;
- let raw_seal=TaskAdmissionSealRequest::decode(request.raw_seal.as_slice()).map_err(|_| err("noncanonical original task seal bytes"))?;
- let raw_write=WriteOutputBinding::decode(request.raw_write_binding.as_slice()).map_err(|_| err("noncanonical original write binding bytes"))?;
- if raw_request.encode_to_vec()!=request.raw_request||raw_seal.encode_to_vec()!=request.raw_seal||
-  raw_write.encode_to_vec()!=request.raw_write_binding{no!()}
+ let Some((raw_request,raw_seal,raw_write))=meta_protocol::source_task_model::decode_canonical_original_task_frames(
+  request.raw_request.as_slice(),request.raw_seal.as_slice(),request.raw_write_binding.as_slice())
+  .map_err(|_| err("noncanonical original task request bytes"))? else{no!()};
  let Some(attempt)=raw_request.attempt.as_ref() else{no!()};
  if attempt.query_or_job_id!=request.execution_id||attempt.task_id!=request.task_id{no!()}
  if raw_seal.attempt.as_ref()!=Some(attempt)||raw_seal.deadline_epoch_ms!=raw_request.deadline_epoch_ms{no!()}
@@ -734,7 +728,7 @@ pub fn prepare_original_task_selection(
   base_head_revision:head.head_revision,base_version:head.version,base_schema_sha256:head.schema_sha256};
  qualification.frame_provider.require_task_target(&authority,&request_role,&request_target).map_err(|_|err("request source frame differs from qualification policy"))?;
  if !request.partitions.contains(&(attempt.stage_id,attempt.partition_id)){no!()}
- let logical_allocation_sha256:[u8;32]=sha2::Sha256::digest(allocation.encode_to_vec()).into();
+ let logical_allocation_sha256:[u8;32]=sha2::Sha256::digest(meta_protocol::source_task_model::encode_original_arrow_input_allocation(allocation)).into();
  let plan=OriginalSourceTaskPlan{authority,logical_allocation_sha256,original_write_binding:request.write_binding_frame.clone(),partitions:request.partitions.clone()};
  let current=CurrentSourceTask{head:&head,route,execution_route:&execution_route,acl:current_acl,catalog:&catalog,anchor:&anchor,
   admission:&admission,current_at:now,coordinator_certificate_sha256:transport.certificate_sha256,coordinator_enrollment_revision:transport.enrollment_revision};
@@ -1492,7 +1486,7 @@ mod physical_authority_tests {
  fn original_task_selection_preflight_fails_closed_without_exact_current_source_state(){
   use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAttemptId,ExecutionOwnerIdentity,WorkerExecutionIdentity,SecurityContext,TaskExecutionOptions,WriteTaskOptions,WriteOutputBinding,write_output_binding::Binding,LanceWriteBinding,AcceptedSourceSnapshotRef,CatalogExecutionBinding,TaskAdmissionSealRequest,OriginalArrowInputAllocation,OriginalArrowInputTaskIssuance},
    immutable_root_ref::{ImmutableObjectRef,ObjectProvider},source_task_model::OriginalTaskSelectionRequest,source_transport_model::SourceTransportActor};
-  use prost::Message;use sha2::{Digest,Sha256};
+  use sha2::{Digest,Sha256};
   let root=std::env::temp_dir().join(format!("meta-source-task-selection-{}",std::process::id()));
   let mut directory=std::fs::DirBuilder::new();
   #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;directory.mode(0o700);}
@@ -1523,7 +1517,7 @@ mod physical_authority_tests {
      output_binding:Some(WriteOutputBinding{binding:Some(Binding::Lance(bound))}),..Default::default()}),..Default::default()}),..Default::default()};
    let seal=TaskAdmissionSealRequest{attempt:Some(attempt),deadline_epoch_ms:deadline,..Default::default()};
    let write=WriteOutputBinding{binding:Some(Binding::Lance(original))};
-   let raw_request=request.encode_to_vec();let raw_seal=seal.encode_to_vec();let raw_write=write.encode_to_vec();
+   let raw_request=meta_protocol::source_task_model::encode_original_task_request(&request);let raw_seal=meta_protocol::source_task_model::encode_task_admission_seal(&seal);let raw_write=meta_protocol::source_task_model::encode_write_output_binding(&write);
    let frame=|content:&[u8],role:u8|->ImmutableObjectRef{let h:[u8;32]=Sha256::digest(content).into();
     ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[9;32],object_key:format!("private/source-frames/{}/{}.pb",role,h.iter().map(|b|format!("{b:02x}")).collect::<String>()),version_id:"version".into(),size_bytes:content.len() as i64,content_sha256:h}};
    OriginalTaskSelectionRequest{operation_id:vec![1;32],execution_id:"query".into(),task_id:"task".into(),worker_id:"worker".into(),

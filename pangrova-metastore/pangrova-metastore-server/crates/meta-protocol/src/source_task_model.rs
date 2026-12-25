@@ -13,6 +13,36 @@ fn h(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(
 fn st(p:&mut Vec<u8>,s:&str)->Result<(),CodecError>{text(s)?;if s.len()>4096||s.contains('\0'){return Err(CodecError::Bounds)}framed(p,s.as_bytes())}
 fn rs(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(r,4096)?).map_err(|_|CodecError::Utf8)?;st(&mut Vec::new(),&s)?;Ok(s)}
 pub const MAX_WINNER_FRAME_BYTES:u64=4*1024*1024;
+/// Bounded canonical decode of the three original protobuf task-selection
+/// frames. Invalid wire bytes are an explicit error; valid but noncanonical
+/// bytes return None so callers fail the selection closed.
+pub fn decode_canonical_original_task_frames(raw_request:&[u8],raw_seal:&[u8],raw_write:&[u8])
+ -> Result<Option<(crate::original_v2::pangrova::protocol::v2::TaskRequest,
+ crate::original_v2::pangrova::protocol::v2::TaskAdmissionSealRequest,
+ crate::original_v2::pangrova::protocol::v2::WriteOutputBinding)>,CodecError>{
+ use prost::Message;
+ use crate::original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding};
+ if raw_request.is_empty()||raw_request.len() as u64>MAX_INPUT_FRAME_BYTES||
+    raw_seal.is_empty()||raw_seal.len()>64*1024||
+    raw_write.is_empty()||raw_write.len() as u64>MAX_INPUT_FRAME_BYTES{return Ok(None)}
+ let request=TaskRequest::decode(raw_request).map_err(|_|CodecError::NonCanonical)?;
+ let seal=TaskAdmissionSealRequest::decode(raw_seal).map_err(|_|CodecError::NonCanonical)?;
+ let write=WriteOutputBinding::decode(raw_write).map_err(|_|CodecError::NonCanonical)?;
+ if request.encode_to_vec()!=raw_request||seal.encode_to_vec()!=raw_seal||write.encode_to_vec()!=raw_write{return Ok(None)}
+ Ok(Some((request,seal,write)))
+}
+pub fn encode_original_task_request(value:&crate::original_v2::pangrova::protocol::v2::TaskRequest)->Vec<u8>{
+ use prost::Message;value.encode_to_vec()
+}
+pub fn encode_task_admission_seal(value:&crate::original_v2::pangrova::protocol::v2::TaskAdmissionSealRequest)->Vec<u8>{
+ use prost::Message;value.encode_to_vec()
+}
+pub fn encode_write_output_binding(value:&crate::original_v2::pangrova::protocol::v2::WriteOutputBinding)->Vec<u8>{
+ use prost::Message;value.encode_to_vec()
+}
+pub fn encode_original_arrow_input_allocation(value:&crate::original_v2::pangrova::protocol::v2::OriginalArrowInputAllocation)->Vec<u8>{
+ use prost::Message;value.encode_to_vec()
+}
 /// Format discriminator on the SAME original task owner and partition journal.
 /// The current Lance issuer cannot authorize a native task or a synthetic SourceIdentity.
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum OriginalTaskSource{
