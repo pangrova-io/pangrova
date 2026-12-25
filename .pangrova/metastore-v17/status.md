@@ -51,6 +51,17 @@ A cell records the strongest verified status plus the evidence anchor.
 | S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 113/113 tests (JDK 17) + Checkstyle clean at `177d4ca9e5`; live interop test |
 | S14 | P1 | P2 | List/Watch/replay | E | `RegistryDiscovery`, watch projection in Java/Meta protocol; live Rust+Java watch qualification open |
 | S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing; Meta-side execution owner/query journal admission not wired |
+
+S15 prerequisite evidence captured at `57c1b53ad8`: MetaServer `SourceAuthorityService` SQL
+session `Set` requires all of (a) a live Coordinator root-actor enrollment and live
+Coordinator membership fence/Ready lease, (b) an `ExecutionOwnerService` execution
+anchor + provisioned budget for the query id, (c) `SourceAuthorityService` FreezeQuery
+`OriginalQueryAdmission` for the same query id, and (d) a live `QueryJournalService`
+accepted record bound to an idempotency index and a qualified journal provider policy.
+The production Coordinator currently writes none of these to Meta and has no
+`QueryJournalLifecyclePort` Meta implementation, so wiring only the SQL session store
+would surface a non-functional `SET` path. Catalog baseline installation is also
+required before Coordinator membership can reach Ready.
 | S16 | P2 | P2 | Immutable facts/roots | E | `immutable_root_ref`, publication/root models; data-layer chain not wired |
 | S17 | P2 | P5/P6 | Stage/FILE physical evidence | E | `source_stage_model`, `source_input_frame`; no real new-Meta chain |
 | S18 | P2 | P6 | Business state extraction | E | 14 PostgreSQL persistence modules remain; extraction open |
