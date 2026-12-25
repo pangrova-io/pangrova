@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.CloseSession;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.EncodedIssuerIntent;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
@@ -44,6 +45,8 @@ final class SourceIssuerIntentCodecTest {
                 SourceIssuerIntentCodec.session(ISSUER, new OpenSession(SESSION, "02".repeat(32), PROPERTIES, 1000),
                         DEADLINE),
                 SourceIssuerIntentCodec.session(ISSUER, new SetProperty(SESSION, 0, "set",
+                        new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("set", "coord", "inc", 3, ADMITTED, EXPIRED),
+                                "19".repeat(32), 1),
                         new Property(PropertyName.SCHEMA, "raw")), DEADLINE),
                 SourceIssuerIntentCodec.session(ISSUER, new CloseSession(SESSION), DEADLINE),
                 SourceIssuerIntentCodec.freeze(query, DEADLINE),
@@ -53,10 +56,10 @@ final class SourceIssuerIntentCodecTest {
                         "6105a8f20e2771076420f61ab51c202fe34f8269347ffbfbedac2a998f03a3ad",
                         "25155dbf00ce238368de91e0721e487db55ad72c9c3623b23f50a103d3424c88",
                         "81255a2cef345c48a3cb407d182ac702962723cbf79306c09c1315f896d7d10e"),
-                new Golden("SET", 97,
-                        "51b78a91b4fb778012351bcb0350001f25c9e88c1755c5f98f6e16b2bf5c6688",
+                new Golden("SET", 162,
+                        "9629d82725751a0dd553a86b4caacb1a1d1a0e3c2538ac9faa44b16672480ae0",
                         "2410db5cf34a5c0e773b1c2752bc66768e273c4328392eea67adec97fdc5473a",
-                        "45dca9b39738bf64f2145ed494e3bd953e0712046cb7fd80766d582012d8b33a"),
+                        "22cc9fe0ed7f861f59adc51916401c2af60746f2cab2bbf122ce0855483dadc6"),
                 new Golden("CLOSE", 78,
                         "153c972254bd4aca52afa79adf7f1ee0ec677dfcf0af23dcc1a6efa3686a14d3",
                         "cbd1670946ba79fa382957fad38896ef368c5bf5211852e2eca39561bf676f1b",
