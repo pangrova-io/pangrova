@@ -248,7 +248,8 @@ class CatalogRegistryReconcileFromStoreTest {
             for (String name : List.of("keep", "changed", "added")) {
                 cache.putTable(name, "s", "t", table(name));
             }
-            var report = registry.reconcileVerifiedChanges(List.of(changed, added), 2, cache);
+            // One unchanged serving name plus the replacement and the addition.
+            var report = registry.reconcileVerifiedChanges(List.of(changed, added), 3, cache);
             assertThat(report.loaded()).containsExactlyInAnyOrder("changed", "added");
             assertThat(report.removed()).isEmpty();
             assertThat(report.loadFailed()).isEmpty();
@@ -256,7 +257,7 @@ class CatalogRegistryReconcileFromStoreTest {
             assertThat(cache.getTable("keep", "s", "t")).isPresent();
             assertThat(cache.getTable("changed", "s", "t")).isEmpty();
             assertThat(cache.getTable("added", "s", "t")).isEmpty();
-            assertThat(registry.reconcileVerifiedChanges(List.of(), 2, cache).isEmpty()).isTrue();
+            assertThat(registry.reconcileVerifiedChanges(List.of(), 3, cache).isEmpty()).isTrue();
             assertThat(registry.listCatalogNames()).containsExactlyInAnyOrder("keep", "changed", "added");
         }
     }
