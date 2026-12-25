@@ -92,6 +92,16 @@ class MaterializationStatus(TypedDict):
     updated_at: str | None
 
 
+class StorageProfileDescription(TypedDict):
+    """Visible storage profile metadata, retaining SQL nulls."""
+
+    name: str | None
+    type: str | None
+    bucket: str | None
+    region: str | None
+    endpoint: str | None
+
+
 # Exact ordered SQL metadata schemas, including the physical integer widths.
 # Keep Arrow optional until the cursor opens its result.
 INDEX_DESCRIPTOR_FIELDS = (
@@ -122,6 +132,11 @@ MATERIALIZATION_STATUS_FIELDS = (
     ("schedule_state", "string"), ("schedule_version", "int64"), ("target_lag", "string"),
     ("next_due_at", "string"), ("last_success_at", "string"), ("consecutive_failures", "int32"),
     ("created_at", "string"), ("updated_at", "string"),
+)
+
+STORAGE_PROFILE_FIELDS = (
+    ("name", "string"), ("type", "string"), ("bucket", "string"),
+    ("region", "string"), ("endpoint", "string"),
 )
 
 

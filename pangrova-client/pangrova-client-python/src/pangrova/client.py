@@ -21,9 +21,9 @@ from .media import MediaRef, resolve_media
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
 from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
-                      IndexStatus, MaterializationStatus,
+                      IndexStatus, MaterializationStatus, StorageProfileDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
-                      INDEX_DESCRIPTOR_FIELDS, INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS,
+                      INDEX_DESCRIPTOR_FIELDS, INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS, STORAGE_PROFILE_FIELDS,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._arrow_ipc import require_ipc_output, write_ipc_batches
@@ -818,6 +818,14 @@ class Client:
                                  limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
                                  timeout: float | None = None) -> list[IndexStatus]:
         return collect(self.iter_indexes_with_status(table, timeout=timeout), limits)
+
+    def iter_storage_profiles(self, *, timeout: float | None = None) -> CatalogMetadataCursor[StorageProfileDescription]:
+        """Stream the existing read-only listing of visible storage profile metadata."""
+        return self._metadata_cursor("SHOW STORAGE PROFILES", expected_fields=STORAGE_PROFILE_FIELDS, timeout=timeout)
+
+    def list_storage_profiles(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                              timeout: float | None = None) -> list[StorageProfileDescription]:
+        return collect(self.iter_storage_profiles(timeout=timeout), limits)
 
     def iter_materializations(self, *, timeout: float | None = None) -> CatalogMetadataCursor[MaterializationStatus]:
         """Stream the tenant-visible read-only status of materializations, including unpublished objects."""
