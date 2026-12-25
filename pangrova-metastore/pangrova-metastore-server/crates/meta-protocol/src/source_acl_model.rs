@@ -261,20 +261,48 @@ impl CurrentAcl<'_>{
             AclCell::GrantChildren(c.clone()).payload()?;
             if id!=&c.parent||!c.children.is_empty(){return Err(CodecError::Inconsistent);}
         }
-        let required_parents:BTreeSet<u64>=target.grants.iter().filter(|g|selected.binary_search(&g.id).is_ok()).filter_map(|g|g.parent_grant_id).collect();
-        if parents.len()!=required_parents.len(){return Err(CodecError::Inconsistent);}
-        let mut parent_updates=Vec::with_capacity(parents.len());
-        for (id,c) in required_parents.into_iter().zip(parents){
-            AclCell::GrantChildren(c.clone()).payload()?;
-            if id!=c.parent{return Err(CodecError::Inconsistent);}
-            let mut next=c.clone();
-            for grant in target.grants.iter().filter(|g|g.parent_grant_id==Some(id)&&selected.binary_search(&g.id).is_ok()){
-                let index=next.children.binary_search(&grant.id).map_err(|_|CodecError::Inconsistent)?;
-                next.children.remove(index);
+        // The original validation produces canonical ascending target and selected rosters.
+        let mut selected_ids = selected.iter().copied().peekable();
+        let mut by_parent = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+        let mut remaining = Vec::with_capacity(target.grants.len() - selected.len());
+        for grant in &target.grants {
+            if selected_ids.next_if_eq(&grant.id).is_some() {
+                if let Some(parent) = grant.parent_grant_id {
+                    by_parent.entry(parent).or_default().push(grant.id);
+                }
+            } else {
+                remaining.push(grant.clone());
             }
-            parent_updates.push(next);
         }
-        let mut next=target.clone();next.grants.retain(|g|selected.binary_search(&g.id).is_err());
-        Ok(RevokeAclPlan{role:next,removed_grants:selected,parent_updates})
+        if selected_ids.next().is_some() || parents.len() != by_parent.len() {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut parent_updates = Vec::with_capacity(parents.len());
+        for ((id, children_to_remove), parent) in by_parent.into_iter().zip(parents) {
+            AclCell::GrantChildren(parent.clone()).payload()?;
+            if id != parent.parent {
+                return Err(CodecError::Inconsistent);
+            }
+            // Scan the persisted parent once. A missing selected edge is not an empty edge.
+            let capacity = parent.children.len().checked_sub(children_to_remove.len())
+                .ok_or(CodecError::Inconsistent)?;
+            let mut retained = Vec::with_capacity(capacity);
+            let mut selected_children = children_to_remove.into_iter().peekable();
+            retained.extend(parent.children.iter().copied().filter(|child| {
+                selected_children.next_if_eq(child).is_none()
+            }));
+            if selected_children.next().is_some() {
+                return Err(CodecError::Inconsistent);
+            }
+            parent_updates.push(GrantChildren { parent: id, children: retained });
+        }
+        Ok(RevokeAclPlan {
+            role: RoleGrants { role: target.role.clone(), grants: remaining },
+            removed_grants: selected,
+            parent_updates,
+        })
     }
 }
+
+#[cfg(test)]
+mod revoke_tests;
