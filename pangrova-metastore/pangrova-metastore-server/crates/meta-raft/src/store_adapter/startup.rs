@@ -41,6 +41,16 @@ pub(super) fn validate(first:Option<Id>,last:Option<Id>,purged:Option<Id>,commit
         }
     }
     let tail=last.or(purged);
+    // Snapshot recovery may place a committed marker before or after the
+    // retained interval. All known cuts must still belong to one advanced
+    // LogId history; never try to read a physically unavailable entry.
+    if let Some(c) = committed {
+        for boundary in [purged, first, last].into_iter().flatten() {
+            if c.index.cmp(&boundary.index) != c.cmp(&boundary) {
+                return Err(bad("durable committed and local log boundary contradict log order"));
+            }
+        }
+    }
     if let Some(p)=purged {
         if applied.is_none_or(|a| a.index<p.index || a<p || (a.index==p.index&&a!=p)){
             return Err(bad("durable applied disagrees with exact purged boundary"));
@@ -100,6 +110,68 @@ mod tests{
         assert!(validate_vote(None,Some(id(0,1,0)),false).is_err());
         assert!(validate_vote(None,Some(id(1,1,0)),true).is_err());
         assert!(validate_vote(None,Some(id(0,1,1)),true).is_err());
+    }
+    #[test]
+    fn committed_and_purged_must_describe_one_advanced_log_history() {
+        let purged = id(2, 2, 10);
+        let first = id(3, 1, 11);
+        let applied = id(4, 1, 20);
+        let retained = |index| match index {
+            11 => Ok(first),
+            20 => Ok(applied),
+            _ => panic!("cannot read a purged entry at {index}"),
+        };
+        let check = |committed| validate(
+            Some(first), Some(applied), Some(purged), Some(committed), Some(applied), retained,
+        );
+        // Earlier index from a later leader, and the same term with a higher
+        // leader ID, are both impossible even when the applied cut is newer.
+        for incompatible in [id(3, 1, 8), id(2, 3, 8), id(2, 1, 10), id(2, 3, 10)] {
+            assert!(check(incompatible).is_err(), "accepted incompatible committed cut {incompatible}");
+        }
+        // After a snapshot install the durable applied point may extend past
+        // the local log. A commit between the two cuts must not regress either.
+        let snapshot_only = |committed| validate(
+            None, None, Some(purged), Some(committed), Some(applied),
+            |_| panic!("no retained entry exists after snapshot installation"),
+        );
+        assert!(snapshot_only(id(1, 9, 12)).is_err());
+        assert!(snapshot_only(id(2, 1, 12)).is_err());
+        assert_eq!(snapshot_only(id(2, 2, 12)).unwrap(), StartupRelation::AppliedAheadOfLocalLog);
+        // A lagging marker is legitimate; no old bytes or inferred history needed.
+        for compatible in [id(1, 9, 8), id(2, 1, 8), id(2, 2, 8), purged, first, applied] {
+            assert_eq!(check(compatible).unwrap(), StartupRelation::LocalConsistent);
+        }
+    }
+    #[test]
+    fn detached_committed_marker_respects_retained_first_and_last() {
+        let purged = id(2, 1, 10);
+        let first = id(2, 2, 11);
+        let last = id(4, 2, 14);
+        let applied = id(5, 1, 20);
+        let check = |purged, committed| validate(
+            Some(first), Some(last), purged, Some(committed), Some(applied),
+            |_| panic!("cannot read beyond retained interval"),
+        );
+        // A detached commit after the retained tail cannot cite an older
+        // term or lower-numbered leader at the same term.
+        for incompatible in [id(3, 1, 15), id(4, 1, 15)] {
+            assert!(check(Some(purged), incompatible).is_err(),
+                "accepted impossible detached commit {incompatible}");
+        }
+        // A log range may be locally ahead of old persisted markers when
+        // recovered from state. No purged marker may be available here.
+        for incompatible in [id(3, 1, 9), id(2, 3, 9)] {
+            assert!(check(None, incompatible).is_err(),
+                "accepted impossible detached commit {incompatible}");
+        }
+        for compatible in [id(4, 2, 15), id(4, 3, 15), id(5, 1, 19),
+            first, last, applied] {
+            assert_eq!(check(Some(purged), compatible).unwrap(), StartupRelation::AppliedAheadOfLocalLog);
+        }
+        for compatible in [id(1, 9, 9), id(2, 1, 9), id(2, 2, 9)] {
+            assert_eq!(check(None, compatible).unwrap(), StartupRelation::AppliedAheadOfLocalLog);
+        }
     }
     #[test]fn exact_local_startup_relation_and_exhaustion(){
         let p=id(1,0,1);let a=id(2,0,2);let t=id(2,1,3);
