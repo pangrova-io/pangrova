@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Conversions;
@@ -56,18 +57,30 @@ final class IcebergStatisticsCollector {
         if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(handle.readMode())) {
             return TableStatistics.UNKNOWN;
         }
-        long rowCount = Long.parseLong(
-                snapshot.summary().getOrDefault("total-records", "-1"));
-        long dataSize = Long.parseLong(
-                snapshot.summary().getOrDefault("total-files-size", "-1"));
-        long sourceWorkUnits = Long.parseLong(
-                snapshot.summary().getOrDefault("total-data-files", "-1"));
+        var summary = snapshot.summary();
+        long rowCount = optionalCount(summary, SnapshotSummary.TOTAL_RECORDS_PROP);
+        long dataSize = optionalCount(summary, SnapshotSummary.TOTAL_FILE_SIZE_PROP);
+        long sourceWorkUnits = optionalCount(summary, SnapshotSummary.TOTAL_DATA_FILES_PROP);
         // The snapshot has file counts and total bytes. Actual ranges are chosen from
         // manifest offsets during enumeration, so this only sizes the candidate stage.
         if (sourceWorkUnits > 0 && targetRangeBytes > 0 && dataSize > 0) {
             sourceWorkUnits = Math.max(sourceWorkUnits, dataSize / targetRangeBytes);
         }
         return new TableStatistics(rowCount, dataSize, sourceWorkUnits, columns.get());
+    }
+
+    /** Optional summary metrics are estimates; one unavailable metric does not hide the others. */
+    private static long optionalCount(Map<String, String> summary, String key) {
+        if (summary == null) return -1;
+        String value = summary.get(key);
+        if (value == null) return -1;
+        try {
+            long count = Long.parseLong(value);
+            return count >= 0 ? count : -1;
+        } catch (NumberFormatException unavailable) {
+            LOG.debug("event=iceberg_snapshot_summary_count_unavailable property={}", key);
+            return -1;
+        }
     }
 
     /**
