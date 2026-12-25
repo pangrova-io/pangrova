@@ -129,7 +129,17 @@ fn qualify_coverage_extension<'a>(f:&'a Fixture,db:&'a GroupDb,sm:&'a mut StateM
  let c=control(db,&route,&maintenance,ArchiveAction::CancelCoverage{expected_progress:admitted_sha,provider:provider.clone()},32);denied(apply(sm,e,c).await);assert_eq!(progress().commitment().unwrap(),admitted_sha);
  let selected=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());{let view=db.read_view().unwrap();assert!(meta_state_machine::select_coverage_extension(&view,g,selected,&route,1,&maintenance,&provider,kind,admitted_sha,now,t(60),meta_state_machine::CoverageExtensionPurpose::PreviewStarted,f.snapshot).unwrap().is_none());}
  let after=FixedRetentionEvidence::from_provider_observation(index,now,required,t(400),limits.max_object_bytes).unwrap();let observed=RecoveryVerifiedEvidence{original:index.clone(),observed_sha256:index.content_sha256,retention:after.clone()};let mut incorrect=observed.clone();incorrect.observed_sha256=[7;32];
- let c=control(db,&route,&maintenance,ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:incorrect},32);denied(apply(sm,e,c).await);assert_eq!(progress().commitment().unwrap(),admitted_sha);
+ // A content checksum mismatch must fail the actual canonical encoder,
+ // not be manufactured as an invalid typed command passed to Apply.
+ let bad=ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:incorrect};
+ let (current,limits)=archive_root(db);let(_,policy)=archive_policy(db);
+ assert!(matches!(ArchiveControlCommand::new(route.clone(),1,now,current.commitment(limits).unwrap(),sha(&policy),&maintenance,&bad,limits),Err(CodecError::Checksum)));
+ // Independently exercise deterministic Apply: a self-consistent whole
+ // immutable observation of a different original version is canonical,
+ // but cannot reconcile this exact selected durable admission.
+ let mut foreign=observed.clone();foreign.original.version_id="different-original-version".into();
+ foreign.retention=FixedRetentionEvidence::from_provider_observation(&foreign.original,now,required,t(400),limits.max_object_bytes).unwrap();
+ let c=control(db,&route,&maintenance,ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:foreign},32);denied(apply(sm,e,c).await);assert_eq!(progress().commitment().unwrap(),admitted_sha);
  let c=control(db,&route,&maintenance,ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:observed},32);updated(apply(sm,e,c).await);
  let c=control(db,&route,&maintenance,ArchiveAction::StepCoverage{expected_progress:progress().commitment().unwrap(),provider:provider.clone(),evidence:CoveragePageEvidence{page_retention:after,..evidence}},32);updated(apply(sm,e,c).await);
  let c=control(db,&route,&maintenance,ArchiveAction::CompleteCoverage{expected_progress:progress().commitment().unwrap(),provider},32);updated(apply(sm,e,c).await);
@@ -175,7 +185,7 @@ pub(super) fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack()
 async fn actual_archive_safety_is_independent_of_replica_local_snapshot_selection(){let future=archive_safety_replica_body();assert!(::std::mem::size_of_val(&future)<=64);future.await}
 #[inline(never)]
 fn archive_safety_replica_body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
- use crate::{codec::MetaConfig,store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+ use crate::{codec::MetaConfig,store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
  use openraft::{storage::{RaftLogStorage,IOFlushed,RaftSnapshotBuilder},type_config::TypeConfigExt};
  struct Clock;impl super::TrustedReadClock for Clock{fn now(&self)->std::io::Result<InstantValue>{Ok(t(30))}}
  let f1=Fixture::new();let mut f2=Fixture::new();let mut f3=Fixture::new();f2.place=f1.place.clone();f2.place.node_id=2;f3.place=f1.place.clone();f3.place.node_id=3;
@@ -190,11 +200,22 @@ fn archive_safety_replica_body()->::std::pin::Pin<Box<dyn ::std::future::Future<
  {let copies=[(f2.place.clone(),&mut sm2),(f3.place.clone(),&mut sm3)];assert!(matches!(e.operation_replicated(&db1,&sm1,&copies,&mut entries,b"actual-parent","parent",ExecutionAction::AcquireFresh{lease_millis:60000},6,20).await,TypedResponse::ExecutionOwner(_)));assert!(matches!(e.operation_replicated(&db1,&sm1,&copies,&mut entries,b"actual-renew","",ExecutionAction::RenewOwned{lease_millis:60000},10,20).await,TypedResponse::ExecutionOwner(_)));}
  let old=e.root.floor.backup.clone();
  let backup={let mut copies=[(f2.place.clone(),&mut sm2),(f3.place.clone(),&mut sm3)];Box::pin(root::qualify_floor_advance_replicated(&db1,&mut sm1,&f1.place,&mut copies,&mut entries,f1.entry.membership,f1.snapshot,&mut e.root,t(30),t(200),t(300),t(190),&[])).await};
- let permits=Arc::new(tokio::sync::Semaphore::new(2));let limits=StoreLimits{batch:f1.batch,max_entries:1024,max_bytes:1024*1024*1024,page_entries:8,page_bytes:8*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
- let mut store=StoreAdapter::<MetaConfig,_>::open(db1.clone(),CanonicalLogCodec::new(f1.entry),limits,permits).await.unwrap();
+ let permits=Arc::new(tokio::sync::Semaphore::new(2));let limits=StoreLimits{batch:f1.batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:8,page_bytes:8*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+ let codec=CanonicalLogCodec::new(f1.entry);
+ // Exact actual replicated roster fits the admitted physical log batch;
+ // the previous 1 GiB logical limit could not fit the 128 MiB physical batch.
+ let encoded=entries.iter().try_fold(0usize,|n,e|n.checked_add(codec.encode_entry(e).unwrap().len()).and_then(|n|n.checked_add(codec.log_key(e.log_id.index).len()))).unwrap();
+ assert!(entries.len()<=limits.max_entries&&encoded<=limits.max_bytes);
+ let mut store=StoreAdapter::<MetaConfig,_>::open(db1.clone(),codec,limits,permits).await.unwrap();
  let(tx,rx)=MetaConfig::oneshot::<std::io::Result<()>>();store.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(entries.last().unwrap().log_id)).await.unwrap();
  let runtime=GroupRecoveryRuntime{placement:f1.place.clone(),clock:Arc::new(Clock),crypto:f1.crypto.clone(),authority:e.root.qualification_archive_authority(),local:e.root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
  store.arm_live(&sm1,LiveHorizon::new(10_000,100).unwrap(),runtime).await.unwrap();
+ // Actual production host separates provider hydration from the Raft
+ // snapshot builder. Only replica one performs this independently.
+ assert!(sm1.get_current_snapshot().await.unwrap().is_none());
+ let deadline=super::read_deadline::ReadDeadline::start_recovery(t(30),t(90),std::time::Duration::from_secs(60)).unwrap();
+ let plan=sm1.plan_floor_hydration(deadline).await.unwrap().unwrap();
+ let prepared=plan.execute().await.unwrap();sm1.publish_floor_hydration(prepared).await.unwrap();
  {let mut builder=sm1.get_snapshot_builder().await;let _selected=builder.build_snapshot().await.unwrap();}
  let local=db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();assert!(local.is_some());assert!(db2.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().is_none());assert!(db3.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().is_none());
  let wrong=control(&db1,&e.route,&authority,ArchiveAction::IssueSafetyBarrier{backup:old},30);denied(root::apply_replicated(&[&sm1,&sm2,&sm3],&mut entries,e.root.next_index,wrong).await);e.root.next_index+=1;

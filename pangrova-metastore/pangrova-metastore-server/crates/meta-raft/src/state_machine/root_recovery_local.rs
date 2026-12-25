@@ -955,7 +955,7 @@ pub(crate) mod tests{
 
  #[tokio::test]
  async fn actual_source_pending_one_renew_reserved_and_unknown_never_replayed(){
-  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
   use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::{alias::EntryOf,TypeConfigExt}};
   use meta_protocol::root_recovery_anchor::{RootRecoveryAnchorIntent,RootRecoveryAnchorAction,RootRecoveryAnchorCommand};
   let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
@@ -965,9 +965,13 @@ pub(crate) mod tests{
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
   let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
   let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
-  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:16*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
-  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:16*1024*1024};
-  let limits=StoreLimits{batch,max_entries:128,max_bytes:128*1024*1024,page_entries:16,page_bytes:8*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+  // Use the exact complete signed source fixture envelope already
+  // qualified by the real source/Coordinator/execution domain. The
+  // previous16MiB group reservation was below the actual source policy
+  // plus root's already reserved records/bytes, correctly Capacity.
+  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:super::super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(super::super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
+  let limits=StoreLimits{batch,max_entries:128,max_bytes:64*1024*1024,page_entries:16,page_bytes:8*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
   let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let permits=Arc::new(tokio::sync::Semaphore::new(2));
   let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
   let(mut root,mut entries)=Box::pin(qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot)).await;
@@ -975,6 +979,9 @@ pub(crate) mod tests{
   let meta_protocol::root_scope_model::RegistryProvisionPolicy::SecuritySourcePublication(policy)=&spec.policy else{panic!("source policy")};
   let min_remaining=u64::from(policy.initial_authority.pages)+4;
   let pending=begin_scope_replicated(&db,&mut sm,&place,&mut [],&mut entries,&mut root,spec,b"source-pending".to_vec()).await;
+  let fixture_codec=CanonicalLogCodec::new(entry);
+  let charged=entries.iter().map(|e|fixture_codec.log_key(e.log_id.index).len()+fixture_codec.encode_entry(e).unwrap().len()).sum::<usize>();
+  assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
   let last=entries.last().unwrap().log_id;
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
@@ -1004,21 +1011,29 @@ pub(crate) mod tests{
  }
  #[tokio::test]
  async fn actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon(){
-  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
   use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::TypeConfigExt};
   let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
   let place=GroupPlacementIdentity{cluster_incarnation:b"root-floor-near-expiry".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
   let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
   let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
-  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
   let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
   let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  // Same production selector bound for the exact two scopes signed by
+  // this small controlled root fixture. The old32MiB batch cannot even
+  // cover one original scoped grant; keep that lower bound explicit.
+  let required=super::super::qualification_grant_batch_bytes(snapshot,512,4096,3*1024*1024,2,128*1024*1024).unwrap();
+  assert!(required>32*1024*1024);
+  let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
   let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
-  let limits=StoreLimits{batch,max_entries:128,max_bytes:64*1024*1024,page_entries:8,page_bytes:3*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+  let limits=StoreLimits{batch,max_entries:128,max_bytes:required/2,page_entries:8,page_bytes:3*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
   let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let permits=Arc::new(tokio::sync::Semaphore::new(2));
   let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
   let(root,entries)=Box::pin(qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot)).await;
+  let fixture_codec=CanonicalLogCodec::new(entry);
+  let charged=entries.iter().map(|e|fixture_codec.log_key(e.log_id.index).len()+fixture_codec.encode_entry(e).unwrap().len()).sum::<usize>();
+  assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
   let last=entries.last().unwrap().log_id;let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
   let p=place.clone();let near=sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(170),member)}).await.unwrap();
@@ -1050,22 +1065,30 @@ pub(crate) mod tests{
  }
  #[tokio::test]
  async fn actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge(){
-  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+  use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
   use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::{alias::LogIdOf,TypeConfigExt}};
   use meta_protocol::{snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key}};
   let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
   let place=GroupPlacementIdentity{cluster_incarnation:b"root-recovery-restart".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
   let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
   let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
-  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
   let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
   let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  // Same production selector bound for the exact two scopes signed by
+  // this small controlled root fixture. The old32MiB batch cannot even
+  // cover one original scoped grant; keep that lower bound explicit.
+  let required=super::super::qualification_grant_batch_bytes(snapshot,512,4096,3*1024*1024,2,128*1024*1024).unwrap();
+  assert!(required>32*1024*1024);
+  let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
   let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
-  let limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
+  let limits=StoreLimits{batch,max_entries:128,max_bytes:required/2,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:std::time::Duration::from_secs(60)};
   let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let permits=Arc::new(tokio::sync::Semaphore::new(2));
   let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
   let(root,entries)=qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot).await;
+  let fixture_codec=CanonicalLogCodec::new(entry);
+  let charged=entries.iter().map(|e|fixture_codec.log_key(e.log_id.index).len()+fixture_codec.encode_entry(e).unwrap().len()).sum::<usize>();
+  assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
   let last=entries.last().unwrap().log_id;let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
   let authority:Arc<dyn SnapshotArchiveAuthority>=Arc::new(root.original_provider.clone());
@@ -1108,10 +1131,15 @@ pub(crate) mod tests{
   let place=GroupPlacementIdentity{cluster_incarnation:b"root-recovery-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
   let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
   let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
-  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
   let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
   let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  // Same production selector bound for the exact two scopes signed by
+  // this small controlled root fixture. The old32MiB batch cannot even
+  // cover one original scoped grant; keep that lower bound explicit.
+  let required=super::super::qualification_grant_batch_bytes(snapshot,512,4096,3*1024*1024,2,128*1024*1024).unwrap();
+  assert!(required>32*1024*1024);
+  let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
   let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
   let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await.unwrap();
   let mut root=qualify_initial_root(&db,&mut sm,&place,member,apply,snapshot).await;

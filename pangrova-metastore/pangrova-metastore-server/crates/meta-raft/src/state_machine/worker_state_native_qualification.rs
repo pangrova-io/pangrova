@@ -26,6 +26,7 @@ struct Fixture{
  authorities:std::collections::BTreeMap<String,WorkerAdmissionAuthority>,
  qualified_pools:std::collections::BTreeMap<String,String>,
  archive:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
+ root_qualification:Option<super::root_recovery_local::tests::QualifiedRootFixture>,
 }
 fn worker(name:&str,n:u8)->WorkerIdentity{
  WorkerIdentity{worker_id:name.to_owned(),admission_domain_id:format!("00000000-0000-0000-0001-0000000000{n:02}"),
@@ -69,7 +70,7 @@ impl Fixture{
   let encoded_entry=entry.max_encoded_entry_bytes().unwrap();
   let batch=BatchLimits::new(512,4096,encoded_entry,64*1024*1024).unwrap();
   assert!(batch.covers(1,8,encoded_entry,encoded_entry.checked_add(8).unwrap()));
-  Self{root,dir,placement,route,max_receipts,batch,entry,offset:0,activation:0,authorities:Default::default(),qualified_pools:Default::default(),archive:None,
+  Self{root,dir,placement,route,max_receipts,batch,entry,offset:0,activation:0,authorities:Default::default(),qualified_pools:Default::default(),archive:None,root_qualification:None,
    apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:8*1024*1024},
    snapshot:SnapshotLimits{membership,supported_features,max_manifest_bytes:8192,max_records:4096,max_stream_bytes:64*1024*1024,max_key_bytes:2039,max_value_bytes:5*1024*1024},
    runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:16,artifact_bytes:256*1024*1024,
@@ -116,8 +117,58 @@ impl Fixture{
    assert!(self.authorities.insert(identity.incarnation_id.clone(),proof).is_none());
   }
   self.offset=sm.applied_state().await.unwrap().0.unwrap().index;
+  self.root_qualification=Some(root);
   (db,sm)
  }
+
+ #[inline(never)]
+ fn select_current_worker_floor<'a>(&'a mut self,db:&'a GroupDb,sm:&'a mut StateMachine)->std::pin::Pin<Box<dyn std::future::Future<Output=LogIdOf<MetaConfig>>+Send+'a>>{Box::pin(async move{
+  use crate::{live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
+  use meta_protocol::group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key};
+  use super::root_recovery_local::tests::qualify_floor_advance_fixture;
+  struct Clock;impl super::TrustedReadClock for Clock{fn now(&self)->std::io::Result<InstantValue>{Ok(t(30))}}
+  let previous=sm.applied_state().await.unwrap().0.unwrap();
+  let old_floor=GroupRecoveryFloor::decode(&db.read(Family::State,&group_recovery_floor_key(Self::generation(db)).unwrap()).unwrap().unwrap()).unwrap();
+  assert!(old_floor.floor().index<previous.index);
+  let original_rows=sm.qualification_records().await.unwrap();
+  let selected=db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
+  {let mut denied=sm.get_snapshot_builder().await;let error=denied.build_snapshot().await.err().expect("before exact current floor qualification snapshot selection must fail");
+   assert!(error.to_string().contains("actual group recovery floor not qualified for snapshot selection"),"{error}");}
+  assert_eq!(db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),selected);
+  let root=self.root_qualification.as_mut().unwrap();
+  let backup=qualify_floor_advance_fixture(db,sm,&self.placement,self.entry.membership,self.snapshot,root,t(30),t(200),t(300),t(190),&[]).await;
+  let current=sm.applied_state().await.unwrap().0.unwrap();
+  assert!(previous.index<=backup.applied().index&&backup.applied().index<current.index);
+  assert_eq!(root.floor.backup,backup);
+  // Same original Worker state, hot receipts and Watch records. Root floor
+  // maintenance can add root/role/grant rows, never alter these facts.
+  let after=sm.qualification_records().await.unwrap();
+  for (family,key,value) in original_rows.iter(){
+   if !matches!(key.first(),Some(4|7..=10|21..=22)){continue}
+   let relative=state_model::validate_relative_record(*family==SnapshotFamily::Auxiliary,key,value,32768,8).unwrap();
+   if relative.scope_id==self.route.scope_id && matches!(relative.value,state_model::RelativeValue::Worker(_)|state_model::RelativeValue::Watch(_)|state_model::RelativeValue::Receipt(OperationReceipt::Worker(_))){
+    assert!(after.contains(&(*family,key.clone(),value.clone())),"exact Worker scoped record changed during root floor maintenance");
+   }
+  }
+  let runtime=GroupRecoveryRuntime{placement:self.placement.clone(),clock:Arc::new(Clock),crypto:sm.qualification_crypto(),
+   authority:root.qualification_archive_authority(),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
+  // This fixture exercises the actual StateMachine selector, not a Raft log
+  // append/purge operation. The separate three-voter fixture covers StoreAdapter.
+  sm.arm_live(db.clone(),LiveHorizon::new(10_000,100).unwrap(),runtime).await.unwrap();
+  let deadline=super::read_deadline::ReadDeadline::start_recovery(t(30),t(60),std::time::Duration::from_secs(60)).unwrap();
+  let plan=sm.plan_floor_hydration(deadline).await.unwrap().expect("exact current floor needs verified hydration");
+  let prepared=plan.execute().await.unwrap();sm.publish_floor_hydration(prepared).await.unwrap();
+  let mut builder=sm.get_snapshot_builder().await;let snapshot=builder.build_snapshot().await.unwrap();drop(builder);
+  assert_eq!(snapshot.meta.last_log_id.map(|id|crate::codec::log_from_library(&id)),Some(backup.applied()));
+  let selection=db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap();
+  backup.require_selected_manifest(&selection,self.snapshot).unwrap();
+  let error=sm.install_snapshot(&snapshot.meta,snapshot.snapshot).await.expect_err("older floor must not regress current applied state");
+  assert!(error.to_string().contains("local capture cannot install another owner or applied boundary"),"{error}");
+  assert_eq!(db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().as_ref(),Some(&selection));
+  assert_eq!(sm.applied_state().await.unwrap().0,Some(current));
+  assert_eq!(sm.qualification_records().await.unwrap(),after);
+  current
+ })}
  async fn reopen(&self)->(GroupDb,StateMachine){
   let db=GroupDb::open_existing(&self.dir,&physical_identity(&self.placement).unwrap(),self.batch).unwrap();
   let sm=StateMachine::claim(db.clone(),self.batch,self.entry,self.apply,self.snapshot,self.runtime,Arc::new(Semaphore::new(2)),&self.placement,Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await.unwrap();
@@ -209,13 +260,12 @@ async fn actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen(){
  let replacement=f.command(next.clone(),7,19,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(retired.fence.clone()),registration:registration(next.clone()),lease_millis:20000});
  f.apply(&mut sm,10,TypedCommand::Worker(replacement)).await;
  let installed=f.member(&db,&next);assert_eq!(installed.fence.generation,2);assert_eq!(installed.lifecycle,WorkerLifecycle::Registered);
+ let selected=f.select_current_worker_floor(&db,&mut sm).await;
  let records=sm.qualification_records().await.unwrap();
- let mut builder=sm.get_snapshot_builder().await;let snap=builder.build_snapshot().await.unwrap();drop(builder);
- assert_eq!(snap.meta.last_log_id,Some(f.log_id(10)));
- sm.install_snapshot(&snap.meta,snap.snapshot).await.unwrap();
- assert_eq!(sm.qualification_records().await.unwrap(),records);
+ let selected_manifest=db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
  drop(sm);drop(db);let(db,mut sm)=f.reopen().await;
- assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(10)));
+ assert_eq!(sm.applied_state().await.unwrap().0,Some(selected));
+ assert_eq!(db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),selected_manifest);
  assert_eq!(f.member(&db,&next),installed);assert_eq!(sm.qualification_records().await.unwrap(),records);
  // Candidate snapshot omitting the required historical tombstone must fail
  // before changing current selector; no partial install is publishable.
@@ -224,15 +274,16 @@ async fn actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen(){
  malformed.retain(|(family,k,_)|*family!=SnapshotFamily::Auxiliary||k.as_slice()!=&bad_key[9..]);
  assert_eq!(malformed.len()+1,records.len());
  let membership=sm.applied_state().await.unwrap().1;
- match sm.fixture_snapshot(Some(f.log_id(11)),membership,malformed).await {
-  Err(_)=>(),Ok(bad)=>assert!(sm.install_snapshot(&bad.meta,bad.snapshot).await.is_err()),
- }
+ let bad=sm.fixture_snapshot(Some(Fixture::absolute_log_id(selected.index+1)),membership,malformed).await.expect("canonical individual rows remain sealable without tombstone");
+ let failure=sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("missing historical tombstone cannot select");
+ assert!(failure.to_string().contains("worker committed budget differs from exact physical records"),"unexpected missing historical tombstone failure: {failure}");
  assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);
- assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(10)));
+ assert_eq!(sm.applied_state().await.unwrap().0,Some(selected));
  // Fully canonical pair and correct static digest, but registered_at lies
- // after the actual committed scope clock floor (19). This cannot be a
- // qualified imported Worker even though lease expiry remains later.
- let mut future=installed.clone();future.registered_at=t(20);
+ // after the actual selected committed scope clock floor (including real
+ // scope retention administration). Lease expiry must still remain later.
+ let(_,floor)=state_model::decode_clock(&db.read(Family::State,&state_model::clock_key(Fixture::generation(&db),&f.route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
+ let mut future=installed.clone();future.registered_at=state_model::plus_millis(floor,1).unwrap();assert!(future.registered_at<future.expires_at);
  let (static_future,lease_future)=future.split_records().unwrap();
  let rkey=worker_model::registration_key(1,&f.route.scope_id,&next).unwrap();
  let lkey=worker_model::lease_key(1,&f.route.scope_id,&next).unwrap();
@@ -243,13 +294,13 @@ async fn actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen(){
  }
  assert_eq!(changed,2);
  let membership=sm.applied_state().await.unwrap().1;
- let future_failure=match sm.fixture_snapshot(Some(f.log_id(11)),membership,future_rows).await{
+ let future_failure=match sm.fixture_snapshot(Some(Fixture::absolute_log_id(selected.index+1)),membership,future_rows).await{
   Err(error)=>error,Ok(bad)=>sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("future Worker snapshot must not publish"),
  };
  assert!(future_failure.to_string().contains("worker registration time exceeds exact committed scope clock floor"),
   "unexpected future worker snapshot failure: {future_failure}");
  assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);
- assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(10)));
+ assert_eq!(sm.applied_state().await.unwrap().0,Some(selected));
  drop(sm);drop(db);
 }
 

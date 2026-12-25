@@ -27,14 +27,24 @@ async fn actual_released_root_log_ceiling_and_legacy_overcap_reopen(){
  assert!(required>32*1024*1024,"previous fixture must reject exact selector roster");
  let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
- let limits=StoreLimits{batch,max_entries:128,max_bytes:64*1024*1024,page_entries:64,page_bytes:4*1024*1024,recovery_timeout:Duration::from_secs(60)};
+ let limits=StoreLimits{batch,max_entries:128,max_bytes:required/2,page_entries:64,page_bytes:4*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let permits=Arc::new(Semaphore::new(2));let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
  let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto).await.unwrap();
  let(root,entries)=Box::pin(root_native_fixture::qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot)).await;
  let marker=RootGenesisCommitment::decode(&db.read(Family::HardState,ROOT_GENESIS_KEY).unwrap().unwrap()).unwrap();assert!(marker.retention_released.is_some());
  let cap=marker.unreleased_max_log_entries;assert!(cap>entries.len() as u64&&cap<=4096);
- let original=entries.last().unwrap().log_id;assert_eq!(root.floor.recorded_at,crate::codec::log_from_library(&original));
- let codec=CanonicalLogCodec::new(entry);let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,limits,permits.clone()).await.unwrap();
+ let original=entries.last().unwrap().log_id;let last=crate::codec::log_from_library(&original);let release=root.floor.recorded_at;
+ // The real fixture commits release at25 and exact replay at26, which
+ // never changes the original floor release identity. Both are committed.
+ assert_eq!(marker.retention_released.as_ref().unwrap().released_at,release);
+ assert!(release.at_or_before(last)&&release.index.checked_add(1)==Some(last.index));
+ let released=entries.iter().find(|e|crate::codec::log_from_library(&e.log_id)==release).unwrap();
+ let (openraft::entry::EntryPayload::Normal(first),openraft::entry::EntryPayload::Normal(replay))=(&released.payload,&entries.last().unwrap().payload)else{panic!("exact original release and replay entries required")};
+ assert!(matches!(first,meta_protocol::command_model::TypedCommand::RootGenesisRetention(_)));assert_eq!(first,replay);
+ let codec=CanonicalLogCodec::new(entry);
+ let charged=entries.iter().map(|e|codec.log_key(e.log_id.index).len()+codec.encode_entry(e).unwrap().len()).sum::<usize>();
+ assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
+ let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,limits,permits.clone()).await.unwrap();
  write(&mut store,entries).await.unwrap();store.save_committed(Some(original)).await.unwrap();
  let blank=|index:u64|EntryOf::<MetaConfig>::new_blank(LogIdOf::<MetaConfig>::new(original.leader_id,index));
  let mut next=original.index+1;

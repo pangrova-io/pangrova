@@ -35,12 +35,18 @@ async fn actual_watch_complete_list_dense_pages_and_compaction_resync(){
  f.apply(&mut sm,7,TypedCommand::Worker(f.initial(worker("watch-c",3),6,15))).await;
  let view=db.read_view().unwrap();let read=actual_read(&f,&view,7,t(16));let mut later=||Ok(t(16));assert!(matches!(read.watch_page(&cursor,1,1<<20,&mut later),Err(WorkerReadError::ResyncRequired)));
  let resumed=read.watch_page(&last.next,1,1<<20,&mut later).unwrap();assert_eq!(resumed.next.applied.index,f.offset+7);assert!(!resumed.has_more);drop(read);drop(view);
- let records=sm.qualification_records().await.unwrap();let mut builder=sm.get_snapshot_builder().await;let snapshot=builder.build_snapshot().await.unwrap();drop(builder);sm.install_snapshot(&snapshot.meta,snapshot.snapshot).await.unwrap();assert_eq!(sm.qualification_records().await.unwrap(),records);
- drop(sm);drop(db);let(db,mut sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(watermark(&f,&db).newest.unwrap().log.index,f.offset+7);
+ let selected=f.select_current_worker_floor(&db,&mut sm).await;
+ let records=sm.qualification_records().await.unwrap();
+ let selected_manifest=db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
+ drop(sm);drop(db);let(db,mut sm)=f.reopen().await;
+ assert_eq!(sm.qualification_records().await.unwrap(),records);assert_eq!(db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),selected_manifest);
+ assert_eq!(watermark(&f,&db).newest.unwrap().log.index,f.offset+7);
  let selector=db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap();let oldest=watch_model::event_key(1,&f.route.scope_id,4).unwrap();let mut missing=records.clone();missing.retain(|(family,key,_)|*family!=SnapshotFamily::Auxiliary||key.as_slice()!=&oldest[9..]);assert_eq!(missing.len()+1,records.len());
  let membership=sm.applied_state().await.unwrap().1;
- match sm.fixture_snapshot(Some(f.log_id(8)),membership,missing).await{Err(_)=>(),Ok(bad)=>assert!(sm.install_snapshot(&bad.meta,bad.snapshot).await.is_err())}
- assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(7)));drop(sm);drop(db);
+ let bad=sm.fixture_snapshot(Some(Fixture::absolute_log_id(selected.index+1)),membership,missing).await.expect("canonical individual retained events remain sealable");
+ let failure=sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("missing retained event cannot select");
+ assert!(failure.to_string().contains("watch retained events are not dense"),"unexpected missing retained event failure: {failure}");
+ assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);assert_eq!(sm.applied_state().await.unwrap().0,Some(selected));drop(sm);drop(db);
 }
 #[tokio::test]
 async fn actual_watch_replay_and_receipt_full_only_advance_applied_progress(){

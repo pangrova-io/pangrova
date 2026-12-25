@@ -87,6 +87,12 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
     /// V17 apply semantics, retain the actual failure; no skip or retry.
     #[inline(never)]
     pub fn run_official(self)->std::pin::Pin<Box<impl Future<Output=Result<(),StorageError<MetaConfig>>>>>{
+        // Measure the actual unmodified upstream aggregate type before its
+        // constructor can itself consume the test thread stack. Measuring
+        // the returned Pin<Box<...>> would report only the pointer size.
+        fn concrete_future_bytes<A,T:Future>(_:fn(A)->T)->usize{std::mem::size_of::<T>()}
+        let bytes=concrete_future_bytes(Suite::<MetaConfig,LogStore,SM,Self,SuiteDirectory>::test_all);
+        println!("raw official concrete upstream future: {bytes} bytes");
         Box::pin(Suite::test_all(self))
     }
     async fn build_fresh(&self)->io::Result<(SuiteDirectory,LogStore,SM)>{

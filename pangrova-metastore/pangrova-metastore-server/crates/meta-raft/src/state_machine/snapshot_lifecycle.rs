@@ -468,11 +468,11 @@ impl SnapshotOwner {
                         let process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("transport-fenced watch event lacks permanent process identity"))?;
                         event.require_worker_transport_revocation(&actor,&process).map_err(ioerr)?;
                     }
-                    closure.event(&event).map_err(ioerr)?;
+                    closure.event(&event).map_err(|_|err("watch retained events are not dense"))?;
                 }
                 if !page.has_more{break}
             }
-            closure.finish_events().map_err(ioerr)?;
+            closure.finish_events().map_err(|_|err("watch retained event coverage differs from watermark"))?;
             Some(closure)
         }else{None})
         };
@@ -2003,9 +2003,16 @@ impl RaftStateMachine<MetaConfig> for StateMachine{
     async fn applied_state(&mut self)->io::Result<(Option<LogIdOf<MetaConfig>>,StoredMembershipOf<MetaConfig>)>{
         self.core.applied_state().await
     }
-    async fn apply<Strm>(&mut self,entries:Strm)->io::Result<()>
+    // Keep the one actual ApplyCore stream future off the upstream
+    // caller's suspended stack. No extra task, stream buffering or owner;
+    // each durable response is still sent by the same core.
+    #[inline(never)]
+    fn apply<Strm>(&mut self,entries:Strm)->impl std::future::Future<Output=io::Result<()>>+Send
     where Strm:Stream<Item=Result<EntryResponder<MetaConfig>,io::Error>>+Unpin+OptionalSend{
-        self.core.apply(entries).await
+        // A non-async producer constructs the box before returning. Using
+        // async { Box::pin(...).await } would retain its construction
+        // temporary in the enclosing caller's poll stack.
+        Box::pin(self.core.apply(entries))
     }
     async fn try_create_snapshot_builder(&mut self,force:bool)->Option<Self::SnapshotBuilder>{
         match self.builder(force).await{

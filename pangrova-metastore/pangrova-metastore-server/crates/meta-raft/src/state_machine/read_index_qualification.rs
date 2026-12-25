@@ -101,7 +101,8 @@ async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,crypto:Arc<r
  let permits=Arc::new(Semaphore::new(4));let(db,state)=StateMachine::create_new(&directory,placement,batch,entry,apply,snapshot,runtime,permits.clone(),crypto).await.unwrap();
  (db,state,permits)
 }
-async fn make_node(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&[EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>)->Arc<FixtureIngress>{
+#[inline(never)]
+fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
  let(batch,entry,_,_,_)=fixture_limits();
  let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();
@@ -118,12 +119,13 @@ async fn make_node(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachin
    local:super::LocalRootRecoveryIdentity{process_incarnation:process.clone(),certificate_sha256:leaf},recovery_timeout:Duration::from_secs(30)};
  Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon,recovery).await.unwrap()
     .authorize_existing_root(leaf,&process).await.unwrap().run().bind_peer_authority(authority,archive))
-}
+})}
 async fn apply_fixture(sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<EntryOf<MetaConfig>>,f:&mut domain::QualifiedExecutionFixture,command:TypedCommand)->TypedResponse{
  let next=f.root.next_index;let mut states=vec![sm];states.extend(copies.iter().map(|(_,s)|&**s));
  let r=root_fixture::apply_replicated(&states,entries,next,command).await;f.root.next_index=next+1;r
 }
-async fn terminal_and_revoked(db:&GroupDb,sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<EntryOf<MetaConfig>>,f:&mut domain::QualifiedExecutionFixture){
+#[inline(never)]
+fn terminal_and_revoked<'a,'b:'a>(db:&'a GroupDb,sm:&'a StateMachine,copies:&'a [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<EntryOf<MetaConfig>>,f:&'a mut domain::QualifiedExecutionFixture)->std::pin::Pin<Box<dyn Future<Output=()>+Send+'a>>{Box::pin(async move{
  let registry=f.root.active_scopes.iter().find(|r|r.scope_id==coordinator_model::COORDINATOR_REGISTRY_SCOPE).unwrap().clone();
  let source=f.root.active_scopes.iter().find(|r|r.scope_id==root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap().clone();
  let mut allowed=vec![registry.scope_id.clone(),source.scope_id.clone(),f.route.scope_id.clone()];allowed.sort();
@@ -151,9 +153,18 @@ async fn terminal_and_revoked(db:&GroupDb,sm:&StateMachine,copies:&[(GroupPlacem
    assert!(matches!(apply_fixture(sm,copies,entries,f,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));
   }
  }
-}
+})}
+fn concrete_future_bytes<F:Future>(_:fn()->F)->usize{std::mem::size_of::<F>()}
+#[inline(never)]
+fn boxed_readindex_case()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(readindex_case())}
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
+ eprintln!("actual ReadIndex concrete case future bytes: {}",concrete_future_bytes(readindex_case));
+ let case=boxed_readindex_case();assert!(std::mem::size_of_val(&case)<=64);case.await;
+}
+#[inline(never)]
+async fn readindex_case(){
+ eprintln!("actual ReadIndex fixture entered");
  let t=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-readindex-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
  let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -161,19 +172,23 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let (_,entry,apply,snapshot,_)=fixture_limits();
  let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
  let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db1,&mut sm1,&places[0],&mut replicas,entry.membership,apply,snapshot,shift(t,-8)).await;
+ eprintln!("actual ReadIndex physical root qualified");
  let mut f=domain::qualify_execution_domain_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,initial,entry.membership,snapshot,apply,&provider).await;
+ eprintln!("actual ReadIndex execution domain qualified");
  terminal_and_revoked(&db1,&sm1,&replicas,&mut entries,&mut f).await;
  let live=match f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-live","live",ExecutionAction::AcquireFresh{lease_millis:60_000},4,200).await{TypedResponse::ExecutionOwner(r)=>match r.outcome{ExecutionOwnerOutcome::Anchor{anchor,..}=>anchor,v=>panic!("live anchor: {v:?}")},v=>panic!("actual acquire live: {v:?}")};
  assert!(matches!(f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-expired","expired",ExecutionAction::AcquireFresh{lease_millis:1000},4,200).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
  let live_token=live.fencing_token;assert!(live_token>0);
  let route=f.route.clone();let owner=f.coordinator.clone();let current_cert=f.certificate;let enrollment_revision=f.enrollment_revision;
  let renewal_evidence=domain::empty_evidence(&db1,EXECUTION_OWNER_SCOPE);
+ eprintln!("actual ReadIndex exact replicated fixture complete");
  drop(replicas);
  let authority=FixturePeerAuthority{voters:Arc::new(places.iter().map(|p|(p.node_id,crate::peer::VerifiedPeer{placement:p.clone(),process_incarnation:if p.node_id==1{b"fixture-node-inc".to_vec()}else{format!("fixture-node-inc-{}",p.node_id).into_bytes()},role:crate::peer::PeerRole::Voter,membership_log_id:meta_protocol::storage_model::PersistedLogId{term:0,node_id:1,index:0}})).collect())};
  let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let mut running=Vec::new();
  for (placement,db,state,permits) in [(places[0].clone(),db1,sm1,p1),(places[1].clone(),db2,sm2,p2),(places[2].clone(),db3,sm3,p3)]{
-  let id=placement.node_id;let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,provider.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);
+  let id=placement.node_id;eprintln!("actual ReadIndex starting physical voter {id}");let node=make_node(placement,db,state,permits,nodes.clone(),blocked.clone(),authority.clone(),&entries,provider.clone()).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);
  }
+ eprintln!("actual ReadIndex all physical voters started");
  for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
  let copies:Vec<_>=running.iter().map(|node|node.qualification_raft()).collect();
  // Actual peer guard receives transport-authorized fixture identities; a
