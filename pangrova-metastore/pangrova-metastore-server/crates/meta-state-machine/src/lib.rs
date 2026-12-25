@@ -39,7 +39,7 @@ pub mod task_window_apply;
 
 pub mod source_authority_apply;
 pub use source_authority_apply::worker_execution_authority_read::{WorkerExecutionProofIntent,SelectedWorkerExecutionProof,read_worker_execution_authority};
-pub use source_authority_apply::{qualify_source_transport,prepare_original_task_selection,read_catalog_config_transfer,read_source_query_admission,read_source_sql_session,read_source_sql_open_receipt};
+pub use source_authority_apply::{qualify_source_transport,prepare_original_task_selection,read_catalog_config_transfer,read_source_query_admission,read_source_sql_session,read_source_sql_open_receipt,read_catalog_acl,CatalogAclCheck,EffectiveCatalogAcl};
 
 pub mod source_bootstrap_apply;
 

@@ -25,6 +25,13 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclGrant;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclRole;
+import org.pangrova.protocol.meta.v1.SourceMetadataPrivilege;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceTaskProgressOutcome;
@@ -660,6 +667,58 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
+        volatile List<SourceCatalogAclGrant> catalogAclGrants = List.of();
+        volatile SourceCatalogAclCatalog catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
+                .setCatalogName("lake").setCatalogIncarnation("catalog-inc")
+                .setDescriptorRevision(7).setDescriptorSha256(ByteString.copyFrom(new byte[32]))
+                .setProvider("lance").setCatalogType("CONNECTOR").setCatalogState("ACTIVE")
+                .setDeploymentUse("SERVING").addAllowedTenants("tenant-a").build();
+        volatile String catalogAclTenant = "tenant-a";
+        volatile String catalogAclPrincipal = "alice";
+        volatile boolean catalogAclUnavailable;
+        volatile SourceAuthorityUnavailable.Reason catalogAclUnavailableReason =
+                SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+        volatile long catalogAclRevision = 1;
+        volatile ReadSourceCatalogAclRequest lastCatalogAcl;
+
+        @Override
+        public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
+                StreamObserver<ReadSourceCatalogAclResponse> out) {
+            lastCatalogAcl = request;
+            if (catalogAclUnavailable) {
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(catalogAclUnavailableReason)).build());
+                out.onCompleted();
+                return;
+            }
+            if (!request.getTenant().equals(catalogAclTenant)
+                    || !request.getPrincipal().equals(catalogAclPrincipal)) {
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
+            Instant now = Instant.now().minusMillis(10);
+            boolean checked = request.getPrivilege()
+                    != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED;
+            var observation = SourceCatalogAclObservation.newBuilder()
+                    .setRoute(request.getRoute()).setApplied(log(100))
+                    .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
+                    .setAuthorizationRevision(catalogAclRevision)
+                    .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                    .setTenantActive(true).addAllowedCatalogs("lake")
+                    .addAllowedSchemas("mixed").addAllowedSchemas("raw")
+                    .setMembershipRole("member").addDirectRoles("reader")
+                    .addRoleGrants(SourceCatalogAclRole.newBuilder().setRole("reader")
+                            .addAllGrants(catalogAclGrants))
+                    .addCatalogs(catalogAclCatalog)
+                    .setChecked(checked).setAuthorized(false);
+            out.onNext(ReadSourceCatalogAclResponse.newBuilder().setObservation(observation).build());
+            out.onCompleted();
+        }
+
         @Override
         public void registerOriginalSourceTask(RegisterOriginalSourceTaskRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
@@ -783,6 +842,174 @@ final class CoordinatorMetaRuntimeTlsTest {
                 .setWorkerExecutionIdentity(worker.workerExecutionIdentity().toProto())
                 .build();
         return SubmitTaskRequest.from(raw.toBuilder().setAttempt(attempt).build());
+    }
+
+    @Test
+    void metaCatalogAclAuthorityDrivesShowMetadataAndFailsClosedWithoutLocalFallback() throws Exception {
+        try (var fixture = new Fixture()) {
+            var projection = new MetaCatalogDeploymentProjection();
+            var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
+                    "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
+                    org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
+                    Map.of("warehouse", "s3://bucket/lake"), "", java.util.Set.of("tenant-a"),
+                    "catalog-inc", 7, org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING);
+            projection.install(List.of(descriptor), 8);
+            try (var cache = new org.pangrova.metadata.cache.TieredMetadataCache()) {
+                var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                        org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(),
+                        projection, d -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(
+                                d, new MetadataInventoryConnector()), null, null);
+                registry.initialize();
+                try {
+                    fixture.runtime.start(18080);
+                    var authority = new CoordinatorMetaCatalogAuthority(fixture.runtime);
+                    var executor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(
+                            registry, null, authority);
+                    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                    fixture.sourceAuthority.catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
+                            .setCatalogName("lake").setCatalogIncarnation("catalog-inc")
+                            .setDescriptorRevision(7)
+                            .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32))))
+                            .setProvider("lance").setCatalogType("CONNECTOR")
+                            .setCatalogState("ACTIVE").setDeploymentUse("SERVING")
+                            .addAllowedTenants("tenant-a").build();
+                    fixture.sourceAuthority.catalogAclGrants = List.of(catalogGrant(1, "SELECT",
+                            "CATALOG", "lake", null, null, now));
+                    var session = metadataSession("tenant-a");
+                    assertThat(executor.executeShowCatalogs(session))
+                            .extracting(row -> row.getString("catalog_name"))
+                            .containsExactly("lake");
+                    assertThat(executor.describeCatalog("lake", session)
+                            .getString("catalog_name")).isEqualTo("lake");
+
+                    fixture.sourceAuthority.catalogAclGrants = List.of(
+                            catalogGrant(10, "SELECT", "SCHEMA", "lake", "raw", null, now),
+                            catalogGrant(11, "SELECT", "TABLE", "lake", "mixed", "events", now));
+                    assertThat(executor.executeShowSchemas(
+                            new org.pangrova.parser.api.ast.ShowSchemasStatement("lake"), session))
+                            .extracting(row -> row.getString("schema_name")).containsExactly("raw");
+                    assertThat(executor.executeShowTables(
+                            new org.pangrova.parser.api.ast.statement.ShowTablesStatement(
+                                    List.of("lake", "mixed")), session))
+                            .extracting(row -> row.getString("table_name")).containsExactly("events");
+                    assertThat(executor.executeShowTables(
+                            new org.pangrova.parser.api.ast.statement.ShowTablesStatement(
+                                    List.of("lake", "hidden")), session)).isEmpty();
+
+                    // Revocation immediately changes visibility through the current Meta ACL revision.
+                    fixture.sourceAuthority.catalogAclGrants = List.of();
+                    fixture.sourceAuthority.catalogAclRevision = 2;
+                    assertThat(executor.executeShowCatalogs(session)).isEmpty();
+                    assertThat(executor.executeShowTables(
+                            new org.pangrova.parser.api.ast.statement.ShowTablesStatement(
+                                    List.of("lake", "mixed")), session)).isEmpty();
+
+                    // Foreign tenant / unauthenticated scope is denied, never served from local projection.
+                    assertThatThrownBy(() -> executor.executeShowCatalogs(metadataSession("tenant-b")))
+                            .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+                    assertThatThrownBy(() -> executor.executeShowSchemas(
+                            new org.pangrova.parser.api.ast.ShowSchemasStatement("lake"),
+                            metadataSession("tenant-b")))
+                            .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+
+                    // Unavailable authority fails closed even though the local projection is populated.
+                    fixture.sourceAuthority.catalogAclUnavailableReason =
+                            SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+                    fixture.sourceAuthority.catalogAclUnavailable = true;
+                    assertThatThrownBy(() -> executor.executeShowCatalogs(session))
+                            .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+                    fixture.sourceAuthority.catalogAclUnavailable = false;
+
+                    // A stale local baseline revision is rejected instead of serving stale metadata.
+                    fixture.sourceAuthority.catalogAclGrants = List.of(catalogGrant(1, "SELECT",
+                            "CATALOG", "lake", null, null, now));
+                    fixture.sourceAuthority.catalogAclCatalog = fixture.sourceAuthority.catalogAclCatalog
+                            .toBuilder().setDescriptorRevision(8).build();
+                    assertThatThrownBy(() -> executor.executeShowCatalogs(session))
+                            .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+                } finally {
+                    registry.shutdown();
+                }
+            }
+        }
+    }
+
+    private static SourceCatalogAclGrant catalogGrant(long id, String privilege, String objectType,
+            String catalog, String schema, String table, Instant now) {
+        var builder = SourceCatalogAclGrant.newBuilder().setId(id).setPrivilege(privilege)
+                .setObjectType(objectType).setCatalog(catalog).setGrantedAt(at(now));
+        if (schema != null) builder.setSchema(schema);
+        if (table != null) builder.setTable(table);
+        return builder.build();
+    }
+
+    private static QuerySession metadataSession(String tenant) {
+        return new QuerySession("query-metadata", Map.of(), new UserIdentity("alice", java.util.Set.of(),
+                Map.of(), Instant.EPOCH), tenant, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    private static final class MetadataInventoryConnector implements org.pangrova.connector.api.plugin.Connector {
+        @Override public org.pangrova.connector.api.metadata.ConnectorMetadata getMetadata(
+                org.pangrova.connector.api.session.ConnectorSession session) {
+            return new InventoryMetadata();
+        }
+        @Override public org.pangrova.connector.api.metadata.ConnectorSplitManager getSplitManager() {
+            throw new UnsupportedOperationException();
+        }
+        @Override public org.pangrova.connector.api.data.ConnectorPageSourceProvider getPageSourceProvider() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class InventoryMetadata implements org.pangrova.connector.api.metadata.ConnectorMetadata {
+        @Override public List<String> listSchemaNames(org.pangrova.connector.api.session.ConnectorSession session) {
+            return List.of("raw", "mixed", "hidden");
+        }
+        @Override public void createSchema(org.pangrova.connector.api.session.ConnectorSession session,
+                String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                org.pangrova.connector.api.session.ConnectorSession session, String schemaName) {
+            throw new org.pangrova.connector.api.exception.SchemaNotFoundException(schemaName);
+        }
+        @Override public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+                org.pangrova.connector.api.session.ConnectorSession session, Optional<String> schema) {
+            if (schema.isEmpty()) return List.of();
+            return switch (schema.orElseThrow()) {
+                case "raw" -> List.of(new org.pangrova.connector.api.metadata.table.SchemaTableName("raw", "events"),
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("raw", "secret"));
+                case "mixed" -> List.of(
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("mixed", "events"),
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("mixed", "secret"));
+                case "hidden" -> List.of(
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("hidden", "hidden_table"));
+                default -> List.of();
+            };
+        }
+        @Override public org.pangrova.connector.api.metadata.table.ConnectorTableHandle getTableHandle(
+                org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.connector.api.metadata.table.SchemaTableName name) {
+            return null;
+        }
+        @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(
+                org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+            return null;
+        }
+        @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(
+                org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+            return Map.of();
+        }
+        @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(
+                org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+            return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN;
+        }
     }
 
     @Test

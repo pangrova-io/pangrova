@@ -8,6 +8,20 @@ use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
 use super::{anchor_service::{invalid,required,route,time,wire_time,wire_route},peer_service::certificate};
 fn digest(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source intent SHA"))?;if h==[0;32]{return Err(invalid("zero source intent SHA"))}Ok(h)}
+pub const MAX_CATALOG_ACL_RESPONSE_BYTES:usize=4*1024*1024;
+fn catalog_type_name(v:meta_protocol::source_catalog_model::CatalogType)->&'static str{match v{
+ meta_protocol::source_catalog_model::CatalogType::Internal=>"INTERNAL",
+ meta_protocol::source_catalog_model::CatalogType::Connector=>"CONNECTOR",
+ meta_protocol::source_catalog_model::CatalogType::Federation=>"FEDERATION"}}
+fn catalog_state_name(v:meta_protocol::source_catalog_model::CatalogState)->&'static str{match v{
+ meta_protocol::source_catalog_model::CatalogState::Creating=>"CREATING",
+ meta_protocol::source_catalog_model::CatalogState::Active=>"ACTIVE",
+ meta_protocol::source_catalog_model::CatalogState::Degraded=>"DEGRADED",
+ meta_protocol::source_catalog_model::CatalogState::Suspended=>"SUSPENDED",
+ meta_protocol::source_catalog_model::CatalogState::Dropping=>"DROPPING"}}
+fn deployment_use_name(v:meta_protocol::source_catalog_model::DeploymentUse)->&'static str{match v{
+ meta_protocol::source_catalog_model::DeploymentUse::Serving=>"SERVING",
+ meta_protocol::source_catalog_model::DeploymentUse::PrivateRetainedMetadata=>"PRIVATE_RETAINED_METADATA"}}
 fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOriginal,Status>{
  use wire::source_authority_mutation_request::Action;
  let route=route(required(w.route,"original source route")?)?;
@@ -165,6 +179,81 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    }
   }}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:Some(result)}))
  }
+ async fn read_source_catalog_acl(&self,request:Request<wire::ReadSourceCatalogAclRequest>)->Result<Response<wire::ReadSourceCatalogAclResponse>,Status>{
+  use wire::read_source_catalog_acl_response::Result as R;
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"exact catalog ACL deadline")?)?;
+  let target=route(required(w.route,"exact source route")?)?;
+  if w.tenant.is_empty()||w.tenant.len()>1024||w.tenant.contains('\0')||w.principal.is_empty()||w.principal.len()>1024||w.principal.contains('\0'){
+   return Err(invalid("exact catalog ACL tenant/principal identity"));
+  }
+  if w.expected_authorization_revision==Some(0){return Err(invalid("exact catalog ACL authorization revision"));}
+  let privilege=match w.privilege{
+   0=>None,1=>Some("SELECT"),2=>Some("SHOW_SCHEMAS"),3=>Some("SHOW_TABLES"),4=>Some("SHOW_COLUMNS"),
+   _=>return Err(invalid("exact catalog ACL privilege")),
+  };
+  let check=match privilege{
+   None=>{
+    if !w.catalog.is_empty()||!w.schema.is_empty()||!w.table.is_empty(){return Err(invalid("catalog ACL list request carries target"));}
+    None
+   },
+   Some(privilege)=>{
+    if w.catalog.is_empty()||w.catalog=="*"||w.catalog.len()>1024||w.catalog.contains('\0')
+      ||w.schema=="*"||w.schema.len()>1024||w.schema.contains('\0')
+      ||w.table=="*"||w.table.len()>1024||w.table.contains('\0'){
+     return Err(invalid("catalog ACL target catalog"));
+    }
+    let shape_ok=match w.privilege{
+     1=>!(!w.table.is_empty()&&w.schema.is_empty()),
+     2=>w.schema.is_empty()&&w.table.is_empty(),
+     3=>!w.schema.is_empty()&&w.table.is_empty(),
+     4=>!w.schema.is_empty()&&!w.table.is_empty(),
+     _=>false,
+    };
+    if !shape_ok{return Err(invalid("catalog ACL target shape"));}
+    Some(meta_raft::state_machine::CatalogAclCheck{privilege:privilege.into(),catalog:w.catalog.clone(),
+     schema:(!w.schema.is_empty()).then(||w.schema.clone()),table:(!w.table.is_empty()).then(||w.table.clone())})
+   },
+  };
+  let expected=w.expected_authorization_revision;
+  let result=async{
+   let d=self.deadline(absolute)?;
+   let v=self.root.read_catalog_acl(target,w.tenant,w.principal,check,expected,certificate,d,self.clock.clone()).await?;
+   let value=&v.value;
+   let role_grants=value.role_grants.iter().map(|r|wire::SourceCatalogAclRole{
+    role:r.role.clone(),
+    grants:r.grants.iter().map(|g|wire::SourceCatalogAclGrant{
+     id:g.id,privilege:g.privilege.clone(),object_type:g.object_type.clone(),catalog:g.catalog.clone(),
+     schema:g.schema.clone(),table:g.table.clone(),column:g.column.clone(),with_grant_option:g.with_grant_option,
+     cascade_revoke:g.cascade_revoke,granted_by:g.granted_by.clone(),granted_at:Some(wire_time(g.granted_at)),
+     parent_grant_id:g.parent_grant_id,
+    }).collect(),
+   }).collect();
+   let catalogs=value.catalogs.iter().map(|descriptor|Ok(wire::SourceCatalogAclCatalog{
+    catalog_name:descriptor.name.clone(),catalog_incarnation:descriptor.incarnation.clone(),
+    descriptor_revision:descriptor.revision,
+    descriptor_sha256:descriptor.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec(),
+    provider:descriptor.provider.clone(),catalog_type:catalog_type_name(descriptor.catalog_type).into(),
+    catalog_state:catalog_state_name(descriptor.state).into(),
+    deployment_use:deployment_use_name(descriptor.deployment_use).into(),
+    allowed_tenants:descriptor.allowed_tenants.clone(),
+   })).collect::<Result<Vec<_>,ReadFailure>>()?;
+   let observation=wire::SourceCatalogAclObservation{
+    route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),
+     node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),
+    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+    authorization_revision:value.authorization_revision,tenant:value.tenant.tenant.clone(),
+    principal:value.membership.principal.clone(),tenant_active:value.tenant.active,
+    allowed_catalogs:value.tenant.allowed_catalogs.clone(),allowed_schemas:value.tenant.allowed_schemas.clone(),
+    membership_role:value.membership.role.clone(),direct_roles:value.direct_roles.roles.clone(),
+    role_grants,catalogs,checked:value.checked,authorized:value.authorized,
+   };
+   let response=wire::ReadSourceCatalogAclResponse{result:Some(R::Observation(observation))};
+   if prost::Message::encoded_len(&response)>MAX_CATALOG_ACL_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+   Ok::<_,ReadFailure>(response)
+  }.await.unwrap_or_else(|e|wire::ReadSourceCatalogAclResponse{result:Some(R::Unavailable(failure(e)))});
+  Ok(Response::new(result))
+ }
  async fn register_original_source_task(&self,request:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
   use wire::source_authority_mutation_response::Result as R;
   use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding},
@@ -236,20 +325,22 @@ use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,ht
 use wire::source_authority_service_server::{SourceAuthorityService as SourceRpc,SourceAuthorityServiceServer};
 const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const SQL_SESSION_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
+const CATALOG_ACL_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceCatalogAcl";
 const REGISTER_TASK_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES:usize=16*1024;
-pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
-impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone(),register:self.register.clone()}}}
+pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,catalog_acl:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
+impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone(),catalog_acl:self.catalog_acl.clone(),register:self.register.clone()}}}
 impl<T:SourceRpc> SourceAuthorityTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
  ordinary:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
  source:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
+ catalog_acl:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
  register:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES).max_encoding_message_size(ORDINARY_BYTES),
 }}}
 impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'static str=<SourceAuthorityServiceServer<T> as NamedService>::NAME;}
 impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
- fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==CATALOG_ACL_READ_PATH{self.catalog_acl.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
 }
 #[cfg(test)]mod transport_tests{
  use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
@@ -261,6 +352,7 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   async fn read_source_query_admission(&self,_:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn read_source_sql_session(&self,_:Request<wire::ReadSourceSqlSessionRequest>)->Result<Response<wire::ReadSourceSqlSessionResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:None}))}
   async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
+ async fn read_source_catalog_acl(&self,_:Request<wire::ReadSourceCatalogAclRequest>)->Result<Response<wire::ReadSourceCatalogAclResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceCatalogAclResponse{result:None}))}
  async fn register_original_source_task(&self,_:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::SourceAuthorityMutationResponse{result:None}))}
  }
  #[tokio::test]async fn source_self_actor_ordinary_limit_precedes_generated_handler(){
@@ -272,6 +364,8 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   client.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),1);
   let oversized=wire::ReadSourceSqlSessionRequest{tenant:"a".repeat(ORDINARY_BYTES+1),..Default::default()};let status=client.read_source_sql_session(oversized).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),1);
   client.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),2);
+  let oversized_catalog=wire::ReadSourceCatalogAclRequest{tenant:"a".repeat(ORDINARY_BYTES+1),..Default::default()};let status=client.read_source_catalog_acl(oversized_catalog).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),2);
+  client.read_source_catalog_acl(wire::ReadSourceCatalogAclRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),3);
   drop(client);let _=stop.send(());task.await.unwrap().unwrap();
  }
  #[test]fn original_task_operation_id_binds_the_complete_unmodified_request(){

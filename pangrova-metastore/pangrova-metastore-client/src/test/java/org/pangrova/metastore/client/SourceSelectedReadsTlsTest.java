@@ -42,6 +42,13 @@ import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclGrant;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclRole;
+import org.pangrova.protocol.meta.v1.SourceMetadataPrivilege;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionObservation;
@@ -70,6 +77,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -348,11 +356,130 @@ final class SourceSelectedReadsTlsTest {
         }
     }
 
+    @Test
+    void exactCatalogAclReadVerifiesCutGrantsAndFailsClosedOnUnavailableOrTampered() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT,
+                    "lake", "raw", "events");
+            var verified = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readCatalogAcl("tenant-a", "alice", Optional.of(check), OptionalLong.of(2),
+                            deadline, workflow(deadline)));
+            var observation = verified.observation();
+            assertEquals("tenant-a", observation.tenant());
+            assertEquals("alice", observation.principal());
+            assertEquals(2, observation.authorizationRevision());
+            assertEquals(8, observation.appliedRevision());
+            assertTrue(observation.canSelectTable("lake", "raw", "events"));
+            assertFalse(observation.canAccessCatalog("lake"),
+                    "table SELECT grant never satisfies catalog SELECT");
+            assertFalse(observation.visibleCatalogNames().contains("lake"));
+            assertTrue(observation.catalogVisibleToTenant("lake"));
+            assertEquals(2, f.service.lastCatalogAcl.getExpectedAuthorizationRevision());
+            assertTrue(observation.checked() && observation.authorized());
+
+            // Full effective ACL view without a single target check.
+            var view = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readCatalogAcl("tenant-a", "alice", Optional.empty(), OptionalLong.empty(),
+                            deadline, workflow(deadline)));
+            assertFalse(view.observation().checked());
+            assertFalse(view.observation().authorized());
+
+            f.service.mode = 40;
+            var denied = assertInstanceOf(SourceCatalogAuthorityClient.Unavailable.class,
+                    client.readCatalogAcl("tenant-a", "alice", Optional.empty(), OptionalLong.empty(),
+                            deadline, workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+            f.service.mode = 41;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> client.readCatalogAcl("tenant-a", "alice", Optional.empty(),
+                            OptionalLong.empty(), deadline, workflow(deadline))).getStatus().getCode());
+            for (int mode : List.of(42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52)) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readCatalogAcl("tenant-a", "alice", Optional.of(check),
+                                OptionalLong.of(2), deadline, workflow(deadline))).getStatus().getCode(),
+                        "mode " + mode);
+            }
+        }
+    }
+
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile int mode;
         volatile int subjectMode, subjectWrites, subjectReads;
         volatile String subjectExpected;
         volatile SourceAuthorityMutationRequest lastSubject;
+        volatile ReadSourceCatalogAclRequest lastCatalogAcl;
+
+        @Override
+        public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
+                StreamObserver<ReadSourceCatalogAclResponse> out) {
+            lastCatalogAcl = request;
+            if (mode == 40) {
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
+            if (mode == 41) {
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            Instant now = Instant.now().minusMillis(10);
+            boolean checked = request.getPrivilege() != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED;
+            var grant = SourceCatalogAclGrant.newBuilder().setId(11).setPrivilege("SELECT").setObjectType("TABLE")
+                    .setCatalog("lake").setSchema("raw").setTable("events").setGrantedAt(at(now));
+            if (mode == 47) {
+                var duplicate = grant.clone();
+                var role = SourceCatalogAclRole.newBuilder().setRole("reader")
+                        .addGrants(grant).addGrants(duplicate.setPrivilege("SHOW_COLUMNS"));
+                var observation = catalogAclObservation(request, now, checked, "reader", List.of(role.build()));
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setObservation(observation.build()).build());
+                out.onCompleted();
+                return;
+            }
+            var role = SourceCatalogAclRole.newBuilder().setRole("reader").addGrants(grant);
+            var roleList = List.of(role.build());
+            var observation = catalogAclObservation(request, now, checked,
+                    mode == 48 ? "other" : "reader", roleList);
+            if (mode == 42) observation.setTenant("foreign");
+            if (mode == 43) observation.setRoute(request.getRoute().toBuilder()
+                    .setClusterIncarnation(ByteString.copyFromUtf8("foreign")));
+            if (mode == 44) observation.setObservationExpiresAt(at(now.minusSeconds(1)));
+            if (mode == 45) observation.setObservationExpiresAt(at(now.plusSeconds(6)));
+            if (mode == 46) observation.setAuthorizationRevision(0);
+            if (mode == 49) observation.setTenantActive(false);
+            if (mode == 50) observation.setChecked(false);
+            if (mode == 51) {
+                observation.setAuthorized(true).clearRoleGrants().addRoleGrants(
+                        SourceCatalogAclRole.newBuilder().setRole("reader")
+                                .addGrants(grant.setTable("other")));
+            }
+            if (mode == 52) observation.clearCatalogs();
+            out.onNext(ReadSourceCatalogAclResponse.newBuilder().setObservation(observation.build()).build());
+            out.onCompleted();
+        }
+
+        private SourceCatalogAclObservation.Builder catalogAclObservation(ReadSourceCatalogAclRequest request,
+                Instant now, boolean checked, String roleName, List<SourceCatalogAclRole> roles) {
+            boolean authorized = checked && request.getCatalog().equals("lake")
+                    && request.getSchema().equals("raw") && request.getTable().equals("events");
+            return SourceCatalogAclObservation.newBuilder().setRoute(request.getRoute()).setApplied(log())
+                    .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
+                    .setAuthorizationRevision(2).setTenant(request.getTenant())
+                    .setPrincipal(request.getPrincipal()).setTenantActive(true)
+                    .addAllowedCatalogs("lake").addAllowedSchemas("raw")
+                    .setMembershipRole("member").addDirectRoles(roleName)
+                    .addAllRoleGrants(roles)
+                    .addCatalogs(SourceCatalogAclCatalog.newBuilder().setCatalogName("lake")
+                            .setCatalogIncarnation("inc").setDescriptorRevision(7)
+                            .setDescriptorSha256(bytes("aa".repeat(32))).setProvider("lance")
+                            .setCatalogType("CONNECTOR").setCatalogState("ACTIVE")
+                            .setDeploymentUse("SERVING").addAllowedTenants("tenant-a"))
+                    .setChecked(checked).setAuthorized(authorized);
+        }
         @Override
         public void resolveSourceAuthority(org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest request,
                 StreamObserver<org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse> out) {

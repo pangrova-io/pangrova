@@ -328,6 +328,29 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
  Selected(SelectedSqlSessionObservation),
  Cold{route:MetaScopeRoute,intent:OriginalSqlSessionRead,operation_id:Vec<u8>},
 }
+#[derive(Clone,Debug)]
+pub struct CatalogAclReadObservation{
+ pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub expires_at:InstantValue,
+ pub value:meta_state_machine::EffectiveCatalogAcl,
+}
+/// Exact current catalog/ACL observation for one authenticated Coordinator
+/// actor and selected source snapshot. The authenticated TLS certificate is the
+/// only actor identity; tenant/principal are SQL session values, never actor
+/// credentials. Missing/inactive membership or stale ACL revision is denied.
+pub(crate) async fn read_catalog_acl(root:&ActualRaft,route:MetaScopeRoute,tenant:String,principal:String,
+ check:Option<meta_state_machine::CatalogAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],
+ deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+  let(target,_,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let Some(value)=meta_state_machine::read_catalog_acl(view,selected.generation,applied,&target,&tenant,&principal,check.as_ref(),expected_authorization_revision,&transport_actor,observed,membership,inner.apply_limits)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
+  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
+  Ok(Ok(CatalogAclReadObservation{route:target,applied,observed,expires_at,value}))
+ }).await?;
+ Ok(cut.value)
+}
 pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSqlSessionReadOutcome,ReadFailure>{
  use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{

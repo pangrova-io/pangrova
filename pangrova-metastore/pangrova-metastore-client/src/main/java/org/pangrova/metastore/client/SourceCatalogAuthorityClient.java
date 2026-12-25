@@ -19,6 +19,9 @@ import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse;
+import org.pangrova.protocol.meta.v1.SourceMetadataPrivilege;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
@@ -36,6 +39,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -52,10 +56,16 @@ public final class SourceCatalogAuthorityClient {
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
                     ResolveSourceAuthorityResponse.parser(), MAX_FRAME);
     private static final int MAX_READ_FRAME = 16 * 1024;
+    private static final int MAX_CATALOG_ACL_FRAME = 4 * 1024 * 1024;
+    private static final int MAX_CATALOG_ACL_REQUEST = 16 * 1024;
     private static final long MAX_CONFIG_BYTES = 4 * 1024 * 1024;
     private static final MethodDescriptor<ReadCatalogConfigTransferRequest, ReadCatalogConfigTransferResponse> READ =
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadCatalogConfigTransferMethod(),
                     ReadCatalogConfigTransferResponse.parser(), MAX_READ_FRAME);
+    private static final MethodDescriptor<ReadSourceCatalogAclRequest, ReadSourceCatalogAclResponse>
+            READ_CATALOG_ACL = MetaWireCodec.strict(
+                    SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
+                    ReadSourceCatalogAclResponse.parser(), MAX_CATALOG_ACL_FRAME);
     private final Channel channel;
     private final ReadRoute route;
 
@@ -85,6 +95,24 @@ public final class SourceCatalogAuthorityClient {
     public sealed interface MutationResult permits Committed, Entered, Unavailable {}
 
     public sealed interface ResolutionResult permits Committed, Missing, Unavailable {}
+
+    public sealed interface CatalogAclResult permits VerifiedCatalogAcl, Unavailable {}
+
+    /** Verified exact effective catalog/ACL observation for metadata queries. */
+    public static final class VerifiedCatalogAcl implements CatalogAclResult {
+        private final SourceCatalogAclView.Observation observation;
+        private final MetaCallDeadline workflow;
+
+        private VerifiedCatalogAcl(SourceCatalogAclView.Observation observation,
+                MetaCallDeadline workflow) {
+            this.observation = observation;
+            this.workflow = workflow;
+        }
+
+        public SourceCatalogAclView.Observation observation() { return observation; }
+
+        public void requireLive() { workflow.requireLive(); }
+    }
 
     /** Durable original outcome, including replay. This result never grants a fresh provider START. */
     public record Committed(SourceAuthorityMutationReceipt receipt) implements MutationResult, ResolutionResult {}
@@ -121,7 +149,7 @@ public final class SourceCatalogAuthorityClient {
     public record Missing(SourceAuthorityMissing observation) implements ResolutionResult {}
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
-            implements MutationResult, ResolutionResult, TransferRead {}
+            implements MutationResult, ResolutionResult, TransferRead, CatalogAclResult {}
 
     /** Perform the exact original action without automatically retrying an uncertain result. */
     public MutationResult mutate(DraftIntent original, String subject, CatalogAction action,
@@ -213,6 +241,74 @@ public final class SourceCatalogAuthorityClient {
         if (!response.hasObservation()) throw invalid("Missing original catalog transfer observation");
         return requireTransfer(original, action, response.getObservation(), statusDeadline, purpose,
                 expectedPolicySha256, expectedAcceptanceSha256, workflow);
+    }
+
+    /**
+     * Read the exact current effective catalog/ACL view for one SQL session
+     * tenant/principal. The selected mTLS actor is the only caller identity;
+     * unavailable or denied authority is never an empty or permissive view.
+     */
+    public CatalogAclResult readCatalogAcl(String tenant, String principal,
+            Optional<SourceCatalogAclView.Check> check, OptionalLong expectedAuthorizationRevision,
+            Instant absoluteDeadline, MetaCallDeadline workflow) {
+        SourceCatalogAclView.requireText(tenant, "tenant", 1024);
+        SourceCatalogAclView.requireText(principal, "principal", 1024);
+        Objects.requireNonNull(check, "check");
+        Objects.requireNonNull(expectedAuthorizationRevision, "expectedAuthorizationRevision");
+        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
+        Objects.requireNonNull(workflow, "workflow");
+        if (expectedAuthorizationRevision.isPresent() && expectedAuthorizationRevision.getAsLong() <= 0) {
+            throw new IllegalArgumentException("Invalid expected authorization revision");
+        }
+        workflow.limit(absoluteDeadline);
+        var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setTenant(tenant)
+                .setPrincipal(principal).setAbsoluteDeadline(instant(absoluteDeadline));
+        if (check.isPresent()) {
+            var selected = check.orElseThrow();
+            builder.setPrivilege(protoPrivilege(selected.privilege())).setCatalog(selected.catalog());
+            if (selected.schema() != null) builder.setSchema(selected.schema());
+            if (selected.table() != null) builder.setTable(selected.table());
+        }
+        if (expectedAuthorizationRevision.isPresent()) {
+            builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
+        }
+        var request = builder.build();
+        if (request.getSerializedSize() > MAX_CATALOG_ACL_REQUEST) {
+            throw new IllegalArgumentException("Effective catalog ACL request exceeds bounded frame");
+        }
+        var response = unary(READ_CATALOG_ACL, request, workflow);
+        if (response.hasUnavailable()) return unavailable(response.getUnavailable());
+        if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
+                || !value.hasObservationExpiresAt()) {
+            throw invalid("Incomplete effective catalog ACL observation");
+        }
+        Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
+                value.getApplied(), value.getObservedAt(), absoluteDeadline);
+        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
+                || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
+            throw invalid("Invalid effective catalog ACL observation lifetime");
+        }
+        try {
+            var observation = SourceCatalogAclView.decode(value, tenant, principal,
+                    check.orElse(null));
+            workflow.limit(expires);
+            return new VerifiedCatalogAcl(observation, workflow);
+        } catch (IllegalArgumentException malformed) {
+            throw Status.DATA_LOSS.withDescription("Malformed effective catalog ACL observation")
+                    .withCause(malformed).asRuntimeException();
+        }
+    }
+
+    private static SourceMetadataPrivilege protoPrivilege(SourceCatalogAclView.Privilege privilege) {
+        return switch (privilege) {
+            case SELECT -> SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SELECT;
+            case SHOW_SCHEMAS -> SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS;
+            case SHOW_TABLES -> SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SHOW_TABLES;
+            case SHOW_COLUMNS -> SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS;
+        };
     }
 
     private VerifiedTransfer requireTransfer(DraftIntent original, CatalogAction action,

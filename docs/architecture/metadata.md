@@ -80,6 +80,42 @@ root obtains the exact current provider proof without caller-supplied
 internal evidence; a missing or unhealthy provider remains unavailable.
 
 
+### Meta catalog/ACL metadata authority
+
+In explicit Meta mode the Coordinator uses the Rust MetaServer SourceAuthority
+catalog/ACL read (`SourceAuthorityService.ReadSourceCatalogAcl`) as the only
+authority for SQL metadata visibility. The typed request carries the exact
+selected source route, the authenticated session tenant and principal, an
+optional target `SELECT`/`SHOW_SCHEMAS`/`SHOW_TABLES`/`SHOW_COLUMNS` check and
+an optional expected authorization revision. On the selected committed
+SourceAuthority snapshot the server verifies the enrolled active Coordinator TLS
+actor and current route, the active tenant authority, exact tenant membership,
+non-empty direct roles, complete role-grant rows and the present monotonic
+authorization revision. It returns that effective ACL view together with the
+tenant-filtered current serving catalog roster; missing/inactive tenant or
+membership, missing role grants, a stale expected revision, a foreign scope or a
+wrong/inactive actor is denied. An explicit target check applies the original
+`OWNER`/`ALL`/specific privilege hierarchy and wildcard object coverage; a shape
+that does not match the selected privilege (for example `SHOW_TABLES` on a table
+target) is never authorized.
+
+`SHOW CATALOGS`, `SHOW SCHEMAS`, `SHOW TABLES` and `DESCRIBE CATALOG` in Meta
+mode consume one fresh observation each and filter using the returned effective
+ACL grants: catalogs require catalog `SELECT`, schemas use schema `SELECT`,
+tables use table `SELECT`, and tenant catalog/schema allowlists are enforced.
+The remote catalog response must match the installed verified
+`MetaCatalogDeploymentProjection` identity (name, incarnation, revision,
+provider, type, state, deployment use and allowed tenants), so a stale baseline
+projection fails closed instead of serving stale visibility. An unavailable,
+denied, expired or malformed Meta authority fails the metadata query without a
+PostgreSQL/JDBC grant lookup or local catalog fallback. `DESCRIBE TABLE` and
+table-control listings also recheck the Meta visibility decision while their
+existing configured authority continues to evaluate row/column policies and
+other SQL objects. REST catalog DDL, DML and row/column policy evaluation remain
+on their existing configured authority; the catalog/ACL protocol currently
+models the four SQL metadata visibility privileges above rather than policy
+masks or DDL grants.
+
 The historical generic object-dependency graph (metadata relation service,
 catalog dependency store, and optional maintenance lineage adapter) has been
 retired: it had no production entry point or bootstrap registration, and its V9

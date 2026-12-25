@@ -96,8 +96,8 @@ pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualification
 pub mod query_journal_read;
 pub(crate) mod source_authority_read;
 pub use source_authority_read::worker_execution_authority_raft::WorkerExecutionAuthorityObservation;
-pub use meta_state_machine::WorkerExecutionProofIntent;
-pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,OriginalSqlSessionRead,SelectedSqlSessionObservation};
+pub use meta_state_machine::{WorkerExecutionProofIntent,CatalogAclCheck,EffectiveCatalogAcl};
+pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,OriginalSqlSessionRead,SelectedSqlSessionObservation,CatalogAclReadObservation};
 
 pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};
 pub use root_snapshot_slot_read::{RootSnapshotPendingAttempt,RootSnapshotSlot,RootSnapshotSlotObservation,RootSnapshotSlotVersion,RootSnapshotVersionDetails};
@@ -105,6 +105,7 @@ pub use root_snapshot_slot_read::{RootSnapshotPendingAttempt,RootSnapshotSlot,Ro
 #[cfg(test)] mod archive_positive_native_qualification;
 #[cfg(test)] mod scoped_archive_qualification;
 #[cfg(test)] mod source_archive_qualification;
+#[cfg(test)] mod source_catalog_acl_qualification;
 
 pub(crate) mod directory_route_read;
 pub use directory_route_read::ResolvedScopeRoute;

@@ -2853,6 +2853,82 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "ReadSourceCatalogAclRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "privilege" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceMetadataPrivilege" json_name: "privilege" }
+    field { name: "catalog" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "schema" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "expected_authorization_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "expectedAuthorizationRevision" proto3_optional: true }
+    oneof_decl { name: "_expected_authorization_revision" }
+  }
+  message_type {
+    name: "SourceCatalogAclGrant"
+    field { name: "id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "id" }
+    field { name: "privilege" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privilege" }
+    field { name: "object_type" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "objectType" }
+    field { name: "catalog" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "catalog" proto3_optional: true }
+    field { name: "schema" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "schema" proto3_optional: true }
+    field { name: "table" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "table" proto3_optional: true }
+    field { name: "column" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 3 json_name: "column" proto3_optional: true }
+    field { name: "with_grant_option" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "withGrantOption" }
+    field { name: "cascade_revoke" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "cascadeRevoke" }
+    field { name: "granted_by" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 4 json_name: "grantedBy" proto3_optional: true }
+    field { name: "granted_at" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "grantedAt" }
+    field { name: "parent_grant_id" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 5 json_name: "parentGrantId" proto3_optional: true }
+    oneof_decl { name: "_catalog" }
+    oneof_decl { name: "_schema" }
+    oneof_decl { name: "_table" }
+    oneof_decl { name: "_column" }
+    oneof_decl { name: "_granted_by" }
+    oneof_decl { name: "_parent_grant_id" }
+  }
+  message_type {
+    name: "SourceCatalogAclRole"
+    field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "role" }
+    field { name: "grants" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclGrant" json_name: "grants" }
+  }
+  message_type {
+    name: "SourceCatalogAclCatalog"
+    field { name: "catalog_name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogName" }
+    field { name: "catalog_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "descriptor_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "descriptorRevision" }
+    field { name: "descriptor_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "descriptorSha256" }
+    field { name: "provider" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "provider" }
+    field { name: "catalog_type" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogType" }
+    field { name: "catalog_state" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogState" }
+    field { name: "deployment_use" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deploymentUse" }
+    field { name: "allowed_tenants" number: 9 label: LABEL_REPEATED type: TYPE_STRING json_name: "allowedTenants" }
+  }
+  message_type {
+    name: "SourceCatalogAclObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "authorization_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "tenant" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "tenant_active" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "tenantActive" }
+    field { name: "allowed_catalogs" number: 9 label: LABEL_REPEATED type: TYPE_STRING json_name: "allowedCatalogs" }
+    field { name: "allowed_schemas" number: 10 label: LABEL_REPEATED type: TYPE_STRING json_name: "allowedSchemas" }
+    field { name: "membership_role" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "membershipRole" }
+    field { name: "direct_roles" number: 12 label: LABEL_REPEATED type: TYPE_STRING json_name: "directRoles" }
+    field { name: "role_grants" number: 13 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclRole" json_name: "roleGrants" }
+    field { name: "catalogs" number: 14 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclCatalog" json_name: "catalogs" }
+    field { name: "checked" number: 15 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "checked" }
+    field { name: "authorized" number: 16 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "authorized" }
+  }
+  message_type {
+    name: "ReadSourceCatalogAclResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "JournalQualifyProviderIntent"
     field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
   }
@@ -3629,6 +3705,14 @@ file {
     value { name: "SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED" number: 6 }
   }
   enum_type {
+    name: "SourceMetadataPrivilege"
+    value { name: "SOURCE_METADATA_PRIVILEGE_UNSPECIFIED" number: 0 }
+    value { name: "SOURCE_METADATA_PRIVILEGE_SELECT" number: 1 }
+    value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS" number: 2 }
+    value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_TABLES" number: 3 }
+    value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS" number: 4 }
+  }
+  enum_type {
     name: "QueryJournalAction"
     value { name: "QUERY_JOURNAL_ACTION_UNSPECIFIED" number: 0 }
     value { name: "QUERY_JOURNAL_ACTION_QUALIFY_PROVIDER" number: 1 }
@@ -3793,6 +3877,7 @@ file {
     method { name: "ReadSourceQueryAdmission" input_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse" }
     method { name: "ReadCurrentSourceActor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse" }
     method { name: "ReadSourceSqlSession" input_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse" }
+    method { name: "ReadSourceCatalogAcl" input_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse" }
     method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
   }
   service {

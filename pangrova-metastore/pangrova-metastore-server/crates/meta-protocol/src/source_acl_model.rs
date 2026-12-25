@@ -94,12 +94,19 @@ impl OriginalGrant{
         v.append(&mut Vec::new())?;Ok(v)
     }
     fn implies_insert(&self)->bool{matches!(self.privilege.as_str(),"INSERT"|"ALL"|"OWNER")}
+    fn implies(&self,required:&str)->bool{
+        PRIVILEGES.contains(&required)
+            &&(self.privilege==required||self.privilege=="OWNER"||(self.privilege=="ALL"&&required!="OWNER"))
+    }
     fn column_scoped(&self)->bool{self.column.as_deref().is_some_and(|c|c!="*")}
-    fn covers_table(&self,t:&TableIdentity)->bool{
-        // Original PrivilegeGrant.coversTable for known registered table
-        // object types; no storage profile, model, Volume or Stage coverage.
+    fn covers_scope(&self,catalog:Option<&str>,schema:Option<&str>,table:Option<&str>)->bool{
+        // Original PrivilegeGrant.coversTable for known registered catalog,
+        // schema or table object types; no storage profile, model, Volume or Stage coverage.
         !self.column_scoped()&&matches!(self.object_type.as_str(),"CATALOG"|"SCHEMA"|"TABLE")
-            &&matches_wild(&self.catalog,&t.catalog)&&matches_wild(&self.schema,&t.schema)&&matches_wild(&self.table,&t.table)
+            &&matches_scope(&self.catalog,catalog)&&matches_scope(&self.schema,schema)&&matches_scope(&self.table,table)
+    }
+    fn covers_table(&self,t:&TableIdentity)->bool{
+        self.covers_scope(Some(&t.catalog),Some(&t.schema),Some(&t.table))
     }
     fn exact_revoke_target(&self,t:&TableIdentity)->bool{
         self.privilege=="INSERT"&&self.object_type=="TABLE"&&self.catalog.as_deref()==Some(&t.catalog)
@@ -108,6 +115,13 @@ impl OriginalGrant{
 }
 fn matches_wild(pattern:&Option<String>,value:&str)->bool{
     pattern.as_deref().is_none_or(|p|p=="*"||p==value)
+}
+fn matches_scope(pattern:&Option<String>,value:Option<&str>)->bool{
+    match (pattern.as_deref(),value){
+        (None,_)|(Some("*"),_)=>true,
+        (Some(p),Some(v))=>p==v,
+        (Some(_),None)=>false,
+    }
 }
 /// Canonical complete current original grant roster of this existing role.
 /// Its empty roster is explicit; a missing role is not evidence of emptiness.
@@ -202,21 +216,59 @@ pub struct CurrentAcl<'a>{
     pub tenant:&'a TenantAuthority,pub membership:&'a TenantMembership,
     pub direct_roles:&'a DirectRoleAssignments,pub role_grants:&'a [&'a RoleGrants],
 }
+fn object_text(s:&str)->Result<(),CodecError>{
+    string(&mut Vec::new(),s)?;if s.is_empty()||s=="*"{return Err(CodecError::Bounds);}Ok(())
+}
 impl CurrentAcl<'_>{
-    fn require_roles(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
-        t.append(&mut Vec::new())?;
+    /// Validates one active tenant/principal membership and its complete direct
+    /// role roster in the same pinned selected view. No implicit role, wildcard
+    /// tenant or missing role-grants row is admitted.
+    pub fn require_active(&self,principal:&str,tenant:&str)->Result<(),CodecError>{
         AclCell::Tenant(self.tenant.clone()).payload()?;AclCell::Membership(self.membership.clone()).payload()?;
         AclCell::DirectRoles(self.direct_roles.clone()).payload()?;
-        if !self.tenant.active||self.tenant.tenant!=t.tenant||self.membership.tenant!=t.tenant||self.membership.principal!=principal
+        if !self.tenant.active||self.tenant.tenant!=tenant||self.membership.tenant!=tenant||self.membership.principal!=principal
             ||self.direct_roles.principal!=principal||self.direct_roles.roles.is_empty()
-            ||(!self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.contains(&t.catalog))
-            ||(!self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.contains(&t.schema))
             ||self.role_grants.len()!=self.direct_roles.roles.len(){return Err(CodecError::Inconsistent);}
         let mut ids=BTreeSet::new();
         for (role,grants) in self.direct_roles.roles.iter().zip(self.role_grants){
             if role!=&grants.role{return Err(CodecError::Inconsistent);}
             grants.append(&mut Vec::new())?;
             if grants.grants.iter().any(|g|!ids.insert(g.id)){return Err(CodecError::Inconsistent);}
+        }Ok(())
+    }
+    fn require_roles(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
+        t.append(&mut Vec::new())?;
+        self.require_active(principal,&t.tenant)?;
+        if (!self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.contains(&t.catalog))
+            ||(!self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.contains(&t.schema)){
+            return Err(CodecError::Inconsistent);
+        }Ok(())
+    }
+    /// Effective catalog/schema/table visibility decision for SQL metadata queries.
+    /// Uses exactly the original privilege hierarchy and wildcard coverage rules,
+    /// with the tenant catalog/schema allowlists applied to the selected target.
+    pub fn require_metadata(&self,principal:&str,tenant:&str,catalog:&str,schema:Option<&str>,table:Option<&str>,privilege:&str)->Result<(),CodecError>{
+        if !matches!(privilege,"SELECT"|"SHOW_SCHEMAS"|"SHOW_TABLES"|"SHOW_COLUMNS"){return Err(CodecError::Kind);}
+        object_text(catalog)?;if let Some(s)=schema{object_text(s)?;}if let Some(t)=table{object_text(t)?;}
+        if table.is_some()&&schema.is_none(){return Err(CodecError::Inconsistent);}
+        let shape_ok=match privilege{
+            "SHOW_SCHEMAS"=>schema.is_none()&&table.is_none(),
+            "SHOW_TABLES"=>schema.is_some()&&table.is_none(),
+            "SHOW_COLUMNS"=>schema.is_some()&&table.is_some(),
+            _=>true,
+        };
+        if !shape_ok{return Err(CodecError::Kind);}
+        self.require_active(principal,tenant)?;
+        if !self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.contains(&catalog.to_owned()){
+            return Err(CodecError::Inconsistent);
+        }
+        if let Some(schema)=schema{
+            if !self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.contains(&schema.to_owned()){
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies(privilege)&&g.covers_scope(Some(catalog),schema,table)){
+            return Err(CodecError::Inconsistent);
         }Ok(())
     }
     /// First catalog DDL tranche: actual original catalog-level grant

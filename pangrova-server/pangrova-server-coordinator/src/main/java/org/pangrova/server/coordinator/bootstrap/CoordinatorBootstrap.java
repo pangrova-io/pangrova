@@ -459,6 +459,7 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
+            query.configureMetaCatalogAuthority(new CoordinatorMetaCatalogAuthority(metaRuntime));
             var anchors = (java.util.function.Function<String,
                     java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>>) executionId ->
                     executionAuthority.backend().current(executionId);

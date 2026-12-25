@@ -44,6 +44,19 @@ final class SourceAuthorityChecks {
         return observed;
     }
 
+    /** Exact current selected read cut without a single cell revision. */
+    static Instant requireReadCut(ReadRoute expected, ReadRoute actual, RaftLogId applied,
+            AnchorInstant observedAt, Instant deadline) {
+        Instant observed = CurrentAnchorReplyCodec.decodeInstant(observedAt);
+        if (!actual.equals(expected) || !applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex()
+                || applied.getIndex() == 0
+                || Long.compareUnsigned(applied.getIndex(), expected.getDirectoryRevision()) < 0
+                || !observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
+            throw invalid("Wrong selected current source read cut");
+        }
+        return observed;
+    }
+
     static String digest(ByteString value) {
         String hex = HexFormat.of().formatHex(value.toByteArray());
         SourceCatalogIntentCodec.digestBytes(hex);

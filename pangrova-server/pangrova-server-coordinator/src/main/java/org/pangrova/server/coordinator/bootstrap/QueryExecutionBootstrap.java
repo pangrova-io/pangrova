@@ -110,6 +110,16 @@ final class QueryExecutionBootstrap {
     private ShuffleCoordinatorSession shuffleSession;
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
+    private org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority;
+
+    /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
+    void configureMetaCatalogAuthority(
+            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority) {
+        if (metaCatalogAuthority != null || metadataFactory != null) {
+            throw new IllegalStateException("Meta catalog metadata authority is already configured");
+        }
+        metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
+    }
     private WorkerManager workerManager;
     private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory metadataFactory;
     private SqlCompiler compiler;
@@ -311,7 +321,10 @@ final class QueryExecutionBootstrap {
                     new org.pangrova.metadata.security.TableControlColumnMaskStore(
                             catalog.tableGovernance(), new JdbcColumnMaskStore(metadataDataSource)));
         }
-        var showDescribeExecutor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog);
+        var showDescribeExecutor = metaCatalogAuthority == null
+                ? new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog)
+                : new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(
+                        catalog, null, metaCatalogAuthority);
         var maintenancePolicyService =
                 catalog.tableMaintenance();
         var controlledMaintenance = moduleBootstrap != null

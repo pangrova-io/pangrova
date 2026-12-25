@@ -2026,6 +2026,9 @@ service SourceAuthorityService {
   rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
   rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
   rpc ReadSourceSqlSession(ReadSourceSqlSessionRequest) returns (ReadSourceSqlSessionResponse);
+  // Exact current effective catalog/ACL view for one authenticated tenant/principal.
+  // This read never grants a mutation, provider START or ACL/role change.
+  rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
@@ -2384,6 +2387,82 @@ message ReadSourceSqlSessionResponse {
     SourceSqlSessionObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
     SourceSqlSessionRejected rejected = 3;
+  }
+}
+
+// Current catalog/ACL observation for SQL metadata queries. The server selects
+// the exact committed source generation, active tenant membership, complete
+// direct-role grants and authorization revision; the caller supplies no actor,
+// observed clock, activation, role or grant.
+enum SourceMetadataPrivilege {
+  SOURCE_METADATA_PRIVILEGE_UNSPECIFIED = 0; // no single target check; effective ACL/list view only
+  SOURCE_METADATA_PRIVILEGE_SELECT = 1;
+  SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS = 2;
+  SOURCE_METADATA_PRIVILEGE_SHOW_TABLES = 3;
+  SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS = 4;
+}
+message ReadSourceCatalogAclRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  AnchorInstant absolute_deadline = 4;
+  SourceMetadataPrivilege privilege = 5;
+  string catalog = 6;
+  string schema = 7;
+  string table = 8;
+  optional uint64 expected_authorization_revision = 9;
+}
+message SourceCatalogAclGrant {
+  uint64 id = 1;
+  string privilege = 2;
+  string object_type = 3;
+  optional string catalog = 4;
+  optional string schema = 5;
+  optional string table = 6;
+  optional string column = 7;
+  bool with_grant_option = 8;
+  bool cascade_revoke = 9;
+  optional string granted_by = 10;
+  AnchorInstant granted_at = 11;
+  optional uint64 parent_grant_id = 12;
+}
+message SourceCatalogAclRole {
+  string role = 1;
+  repeated SourceCatalogAclGrant grants = 2;
+}
+message SourceCatalogAclCatalog {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  string provider = 5;
+  string catalog_type = 6;
+  string catalog_state = 7;
+  string deployment_use = 8;
+  repeated string allowed_tenants = 9;
+}
+message SourceCatalogAclObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  string tenant = 6;
+  string principal = 7;
+  bool tenant_active = 8;
+  repeated string allowed_catalogs = 9;
+  repeated string allowed_schemas = 10;
+  string membership_role = 11;
+  repeated string direct_roles = 12;
+  repeated SourceCatalogAclRole role_grants = 13;
+  repeated SourceCatalogAclCatalog catalogs = 14;
+  bool checked = 15;
+  bool authorized = 16;
+}
+message ReadSourceCatalogAclResponse {
+  oneof result {
+    SourceCatalogAclObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
   }
 }
 

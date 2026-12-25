@@ -138,6 +138,19 @@ final class QueryBootstrap {
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
+    private org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority;
+
+    void configureMetaCatalogAuthority(
+            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority) {
+        if (metaCatalogAuthority != null || queryManager != null) {
+            throw new IllegalStateException("Meta catalog metadata authority must be bound before query startup");
+        }
+        metaCatalogAuthority = java.util.Objects.requireNonNull(authority, "authority");
+    }
+
+    org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority() {
+        return metaCatalogAuthority;
+    }
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
         if (metaSqlSessionStore != null || sqlSessions != null) {
@@ -790,6 +803,9 @@ final class QueryBootstrap {
                 embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        if (metaCatalogAuthority != null) {
+            queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority);
+        }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);
         }

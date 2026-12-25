@@ -23,7 +23,7 @@ public final class ShowCatalogsTask implements MetadataTask<ShowCatalogsStatemen
 
     @Override
     public StatementResult execute(ShowCatalogsStatement statement, StatementExecutionContext context) {
-        List<TypedRow> rows = executor.executeShowCatalogs();
+        List<TypedRow> rows = executor.executeShowCatalogs(context.session());
         return new StatementResult(rows, List.of("catalog_name"), null, StatementCategory.SHOW);
     }
 }

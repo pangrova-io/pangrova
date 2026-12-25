@@ -471,6 +471,74 @@ pub fn read_source_sql_session(
  if selected.exhausted{return Ok(Unavailable)}
  Ok(observation)
 }
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CatalogAclCheck{pub privilege:String,pub catalog:String,pub schema:Option<String>,pub table:Option<String>}
+/// Complete effective ACL and tenant-visible current catalog view for one
+/// selected SourceAuthority snapshot. No copy is cached across reads.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct EffectiveCatalogAcl{
+ pub tenant:TenantAuthority,pub membership:TenantMembership,pub direct_roles:DirectRoleAssignments,
+ pub role_grants:Vec<RoleGrants>,pub authorization_revision:u64,pub catalogs:Vec<catalog::CatalogDescriptor>,
+ pub checked:bool,pub authorized:bool,
+}
+/// Exact current tenant ACL view on one pinned selected source snapshot.
+/// A missing/inactive tenant or membership, absent direct roles/role grants,
+/// missing authorization revision or stale expected revision is denied (None).
+/// Catalog rows are tenant-filtered only when the complete canonical roster
+/// validates through the committed source domain budget.
+pub fn read_catalog_acl(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,
+ tenant:&str,principal:&str,check:Option<&CatalogAclCheck>,expected_authorization_revision:Option<u64>,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,
+)->io::Result<Option<EffectiveCatalogAcl>>{
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,
+  max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+  exhausted:false,membership,applied};
+ if !selected.require_transport_subject(&RootActorRole::Coordinator,transport.certificate_sha256,None,transport,target,applied)?{
+  return Ok(None);
+ }
+ let Some((current,_))=selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{return Ok(None)};
+ if &current!=target{return Ok(None)}
+ let Some(raw)=selected.get(state_model::clock_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
+ let(rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,selected.previous)?;
+ if now<floor{return Ok(None)}
+ let Some(AclCell::Tenant(t))=selected.acl(AclIdentity::Tenant(tenant.to_owned()))?else{return Ok(None)};
+ if t.tenant!=tenant||!t.active{return Ok(None)}
+ let Some(AclCell::Membership(m))=selected.acl(AclIdentity::Membership(tenant.to_owned(),principal.to_owned()))?else{return Ok(None)};
+ let Some(AclCell::DirectRoles(d))=selected.acl(AclIdentity::DirectRoles(principal.to_owned()))?else{return Ok(None)};
+ if d.roles.is_empty(){return Ok(None)}
+ let mut role_grants=Vec::with_capacity(d.roles.len());
+ for role in &d.roles{
+  let Some(AclCell::RoleGrants(grants))=selected.acl(AclIdentity::RoleGrants(role.clone()))?else{return Ok(None)};
+  role_grants.push(grants);
+ }
+ let Some(AclCell::AuthorizationRevision(authorization_revision))=selected.acl(AclIdentity::AuthorizationRevision)?else{return Ok(None)};
+ if expected_authorization_revision.is_some_and(|expected|expected!=authorization_revision){return Ok(None)}
+ let refs:Vec<&RoleGrants>=role_grants.iter().collect();
+ let acl=CurrentAcl{tenant:&t,membership:&m,direct_roles:&d,role_grants:&refs};
+ if acl.require_active(principal,tenant).is_err(){return Ok(None)}
+ let mut catalogs=Vec::new();
+ let scan=super::catalog_baseline_scan::scan_current_catalogs(view,g,applied,limits.scan_bytes,|descriptor,_record|{
+  if descriptor.deployment_use==catalog::DeploymentUse::Serving
+   &&(descriptor.allowed_tenants.is_empty()||descriptor.allowed_tenants.contains(&tenant.to_owned()))
+   &&(t.allowed_catalogs.is_empty()||t.allowed_catalogs.contains(&descriptor.name)){
+   catalogs.push(descriptor);
+  }
+  Ok(())
+ });
+ match scan{Ok(_)=>{},Err(failure)=>{return Err(failure)}}
+ let checked=check.is_some();
+ let authorized=match check{
+  None=>false,
+  Some(c)=>{
+   let target_present=catalogs.iter().any(|d|d.name==c.catalog);
+   target_present&&acl.require_metadata(principal,tenant,&c.catalog,c.schema.as_deref(),c.table.as_deref(),&c.privilege).is_ok()
+  },
+ };
+ Ok(Some(EffectiveCatalogAcl{tenant:t,membership:m,direct_roles:d,role_grants,
+  authorization_revision,catalogs,checked,authorized}))
+}
 /// Original keyed OPEN lookup. The caller supplies no candidate session UUID
 /// or prior transport deadline. Only an exact original committed receipt
 /// after selected private current issuer/tenant can return the original revision zero.

@@ -83,6 +83,26 @@ baseline contains catalogs, the operator must configure the exact versioned
 catalog config provider route under `meta.catalog-config-provider.storage.*`;
 a missing or unsupported provider fails startup before `MarkReady`.
 
+In explicit Meta mode, SQL metadata visibility (`SHOW CATALOGS`, `SHOW SCHEMAS`,
+`SHOW TABLES` and `DESCRIBE CATALOG`) reads the typed
+`SourceAuthorityService.ReadSourceCatalogAcl` observation on the same selected
+mTLS channel using the authenticated SQL session tenant and principal. The
+server returns the exact committed active tenant membership, direct roles,
+complete role grants, authorization revision and tenant-filtered serving catalog
+roster for the enrolled Coordinator actor; missing or inactive tenant/membership,
+absent role grants, a stale expected authorization revision, a foreign tenant
+scope, an inactive actor or an unavailable authority is denied rather than
+defaulted to empty or allowed. The Coordinator applies the original privilege
+hierarchy and wildcard coverage rules from that snapshot and verifies every
+visible catalog still matches the installed read-only catalog baseline
+projection. These metadata reads never consult PostgreSQL grants and never fall
+back to local catalog names when the Meta authority is unavailable.
+`DESCRIBE TABLE` and table-control listings also enforce the Meta
+visibility decision; their existing configured policy authority still evaluates
+row/column policy and other SQL objects. DML, row filters, column masks and REST
+catalog DDL retain their existing configured authority until their separate Meta
+cutover.
+
 Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
 List projection on a bounded interval and replaces the Coordinator `WorkerManager`
 topology without any registry write. Only Workers with a live Ready lease,

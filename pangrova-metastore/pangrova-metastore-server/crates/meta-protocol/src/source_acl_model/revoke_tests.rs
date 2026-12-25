@@ -42,3 +42,83 @@ fn complete_parent_rosters_preserve_unselected_grants_and_reject_missing_edges()
         assert!(matches!(acl.plan_revoke_insert(actor,&table,&target,&children,&pristine),Err(CodecError::Inconsistent)));
     }
 }
+
+#[test]
+fn metadata_visibility_uses_exact_privilege_hierarchy_wildcards_and_tenant_scope(){
+    let when=InstantValue{epoch_second:1,nano:0};
+    let grant=|id,privilege:&str,object_type:&str,catalog:Option<&str>,schema:Option<&str>,table:Option<&str>,column:Option<&str>|OriginalGrant{
+        id,privilege:privilege.into(),object_type:object_type.into(),catalog:catalog.map(str::to_owned),
+        schema:schema.map(str::to_owned),table:table.map(str::to_owned),column:column.map(str::to_owned),
+        with_grant_option:false,cascade_revoke:false,granted_by:Some("owner".into()),granted_at:when,parent_grant_id:None,
+    };
+    let tenant=TenantAuthority{tenant:"tenant-a".into(),active:true,
+        allowed_catalogs:vec!["lake".into()],allowed_schemas:vec!["raw".into()]};
+    let membership=TenantMembership{tenant:"tenant-a".into(),principal:"alice".into(),role:"member".into()};
+    let direct=DirectRoleAssignments{principal:"alice".into(),roles:vec!["reader".into()]};
+    let role=RoleGrants{role:"reader".into(),grants:vec![
+        grant(1,"SELECT","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+        grant(2,"SHOW_SCHEMAS","CATALOG",Some("lake"),None,None,None),
+        grant(3,"SHOW_TABLES","SCHEMA",Some("lake"),Some("raw"),None,None),
+        grant(4,"SHOW_COLUMNS","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+        grant(5,"INSERT","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+        grant(6,"SELECT","TABLE",Some("lake"),Some("raw"),Some("events"),Some("secret")),
+        grant(7,"SELECT","STORAGE_PROFILE",Some("lake"),Some("raw"),Some("events"),None),
+    ]};
+    let roles=[&role];let acl=CurrentAcl{tenant:&tenant,membership:&membership,direct_roles:&direct,role_grants:&roles};
+    // Table SELECT is exact; catalog/schema SELECT needs wildcard schema/table.
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_ok());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("other"),"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),None,"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",None,None,"SELECT").is_err());
+    // Exact original privileges do not collapse into one another.
+    assert!(acl.require_metadata("alice","tenant-a","lake",None,None,"SHOW_SCHEMAS").is_ok());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),None,"SHOW_TABLES").is_ok());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_COLUMNS").is_ok());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_TABLES").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_SCHEMAS").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_ok());
+    // INSERT grant, column-scoped SELECT and storage-profile grant never satisfy table metadata visibility.
+    let narrow=RoleGrants{role:"reader".into(),grants:vec![
+        grant(1,"INSERT","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+        grant(2,"SELECT","TABLE",Some("lake"),Some("raw"),Some("events"),Some("secret")),
+        grant(3,"SELECT","STORAGE_PROFILE",Some("lake"),Some("raw"),Some("events"),None),
+    ]};
+    let narrow_roles=[&narrow];
+    let narrow_acl=CurrentAcl{tenant:&tenant,membership:&membership,direct_roles:&direct,role_grants:&narrow_roles};
+    assert!(narrow_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    assert!(narrow_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_COLUMNS").is_err());
+    // OWNER and ALL imply every specific metadata privilege; ALL only matches wildcard scope.
+    let wildcard=RoleGrants{role:"reader".into(),grants:vec![
+        grant(1,"ALL","CATALOG",Some("*"),None,None,None),
+    ]};
+    let wildcard_roles=[&wildcard];
+    let all_acl=CurrentAcl{tenant:&tenant,membership:&membership,direct_roles:&direct,role_grants:&wildcard_roles};
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",None,None,"SHOW_SCHEMAS").is_ok());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",Some("raw"),None,"SHOW_TABLES").is_ok());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_COLUMNS").is_ok());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_ok());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SHOW_TABLES").is_err());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",Some("raw"),None,"SHOW_COLUMNS").is_err());
+    assert!(all_acl.require_metadata("alice","tenant-a","lake",None,None,"SELECT").is_ok());
+    // Tenant allowlists and active membership are mandatory; foreign targets never default-allow.
+    assert!(acl.require_metadata("alice","tenant-a","other",Some("raw"),Some("events"),"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("private"),Some("events"),"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-b","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    assert!(acl.require_metadata("bob","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    let mut inactive=tenant.clone();inactive.active=false;
+    let inactive_acl=CurrentAcl{tenant:&inactive,membership:&membership,direct_roles:&direct,role_grants:&roles};
+    assert!(inactive_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    let missing_grants:Vec<&RoleGrants>=vec![];
+    let missing=CurrentAcl{tenant:&tenant,membership:&membership,direct_roles:&direct,role_grants:&missing_grants};
+    assert!(missing.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    let duplicate=RoleGrants{role:"reader".into(),grants:vec![
+        grant(1,"SELECT","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+        grant(1,"SHOW_COLUMNS","TABLE",Some("lake"),Some("raw"),Some("events"),None),
+    ]};
+    let duplicate_roles=[&duplicate];
+    let duplicate_acl=CurrentAcl{tenant:&tenant,membership:&membership,direct_roles:&direct,role_grants:&duplicate_roles};
+    assert!(duplicate_acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("events"),"INSERT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","",Some("raw"),Some("events"),"SELECT").is_err());
+    assert!(acl.require_metadata("alice","tenant-a","lake",Some("raw"),Some("*"),"SELECT").is_err());
+}

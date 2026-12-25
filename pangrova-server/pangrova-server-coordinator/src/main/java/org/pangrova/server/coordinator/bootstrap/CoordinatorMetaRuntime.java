@@ -359,6 +359,14 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return client.sourcePublicationAuthority(sourceRoute);
     }
 
+    /** Selected source catalog/ACL read client on the same authenticated channel. */
+    synchronized org.pangrova.metastore.client.SourceCatalogAuthorityClient sourceCatalogAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.sourceCatalogAuthority(sourceRoute);
+    }
+
     /** Exact Meta client for role-specific external credentials on this selected route. */
     synchronized MetaClient selectedClient() {
         if (closed || retired) {
