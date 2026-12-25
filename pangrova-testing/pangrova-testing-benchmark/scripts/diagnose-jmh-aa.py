@@ -8,6 +8,7 @@ original executable is measured against its own bytes, never against the other.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -242,14 +243,43 @@ def jdk_hashes(java_path):
             ("release", "bin/java", "lib/server/libjvm.so", "lib/modules")}
 
 
-def run(base, candidate, report_path, schedule_path, identity_path, output, cpu, java="java"):
+def guest_runner_identity():
+    spec = importlib.util.spec_from_file_location(
+        "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
+    paired = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(paired)
+    return paired.runner_identity()
+
+
+def verify_diagnostic_guest(report, schedule, original, current, cpu, jars, runner):
+    original_runner = report.get("measurement_runner_sha256")
+    if (not re.fullmatch(r"[a-f0-9]{64}", original_runner or "")
+            or not re.fullmatch(r"[a-f0-9]{64}", runner)
+            or runner == original_runner):
+        raise ValueError("independent guest identity not established")
+    if (original["host"].get("selected_measurement_cpu") != schedule.get("cpu")
+            or current.get("purpose") != "diagnostic_only"
+            or current["host"].get("selected_measurement_cpu") != cpu
+            or cpu not in current["host"].get("collector_affinity", [])
+            or current.get("jdk_file_sha256") != report.get("jdk_file_sha256")
+            or any(current["jars"].get(role + "_sha256") != sha for role, sha in jars.items())):
+        raise ValueError("independent guest input receipt differs")
+    return {"mode": "independent_new_guest", "measurement_runner_sha256": original_runner,
+            "diagnostic_runner_sha256": runner, "measurement_cpu": schedule["cpu"],
+            "diagnostic_cpu": cpu}
+
+
+def run(base, candidate, report_path, schedule_path, identity_path, output, cpu, java="java",
+        *, current_identity_path=None):
     before = digest(report_path)
     schedule_hash = digest(schedule_path)
     identity_hash = digest(identity_path)
     report = read_json(report_path)
     schedule = read_json(schedule_path)
     roster, omitted = selected(report, base, candidate, schedule, schedule_hash)
-    if schedule.get("cpu") != cpu or cpu not in os.sched_getaffinity(0):
+    if cpu not in os.sched_getaffinity(0):
+        raise ValueError("diagnostic CPU unavailable")
+    if current_identity_path is None and schedule.get("cpu") != cpu:
         raise ValueError("original measurement CPU unavailable")
     if output.exists():
         raise ValueError("diagnostic already attempted; no repeat")
@@ -257,9 +287,15 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
     jar_hashes = {"base": digest(base), "candidate": digest(candidate)}
     if (identity.get("purpose") != "diagnostic_only"
             or any(identity["jars"].get(role + "_sha256") != sha for role, sha in jar_hashes.items())
-            or identity["host"].get("selected_measurement_cpu") != cpu
+            or identity["host"].get("selected_measurement_cpu") != schedule.get("cpu")
             or identity.get("jdk_file_sha256") != report.get("jdk_file_sha256")):
         raise ValueError("original input receipt differs")
+    current_identity_hash = None
+    guest = {"mode": "original_guest", "measurement_cpu": schedule["cpu"], "diagnostic_cpu": cpu}
+    if current_identity_path is not None:
+        current_identity_hash = digest(current_identity_path)
+        guest = verify_diagnostic_guest(report, schedule, identity, read_json(current_identity_path),
+                                        cpu, jar_hashes, guest_runner_identity())
     java_path, original_jdk, java_version = java_identity(java, identity)
     paths = {"base": base, "candidate": candidate}
     roles = ["base"] if jar_hashes["base"] == jar_hashes["candidate"] else ["base", "candidate"]
@@ -275,6 +311,7 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
     output.mkdir(parents=True)
     write_json(output / "plan.json", {"purpose": "diagnostic_only", "jit_instrumented": True, "gate_report_sha256": before,
                                       "schedule_sha256": schedule_hash, "identity_sha256": identity_hash,
+                                      "current_identity_sha256": current_identity_hash, "guest": guest,
                                       "campaign_sha256": schedule["campaign_sha256"], "shard": schedule["shard"],
                                       "jar_sha256": jar_hashes, "cpu": cpu, "jdk_files": original_jdk,
                                       "java_version": java_version, "plan": plan, "omitted": omitted,
@@ -290,6 +327,9 @@ def run(base, candidate, report_path, schedule_path, identity_path, output, cpu,
         try:
             return (digest(report_path) == before and digest(schedule_path) == schedule_hash
                     and digest(identity_path) == identity_hash
+                    and (current_identity_path is None or
+                         (digest(current_identity_path) == current_identity_hash
+                          and guest_runner_identity() == guest["diagnostic_runner_sha256"]))
                     and all(digest(paths[role]) == sha for role, sha in jar_hashes.items())
                     and jdk_hashes(java_path) == original_jdk)
         except OSError:
@@ -376,13 +416,15 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--schedule", type=Path, required=True)
     parser.add_argument("--identity", type=Path, required=True)
+    parser.add_argument("--current-identity", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu", type=int, required=True)
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, cancelled)
     signal.signal(signal.SIGINT, cancelled)
     try:
-        run(args.base, args.candidate, args.report, args.schedule, args.identity, args.output, args.cpu)
+        run(args.base, args.candidate, args.report, args.schedule, args.identity, args.output, args.cpu,
+            current_identity_path=args.current_identity)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Diagnostic failed without changing formal qualification: {exc}", file=sys.stderr)
         return 1

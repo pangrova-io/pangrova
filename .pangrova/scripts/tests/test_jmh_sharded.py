@@ -153,6 +153,23 @@ class Shards(unittest.TestCase):
         self.assertEqual(len(p.read_json(base)), count)
         self.assertEqual(len(p.read_json(candidate)), count)
 
+        # Recompute from the sealed original artifact on a different guest;
+        # identical report, never rewrite missing/tampered original pools.
+        with patch.dict(os.environ, {"RUNNER_NAME": "another-guest", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}):
+            with self.assertRaisesRegex(ValueError, "runner differs"):
+                qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate)
+            archived = qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate, archived=True)
+            self.assertEqual(archived, report)
+            saved = base.read_bytes()
+            base.unlink()
+            with self.assertRaisesRegex(ValueError, "archived original"):
+                qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate, archived=True)
+            self.assertFalse(base.exists())
+            base.write_bytes(b"[]")
+            with self.assertRaisesRegex(ValueError, "scores differ"):
+                qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate, archived=True)
+            base.write_bytes(saved)
+
     def test_changed_jdk_and_duplicate_guest_runner_rejected(self):
         receipt = self.shard(1) / "shard-receipt.json"
         original = p.read_json(receipt)

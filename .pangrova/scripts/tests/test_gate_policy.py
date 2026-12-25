@@ -1243,7 +1243,8 @@ class RuntimeScopeTest(unittest.TestCase):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         producer = workflow.split('  jmh-harnesses:\n', 1)[1].split('  jmh-forks:\n', 1)[0]
         shards = workflow.split('  jmh-forks:\n', 1)[1].split('  jmh-benchmarks:\n', 1)[0]
-        aggregate = workflow.split('  jmh-benchmarks:\n', 1)[1].split('  lint:', 1)[0]
+        aggregate = workflow.split('  jmh-benchmarks:\n', 1)[1].split('  jmh-instability-diagnostics:', 1)[0]
+        diagnostic = workflow.split('  jmh-instability-diagnostics:\n', 1)[1].split('  lint:', 1)[0]
         self.assertIn('needs: [change-scope, iceberg-sdk]', producer)
         self.assertIn('EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}', producer)
         self.assertIn('EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}', producer)
@@ -1270,8 +1271,32 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', shards)
         self.assertIn('--cpu "$cpu" --evidence-dir "$evidence" --java-home "$JAVA_HOME"', shards)
         self.assertIn('--diagnostic-shard', shards)
-        self.assertIn('diagnose-jmh-aa.py', shards)
-        self.assertNotIn('continue-on-error', producer + shards + aggregate)
+        self.assertNotIn('diagnose-jmh-aa.py', shards)
+        self.assertIn('diagnose-jmh-aa.py', diagnostic)
+        self.assertIn('--archived-measurement', diagnostic)
+        self.assertIn('--current-identity', diagnostic)
+        self.assertIn('needs: [jmh-benchmarks, jmh-harnesses]', diagnostic)
+        self.assertIn('continue-on-error: true', diagnostic)
+        self.assertIn('cmp "$evidence/shard-diagnostic-report.json"', diagnostic)
+        self.assertIn('fromJSON(needs.jmh-benchmarks.outputs.diagnostic-shards)', diagnostic)
+        # Exactly the three optional diagnostic-only steps can tolerate errors.
+        # Every formal producer, measurement, reconstruction, comparison,
+        # qualification and its evidence upload remains fail-closed.
+        optional_steps = {
+            'Record actual shard input identity (diagnostic only)',
+            'Record exact original shard diagnostic selection (not a qualification)',
+            'Select independent diagnostic shards (not a qualification)',
+        }
+        actual_optional = set()
+        for job in (producer, shards, aggregate):
+            chunks = re.split(r'(?m)^      - ', job)
+            self.assertNotIn('continue-on-error', chunks[0])
+            for step in chunks[1:]:
+                if 'continue-on-error' in step:
+                    self.assertTrue(step.startswith('name: '))
+                    self.assertEqual(step.count('continue-on-error: true'), 1)
+                    actual_optional.add(step.splitlines()[0][len('name: '):])
+        self.assertEqual(actual_optional, optional_steps)
         self.assertIn('needs: [change-scope, iceberg-sdk, jmh-harnesses, jmh-forks]', aggregate)
         self.assertIn('needs: [iceberg-sdk, jmh-harnesses]', shards)
         self.assertIn('seal-jmh-jdk.py seal', producer)

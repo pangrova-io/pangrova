@@ -102,7 +102,7 @@ def associated_hashes(directory, base, candidate, *, require_campaign=False):
     return paired.validate(directory, base, candidate, require_campaign=require_campaign)
 
 
-def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidate):
+def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidate, *, archived=False):
     """Never supplies a qualification result; used for independent original-harness A/A diagnosis only."""
     spec = importlib.util.spec_from_file_location(
         "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
@@ -110,7 +110,7 @@ def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidat
     spec.loader.exec_module(paired)
     campaign = paired.campaign_identity(campaign_dir)
     runner = paired.verify_shard_receipt(directory, campaign, shard_index)
-    if runner != paired.runner_identity():
+    if not archived and runner != paired.runner_identity():
         raise ValueError("diagnostic runner differs from original measurement")
     identity, _ = campaign
     hashes, grouped = paired.reconstruct(directory, campaign=campaign, shard=shard_index)
@@ -125,12 +125,15 @@ def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidat
         if output.exists():
             if paired.read_json(output) != value:
                 raise ValueError("shard diagnostic scores differ from original pooled forks")
+        elif archived:
+            raise ValueError("archived original pooled evidence absent")
         else:
             paired.write_json(output, value)
     report = classify(base, candidate, hashes["base.jar"] == hashes["candidate.jar"],
                       expected_count=count)
     report.update(purpose="diagnostic_only", campaign_sha256=campaign[1], shard=shard_index,
                   schedule_sha256=paired.digest(directory / "paired-schedule.json"),
+                  measurement_runner_sha256=runner,
                   jdk_file_sha256=identity["jdk"])
     return report
 
@@ -143,15 +146,19 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-campaign", action="store_true")
     mode.add_argument("--diagnostic-shard", action="store_true")
+    parser.add_argument("--archived-measurement", action="store_true",
+                        help="recompute diagnostic-only evidence from verified archived shard")
     parser.add_argument("--campaign-dir", type=Path)
     parser.add_argument("--shard-index", type=int)
     args = parser.parse_args()
     try:
+        if args.archived_measurement and not args.diagnostic_shard:
+            raise ValueError("archived mode is diagnostic-only")
         if args.diagnostic_shard:
             if args.campaign_dir is None or args.shard_index is None:
                 raise ValueError("missing exact campaign/shard for diagnostic-only report")
             report = diagnostic_shard_report(args.evidence_dir, args.campaign_dir, args.shard_index,
-                                               args.base, args.candidate)
+                                               args.base, args.candidate, archived=args.archived_measurement)
         else:
             base_hash, candidate_hash = associated_hashes(args.evidence_dir, args.base, args.candidate,
                                                           require_campaign=args.require_campaign)

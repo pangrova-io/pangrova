@@ -1279,6 +1279,7 @@ jobs:
             --candidate-sha "$GITHUB_SHA" --base-sha "$BASE_SHA" \
             --event-base-sha "$EVENT_BASE_SHA" --event-head-sha "$EVENT_HEAD_SHA"
       - name: Record actual shard input identity (diagnostic only)
+        continue-on-error: true
         if: ${{ !cancelled() }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -1298,7 +1299,8 @@ jobs:
           else
             echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
           fi
-      - name: Record bounded original-harness A/A instability diagnostics (not a qualification)
+      - name: Record exact original shard diagnostic selection (not a qualification)
+        continue-on-error: true
         if: ${{ !cancelled() }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -1309,19 +1311,12 @@ jobs:
             echo "::notice::JMH diagnostic inputs unavailable; original evidence remains authoritative."
             exit 0
           fi
-          cpu="$(sed -n 's/^cpu=//p' "$evidence/sampling.txt")"
           if ! python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
                  "$evidence/base.json" "$evidence/candidate.json" --evidence-dir "$evidence" \
                  --diagnostic-shard --campaign-dir "$executables" --shard-index "$SHARD" \
                  > "$evidence/shard-diagnostic-report.json"; then
             echo "::warning::JMH diagnostic report incomplete; original aggregate gate unchanged."
             exit 0
-          fi
-          if ! timeout --kill-after=5s 690s python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
-              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-              --report "$evidence/shard-diagnostic-report.json" --schedule "$evidence/paired-schedule.json" \
-              --identity "$evidence/input-identity.json" --cpu "$cpu" --output "$evidence/diagnostic"; then
-            echo "::warning::JMH diagnostic did not complete; original qualification unchanged."
           fi
       - name: Upload all original shard evidence
         if: always()
@@ -1337,6 +1332,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [change-scope, iceberg-sdk, jmh-harnesses, jmh-forks]
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true' }}
+    outputs:
+      diagnostic-shards: ${{ steps.diagnostic-scope.outputs.shards }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1408,12 +1405,121 @@ jobs:
             cat target/jmh/fork-qualification-error.txt
           fi
           exit "$status"
+      - name: Select independent diagnostic shards (not a qualification)
+        continue-on-error: true
+        id: diagnostic-scope
+        if: ${{ !cancelled() }}
+        run: |
+          # Missing or malformed selection never changes primary qualification.
+          python3 - <<'PYSELECT'
+          import json
+          import os
+          from pathlib import Path
+          root = Path("target/jmh/shards")
+          selected = []
+          for index in range(12):
+              report = root / f"shard-{index}" / "shard-diagnostic-report.json"
+              try:
+                  value = json.loads(report.read_text())
+                  if (value["purpose"] == "diagnostic_only" and value["shard"] == index
+                          and value["compared"] == 3
+                          and (value["unqualified"] or value["review_required"])):
+                      selected.append(index)
+              except (OSError, ValueError, KeyError, TypeError):
+                  print(f"::notice::JMH diagnostic selection unavailable for shard {index}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("shards=" + json.dumps(selected, separators=(",", ":")), file=out)
+          PYSELECT
       - name: Upload JMH results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: jmh-benchmark-results
           path: target/jmh/
+          retention-days: 30
+
+  jmh-instability-diagnostics:
+    name: JMH detached A/A diagnostic shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    needs: [jmh-benchmarks, jmh-harnesses]
+    if: ${{ !cancelled() && needs.jmh-harnesses.result == 'success' && needs.jmh-benchmarks.outputs.diagnostic-shards != '' && needs.jmh-benchmarks.outputs.diagnostic-shards != '[]' }}
+    # This independently instrumented new guest is not a formal gate.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.jmh-benchmarks.outputs.diagnostic-shards) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Download exact immutable original executable pair
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}
+          path: ${{ runner.temp }}/jmh-executables
+          digest-mismatch: error
+      - name: Download exact same-run producer JDK
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.jmh-harnesses.outputs.jdk-artifact-id }}
+          path: ${{ runner.temp }}/jmh-producer-jdk
+          digest-mismatch: error
+      - name: Restore and verify the actual producer JDK
+        shell: bash
+        env:
+          EXPECTED_JAVA_VERSION: ${{ needs.jmh-harnesses.outputs.java-version }}
+        run: |
+          set -euo pipefail
+          java_home=$(python3 pangrova-testing/pangrova-testing-benchmark/scripts/seal-jmh-jdk.py restore \
+            --campaign "$RUNNER_TEMP/jmh-executables/campaign.json" --artifact "$RUNNER_TEMP/jmh-producer-jdk" \
+            --java-home "$RUNNER_TEMP/jmh-restored-jdk")
+          java_version="$(sed -n 's/^JAVA_RUNTIME_VERSION="\(.*\)"$/\1/p' "$java_home/release")"
+          [[ "$java_version" == "$EXPECTED_JAVA_VERSION" ]]
+          "$java_home/bin/java" -version
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
+          rm -rf -- "${RUNNER_TEMP:?}/jmh-producer-jdk"
+      - name: Download exact original archived shard
+        uses: actions/download-artifact@v8
+        with:
+          name: jmh-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/jmh-original-shard
+          digest-mismatch: error
+      - name: Verify archival evidence and diagnose on independent guest
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          executables="$RUNNER_TEMP/jmh-executables"
+          evidence="$RUNNER_TEMP/jmh-original-shard"
+          output="target/jmh-diagnostic"
+          mkdir -p "$output"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
+            "$evidence/base.json" "$evidence/candidate.json" --evidence-dir "$evidence" \
+            --diagnostic-shard --archived-measurement --campaign-dir "$executables" --shard-index "$SHARD" \
+            > "$output/verified-original-report.json"
+          cmp "$evidence/shard-diagnostic-report.json" "$output/verified-original-report.json"
+          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
+            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --java-home "$JAVA_HOME" --cpu "$cpu" --output "$output/current-input-identity.json"
+          timeout --kill-after=5s 690s python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
+            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --report "$output/verified-original-report.json" --schedule "$evidence/paired-schedule.json" \
+            --identity "$evidence/input-identity.json" --current-identity "$output/current-input-identity.json" \
+            --cpu "$cpu" --output "$output/diagnostic"
+      - name: Upload independent diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jmh-diagnostic-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: target/jmh-diagnostic/
+          if-no-files-found: warn
           retention-days: 30
 
   lint:

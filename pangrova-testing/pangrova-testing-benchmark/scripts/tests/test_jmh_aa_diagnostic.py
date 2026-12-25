@@ -57,6 +57,27 @@ class DiagnosticTest(unittest.TestCase):
         _, sch, _ = self.files()
         return DIAG.selected(self.report, self.base, self.candidate, self.schedule, DIAG.digest(sch))
 
+    def test_detached_guest_requires_independent_identity_and_exact_inputs(self):
+        self.report["measurement_runner_sha256"] = "a" * 64
+        current = {**self.identity, "host": {"selected_measurement_cpu": 2, "collector_affinity": [2, 3]}}
+        jars = {"base": DIAG.digest(self.base), "candidate": DIAG.digest(self.candidate)}
+        def verify(value, runner="b" * 64):
+            return DIAG.verify_diagnostic_guest(self.report, self.schedule, self.identity,
+                                                value, 2, jars, runner)
+        result = verify(current)
+        self.assertEqual(result["measurement_cpu"], 0)
+        self.assertEqual(result["diagnostic_cpu"], 2)
+        self.assertEqual(result["mode"], "independent_new_guest")
+        with self.assertRaisesRegex(ValueError, "independent guest"):
+            verify(current, "a" * 64)
+        for bad in ({**current, "jdk_file_sha256": {"wrong": "a"}},
+                    {**current, "host": {"selected_measurement_cpu": 2, "collector_affinity": [1]}},
+                    {**current, "jars": {"base_sha256": "wrong"}}):
+            with self.assertRaisesRegex(ValueError, "receipt differs"):
+                verify(bad)
+        with self.assertRaisesRegex(ValueError, "independent guest"):
+            verify(current, "bad")
+
     def test_only_actual_flags_severity_then_original_case_order(self):
         chosen, omitted = self.select()
         self.assertEqual([c["ordinal"] for c in chosen], [6, 12, 0])
