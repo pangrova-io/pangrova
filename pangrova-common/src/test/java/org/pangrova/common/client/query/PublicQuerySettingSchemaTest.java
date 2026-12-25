@@ -57,6 +57,23 @@ class PublicQuerySettingSchemaTest {
     }
 
     @Test
+    void catalogSettingRuleIsAnImmutableValueWithNoMutableAlias() {
+        var inputs = new java.util.ArrayList<>(List.of("ascending", "descending"));
+        var rule = new PublicQuerySettingSchema.EnumRule(inputs);
+        var setting = new PublicQuerySettingSchema.CatalogSetting(OWNER, "read_order", rule);
+        String before = PublicQuerySettingSchema.catalogDeclarationSha256(OWNER.catalog(),
+                Map.of(setting.setting(), setting.rule()));
+        inputs.clear();
+        var stored = (PublicQuerySettingSchema.EnumRule) setting.rule();
+        assertEquals(List.of("ascending", "descending"), stored.values());
+        assertThrows(UnsupportedOperationException.class, () -> stored.values().clear());
+        stored.require("ascending");
+        assertThrows(IllegalArgumentException.class, () -> stored.require("unapproved"));
+        assertEquals(before, PublicQuerySettingSchema.catalogDeclarationSha256(OWNER.catalog(),
+                Map.of(setting.setting(), setting.rule())));
+    }
+
+    @Test
     void declarationResourceBoundsBeforeCopyOrHash() {
         var tooMany = new LinkedHashMap<String, PublicQuerySettingSchema.Rule>();
         for (int i = 0; i < 257; i++) {

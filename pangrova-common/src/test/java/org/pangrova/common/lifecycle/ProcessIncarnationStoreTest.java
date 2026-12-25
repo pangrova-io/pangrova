@@ -83,6 +83,33 @@ class ProcessIncarnationStoreTest {
     }
 
     @Test
+    void originalStageCustodyIsPrivateAndCannotFollowForeignSymlink() throws Exception {
+        var store = ProcessIncarnationStore.open(directory);
+        try {
+            Path path = store.claimOriginalStagePositiveAckDirectory();
+            assertThat(path.toRealPath().getParent()).isEqualTo(directory.toRealPath());
+            assertThat(Files.getPosixFilePermissions(path)).isEqualTo(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            assertThatThrownBy(store::claimOriginalStagePositiveAckDirectory)
+                    .hasMessageContaining("already claimed");
+        } finally {
+            store.closeAfterDrain(() -> {});
+        }
+        Path custody = directory.resolve("original-stage-positive-ack");
+        Files.delete(custody);
+        Path unrelated = Files.createTempDirectory(directory, "unrelated");
+        Files.createSymbolicLink(custody, unrelated);
+        var replacement = ProcessIncarnationStore.open(directory);
+        try {
+            assertThatThrownBy(replacement::claimOriginalStagePositiveAckDirectory)
+                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("Invalid original Stage custody");
+            assertThat(Files.isSymbolicLink(custody)).isTrue();
+        } finally {
+            replacement.closeAfterDrain(() -> {});
+        }
+    }
+
+    @Test
     void newAuthorityCannotStartDuringShutdownOrAfterFailedJoin() throws Exception {
         var store = ProcessIncarnationStore.open(directory);
         var identity = store.identity();

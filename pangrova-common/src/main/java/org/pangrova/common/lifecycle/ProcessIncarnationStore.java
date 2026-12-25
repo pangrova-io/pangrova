@@ -204,7 +204,7 @@ public final class ProcessIncarnationStore {
             }
         }
         if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)
-                || !custody.toRealPath().getParent().equals(directory)
+                || !directory.equals(custody.toRealPath().getParent())
                 || !Files.getPosixFilePermissions(custody, LinkOption.NOFOLLOW_LINKS).equals(
                         java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
             throw new IOException("Original Stage custody directory changed ownership");

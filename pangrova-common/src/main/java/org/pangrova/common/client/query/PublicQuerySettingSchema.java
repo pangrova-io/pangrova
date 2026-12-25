@@ -3,6 +3,8 @@ package org.pangrova.common.client.query;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 
+import javax.annotation.concurrent.Immutable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -31,6 +33,8 @@ public final class PublicQuerySettingSchema {
     private static final int MAX_CATALOG_RULES = 256;
     private static final long MAX_CATALOG_DECLARATION_BYTES = 64 * 1024;
 
+    /** Only the permitted immutable value records can implement a rule. */
+    @Immutable
     public sealed interface Rule permits BooleanRule, IntegerRule, EnumRule, SqlPropertyRule {
         void require(String original);
         void append(DataOutputStream out) throws IOException;
