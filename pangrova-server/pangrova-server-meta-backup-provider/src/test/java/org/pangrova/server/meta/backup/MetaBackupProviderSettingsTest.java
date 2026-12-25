@@ -23,6 +23,7 @@ class MetaBackupProviderSettingsTest {
         assertEquals(digest, valid.location().revisionScopeSha256());
         assertEquals(1024, valid.maxObjectBytes());
         assertEquals(269485865, valid.maxCapturedWitnessBytes());
+        assertEquals(4227072, valid.maxOriginalIntentBytes());
         assertEquals(java.time.Duration.ofDays(2), valid.maximumInitialRetention());
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.max-initial-retention-days", "0")));
@@ -59,12 +60,21 @@ class MetaBackupProviderSettingsTest {
                 MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(values)));
         values.put("meta.backup-provider.max-object-bytes", "8388608");
         values.put("meta.backup-provider.max-captured-witness-bytes", "269485865");
-        values.put("meta.backup-provider.max-spool-bytes", "538971730");
+        values.put("meta.backup-provider.max-spool-bytes", "547425874");
+        for (String invalid : java.util.List.of("0", "4227071", "4227073")) {
+            assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                    changed(values, "meta.backup-provider.max-original-intent-bytes", invalid)));
+        }
+        var missingIntent = new HashMap<>(values);
+        missingIntent.remove("meta.backup-provider.max-original-intent-bytes");
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                PangrovaConfiguration.fromYaml(missingIntent)));
         var valid = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(values));
         assertEquals(8388608, valid.maxObjectBytes());
         assertEquals(269485865, valid.maxCapturedWitnessBytes());
+        assertEquals(4227072, valid.maxOriginalIntentBytes());
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
-                changed(values, "meta.backup-provider.max-spool-bytes", "538971729")));
+                changed(values, "meta.backup-provider.max-spool-bytes", "547425873")));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(values, "meta.backup-provider.max-captured-witness-bytes", "269485866")));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
@@ -162,8 +172,9 @@ class MetaBackupProviderSettingsTest {
                 Map.entry("meta.backup-provider.bind-host", "localhost"), Map.entry("meta.backup-provider.port", "9877"),
                 Map.entry("meta.backup-provider.max-operations", "2"),
                 Map.entry("meta.backup-provider.max-object-bytes", "1024"),
-                Map.entry("meta.backup-provider.max-spool-bytes", "538971730"),
+                Map.entry("meta.backup-provider.max-spool-bytes", "547425874"),
                 Map.entry("meta.backup-provider.max-captured-witness-bytes", "269485865"),
+                Map.entry("meta.backup-provider.max-original-intent-bytes", "4227072"),
                 Map.entry("meta.backup-provider.max-call-ms", "5000"),
                 Map.entry("meta.backup-provider.max-initial-retention-days", "2"),
                 Map.entry("meta.backup-provider.captured-scopes", ""),

@@ -30,11 +30,20 @@ Required explicit configuration fields, expressed as YAML dotted keys:
   `system/root-directory/v1` scope (opaque IDs encoded as lowercase hex).
 - `meta.backup-provider.id`, `process-state`, `enrollment-ready-directory`,
   `staging-directory`, `bind-host`, `port`, `max-operations`,
-  `max-object-bytes`, `max-captured-witness-bytes`, `max-spool-bytes`, `max-call-ms`.
+  `max-object-bytes`, `max-captured-witness-bytes`, `max-original-intent-bytes`,
+  `max-spool-bytes`, `max-call-ms`.
   Set `max-captured-witness-bytes` to the full canonical bound **269485865**;
   smaller and larger values are rejected. The original maximum object size is
   separate and need not increase to serve a deep proof. The shared spool quota
-  must be at least `max-operations × max(max-object-bytes, max-captured-witness-bytes)`.
+  must be at least `max-operations × max(max-object-bytes, max-captured-witness-bytes + max-original-intent-bytes)`.
+  Set `max-original-intent-bytes` to **4227072**, the full canonical Worker
+  mutation intent bound; smaller and larger configurations are rejected. Each
+  cold receipt admission supplies a separately hashed, purpose-bounded original
+  intent before the witness, in ordered 64 KiB chunks. Earlier captured paths
+  reject the extra section. The current root voter peer identifies the forwarding
+  process, not the original user: the independently selected reverse root proof
+  authorizes the exact original user, intent, scope and receipt before and after
+  immutable provider read I/O. No new write permission or retry is granted.
   Capacity is not preallocated; each accepted stream uses only its declared
   bounded bytes and shares the same operation permit until actual I/O joins.
   Provision actual filesystem space for the declared aggregate spool bound.

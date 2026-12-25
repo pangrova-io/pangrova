@@ -82,6 +82,36 @@ class MetaBackupProviderServiceTest {
             .setGroupId(ByteString.copyFrom(new byte[]{2})).setScopeId(ByteString.copyFrom(ROUTE.scopeId()))
             .setOwnerEpoch(1).setDirectoryRevision(1).setAuthorityEpoch(1).build();
 
+    @Test void allColdPurposesUseTheirActualOriginalCanonicalDecoderLimit() {
+        int[] limits = {4_227_072, 194, 4096, 4096, 131_072, 131_072};
+        for (int purpose = 1; purpose <= limits.length; purpose++) {
+            int kind = purpose <= 2 ? 2 : purpose <= 4 ? 10 : 13;
+            String scope = purpose <= 2 ? "system/worker-registry/v1" : "system/execution-owner/v1";
+            var builder = org.pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness.newBuilder()
+                    .setScopeRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8(scope)))
+                    .setPurposeValue(purpose).setReceiptKindValue(kind)
+                    .setArchiveOperationId(ByteString.copyFromUtf8("original-op"))
+                    .setStableIntentSha256(digest(DATA)).setOriginalUserCertificateSha256(digest(DATA))
+                    .setOriginalUserAuthoritySha256(digest(DATA)).setRootCommitmentSha256(digest(DATA))
+                    .setExpectedApplied(log(6));
+            if (purpose != 2) builder.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
+            var exact = builder.build();
+            assertEquals(limits[purpose - 1],
+                    org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(exact));
+            assertThrows(IllegalArgumentException.class,
+                    () -> org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(
+                            exact.toBuilder().setReceiptKindValue(0).build()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(
+                            exact.toBuilder().setScopeRoute(WIRE).build()));
+            var badDeadline = exact.toBuilder();
+            if (purpose == 2) badDeadline.setOriginalAbsoluteDeadline(at(Instant.now().plusSeconds(10)));
+            else badDeadline.clearOriginalAbsoluteDeadline();
+            assertThrows(IllegalArgumentException.class,
+                    () -> org.pangrova.metastore.client.MetaBackupAuthorityClient.originalIntentLimit(badDeadline.build()));
+        }
+    }
+
     @Test void realMutualTlsRootAdmissionAndOriginalS3SdkNeverReplayUnknown(@TempDir Path dir) throws Exception {
         exercise(dir, StorageType.S3);
     }
@@ -126,7 +156,8 @@ class MetaBackupProviderServiceTest {
                          new byte[]{2}, ca.root(), provider.certificateChain(), provider.privateKey(),
                          HexFormat.of().formatHex(fingerprint(root.certificateChain()).toByteArray())))) {
                 var service = new MetaBackupProviderService(sdk, capturedRoutes, meta.backupAuthority(ROUTE, "provider-id", process.identity()), providerLeaf,
-                        Files.createDirectory(dir.resolve("stage")), Duration.ofSeconds(20), 2, 3 * 1024 * 1024, workers, cancellation);
+                        Files.createDirectory(dir.resolve("stage")), Duration.ofSeconds(20), 2, 3 * 1024 * 1024,
+                        4_227_072, workers, cancellation);
                 var listener = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                         .sslContext(GrpcSslContexts.forServer(provider.certificateChain().toFile(),
                                 provider.privateKey().toFile()).trustManager(ca.root().toFile())
@@ -284,7 +315,7 @@ class MetaBackupProviderServiceTest {
                     assertEquals(2, storage.objectCount());
                     rootFixture.loseAdmission = false;
                     verifyOrdinaryArchives(channel, blocking, recovery, rootFixture, storage, location, archiveLocation,
-                            ordinaryLocation, callerLeaf, verify.getCurrentOwner());
+                            ordinaryLocation, callerLeaf, verify.getCurrentOwner(), dir.resolve("stage"));
                     // Actual timer scheduler rejection before the first frame must release each acquired permit.
                     // More calls than the configured capacity distinguish a leak from repeated unavailability.
                     cancellation.shutdownNow();
@@ -528,13 +559,34 @@ class MetaBackupProviderServiceTest {
     private static java.util.Iterator<MetaBackupReadFrame> captured(
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub stub,
             MetaBackupReadClaim claim, byte[] witness, long declared, ByteString sha, boolean wrongOffset) {
+        return coldCaptured(stub, claim, witness, declared, sha, wrongOffset, null, false);
+    }
+
+    private static java.util.Iterator<MetaBackupReadFrame> coldCaptured(
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub stub,
+            MetaBackupReadClaim claim, byte[] witness, long declared, ByteString sha, boolean wrongOffset,
+            byte[] intent, boolean wrongOrder) {
         var call = io.grpc.stub.ClientCalls.blockingBidiStreamingCall(stub.getChannel(),
                 MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
                 io.grpc.CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS));
         try {
-            call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
-                    .setHeader(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader.newBuilder()
-                            .setClaim(claim).setWitnessBytes(declared).setWitnessSha256(sha)).build());
+            var header = org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader.newBuilder()
+                    .setClaim(claim).setWitnessBytes(declared).setWitnessSha256(sha);
+            if (intent != null) {
+                header.setOriginalIntentBytes(intent.length).setOriginalIntentSha256(digest(intent));
+            }
+            call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder().setHeader(header).build());
+            if (intent != null && !wrongOrder) {
+                for (int offset = 0; offset < intent.length; ) {
+                    int count = Math.min(64 * 1024, intent.length - offset);
+                    if (!call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                            .setOriginalIntentChunk(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk.newBuilder()
+                                    .setOffset(offset).setData(ByteString.copyFrom(intent, offset, count))).build())) {
+                        break;
+                    }
+                    offset += count;
+                }
+            }
             int offset = 0;
             while (offset < witness.length) {
                 int count = Math.min(64 * 1024, witness.length - offset);
@@ -582,7 +634,7 @@ class MetaBackupProviderServiceTest {
             int slot) {
         var original = start(location, caller, sequence);
         return original.toBuilder().setClaim(original.getClaim().toBuilder()
-                .setRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/test-ordinary-archive/v1")))
+                .setRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/worker-registry/v1")))
                 .setSlotValue(slot).setArchiveOperationId(ByteString.copyFromUtf8("operation-" + sequence))).build();
     }
 
@@ -590,7 +642,7 @@ class MetaBackupProviderServiceTest {
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub originalCaller,
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub current, RootFixture root,
             StorageFixture storage, ObjectLocation primary, ObjectLocation capturedOnly, ObjectLocation ordinary,
-            ByteString callerLeaf, MetaBackupOwner currentOwner) throws Exception {
+            ByteString callerLeaf, MetaBackupOwner currentOwner, Path spool) throws Exception {
         int before = storage.requestCount();
         int admissions = root.admitted.size();
         for (var denied : List.of(ordinaryStart(primary, callerLeaf, 20, 3),
@@ -642,6 +694,86 @@ class MetaBackupProviderServiceTest {
                     () -> current.verifyReservedBackup(verify)).getStatus().getCode());
             assertEquals(priorVerify, storage.requestCount());
             assertEquals(raised, current.verifyReservedBackup(raised).getRequest());
+            var cold = MetaBackupReadClaim.newBuilder().setRoute(WIRE).setOriginal(ack.getOriginal())
+                    .setOffset(slot == 3 ? 1 : 0).setLength(slot == 3 ? 3 : DATA.length)
+                    .setRequiredThrough(raised.getRequiredThrough())
+                    .setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                    .setReceiptAdmissionWitness(org.pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness.newBuilder()
+                            .setScopeRoute(started.getClaim().getRoute()).setPurposeValue(1).setReceiptKindValue(2)
+                            .setArchiveOperationId(started.getClaim().getArchiveOperationId())
+                            .setStableIntentSha256(digest(DATA)).setOriginalUserCertificateSha256(callerLeaf)
+                            .setOriginalUserAuthoritySha256(digest(new byte[]{42}))
+                            .setOriginalAbsoluteDeadline(started.getClaim().getAbsoluteDeadline())
+                            .setRootCommitmentSha256(digest(DATA)).setExpectedApplied(log(6))).build();
+            // Transport-only fixture: actual root separately decodes original canonical intent.
+            byte[] coldIntent = new byte[70 * 1024];
+            byte[] coldWitness = new byte[65537];
+            root.expectedCaptured = cold;
+            root.expectedWitnessBytes = coldWitness.length;
+            root.expectedWitnessSha = digest(coldWitness);
+            root.expectedIntentBytes = coldIntent.length;
+            root.expectedIntentSha = digest(coldIntent);
+            int beforeCold = storage.requestCount();
+            int beforeReverse = root.capturedCalls;
+            var partial = io.grpc.stub.ClientCalls.blockingBidiStreamingCall(current.getChannel(),
+                    MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
+                    io.grpc.CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS));
+            try {
+                assertTrue(partial.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                        .setHeader(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader.newBuilder()
+                                .setClaim(cold).setWitnessBytes(coldWitness.length)
+                                .setWitnessSha256(digest(coldWitness)).setOriginalIntentBytes(coldIntent.length)
+                                .setOriginalIntentSha256(digest(coldIntent))).build()));
+                assertTrue(partial.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                        .setOriginalIntentChunk(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk.newBuilder()
+                                .setOffset(0).setData(ByteString.copyFrom(coldIntent, 0, 64 * 1024))).build()));
+                awaitSpools(spool, 2);
+            } finally {
+                partial.cancel("cold original intent interrupted", null);
+            }
+            awaitSpools(spool, 0);
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> captured(current, cold, coldWitness).next()).getStatus().getCode());
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> coldCaptured(current, cold, coldWitness, coldWitness.length, digest(coldWitness),
+                            false, coldIntent, true).next()).getStatus().getCode());
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> current.readExactBackupRange(cold).next()).getStatus().getCode());
+            var wrongKind = cold.toBuilder().setReceiptAdmissionWitness(cold.getReceiptAdmissionWitness()
+                    .toBuilder().setReceiptKindValue(10)).build();
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> coldCaptured(current, wrongKind, coldWitness, coldWitness.length, digest(coldWitness),
+                            false, coldIntent, false).next()).getStatus().getCode());
+            var resolve = cold.toBuilder().setReceiptAdmissionWitness(cold.getReceiptAdmissionWitness()
+                    .toBuilder().setPurposeValue(2).clearOriginalAbsoluteDeadline()).build();
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> coldCaptured(current, resolve, coldWitness, coldWitness.length, digest(coldWitness),
+                            false, new byte[195], false).next()).getStatus().getCode());
+            assertEquals(beforeReverse, root.capturedCalls);
+            assertEquals(beforeCold, storage.requestCount());
+            var wrongActor = cold.toBuilder().setReceiptAdmissionWitness(cold.getReceiptAdmissionWitness()
+                    .toBuilder().setOriginalUserAuthoritySha256(digest(new byte[]{43}))).build();
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> coldCaptured(current, wrongActor, coldWitness, coldWitness.length, digest(coldWitness),
+                            false, coldIntent, false).next()).getStatus().getCode());
+            assertEquals(beforeCold, storage.requestCount());
+            root.omitIntentEcho = true;
+            try {
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> coldCaptured(current, cold, coldWitness, coldWitness.length, digest(coldWitness),
+                                false, coldIntent, false).next()).getStatus().getCode());
+                assertEquals(beforeCold, storage.requestCount());
+            } finally {
+                root.omitIntentEcho = false;
+            }
+            var coldFrames = coldCaptured(current, cold, coldWitness, coldWitness.length, digest(coldWitness),
+                    false, coldIntent, false);
+            byte[] expectedRange = slot == 3 ? java.util.Arrays.copyOfRange(DATA, 1, 4) : DATA;
+            assertEquals(ByteString.copyFrom(expectedRange), coldFrames.next().getChunk().getData());
+            assertEquals(digest(expectedRange), coldFrames.next().getEnd().getRangeSha256());
+            assertTrue(!coldFrames.hasNext());
+            root.expectedIntentBytes = 0;
+            root.expectedIntentSha = ByteString.EMPTY;
             if (slot == 4) {
                 var path = MetaBackupReadClaim.newBuilder().setRoute(WIRE).setOriginal(ack.getOriginal())
                         .setOffset(0).setLength(DATA.length).setRequiredThrough(started.getClaim().getRequiredThrough())
@@ -946,6 +1078,9 @@ class MetaBackupProviderServiceTest {
         volatile MetaBackupReadClaim expectedCaptured;
         volatile long expectedWitnessBytes;
         volatile ByteString expectedWitnessSha;
+        volatile long expectedIntentBytes;
+        volatile boolean omitIntentEcho;
+        volatile ByteString expectedIntentSha = ByteString.EMPTY;
         volatile java.util.concurrent.CountDownLatch capturedBlocked;
         volatile java.util.concurrent.CountDownLatch capturedRelease;
         final java.util.Map<Long, MetaBackupStartedClaim> exactStarts = new java.util.HashMap<>();
@@ -1034,13 +1169,23 @@ class MetaBackupProviderServiceTest {
             return new StreamObserver<>() {
                 private org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader header;
                 private long received;
+                private long receivedIntent;
+                private final java.security.MessageDigest intentSha = org.pangrova.common.crypto.Sha256Digests.sha256();
                 private final java.security.MessageDigest sha = org.pangrova.common.crypto.Sha256Digests.sha256();
 
                 @Override public void onNext(org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame frame) {
                     if (header == null) {
                         assertTrue(frame.hasHeader());
                         header = frame.getHeader();
+                    } else if (frame.hasOriginalIntentChunk()) {
+                        assertEquals(0, received);
+                        assertEquals(receivedIntent, frame.getOriginalIntentChunk().getOffset());
+                        var bytes = frame.getOriginalIntentChunk().getData();
+                        assertTrue(bytes.size() <= 64 * 1024);
+                        intentSha.update(bytes.asReadOnlyByteBuffer());
+                        receivedIntent += bytes.size();
                     } else {
+                        assertEquals(header.getOriginalIntentBytes(), receivedIntent);
                         assertTrue(frame.hasChunk());
                         assertEquals(received, frame.getChunk().getOffset());
                         assertTrue(frame.getChunk().getData().size() <= 64 * 1024);
@@ -1067,18 +1212,27 @@ class MetaBackupProviderServiceTest {
                     var request = header.getRequest();
                     if (!actualLeaf.equals(provider) || !request.getOriginalPeerCertificateSha256().equals(successor)
                             || !request.hasRead() || !request.getRead().equals(expectedCaptured)
+                            || receivedIntent != expectedIntentBytes
+                            || header.getOriginalIntentBytes() != receivedIntent
+                            || !header.getOriginalIntentSha256().equals(expectedIntentSha)
+                            || (receivedIntent > 0) != header.hasOriginalIntentBytes()
+                            || receivedIntent > 0 && !ByteString.copyFrom(intentSha.digest()).equals(expectedIntentSha)
                             || received != expectedWitnessBytes || header.getWitnessBytes() != received
                             || !header.getWitnessSha256().equals(expectedWitnessSha)
                             || !ByteString.copyFrom(sha.digest()).equals(expectedWitnessSha)) {
                         out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                         return;
                     }
-                    out.onNext(org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation.newBuilder()
+                    var response = org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation.newBuilder()
                             .setObservation(MetaBackupAuthorityObservation.newBuilder().setRequest(request)
                                     .setObservedApplied(log(6)).setProviderLogicalId("provider-id")
                                     .setProviderProcessIncarnation(process)
                                     .setExpiresAt(request.getRead().getAbsoluteDeadline()))
-                            .setWitnessBytes(received).setWitnessSha256(expectedWitnessSha).build());
+                            .setWitnessBytes(received).setWitnessSha256(expectedWitnessSha);
+                    if (receivedIntent > 0 && !omitIntentEcho) {
+                        response.setOriginalIntentBytes(receivedIntent).setOriginalIntentSha256(expectedIntentSha);
+                    }
+                    out.onNext(response.build());
                     out.onCompleted();
                 }
             };

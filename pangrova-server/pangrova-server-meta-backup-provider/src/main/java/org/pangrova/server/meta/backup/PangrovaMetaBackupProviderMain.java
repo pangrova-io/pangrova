@@ -103,7 +103,8 @@ public final class PangrovaMetaBackupProviderMain {
                     settings.retentionExtensionScopes(), settings.receiptIndexWriteScopes());
             var service = new MetaBackupProviderService(provider, captured, authority, providerLeaf,
                     settings.stagingDirectory(),
-                    settings.callCap(), cap, settings.maxCapturedWitnessBytes(), operations, cancellation);
+                    settings.callCap(), cap, settings.maxCapturedWitnessBytes(), settings.maxOriginalIntentBytes(),
+                    operations, cancellation);
             var tls = GrpcSslContexts.forServer(settings.meta().certificateChain().toFile(),
                     settings.meta().privateKey().toFile()).trustManager(settings.meta().rootCa().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();

@@ -22,7 +22,8 @@ import java.util.Set;
 /** Explicit local trusted profile and service bounds; no provider credential enters the wire. */
 record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId, Path processState,
         Path readinessDirectory, Path stagingDirectory, String bindHost, int port, ObjectLocation location,
-        int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, Duration callCap,
+        int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, long maxOriginalIntentBytes,
+        Duration callCap,
         Duration maximumInitialRetention,
         List<ObjectLocation> capturedLocations, Set<BackupProviderRoutes.Scope> retentionExtensionScopes,
         Set<BackupProviderRoutes.Scope> receiptIndexWriteScopes) {
@@ -60,12 +61,17 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         if (operations > 128) throw new IllegalArgumentException("Backup provider concurrency exceeds local cap");
         long maxBytes = positiveLong(config, "meta.backup-provider.max-object-bytes");
         long witnessBytes = positiveLong(config, "meta.backup-provider.max-captured-witness-bytes");
+        long intentBytes = positiveLong(config, "meta.backup-provider.max-original-intent-bytes");
         long spoolQuota = positiveLong(config, "meta.backup-provider.max-spool-bytes");
         if (witnessBytes != org.pangrova.metastore.client.MetaBackupAuthorityClient.MAX_CAPTURED_WITNESS_BYTES) {
             throw new IllegalArgumentException("Provider must reserve full canonical captured witness capacity");
         }
+        if (intentBytes != org.pangrova.metastore.client.MetaBackupAuthorityClient.MAX_ORIGINAL_INTENT_BYTES) {
+            throw new IllegalArgumentException("Provider must reserve full canonical cold intent capacity");
+        }
+        long capturedBytes = Math.addExact(witnessBytes, intentBytes);
         if (maxBytes > 5L * 1024 * 1024 * 1024
-                || Math.multiplyExact(operations, Math.max(maxBytes, witnessBytes)) > spoolQuota) {
+                || Math.multiplyExact(operations, Math.max(maxBytes, capturedBytes)) > spoolQuota) {
             throw new IllegalArgumentException("Backup provider cannot guarantee its bounded single-PUT spool");
         }
         long callMillis = positiveLong(config, "meta.backup-provider.max-call-ms");
@@ -85,7 +91,8 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         var extensions = configuredOperationScopes(config, location, captured, "coverage-retention-extension");
         var archiveWrites = configuredOperationScopes(config, location, captured, "receipt-index-write");
         return new MetaBackupProviderSettings(meta, role, processState, readiness, staging,
-                required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes, witnessBytes,
+                required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes,
+                witnessBytes, intentBytes,
                 Duration.ofMillis(callMillis), Duration.ofDays(retentionDays), captured, extensions, archiveWrites);
     }
 

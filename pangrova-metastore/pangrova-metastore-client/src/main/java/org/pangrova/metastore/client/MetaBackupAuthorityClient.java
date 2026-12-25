@@ -17,6 +17,7 @@ import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame;
 import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader;
 import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation;
 import org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk;
+import org.pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness;
 import org.pangrova.protocol.meta.v1.MetaBackupOperationAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.MetaBackupSlotClaim;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest;
@@ -82,20 +83,72 @@ public final class MetaBackupAuthorityClient {
         return readSelected(request, deadline);
     }
 
+    public static final int MAX_ORIGINAL_INTENT_BYTES = 4_227_072;
+    private static final int MAX_WORKER_RESOLVE_INTENT_BYTES = 194;
+    private static final int QUERY_JOURNAL_RECEIPT_KIND = 13;
+    private static final int MAX_EXECUTION_INTENT_BYTES = 4_096;
+    private static final int MAX_JOURNAL_INTENT_BYTES = 131_072;
+
+    /** Original typed canonical decoder limits; no independent wire grant. */
+    public static int originalIntentLimit(MetaReceiptAdmissionWitness witness) {
+        requireDigest(witness.getStableIntentSha256());
+        requireDigest(witness.getOriginalUserCertificateSha256());
+        requireDigest(witness.getOriginalUserAuthoritySha256());
+        requireDigest(witness.getRootCommitmentSha256());
+        requireLog(witness.getExpectedApplied());
+        if (!witness.hasScopeRoute() || witness.getArchiveOperationId().isEmpty()
+                || witness.getArchiveOperationId().size() > 128) {
+            throw new IllegalArgumentException("Missing exact original cold receipt admission identity");
+        }
+        int purpose = witness.getPurposeValue();
+        int kind = witness.getReceiptKindValue();
+        String scope;
+        int limit;
+        switch (purpose) {
+            case 1, 2 -> {
+                if (kind != 2) throw new IllegalArgumentException("Wrong exact Worker receipt kind");
+                scope = "system/worker-registry/v1";
+                limit = purpose == 2 ? MAX_WORKER_RESOLVE_INTENT_BYTES : MAX_ORIGINAL_INTENT_BYTES;
+            }
+            case 3, 4 -> {
+                if (kind != 10) throw new IllegalArgumentException("Wrong exact ExecutionOwner receipt kind");
+                scope = "system/execution-owner/v1";
+                limit = MAX_EXECUTION_INTENT_BYTES;
+            }
+            case 5, 6 -> {
+                if (kind != QUERY_JOURNAL_RECEIPT_KIND) {
+                    throw new IllegalArgumentException("Wrong exact QueryJournal receipt kind");
+                }
+                scope = "system/execution-owner/v1";
+                limit = MAX_JOURNAL_INTENT_BYTES;
+            }
+            default -> throw new IllegalArgumentException("Unknown exact cold receipt admission purpose");
+        }
+        if (!ByteString.copyFromUtf8(scope).equals(witness.getScopeRoute().getScopeId())
+                || (purpose != 2) != witness.hasOriginalAbsoluteDeadline()) {
+            throw new IllegalArgumentException("Cold receipt admission scope/deadline differs from typed purpose");
+        }
+        if (witness.hasOriginalAbsoluteDeadline()) instant(witness.getOriginalAbsoluteDeadline());
+        return limit;
+    }
+
     /** Send the same exact bounded spool each time; never materialize the witness in one message. */
     public MetaBackupAuthorityObservation readCaptured(MetaBackupAuthorityRequest request, long witnessBytes,
-            ByteString witnessSha256, InputStream original, MetaCallDeadline deadline) throws IOException {
+            ByteString witnessSha256, InputStream original, long intentBytes, ByteString intentSha256,
+            InputStream originalIntent, MetaCallDeadline deadline) throws IOException {
         requireDigest(request.getOriginalPeerCertificateSha256());
         requireDigest(witnessSha256);
         MetaWireCodec.requireKnown(request);
         if (!request.hasRead()
                 || !(request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody()
                         || request.getRead().hasCoverageCurrentWitness()
-                        || request.getRead().hasReceiptIndexPathWitness())
+                        || request.getRead().hasReceiptIndexPathWitness()
+                        || request.getRead().hasReceiptAdmissionWitness())
                 || witnessBytes < 0 || witnessBytes > MAX_CAPTURED_WITNESS_BYTES
                 || (request.getRead().hasCapturedWitness()
                         || request.getRead().hasCoverageCurrentWitness()
-                        || request.getRead().hasReceiptIndexPathWitness())
+                        || request.getRead().hasReceiptIndexPathWitness()
+                        || request.getRead().hasReceiptAdmissionWitness())
                         != (witnessBytes > 0)) {
             throw new IllegalArgumentException("Invalid exact captured witness framing");
         }
@@ -123,10 +176,24 @@ public final class MetaBackupAuthorityClient {
                 throw new IllegalArgumentException("Receipt index path differs from exact original owner");
             }
         }
+        boolean admission = request.getRead().hasReceiptAdmissionWitness();
+        if (admission) {
+            var current = request.getRead().getReceiptAdmissionWitness();
+            requireCoverageScope(current.getScopeRoute());
+            requireDigest(intentSha256);
+            if (intentBytes <= 0 || intentBytes > originalIntentLimit(current)
+                    || !request.getRead().getCanonicalSnapshotManifestSha256().isEmpty()) {
+                throw new IllegalArgumentException("Cold original intent framing exceeds typed bound");
+            }
+        } else if (intentBytes != 0 || !intentSha256.isEmpty()) {
+            throw new IllegalArgumentException("Original intent section is permitted only for cold admission");
+        }
         Instant absolute = instant(request.getRead().getAbsoluteDeadline());
         deadline.limit(absolute);
-        var header = MetaBackupCapturedAuthorityHeader.newBuilder().setRequest(request)
-                .setWitnessBytes(witnessBytes).setWitnessSha256(witnessSha256).build();
+        var headerBuilder = MetaBackupCapturedAuthorityHeader.newBuilder().setRequest(request)
+                .setWitnessBytes(witnessBytes).setWitnessSha256(witnessSha256);
+        if (admission) headerBuilder.setOriginalIntentBytes(intentBytes).setOriginalIntentSha256(intentSha256);
+        var header = headerBuilder.build();
         if (header.getSerializedSize() > MAX_FRAME) {
             throw new IllegalArgumentException("Captured authority header exceeds bound");
         }
@@ -138,31 +205,22 @@ public final class MetaBackupAuthorityClient {
                 call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
                 throw invalid("Captured authority rejected header before complete witness");
             }
-            var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
-            long offset = 0;
-            byte[] buffer = new byte[WITNESS_CHUNK_BYTES];
-            while (offset < witnessBytes) {
-                deadline.requireLive();
-                int count = original.read(buffer, 0, (int) Math.min(buffer.length, witnessBytes - offset));
-                if (count <= 0) throw new IOException("Captured witness spool ended early");
-                sha.update(buffer, 0, count);
-                if (!call.write(MetaBackupCapturedAuthorityFrame.newBuilder()
-                        .setChunk(MetaBackupWitnessChunk.newBuilder().setOffset(offset)
-                                .setData(ByteString.copyFrom(buffer, 0, count))).build(),
-                        deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
-                    call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
-                    throw invalid("Captured authority closed before complete witness");
-                }
-                offset += count;
+            if (admission) {
+                writeSection(call, originalIntent, intentBytes, intentSha256, true, deadline);
+            } else if (originalIntent.read() != -1) {
+                throw new IOException("Unexpected original intent bytes");
             }
-            if (original.read() != -1 || !MessageDigest.isEqual(sha.digest(), witnessSha256.toByteArray())) {
-                throw new IOException("Captured witness spool differs from original verified framing");
-            }
+            writeSection(call, original, witnessBytes, witnessSha256, false, deadline);
             call.halfClose();
             var response = call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
             if (response == null || !response.hasObservation() || !response.hasWitnessBytes()
                     || response.getWitnessBytes() != witnessBytes
                     || !MessageDigest.isEqual(response.getWitnessSha256().toByteArray(), witnessSha256.toByteArray())
+                    || admission != response.hasOriginalIntentBytes()
+                    || admission && (response.getOriginalIntentBytes() != intentBytes
+                            || !MessageDigest.isEqual(response.getOriginalIntentSha256().toByteArray(),
+                                    intentSha256.toByteArray()))
+                    || !admission && !response.getOriginalIntentSha256().isEmpty()
                     || call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS) != null) {
                 throw invalid("Captured authority did not echo one complete original witness");
             }
@@ -179,10 +237,40 @@ public final class MetaBackupAuthorityClient {
         }
     }
 
+    private static void writeSection(
+            io.grpc.stub.BlockingClientCall<MetaBackupCapturedAuthorityFrame,
+                    MetaBackupCapturedAuthorityObservation> call,
+            InputStream input, long bytes, ByteString digest, boolean originalIntent, MetaCallDeadline deadline)
+            throws IOException, io.grpc.StatusException, InterruptedException, java.util.concurrent.TimeoutException {
+        var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+        long offset = 0;
+        byte[] buffer = new byte[WITNESS_CHUNK_BYTES];
+        while (offset < bytes) {
+            deadline.requireLive();
+            int count = input.read(buffer, 0, (int) Math.min(buffer.length, bytes - offset));
+            if (count <= 0) throw new IOException("Captured proof spool ended early");
+            sha.update(buffer, 0, count);
+            var chunk = MetaBackupWitnessChunk.newBuilder().setOffset(offset)
+                    .setData(ByteString.copyFrom(buffer, 0, count)).build();
+            var frame = MetaBackupCapturedAuthorityFrame.newBuilder();
+            if (originalIntent) frame.setOriginalIntentChunk(chunk);
+            else frame.setChunk(chunk);
+            if (!call.write(frame.build(), deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+                call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+                throw invalid("Captured authority closed before complete original proof");
+            }
+            offset += count;
+        }
+        if (input.read() != -1 || !MessageDigest.isEqual(sha.digest(), digest.toByteArray())) {
+            throw new IOException("Captured proof spool differs from exact original framing");
+        }
+    }
+
     private MetaBackupAuthorityObservation readSelected(MetaBackupAuthorityRequest request, MetaCallDeadline deadline) {
         if (request.hasRead() && (request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody()
                 || request.getRead().hasCoverageCurrentWitness()
-                        || request.getRead().hasReceiptIndexPathWitness())) {
+                        || request.getRead().hasReceiptIndexPathWitness()
+                        || request.getRead().hasReceiptAdmissionWitness())) {
             throw new IllegalArgumentException("Wrong exact backup authority method");
         }
         requireDigest(request.getOriginalPeerCertificateSha256());
@@ -262,7 +350,9 @@ public final class MetaBackupAuthorityClient {
             case VERIFY -> request.getVerify().getAcknowledgedAt();
             case PREVIEW_PUT -> request.getPreviewPut().getStartedAt();
             case READ -> request.getRead().hasReceiptIndexPathWitness()
-                    ? request.getRead().getReceiptIndexPathWitness().getExpectedApplied() : null;
+                    ? request.getRead().getReceiptIndexPathWitness().getExpectedApplied()
+                    : request.getRead().hasReceiptAdmissionWitness()
+                            ? request.getRead().getReceiptAdmissionWitness().getExpectedApplied() : null;
             default -> null;
         };
         if (minimum != null) {

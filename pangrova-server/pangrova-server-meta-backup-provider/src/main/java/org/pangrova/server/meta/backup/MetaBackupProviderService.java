@@ -76,6 +76,7 @@ final class MetaBackupProviderService {
     private final Path staging;
     private final Duration cap;
     private final long maxCapturedWitnessBytes;
+    private final long maxOriginalIntentBytes;
     private final Semaphore operations;
     private final AtomicBoolean spoolFailed = new AtomicBoolean();
     private final ExecutorService executor;
@@ -83,7 +84,7 @@ final class MetaBackupProviderService {
 
     MetaBackupProviderService(org.pangrova.server.meta.backup.MetaBackupObjectProvider provider,
             BackupProviderRoutes captured, MetaBackupAuthorityClient authority, ByteString providerLeaf,
-            Path staging, Duration cap, int maxOperations, long maxCapturedWitnessBytes,
+            Path staging, Duration cap, int maxOperations, long maxCapturedWitnessBytes, long maxOriginalIntentBytes,
             ExecutorService executor, ScheduledExecutorService cancellation) {
         this.provider = Objects.requireNonNull(provider);
         this.captured = Objects.requireNonNull(captured);
@@ -91,12 +92,15 @@ final class MetaBackupProviderService {
         this.authority = Objects.requireNonNull(authority);
         this.providerLeaf = digest(providerLeaf);
         if (cap.isZero() || cap.isNegative() || maxOperations <= 0 || maxCapturedWitnessBytes <= 0
-                || maxCapturedWitnessBytes > MetaBackupAuthorityClient.MAX_CAPTURED_WITNESS_BYTES) {
+                || maxCapturedWitnessBytes > MetaBackupAuthorityClient.MAX_CAPTURED_WITNESS_BYTES
+                || maxOriginalIntentBytes <= 0
+                || maxOriginalIntentBytes > MetaBackupAuthorityClient.MAX_ORIGINAL_INTENT_BYTES) {
             throw new IllegalArgumentException("Invalid exact backup service admission configuration");
         }
         this.staging = Objects.requireNonNull(staging);
         this.cap = cap;
         this.maxCapturedWitnessBytes = maxCapturedWitnessBytes;
+        this.maxOriginalIntentBytes = maxOriginalIntentBytes;
         this.operations = new Semaphore(maxOperations);
         this.executor = Objects.requireNonNull(executor);
         this.cancellation = Objects.requireNonNull(cancellation);
@@ -541,7 +545,8 @@ final class MetaBackupProviderService {
     }
 
     private static ExactObjectRevision validateRead(MetaBackupReadClaim request, boolean capturedMethod) {
-        if (request.hasCoverageCurrentWitness() || request.hasReceiptIndexPathWitness()) {
+        if (request.hasCoverageCurrentWitness() || request.hasReceiptIndexPathWitness()
+                || request.hasReceiptAdmissionWitness()) {
             if (!request.getCanonicalSnapshotManifestSha256().isEmpty()) {
                 throw new IllegalArgumentException("Current coverage witness is not a prior snapshot manifest");
             }
@@ -642,14 +647,18 @@ final class MetaBackupProviderService {
         private final ReadGate gate;
         private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
         private final MessageDigest witness = Sha256Digests.sha256();
+        private final MessageDigest intent = Sha256Digests.sha256();
         private final AtomicBoolean released = new AtomicBoolean();
         private MetaBackupCapturedReadHeader header;
         private ExactObjectRevision original;
         private BackupProviderRoutes.ReadAccess selected;
         private Path file;
         private OutputStream staged;
+        private Path intentFile;
+        private OutputStream stagedIntent;
         private ScheduledFuture<?> timeout;
         private long received;
+        private long receivedIntent;
         private boolean stopped;
         private boolean submitted;
 
@@ -674,17 +683,18 @@ final class MetaBackupProviderService {
                 if (header == null) {
                     if (!frame.hasHeader()) throw new IllegalArgumentException("Missing captured stream header");
                     acceptHeader(frame.getHeader());
-                } else {
-                    if (!frame.hasChunk()) throw new IllegalArgumentException("Duplicate captured stream header");
-                    var chunk = frame.getChunk();
-                    int count = chunk.getData().size();
-                    if (!chunk.hasOffset() || chunk.getOffset() != received || count <= 0 || count > DATA_BYTES
-                            || count > header.getWitnessBytes() - received) {
-                        throw new IllegalArgumentException("Noncontiguous bounded captured witness chunk");
+                } else if (frame.hasOriginalIntentChunk()) {
+                    if (!header.hasOriginalIntentBytes() || received != 0) {
+                        throw new IllegalArgumentException("Original intent chunks must precede captured witness");
                     }
-                    for (var buffer : chunk.getData().asReadOnlyByteBufferList()) witness.update(buffer);
-                    chunk.getData().writeTo(staged);
-                    received += count;
+                    var chunk = frame.getOriginalIntentChunk();
+                    receivedIntent = appendSection(chunk, receivedIntent, header.getOriginalIntentBytes(),
+                            intent, stagedIntent);
+                } else {
+                    if (!frame.hasChunk() || receivedIntent != header.getOriginalIntentBytes()) {
+                        throw new IllegalArgumentException("Missing complete ordered original intent before witness");
+                    }
+                    received = appendSection(frame.getChunk(), received, header.getWitnessBytes(), witness, staged);
                 }
                 out.request(1);
             } catch (IOException | RuntimeException failure) {
@@ -692,16 +702,40 @@ final class MetaBackupProviderService {
             }
         }
 
+        private long appendSection(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk chunk,
+                long offset, long total, MessageDigest digest, OutputStream destination) throws IOException {
+            int count = chunk.getData().size();
+            if (!chunk.hasOffset() || chunk.getOffset() != offset || count <= 0 || count > DATA_BYTES
+                    || count > total - offset || destination == null) {
+                throw new IllegalArgumentException("Noncontiguous bounded captured proof chunk");
+            }
+            for (var buffer : chunk.getData().asReadOnlyByteBufferList()) digest.update(buffer);
+            chunk.getData().writeTo(destination);
+            return offset + count;
+        }
+
         private void acceptHeader(MetaBackupCapturedReadHeader supplied) throws IOException {
             if (!supplied.hasClaim() || !supplied.hasWitnessBytes() || supplied.getSerializedSize() > CONTROL_BYTES
                     || supplied.getWitnessBytes() < 0 || supplied.getWitnessBytes() > maxCapturedWitnessBytes
                     || (supplied.getClaim().hasCapturedWitness() || supplied.getClaim().hasCoverageCurrentWitness()
-                            || supplied.getClaim().hasReceiptIndexPathWitness())
+                            || supplied.getClaim().hasReceiptIndexPathWitness()
+                            || supplied.getClaim().hasReceiptAdmissionWitness())
                             != (supplied.getWitnessBytes() > 0)) {
                 throw new IllegalArgumentException("Invalid exact captured witness length");
             }
             digest(supplied.getWitnessSha256());
             var claim = supplied.getClaim();
+            boolean admission = claim.hasReceiptAdmissionWitness();
+            if (admission) {
+                int limit = MetaBackupAuthorityClient.originalIntentLimit(claim.getReceiptAdmissionWitness());
+                if (!supplied.hasOriginalIntentBytes() || supplied.getOriginalIntentBytes() <= 0
+                        || supplied.getOriginalIntentBytes() > Math.min(maxOriginalIntentBytes, limit)) {
+                    throw new IllegalArgumentException("Original intent exceeds exact typed admission bound");
+                }
+                digest(supplied.getOriginalIntentSha256());
+            } else if (supplied.hasOriginalIntentBytes() || !supplied.getOriginalIntentSha256().isEmpty()) {
+                throw new IllegalArgumentException("Original intent section not permitted for this proof");
+            }
             original = validateRead(claim, true);
             if (claim.hasCoverageCurrentWitness()) {
                 requireOwner(claim.getCoverageCurrentWitness().getCurrentOwner(), leaf);
@@ -712,6 +746,10 @@ final class MetaBackupProviderService {
             deadline.limit(instant(claim.getAbsoluteDeadline()));
             timeout.cancel(false);
             timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (admission) {
+                intentFile = Files.createTempFile(staging, "meta-backup-original-intent-", ".spool");
+                stagedIntent = Files.newOutputStream(intentFile);
+            }
             if (supplied.getWitnessBytes() > 0) {
                 file = Files.createTempFile(staging, "meta-backup-witness-", ".spool");
                 staged = Files.newOutputStream(file);
@@ -723,12 +761,19 @@ final class MetaBackupProviderService {
             if (stopped || submitted) return;
             try {
                 if (header == null || received != header.getWitnessBytes()
+                        || receivedIntent != header.getOriginalIntentBytes()
+                        || header.hasOriginalIntentBytes() && !MessageDigest.isEqual(
+                                intent.digest(), header.getOriginalIntentSha256().toByteArray())
                         || !MessageDigest.isEqual(witness.digest(), header.getWitnessSha256().toByteArray())) {
                     throw new IllegalArgumentException("Captured witness length or whole digest mismatch");
                 }
                 if (staged != null) {
                     staged.close();
                     staged = null;
+                }
+                if (stagedIntent != null) {
+                    stagedIntent.close();
+                    stagedIntent = null;
                 }
                 deadline.requireLive();
                 submitted = true;
@@ -743,8 +788,11 @@ final class MetaBackupProviderService {
             gate.requireLive(deadline);
             var request = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
                     .setRead(header.getClaim()).build();
-            try (var input = file == null ? InputStream.nullInputStream() : Files.newInputStream(file)) {
-                authority.readCaptured(request, header.getWitnessBytes(), header.getWitnessSha256(), input, deadline);
+            try (var input = file == null ? InputStream.nullInputStream() : Files.newInputStream(file);
+                 var originalIntent = intentFile == null ? InputStream.nullInputStream()
+                         : Files.newInputStream(intentFile)) {
+                authority.readCaptured(request, header.getWitnessBytes(), header.getWitnessSha256(), input,
+                        header.getOriginalIntentBytes(), header.getOriginalIntentSha256(), originalIntent, deadline);
             }
         }
 
@@ -795,14 +843,10 @@ final class MetaBackupProviderService {
             if (!released.compareAndSet(false, true)) return;
             if (timeout != null) timeout.cancel(false);
             try {
-                if (staged != null) staged.close();
-            } catch (IOException failure) {
-                spoolFailed.set(true);
+                closeCapturedSpool(staged, file);
             } finally {
                 try {
-                    if (file != null) Files.deleteIfExists(file);
-                } catch (IOException failure) {
-                    spoolFailed.set(true);
+                    closeCapturedSpool(stagedIntent, intentFile);
                 } finally {
                     operations.release();
                 }
@@ -810,10 +854,24 @@ final class MetaBackupProviderService {
         }
     }
 
+    private void closeCapturedSpool(OutputStream output, Path file) {
+        try {
+            if (output != null) output.close();
+        } catch (IOException failure) {
+            spoolFailed.set(true);
+        } finally {
+            try {
+                if (file != null) Files.deleteIfExists(file);
+            } catch (IOException failure) {
+                spoolFailed.set(true);
+            }
+        }
+    }
+
     private static boolean fixedRetentionOnly(MetaBackupReadClaim request, boolean capturedMethod) {
         if (!capturedMethod) {
             if (request.hasCapturedWitness() || request.hasCapturedCustody() || request.hasCoverageCurrentWitness()
-                    || request.hasReceiptIndexPathWitness()) {
+                    || request.hasReceiptIndexPathWitness() || request.hasReceiptAdmissionWitness()) {
                 throw new IllegalArgumentException("Captured archive proof requires its exact bounded method");
             }
             return false;
@@ -844,6 +902,10 @@ final class MetaBackupProviderService {
                     throw new IllegalArgumentException("Missing exact receipt index path authority");
                 }
                 digest(current.getRootCommitmentSha256());
+                usage = MetaBackupCapturedReadUse.META_BACKUP_CAPTURED_READ_USE_RANGE;
+            }
+            case RECEIPT_ADMISSION_WITNESS -> {
+                MetaBackupAuthorityClient.originalIntentLimit(request.getReceiptAdmissionWitness());
                 usage = MetaBackupCapturedReadUse.META_BACKUP_CAPTURED_READ_USE_RANGE;
             }
             case CAPTURED_CUSTODY -> {
