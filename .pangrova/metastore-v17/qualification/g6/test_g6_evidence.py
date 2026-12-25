@@ -1,0 +1,35 @@
+"""Input/parser contract tests only; never actual G6 qualification."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("record_g6", HERE / "record-g6.py")
+g6 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g6)
+
+class EvidenceInputTests(unittest.TestCase):
+    def test_preserve_all_original_a_ids_and_original_minimum(self):
+        rows = g6.map_rows()
+        self.assertEqual([row["id"] for row in rows], [f"A{i:02}" for i in range(1, 33)])
+        self.assertTrue(all(row["minimum_acceptance"] for row in rows))
+
+    def test_even_complete_native_support_never_qualifies_g6(self):
+        rows = g6.map_rows()
+        unique = {name for row in rows for name in row["native_partial_tests"]}
+        log = "\n".join(f"test {name} ... ok" for name in sorted(unique))
+        result = g6.summarize(rows, log, True)
+        self.assertTrue(any(row["native_support"] == "VERIFIED_PARTIAL" for row in result))
+        self.assertTrue(all(row["g6"] == "MISSING_FULL_CHAIN_EVIDENCE" for row in result))
+        self.assertFalse(any(row["native_support"] == "VERIFIED_PARTIAL" for row in g6.summarize(rows, log, False)))
+
+    def test_duplicate_failed_or_missing_native_lines_never_count(self):
+        rows = g6.map_rows()
+        first = next(row for row in rows if row["native_partial_tests"])
+        name = first["native_partial_tests"][0]
+        self.assertEqual(g6.one_result(f"test {name} ... ok\ntest {name} ... ok", name), ["ok", "ok"])
+        result = g6.summarize(rows, f"test {name} ... FAILED", True)
+        self.assertEqual(next(row for row in result if row["id"] == first["id"])["native_support"], "FAILED_OR_MISSING")
+
+if __name__ == "__main__":
+    unittest.main()

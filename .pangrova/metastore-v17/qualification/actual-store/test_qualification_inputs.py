@@ -277,7 +277,9 @@ class QualificationInputs(unittest.TestCase):
             self.assertNotEqual(select("0"*40,scoped)[0],0)
             idl=commit("pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/meta_peer.proto")
             self.assertEqual(select(scoped,idl),(0,f"tested-sha={idl}\nselected=true\n"))
-            self.assertEqual(select("",idl,"","workflow_dispatch"),(0,f"tested-sha={idl}\nselected=true\n"))
+            g6=commit(".pangrova/metastore-v17/qualification/g6/acceptance-map.json")
+            self.assertEqual(select(idl,g6),(0,f"tested-sha={g6}\nselected=true\n"))
+            self.assertEqual(select("",g6,"","workflow_dispatch"),(0,f"tested-sha={g6}\nselected=true\n"))
 
 if __name__=="__main__":
     if len(sys.argv)==2:

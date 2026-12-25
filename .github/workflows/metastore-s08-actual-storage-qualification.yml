@@ -6,6 +6,7 @@ on:
     paths:
       - 'pangrova-metastore/pangrova-metastore-server/**'
       - '.pangrova/metastore-v17/qualification/actual-store/**'
+      - '.pangrova/metastore-v17/qualification/g6/**'
       - '.github/workflows/metastore-s08-actual-storage-qualification.yml'
       - '.pangrova/metastore-v17/qualification/rust/Cargo.lock'
       - 'pangrova-lance/rust-toolchain.toml'
@@ -50,6 +51,7 @@ jobs:
         shell: bash
         run: |
           python3 .pangrova/metastore-v17/qualification/actual-store/test_qualification_inputs.py
+          python3 .pangrova/metastore-v17/qualification/g6/test_g6_evidence.py
           bash .pangrova/metastore-v17/qualification/actual-store/select-s08-scope.sh
 
   qualify:
@@ -146,6 +148,13 @@ jobs:
           evidence_status=$?
           python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
           provenance_status=$?
+          # Same actual executable/aggregate only; full original A01–32 G6
+          # remains explicitly missing until real deployment/data-plane evidence.
+          python3 .pangrova/metastore-v17/qualification/g6/record-g6.py \
+            --repo "$(git rev-parse --show-toplevel)" --tested-sha "$TESTED_SHA" \
+            --native-evidence "$RUNNER_TEMP/s08-evidence" --cargo-status "$cargo_status" \
+            --output "$RUNNER_TEMP/s08-evidence/g6-native-support.json"
+          g6_evidence_status=$?
           # A libtest process abort loses its buffered earlier failure output.
           # Keep the exact aggregate result above authoritative and retain bounded
           # same-product, same-target diagnostics in separate evidence only.
@@ -222,6 +231,7 @@ jobs:
           test "$cargo_status" = 0
           test "$evidence_status" = 0
           test "$provenance_status" = 0
+          test "$g6_evidence_status" = 0
           git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
       - name: Preserve actual source and result evidence
         if: always()

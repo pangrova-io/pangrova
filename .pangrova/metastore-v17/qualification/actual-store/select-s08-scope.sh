@@ -11,6 +11,7 @@ if [[ "$EVENT_NAME" == pull_request && "$EVENT_ACTION" == synchronize ]]; then
   git diff --quiet "$BEFORE_SHA" "$actual" -- \
     pangrova-metastore/pangrova-metastore-server \
     .pangrova/metastore-v17/qualification/actual-store \
+    .pangrova/metastore-v17/qualification/g6 \
     .github/workflows/metastore-s08-actual-storage-qualification.yml \
     .pangrova/metastore-v17/qualification/rust/Cargo.lock \
     pangrova-lance/rust-toolchain.toml \
