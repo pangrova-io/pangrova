@@ -728,7 +728,8 @@ final class TaskAdmissionRegistry {
 
         private void requireUnsealed() {
             if (entries.get(taskId) != entry || entry.noOwnerExited) {
-                throw new TaskAdmissionException(TaskAdmissionReason.CLOSED, "Original task reservation is no longer owned");
+                throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
+                        "Original task reservation is no longer owned");
             }
             if (entry.sealed) {
                 throw new TaskAdmissionException(
