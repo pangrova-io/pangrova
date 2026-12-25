@@ -924,6 +924,9 @@ impl SourceAuthorityCommand{
         let authorization_revision=if removed_grants.is_empty(){current.authorization_revision}else{current.authorization_revision.checked_add(1).ok_or(CodecError::Bounds)?};
         acl_changes.push(AclCell::AuthorizationRevision(authorization_revision));
         for v in &acl_changes{v.encode(applied_revision)?;}
+        // An authorized no-op still has its own durable operation receipt.
+        // Keep the original ACL row revisions too: no ACL facts changed.
+        if removed_grants.is_empty(){acl_changes.clear();}
         let receipt=SourceAuthorityReceipt{operation_id:self.operation_id.clone(),intent_sha256:self.intent_sha256,applied_revision,absolute_deadline:self.absolute_deadline,
             outcome:SourceOutcome::RevokedInsert{removed_count:u32::try_from(removed_grants.len()).map_err(|_|CodecError::Bounds)?,authorization_revision,recorded_at:current.effective_at}};
         receipt.encode(MAX_CELL)?;Ok(SourceRevokePlan{acl_changes,removed_grant_child_cells:removed_grants,receipt})
@@ -1452,6 +1455,41 @@ mod tests{
         let wrong=CurrentSubjectIssuer{enrollment:&wrong,original_admission:admission.evidence().unwrap(),..current};
         assert!(issuance.plan_attest(&wrong,None,None,6,1).is_err());
     }
+    #[test]
+    fn no_matching_insert_preserves_acl_row_revisions_and_records_exact_outcome(){
+        let mut security=OriginalSecurity::new();
+        // A real, non-empty role, but with a different privilege on the same table.
+        security.writer_grants.grants[0].privilege="SELECT".into();
+        let target_before=security.writer_grants.clone();
+        let cmd=revoke_command();
+        let owner=[&security.admin_grants];
+        let subject=subject();let enrolled=issuer_enrollment();let root=issuer_root_route();
+        let ddl=ddl_owner("revoke");let anchor=ddl_anchor(&ddl);let execution=execution_route();
+        let actual=CurrentSourceRevoke{
+            ddl_owner:CurrentDdlOwner{identity:&ddl,anchor:&anchor,execution_route:&execution},
+            route:&cmd.route,effective_at:at(10),activation_version:1,subject:&subject,
+            current_issuer:issuer(&cmd.route,&subject,&enrolled,&root),authorization_revision:7,
+            acl:security.admin_acl(&owner),target_role:&security.writer_grants,
+            selected_children:&[],selected_parent_children:&[],
+        };
+        let plan=cmd.plan_revoke(&actual,None,13).unwrap();
+        assert!(plan.acl_changes.is_empty(),"a count-zero revoke must not rewrite role or authorization rows");
+        assert!(plan.removed_grant_child_cells.is_empty());
+        assert_eq!(actual.target_role,&target_before);
+        assert_eq!(plan.receipt.operation_id,cmd.operation_id);
+        assert_eq!(plan.receipt.intent_sha256,cmd.intent_sha256);
+        assert_eq!(plan.receipt.applied_revision,13);
+        assert_eq!(plan.receipt.absolute_deadline,cmd.absolute_deadline);
+        assert_eq!(plan.receipt.outcome,SourceOutcome::RevokedInsert{
+            removed_count:0,authorization_revision:7,recorded_at:at(10)});
+        let replay=cmd.plan_revoke(&actual,Some(&plan.receipt),14).unwrap();
+        assert_eq!(replay.receipt,plan.receipt);
+        assert!(replay.acl_changes.is_empty() && replay.removed_grant_child_cells.is_empty());
+        assert!(cmd.plan_revoke(&actual,None,0).is_err());
+        let unrelated=[security.owner_children.clone()];
+        assert!(cmd.plan_revoke(&CurrentSourceRevoke{selected_parent_children:&unrelated,..actual},None,13).is_err());
+    }
+
     #[test]
     fn revoke_before_publish_denies_actual_nonadmin_and_leaves_original_source_unchanged(){
         let mut security=OriginalSecurity::new();let original=OriginalSource::new();let cmd=command(SourceIntent::Accept(original.intent()),b"publish");
