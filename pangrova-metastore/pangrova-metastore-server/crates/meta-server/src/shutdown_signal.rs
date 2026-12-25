@@ -34,3 +34,6 @@ impl ShutdownSignals{
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
