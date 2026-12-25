@@ -119,11 +119,28 @@ public final class ExactObjectRangeTransfer {
             ExactObjectRevision revision, String expectedSha256, long maximumBytes, LongConsumer reserveRead,
             Supplier<Duration> remaining, ScheduledExecutorService cancellation, Runnable checkpoint)
             throws IOException {
+        if (maximumBytes <= 0 || maximumBytes > MAX_RANGE_BYTES) {
+            throw new IllegalArgumentException("Reserved metadata exceeds single-window exact read contract");
+        }
+        return readVerifiedReservedWhole(accessor, location, revision, expectedSha256, maximumBytes,
+                reserveRead, remaining, cancellation, checkpoint);
+    }
+
+    /**
+     * Same original reserved exact read path, across bounded 8 MiB windows.
+     * Caller must reserve the complete independently qualified heap/decoder
+     * budget and original bytes before entering any provider I/O. This
+     * method does not enlarge the legacy single-window entrypoint's limit.
+     */
+    public static byte[] readVerifiedReservedWhole(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedSha256, long maximumBytes, LongConsumer reserveRead,
+            Supplier<Duration> remaining, ScheduledExecutorService cancellation, Runnable checkpoint)
+            throws IOException {
         Objects.requireNonNull(reserveRead);
         Objects.requireNonNull(remaining);
         Objects.requireNonNull(cancellation);
         Objects.requireNonNull(checkpoint);
-        if (maximumBytes <= 0 || maximumBytes > MAX_RANGE_BYTES || revision.sizeBytes() <= 0
+        if (maximumBytes <= 0 || maximumBytes > Integer.MAX_VALUE || revision.sizeBytes() <= 0
                 || revision.sizeBytes() > maximumBytes || !Sha256Digests.isSha256Hex(expectedSha256)
                 || !accessor.supportsExactVersionReads()) {
             throw new IllegalArgumentException("Reserved metadata exceeds admitted exact read contract");
@@ -138,9 +155,20 @@ public final class ExactObjectRangeTransfer {
             throw new IOException("Provider did not verify exact acknowledged metadata revision");
         }
         byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
-        int count = copyFrom(revision, 0, bytes.length, ByteBuffer.wrap(bytes), checkpoint,
-                () -> openBounded(accessor, location, revision, bytes.length, remaining, cancellation));
-        if (count != bytes.length || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(bytes))) {
+        int offset = 0;
+        while (offset < bytes.length) {
+            checkpoint.run();
+            int start = offset;
+            int count = Math.min(MAX_RANGE_BYTES, bytes.length - start);
+            // Slice the admitted destination: the original copyFrom returns
+            // the candidate relative position after exact EOF/close.
+            var destination = ByteBuffer.wrap(bytes, start, count).slice();
+            int copied = copyFrom(revision, start, count, destination, checkpoint,
+                    () -> openBounded(accessor, location, revision, start, count, remaining, cancellation));
+            if (copied != count) throw new IOException("Original exact metadata range proof differs");
+            offset = Math.addExact(offset, copied);
+        }
+        if (!Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(bytes))) {
             throw new IOException("Reserved metadata differs from its exact acknowledged content");
         }
         checkpoint.run();
@@ -156,9 +184,9 @@ public final class ExactObjectRangeTransfer {
     }
 
     private static InputStream openBounded(ObjectStoreAccessor accessor, ObjectLocation location,
-            ExactObjectRevision revision, int length, Supplier<Duration> remaining,
+            ExactObjectRevision revision, long offset, int length, Supplier<Duration> remaining,
             ScheduledExecutorService cancellation) throws IOException {
-        var raw = accessor.openRevisionRange(location, revision, 0, length, positiveRemaining(remaining));
+        var raw = accessor.openRevisionRange(location, revision, offset, length, positiveRemaining(remaining));
         // Only the original exact provider stream promises concurrent close
         // triggers and joins its sole terminal action. Do not invent this
         // guarantee for arbitrary InputStream implementations.
