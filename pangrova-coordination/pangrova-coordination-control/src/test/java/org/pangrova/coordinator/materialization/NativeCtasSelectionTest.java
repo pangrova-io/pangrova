@@ -17,6 +17,7 @@ import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.IncarnationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -148,10 +149,52 @@ class NativeCtasSelectionTest {
                 "schema", "policy", Instant.EPOCH, true);
         var engine = new NativeCtasExecutionEngine(null, null, null, null, null);
         var held = request(empty);
-        var unheld = new ExecutionRequest(held.attempt(), held.definition(), held.capability(), held.options(),
+        var unheld = new ExecutionRequest(held.attempt(), held.generation(), held.definition(), held.capability(), held.options(),
                 held.plan(), List.of(), Optional.empty());
         assertThatThrownBy(() -> engine.execute(unheld)).isInstanceOf(MaterializationException.class)
                 .hasMessageContaining("exact empty-source selection");
+    }
+
+    @Test
+    void nativeDispatchRequiresTheActualReservationScopeAndTime() {
+        var r = request(new SourceSnapshotRef("iceberg", "4", "schema", "policy", Instant.EPOCH, true));
+        var c = r.capability();
+        var now = c.issuedAt();
+        NativeCtasExecutionEngine.requireOriginalCapability(r, now);
+        // Same object, attempt, table, scope and epoch, but another generation.
+        var substituted = new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision(),
+                c.attempt(), c.candidateTable(), new GenerationId(UUID.randomUUID()), c.sourceVectorHash(),
+                c.definer(), c.controlEpoch(), c.issuedAt(), c.expiresAt());
+        assertThatThrownBy(() -> new ExecutionRequest(r.attempt(), r.generation(), r.definition(), substituted,
+                r.options(), r.plan(), r.heldSources(), r.retainedRead())).hasMessageContaining("original candidate generation");
+        for (var wrong : List.of(
+                new MaterializationWriteCapability(c.object(), new IncarnationId(UUID.randomUUID()),
+                        c.definitionRevision(), c.attempt(), c.candidateTable(), c.generation(), c.sourceVectorHash(),
+                        c.definer(), c.controlEpoch(), c.issuedAt(), c.expiresAt()),
+                new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision() + 1,
+                        c.attempt(), c.candidateTable(), c.generation(), c.sourceVectorHash(), c.definer(),
+                        c.controlEpoch(), c.issuedAt(), c.expiresAt()),
+                new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision(), c.attempt(),
+                        c.candidateTable(), c.generation(), c.sourceVectorHash(), c.definer(), c.controlEpoch() + 1,
+                        c.issuedAt(), c.expiresAt()),
+                new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision(), c.attempt(),
+                        c.candidateTable(), c.generation(), "a".repeat(64), c.definer(), c.controlEpoch(),
+                        c.issuedAt(), c.expiresAt()),
+                new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision(), c.attempt(),
+                        c.candidateTable(), c.generation(), c.sourceVectorHash(), new Principal("other"), c.controlEpoch(),
+                        c.issuedAt(), c.expiresAt()),
+                new MaterializationWriteCapability(c.object(), c.incarnation(), c.definitionRevision(), c.attempt(),
+                        c.candidateTable(), c.generation(), c.sourceVectorHash(), c.definer(), c.controlEpoch(),
+                        c.issuedAt(), c.expiresAt().plusSeconds(1)))) {
+            var mismatch = new ExecutionRequest(r.attempt(), r.generation(), r.definition(), wrong, r.options(), r.plan(),
+                    r.heldSources(), r.retainedRead());
+            assertThatThrownBy(() -> NativeCtasExecutionEngine.requireOriginalCapability(mismatch, now))
+                    .isInstanceOf(MaterializationException.class);
+        }
+        assertThatThrownBy(() -> NativeCtasExecutionEngine.requireOriginalCapability(r, now.minusNanos(1)))
+                .isInstanceOf(MaterializationException.class);
+        assertThatThrownBy(() -> NativeCtasExecutionEngine.requireOriginalCapability(r, c.expiresAt()))
+                .isInstanceOf(MaterializationException.class);
     }
 
     private static ExecutionRequest request(SourceSnapshotRef snapshot) {
@@ -176,9 +219,12 @@ class NativeCtasSelectionTest {
         var attempt = RefreshAttempt.reserve(id, new CommandId("empty-source"), header, definition, definer,
                 new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL, vector,
                         TriggerKind.MANUAL, fence, candidate), now);
+        var generationId = new GenerationId(UUID.randomUUID());
         var capability = new MaterializationWriteCapability(object, incarnation, 1, id, candidate,
-                new GenerationId(UUID.randomUUID()), vector.canonicalHash(), definer, 1, now, now.plusSeconds(120));
-        return new ExecutionRequest(attempt, definition, capability, Map.of(),
+                generationId, vector.canonicalHash(), definer, 1, now, now.plusSeconds(120));
+        var generation = Generation.candidate(generationId, object, incarnation, 1, id, Optional.empty(),
+                candidate, RefreshKind.FULL, vector, now);
+        return new ExecutionRequest(attempt, generation, definition, capability, Map.of(),
                 Optional.of(new RefreshPlan(RefreshKind.FULL, sql, Map.of(), "strategy-plan")),
                 List.of(new PinnedSource(object.tenant().value(), source, snapshot, id.value().toString())),
                 Optional.empty());
