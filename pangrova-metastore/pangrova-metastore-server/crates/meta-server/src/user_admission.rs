@@ -54,4 +54,39 @@ mod tests{
   let mut bad=limit.clone();bad.catalog_workflow_millis=60_001;assert!(bad.charged_bytes(4,2,2,2).is_err());
   assert!(limit.charged_bytes(1,2,2,2).is_err());
  }
+
+    #[test]
+    fn user_listener_requires_explicit_limits_and_rejects_unknown_keys() {
+        let selected = limits();
+        let configured = serde_json::json!({
+            "max_connections": selected.max_connections,
+            "worker_list_sessions": selected.worker_list_sessions,
+            "worker_scan_bytes": selected.worker_scan_bytes,
+            "catalog_sessions": selected.catalog_sessions,
+            "catalog_capture_records": selected.catalog_capture_records,
+            "catalog_capture_bytes": selected.catalog_capture_bytes,
+            "catalog_total_bytes": selected.catalog_total_bytes,
+            "catalog_workflow_millis": selected.catalog_workflow_millis,
+            "source_requests": selected.source_requests,
+            "source_bootstrap_requests": selected.source_bootstrap_requests,
+            "group_provision_requests": selected.group_provision_requests
+        });
+        let accepted: UserAdmissionLimits = serde_json::from_value(configured.clone()).unwrap();
+        assert_eq!(accepted.charged_bytes(4, 2, 2, 2).unwrap(), selected.charged_bytes(4, 2, 2, 2).unwrap());
+        for key in configured.as_object().unwrap().keys() {
+            let mut incomplete = configured.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            let error = serde_json::from_value::<UserAdmissionLimits>(incomplete).unwrap_err();
+            assert!(error.to_string().contains(&format!("missing field `{key}`")), "{error}");
+        }
+        // A Value map cannot represent repeated keys; check the actual JSON byte input.
+        let encoded = serde_json::to_string(&configured).unwrap();
+        let duplicate = format!(r#"{},"max_connections":3}}"#, encoded.strip_suffix('}').unwrap());
+        let error = serde_json::from_slice::<UserAdmissionLimits>(duplicate.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("duplicate field `max_connections`"), "{error}");
+        let mut unrecognized = configured;
+        unrecognized["worker_scan_size"] = serde_json::json!(1024);
+        let error = serde_json::from_value::<UserAdmissionLimits>(unrecognized).unwrap_err();
+        assert!(error.to_string().contains("unknown field `worker_scan_size`"), "{error}");
+    }
 }
