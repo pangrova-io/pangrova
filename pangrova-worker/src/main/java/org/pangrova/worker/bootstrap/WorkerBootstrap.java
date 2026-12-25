@@ -44,6 +44,8 @@ public final class WorkerBootstrap {
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
     private final WorkerTelemetryInitializer observability = new WorkerTelemetryInitializer();
     private final WorkerComponentRefs refs = new WorkerComponentRefs();
+    private java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+            org.pangrova.worker.bootstrap.membership.WorkerMembership> metaMembershipFactory;
 
     public WorkerBootstrap(WorkerBootstrapConfig config, AuditEventWriter fileAudit) {
         this.fileAudit = checkNotNull(fileAudit, "fileAudit");
@@ -53,6 +55,22 @@ public final class WorkerBootstrap {
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
         installProductionCatalogRuntime(java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** Hard Meta membership installed after the real local process identity exists. */
+    @org.pangrova.common.api.annotation.Internal
+    public void configureMetaMembership(
+            java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+                    org.pangrova.worker.bootstrap.membership.WorkerMembership> factory) {
+        lifecycle.beginConfiguration();
+        try {
+            if (metaMembershipFactory != null || refs.metaMembership() != null) {
+                throw new IllegalStateException("Worker Meta membership already configured");
+            }
+            metaMembershipFactory = checkNotNull(factory, "meta membership factory");
+        } finally {
+            lifecycle.configured();
+        }
     }
 
     /** Explicit independent Paimon role for the same registered private task channel. */
@@ -582,7 +600,10 @@ public final class WorkerBootstrap {
     }
 
     private void startPhases() {
-        ensureAdmissionIncarnation();
+        var incarnation = ensureAdmissionIncarnation();
+        if (metaMembershipFactory != null) {
+            refs.setMetaMembership(metaMembershipFactory.apply(incarnation));
+        }
         observability.initialize(config);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every

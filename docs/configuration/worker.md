@@ -222,6 +222,44 @@ Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 | `worker.coordinator-url` | string | — | URL of the coordinator to register with. Required for registration |
 | `worker.heartbeat-interval` | duration | `"10s"` | Interval between heartbeat reports to the coordinator. Must be smaller than `coordinator.worker.heartbeat-timeout` |
 
+## Meta hard membership
+
+When `meta.client.*` is configured, `PangrovaWorkerMain` installs the hard
+Meta membership authority: Register, MarkReady, Renew, BeginDrain and
+Unregister use the one typed mTLS `WorkerRegistryService` channel described in
+[Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md).
+HTTP registration and the Worker heartbeat sender are not started in this
+mode. The Worker still requires `worker.coordinator-url` and
+`worker.internal-auth-secret` for task status reporting and result delivery.
+
+The Worker selects the exact `system/worker-registry/v1` route from the
+configured root on startup and derives its Meta identity from the durable local
+process incarnation. A fresh process registers directly; a process directory
+that already contains retired incarnations fails registration until exact
+Meta predecessor recovery is wired. Drain fences local task admission, keeps
+the hard lease alive while physical tasks drain, then unregisters the exact
+incarnation. Missing, partial or malformed `meta.client.*` values fail startup;
+there is no plaintext or HTTP fallback.
+
+Meta hard membership currently replaces only registration and heartbeat
+authority. Task admission still validates the legacy control epoch handshake
+and stays closed until the Worker task-authority proof is switched to Meta.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `meta.client.host` | string | — | Selected Meta TLS hostname |
+| `meta.client.port` | int | — | Selected Meta TLS port |
+| `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
+| `meta.client.group-id` | hex | — | Exact selected physical group |
+| `meta.client.scope-id` | hex | — | Exact current root scope, `system/root-directory/v1` encoded as bytes |
+| `meta.client.owner-epoch` | decimal | — | Exact nonzero route owner epoch |
+| `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
+| `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
+| `meta.client.root-ca` | path | — | Operator PEM CA |
+| `meta.client.certificate-chain` | path | — | Enrolled service PEM leaf and chain |
+| `meta.client.private-key` | path | — | Enrolled service PEM private key |
+| `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
+
 ## worker.transport
 
 | Key | Type | Default | Description |

@@ -39,6 +39,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.advertised-host` | — | Hostname advertised to the coordinator |
 | `worker.id` | `"worker-1"` | Unique worker identifier |
 | `worker.coordinator-url` | — | Coordinator URL to register with |
+| `meta.client.*` | — | Typed mTLS MetaServer connection and exact initial route; see [Worker Meta hard membership](worker.md#meta-hard-membership) |
 | `worker.heartbeat-interval` | `"10s"` | Heartbeat interval |
 | `worker.transport.port` | `0` | Arrow Flight port (`0` = auto-assign) |
 | `worker.transport.tls.enabled` | `false` | Require mutual TLS for Native data transport; required in distributed production |

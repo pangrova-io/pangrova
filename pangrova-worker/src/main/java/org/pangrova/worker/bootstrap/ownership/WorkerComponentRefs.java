@@ -732,6 +732,16 @@ public final class WorkerComponentRefs {
         this.registrationClient = v;
     }
 
+    private org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership;
+
+    public org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership() {
+        return metaMembership;
+    }
+
+    public void setMetaMembership(org.pangrova.worker.bootstrap.membership.WorkerMembership v) {
+        this.metaMembership = v;
+    }
+
     public NativeMetricsPublisher nativeMetricsPublisher() {
         return nativeMetricsPublisher;
     }

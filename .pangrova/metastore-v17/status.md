@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-25
-- Reference commit: `c1be475fc1` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `6e4a856b87` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -71,7 +71,7 @@ required before Coordinator membership can reach Ready.
 | S22 | P2 | P5 | Paimon native catalog | E | `paimon_head`; production chain not under Meta |
 | S23 | P2 | P5 | Lance native namespace | E | `lance_dataset_root` protocol model; no real chain |
 | S24 | P2 | P2/P5 | External/composite commit | E | transfer/archive proof models; real lost-ACK/concurrency E2E open |
-| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | E/V | Rust `WorkerRegistryService` mounted in `runtime.rs`; Java `WorkerMetaMembershipDeployment` exists; Worker still registers over HTTP to Coordinator |
+| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W | Production `PangrovaWorkerMain` installs `WorkerMetaMembershipAdapter` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration; wiring tests 18/18 pass. Live Rust server Worker register/restart still unverified; first-process `retiredIncarnations` intentionally fails closed |
 | S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; Coordinator discovery/registration still legacy; no 2-Coordinator live E2E |
 | S27 | P2 | P1/P4 | Global budgets/admission | E | scope budgets + runtime admissions; multi-node budget qualification open |
 | S28 | P2 | P1/P2 | TaskWindow/scope recovery | M/E | only protocol models; TaskWindow runtime not implemented |
@@ -103,8 +103,9 @@ required before Coordinator membership can reach Ready.
 
 ## Immediate next work packages
 
-1. S15/S04/S13: Coordinator production Meta deployment for SQL sessions, including Meta execution-owner + query-journal admission so `SET` works end to end; remove PG SQL-session store path under Meta deployment.
-2. S25/S26/S14: Worker hard Meta registration/renewal/drain/unregister and Coordinator Meta registry discovery instead of legacy HTTP/JDBC registration.
+1. S25: Qualify Worker hard Meta registration/renewal/drain/unregister against a live Rust MetaServer, including process restart with an exact Meta predecessor fence.
+2. S15/S04/S13: Coordinator production Meta deployment for SQL sessions, including Meta execution-owner + query-journal admission so `SET` works end to end; remove PG SQL-session store path under Meta deployment.
+3. S26/S14: Coordinator Meta membership and registry discovery instead of legacy HTTP/JDBC registration.
 3. S08-S12: Re-run and capture same-SHA actual storage/consensus qualification plus release artifact packaging.
 4. S20-S24: Catalog/ACL and native format authority through typed Meta source clients.
 5. S28-S29: TaskWindow/scope recovery and Stage/FILE runtime.
