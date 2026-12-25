@@ -16,6 +16,8 @@
 
     <properties>
         <module.name>org.pangrova.protocol</module.name>
+        <!-- Generated protocol classes need more than the SpotBugs fork's 512 MiB default. -->
+        <spotbugs.maxHeap>2048</spotbugs.maxHeap>
     </properties>
 
     <dependencies>
