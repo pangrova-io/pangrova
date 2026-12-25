@@ -4,7 +4,7 @@
 use super::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec,Marker};
 use crate::{codec::MetaConfig,state_machine::{StateMachine,ApplyLimits,SnapshotRuntimeLimits,root_native_fixture}};
 use meta_protocol::{entry_model::EntryLimits,snapshot_model::SnapshotLimits,storage_model::MembershipLimits,state_model::GroupPlacementIdentity,root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY}};
-use meta_storage::{BatchLimits,AtomicBatch,Family,GroupDirectory};
+use meta_storage::{BatchLimits,AtomicBatch,Family,GroupDirectory,GroupDb};
 use openraft::{entry::RaftEntry,storage::{RaftLogStorage,RaftStateMachine,IOFlushed},type_config::{alias::{EntryOf,LogIdOf},TypeConfigExt}};
 use std::{io,sync::Arc,time::Duration};
 use tokio::sync::Semaphore;
@@ -29,7 +29,7 @@ async fn actual_released_root_log_ceiling_and_legacy_overcap_reopen(){
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
  let limits=StoreLimits{batch,max_entries:128,max_bytes:required/2,page_entries:64,page_bytes:4*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let permits=Arc::new(Semaphore::new(2));let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
- let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto).await.unwrap();
+ let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
  let(root,entries)=Box::pin(root_native_fixture::qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot)).await;
  let marker=RootGenesisCommitment::decode(&db.read(Family::HardState,ROOT_GENESIS_KEY).unwrap().unwrap()).unwrap();assert!(marker.retention_released.is_some());
  let cap=marker.unreleased_max_log_entries;assert!(cap>entries.len() as u64&&cap<=4096);
@@ -60,6 +60,12 @@ async fn actual_released_root_log_ceiling_and_legacy_overcap_reopen(){
  legacy.put(Family::RaftLog,&codec.log_key(cap),&codec.encode_entry(&extra).unwrap()).unwrap();
  legacy.put(Family::HardState,codec.marker_key(Marker::Last),&codec.encode_id(&extra.log_id).unwrap()).unwrap();
  db.commit(legacy).unwrap();
+ // One opaque log-writer lifecycle is claimed for each physical GroupDb.
+ // Drop both old owners and the physical handle, then reopen the exact
+ // original identity; never clear its lifetime latch or delete LOCK.
+ drop(sm);drop(db);
+ let db=GroupDb::open_existing(&dir,&crate::state_machine::physical_identity(&place).unwrap(),batch).unwrap();
+ let mut sm=StateMachine::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits.clone(),&place,crypto).await.unwrap();
  let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,limits,permits).await.unwrap();
  assert_eq!(store.get_log_state().await.unwrap().last_log_id,Some(extra.log_id));
  write(&mut store,vec![extra]).await.unwrap();

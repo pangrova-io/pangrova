@@ -222,7 +222,7 @@ mod concrete {
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_pre_raft_startup_cross_owner_and_recovery_relation(){
         use crate::store_adapter::StartupRelation;
-        use openraft::{entry::RaftEntry,storage::{RaftLogStorage,IOFlushed,StorageHelper}};
+        use openraft::{entry::RaftEntry,storage::{RaftLogStorage,IOFlushed,StorageHelper},impls::Vote};
         fn e(term:u64,node_id:u64,index:u64)->EntryOf<MetaConfig>{
             EntryOf::<MetaConfig>::new_blank(LogId::new(LeaderId{term,node_id},index))
         }
@@ -242,6 +242,7 @@ mod concrete {
         assert!(log.verify_startup_state(&foreign).await.is_err());
         assert_eq!(log.verify_startup_state(&state).await.unwrap(),StartupRelation::Empty);
         let entries=vec![e(0,0,0),e(1,1,1),e(2,1,2)];
+        log.save_vote(&Vote::new_committed(2,1)).await.unwrap();
         append(&mut log,entries.clone()).await;
         apply(&mut state,entries[..2].to_vec()).await;
         log.save_committed(Some(entries[2].log_id())).await.unwrap();
@@ -251,6 +252,7 @@ mod concrete {
         assert_eq!(state.applied_state().await.unwrap().0,Some(entries[2].log_id()));
 
         let(_ahead_guard,mut ahead_log,mut ahead_state)=builder.build().await.unwrap();
+        ahead_log.save_vote(&Vote::new_committed(2,1)).await.unwrap();
         append(&mut ahead_log,entries[..2].to_vec()).await;
         apply(&mut ahead_state,entries.clone()).await;
         assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::AppliedAheadOfLocalLog);
@@ -259,12 +261,32 @@ mod concrete {
         assert_eq!(ahead_state.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id,Some(entries[2].log_id()));
 
         let(_bad_guard,mut bad_log,mut bad_state)=builder.build().await.unwrap();
+        bad_log.save_vote(&Vote::new_committed(3,1)).await.unwrap();
         append(&mut bad_log,vec![e(0,0,0),e(1,1,1),e(3,1,2)]).await;
         apply(&mut bad_state,vec![e(0,0,0),e(2,2,1)]).await;
         // Original upstream helper only compares tail vs applied; this
         // contradictory interior must be rejected before actual Raft starts.
         assert!(bad_log.verify_startup_state(&bad_state).await.is_err());
         assert!(bad_log.get_log_state().await.is_err());
+
+        // These are physically consistent log/apply prefixes but their
+        // actual prior leader's quorum vote is absent or regressed.
+        for vote in [None,Some(Vote::new_committed(1,9)),Some(Vote::new_committed(2,0)),Some(Vote::new(2,1))]{
+            let(_vote_guard,mut vote_log,mut vote_state)=builder.build().await.unwrap();
+            if let Some(v)=vote{vote_log.save_vote(&v).await.unwrap();}
+            append(&mut vote_log,entries.clone()).await;
+            apply(&mut vote_state,entries.clone()).await;
+            vote_log.save_committed(Some(entries[2].log_id())).await.unwrap();
+            assert!(vote_log.verify_startup_state(&vote_state).await.unwrap_err().to_string().contains("durable Raft vote does not cover exact prior committed leader"));
+            assert!(vote_log.get_log_state().await.is_err());
+        }
+        // A legitimately higher durable uncommitted vote must survive.
+        let(_higher_guard,mut higher_log,mut higher_state)=builder.build().await.unwrap();
+        higher_log.save_vote(&Vote::new(3,0)).await.unwrap();
+        append(&mut higher_log,entries.clone()).await;
+        apply(&mut higher_state,entries.clone()).await;
+        higher_log.save_committed(Some(entries[2].log_id())).await.unwrap();
+        assert_eq!(higher_log.verify_startup_state(&higher_state).await.unwrap(),StartupRelation::LocalConsistent);
 
         let(_max_guard,mut max_log,max_state)=builder.build().await.unwrap();
         append(&mut max_log,vec![e(1,1,u64::MAX)]).await;

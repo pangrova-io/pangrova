@@ -107,7 +107,14 @@ fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,
  let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();
  let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();logs.append(entries.to_vec(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
- logs.save_committed(Some(entries.last().unwrap().log_id)).await.unwrap();
+ // The actual replayed committed entries were originally produced by a
+ // committed leader. Persist that exact prior vote before restarting Raft;
+ // a default vote could elect the same leader id and reuse lost LogIds.
+ let prior=entries.last().unwrap().log_id;
+ let vote=openraft::impls::Vote::new_committed(prior.leader_id.term,prior.leader_id.node_id);
+ logs.save_vote(&vote).await.unwrap();
+ assert_eq!(openraft::RaftLogReader::read_vote(&mut logs).await.unwrap(),Some(vote));
+ logs.save_committed(Some(prior)).await.unwrap();
  assert!(logs.verify_startup_state(&state).await.is_ok());
  let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),max_payload_entries:1,max_append_entries:Some(1),snapshot_max_chunk_size:65536,snapshot_policy:openraft::SnapshotPolicy::Never,heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
  let horizon=crate::live_horizon::LiveHorizon::new(4096,4096).unwrap();
@@ -219,6 +226,7 @@ async fn readindex_case(){
  let accepted=now().unwrap();let intent=ExecutionOwnerIntent{operation_id:b"actual-readindex-renew".to_vec(),execution_id:String::new(),owner,action:ExecutionAction::RenewOwned{lease_millis:60_000},absolute_deadline:shift(accepted,5)};
  let command=TypedCommand::ExecutionOwner(ExecutionOwnerCommand::from_intent(&intent,route.clone(),current_cert,enrollment_revision,accepted,1,Some(renewal_evidence)).unwrap());
  let written=tokio::time::timeout(Duration::from_secs(5),leader.client_write(command)).await.unwrap().unwrap();
+ assert!(written.log_id().leader_id.term>entries.last().unwrap().log_id.leader_id.term,"actual election must advance the replayed prior leader term");
  let renewed=match written.response(){TypedResponse::ExecutionOwner(r)=>match &r.outcome{ExecutionOwnerOutcome::RenewedOwned{anchors}=>{assert_eq!(anchors.len(),1);anchors[0].clone()},v=>panic!("actual renewal outcome: {v:?}")},v=>panic!("actual renewal did not commit: {v:?}")};
  assert_eq!(renewed.expires_at,shift(accepted,60));
  let mut after=req("live");after.minimum_applied_revision=Some(written.log_id().index);

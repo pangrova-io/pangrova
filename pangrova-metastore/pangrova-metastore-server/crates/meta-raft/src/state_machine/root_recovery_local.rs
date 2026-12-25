@@ -790,7 +790,30 @@ pub(crate) mod tests{
  #[inline(never)]
  pub(crate) fn begin_scope_replicated<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,
      copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
-     root:&'a mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=meta_protocol::root_scope_model::ScopeRecoveryPending>+Send+'a>>{Box::pin(async move{
+     root:&'a mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=meta_protocol::root_scope_model::ScopeRecoveryPending>+Send+'a>>{
+  begin_scope_replicated_log_first(db,sm,place,copies,entries,root,spec,operation_id,None)
+ }
+ /// Physical source-pending fixture: the exact same original typed command
+ /// must already be durably appended/committed before Apply selects it.
+ /// No state-first repair or retained-prefix bypass is permitted.
+ #[inline(never)]
+ fn apply_scope_fixture<'a>(states:&'a [&'a StateMachine],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,index:u64,command:TypedCommand,
+  store:Option<&'a mut crate::store_adapter::StoreAdapter<MetaConfig,crate::store_adapter::CanonicalLogCodec>>)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=TypedResponse>+Send+'a>>{Box::pin(async move{
+  use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::{alias::EntryOf,TypeConfigExt}};
+  let id=super::super::snapshot_admin_qualification::id(index);
+  if let Some(store)=store{
+   assert_eq!(states.len(),1,"one physical fixture log owner");
+   let entry=EntryOf::<MetaConfig>{log_id:id,payload:openraft::entry::EntryPayload::Normal(command.clone())};
+   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(vec![entry],IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(id)).await.unwrap();
+  }
+  let response=apply_replicated(states,entries,index,command).await;assert_eq!(entries.last().unwrap().log_id,id);response
+ })}
+ #[allow(clippy::too_many_arguments)]
+ #[inline(never)]
+ fn begin_scope_replicated_log_first<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,
+     copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
+     root:&'a mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>,
+     mut store:Option<&'a mut crate::store_adapter::StoreAdapter<MetaConfig,crate::store_adapter::CanonicalLogCodec>>)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=meta_protocol::root_scope_model::ScopeRecoveryPending>+Send+'a>>{Box::pin(async move{
   let base=root.base;let t=move |n|fixture_time(base,n);
   use meta_protocol::{root_scope_model::{RootScopeIntent,RootScopeCommand,scope_recovery_pending_key},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,GrantIntent,GrantAction,GrantSnapshotInstallCommand},scope_recovery_slots::{RecoveryAttemptIdentity,RecoveryRoleSlots,RecoveryGrantSlots}};
   let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
@@ -799,7 +822,7 @@ pub(crate) mod tests{
   let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
   let intent=RootScopeIntent{operation_id,administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(200),spec};
   let cmd=TypedCommand::RootScope(RootScopeCommand::from_intent(&intent,root.route.clone(),t(4),1,Some(root.evidence.clone())).unwrap());
-  let apply_command=apply_replicated;let result=apply_command(&states,entries,next,cmd).await;assert!(matches!(&result,TypedResponse::RootScope(_)),"actual scope provision {result:?}");
+  let result=apply_scope_fixture(&states,entries,next,cmd,store.as_deref_mut()).await;assert!(matches!(&result,TypedResponse::RootScope(_)),"actual scope provision {result:?}");
   let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&db.read(Family::State,&scope_recovery_pending_key(g).unwrap()).unwrap().unwrap()).unwrap()else{panic!("wrong selected pending kind")};assert_eq!(pending.route.scope_id,scope);assert_eq!(pending.created.index,next);next+=1;
   let created=root_directory_model::ScopeRoute::decode(&db.read(Family::State,&root_directory_model::scope_key(g,&scope).unwrap()).unwrap().unwrap()).unwrap();assert!(!created.permits_ordinary(&pending.route).unwrap());
   assert_eq!(meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&db.read(Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap()).unwrap().unwrap()).unwrap(),root.floor);
@@ -807,11 +830,11 @@ pub(crate) mod tests{
   for route in root.active_scopes.iter().chain(std::iter::once(&pending.route)){
    let role=if route.scope_id==ROOT_DIRECTORY_SCOPE{root.actor.scoped_role_sha256}else{
     let role_intent=RoleIntent{route:route.clone(),issuer_credential:[7;32],expected_role:None,deadline:t(200),action:RoleAction::IssueRecovery{attempt:attempt.clone(),actor:root.actor.actor.clone(),expires_at:t(200)}};
-    let sha=match apply_command(&states,entries,next,TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(role_intent,t(4),1).unwrap())).await{TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=>record_sha256,r=>panic!("actual scoped role {r:?}")};next+=1;sha
+    let sha=match apply_scope_fixture(&states,entries,next,TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(role_intent,t(4),1).unwrap()),store.as_deref_mut()).await{TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=>record_sha256,r=>panic!("actual scoped role {r:?}")};next+=1;sha
    };
    for target in &places{
     let grant=GrantIntent{route:route.clone(),target:target.clone(),actor:root.actor.actor.clone(),credential:[7;32],expected_role:role,expected_grant:None,deadline:t(200),action:GrantAction::IssueRecovery{attempt:attempt.clone(),maximum_target:PersistedLogId{term:1,node_id:1,index:10_000},expires_at:t(200)}};
-    assert!(matches!(apply_command(&states,entries,next,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(grant,t(4),1).unwrap())).await,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}));next+=1;
+    assert!(matches!(apply_scope_fixture(&states,entries,next,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(grant,t(4),1).unwrap()),store.as_deref_mut()).await,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}));next+=1;
    }
   }
   let root_old_grant=RecoveryGrantSlots::decode(&db.read(Family::State,&snapshot_install_grant::grant_key(g,ROOT_DIRECTORY_SCOPE,place.node_id).unwrap()).unwrap().unwrap()).unwrap();assert!(root_old_grant.current.is_some());
@@ -972,7 +995,9 @@ pub(crate) mod tests{
    let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
    let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
    logs.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
-   logs.save_committed(Some(entries.last().unwrap().log_id)).await.unwrap();
+   let prior=entries.last().unwrap().log_id;
+   logs.save_vote(&openraft::impls::Vote::new_committed(prior.leader_id.term,prior.leader_id.node_id)).await.unwrap();
+   logs.save_committed(Some(prior)).await.unwrap();
    assert_eq!(logs.verify_startup_state(&state).await.unwrap(),StartupRelation::LocalConsistent);
   }
  }
@@ -1052,13 +1077,15 @@ pub(crate) mod tests{
   let spec=super::super::execution_domain_native::source_scope_fixture_spec();
   let meta_protocol::root_scope_model::RegistryProvisionPolicy::SecuritySourcePublication(policy)=&spec.policy else{panic!("source policy")};
   let min_remaining=u64::from(policy.initial_authority.pages)+4;
-  let pending=begin_scope_replicated(&db,&mut sm,&place,&mut [],&mut entries,&mut root,spec,b"source-pending".to_vec()).await;
   let fixture_codec=CanonicalLogCodec::new(entry);
   let charged=entries.iter().map(|e|fixture_codec.log_key(e.log_id.index).len()+fixture_codec.encode_entry(e).unwrap().len()).sum::<usize>();
   assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
   let last=entries.last().unwrap().log_id;
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
-  let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
+  let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
+  let pending=begin_scope_replicated_log_first(&db,&mut sm,&place,&mut [],&mut entries,&mut root,spec,b"source-pending".to_vec(),Some(&mut store)).await;
+  assert_eq!(store.read_committed().await.unwrap(),Some(entries.last().unwrap().log_id));
+  assert_eq!(sm.applied_state().await.unwrap().0,Some(entries.last().unwrap().log_id));
   let context=||GroupRecoveryRuntime{placement:place.clone(),clock:Arc::new(FixtureClock(t(5))),crypto:crypto.clone(),authority:root.qualification_archive_authority(),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context()).await.unwrap();
   let command=|op:&[u8]|TypedCommand::RootRecoveryAnchor(RootRecoveryAnchorCommand::from_intent(&RootRecoveryAnchorIntent{operation_id:op.to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(30),lease_millis:300_000,action:RootRecoveryAnchorAction::Renew{expected_token:root.actor.actor.fencing_token}},root.route.clone(),t(5),1,Some(root.evidence.clone())).unwrap());
@@ -1120,11 +1147,18 @@ pub(crate) mod tests{
   let evidence=sm.current_read_core().run(|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;let applied=selected.applied.0.as_ref().map(log_from_library).ok_or_else(||err("actual selected root renewal applied absent"))?;super::super::floor_maintenance_read::selected_renewal_evidence(inner,&view,&selected,applied)}).await.unwrap();
   assert_eq!(evidence,root.evidence);
   let p=place.clone();assert!(sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(200),member)}).await.is_err());
-  // Explicit test-only local artifact loss before any local selection,
-  // using the original physical artifact owner. The genuine persisted
-  // Stage14 floor and original provider fixture proof remain unchanged.
-  assert!(sm.get_current_snapshot().await.unwrap().is_none());drop(store);drop(sm);
-  let artifacts=meta_storage::ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes).unwrap();artifacts.collect_unselected(&[],runtime.gc_records).unwrap();
+  // The controlled Ready fixture really installed its original log2
+  // selection. A later qualified floor is not yet locally selected.
+  let prior=sm.get_current_snapshot().await.unwrap().unwrap();
+  assert_eq!(prior.meta.last_log_id,Some(super::super::snapshot_admin_qualification::id(2)));
+  let prior_manifest=prior.snapshot.manifest().to_vec();assert_ne!(prior_manifest,root.original_provider.manifest);
+  assert_eq!(db.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap(),prior_manifest);
+  drop(prior);drop(store);drop(sm);
+  // Exact local artifact loss: keep the selected Ready artifact protected,
+  // collect only the unselected later floor artifact, never its selector.
+  let artifacts=meta_storage::ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes).unwrap();
+  artifacts.collect_unselected(&[prior_manifest.as_slice()],runtime.gc_records).unwrap();
+  assert!(artifacts.open_selected(prior_manifest.clone(),snapshot.max_stream_bytes,|_,_|Ok(())).is_ok());
   assert_eq!(artifacts.open_selected(root.original_provider.manifest.clone(),snapshot.max_stream_bytes,|_,_|Ok(())).err().unwrap().kind(),io::ErrorKind::NotFound);drop(artifacts);drop(db);
   let mut provider=root.original_provider.clone();provider.facts=near.clone();
   // Exact same selected floor original provider reports lower protection.
@@ -1136,7 +1170,9 @@ pub(crate) mod tests{
   let context=|provider:FixtureRecoveryProvider|GroupRecoveryRuntime{placement:place.clone(),clock:Arc::new(FixtureClock(t(170))),crypto:crypto.clone(),authority:Arc::new(provider),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(lowered)).await.unwrap();
   let deadline=ReadDeadline::start_recovery(t(170),t(180),std::time::Duration::from_secs(60)).unwrap();
-  let plan=sm.plan_floor_hydration(deadline).await.unwrap().unwrap();assert!(plan.execute().await.is_err());assert!(sm.get_current_snapshot().await.unwrap().is_none());drop(store);drop(sm);drop(db);
+  let plan=sm.plan_floor_hydration(deadline).await.unwrap().unwrap();assert!(plan.execute().await.is_err());
+  let unchanged=sm.get_current_snapshot().await.unwrap().unwrap();assert_eq!(unchanged.meta.last_log_id,Some(super::super::snapshot_admin_qualification::id(2)));assert_eq!(unchanged.snapshot.manifest(),prior_manifest.as_slice());
+  assert_eq!(db.read(Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap(),prior_manifest);drop(unchanged);drop(store);drop(sm);drop(db);
   db=GroupDb::open_existing(&dir,&super::super::physical_identity(&place).unwrap(),batch).unwrap();
   let mut sm=StateMachine::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits.clone(),&place,crypto.clone()).await.unwrap();
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits).await.unwrap();store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(provider)).await.unwrap();

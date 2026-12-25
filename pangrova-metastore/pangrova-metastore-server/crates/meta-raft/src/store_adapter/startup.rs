@@ -3,7 +3,7 @@
 //! that hole with a durable snapshot before serving. An overlap disagreement
 //! cannot be silently repaired. Physical storage retains the full u64 domain.
 use crate::codec::MetaConfig;
-use openraft::type_config::alias::LogIdOf;
+use openraft::type_config::alias::{LogIdOf,VoteOf};
 use std::io;
 type Id=LogIdOf<MetaConfig>;
 
@@ -19,6 +19,18 @@ pub enum StartupRelation {
     AppliedAheadOfLocalLog,
 }
 fn bad(msg:&str)->io::Error{io::Error::other(msg)}
+/// A durable committed log ID records a leader already granted a quorum.
+/// Lost older votes cannot be reconstructed from log data: a later vote
+/// may have survived elsewhere. Never synthesize a vote on restart.
+pub(super) fn validate_vote(vote:Option<VoteOf<MetaConfig>>,boundary:Option<Id>,signed_initial:bool)->io::Result<()>{
+    if vote.is_some_and(|v|v.leader_id.term==u64::MAX){return Err(bad("live Raft vote term exhausted"))}
+    let Some(last)=boundary else{return Ok(())};
+    if vote.is_some_and(|v|v.leader_id>last.leader_id||(v.leader_id==last.leader_id&&v.committed)){return Ok(())}
+    // OpenRaft initialize writes only (0, initializer, 0) before a real
+    // term-one election. The caller checks its exact signed membership.
+    if signed_initial&&last.leader_id.term==0&&last.index==0{return Ok(())}
+    Err(bad("durable Raft vote does not cover exact prior committed leader"))
+}
 pub(super) fn validate(first:Option<Id>,last:Option<Id>,purged:Option<Id>,committed:Option<Id>,
     applied:Option<Id>, mut exact:impl FnMut(u64)->io::Result<Id>)->io::Result<StartupRelation>{
     // Raft next_index/ApplyBatch::end cannot represent MAX+1. Storage
@@ -73,6 +85,22 @@ mod tests{
     use super::*;
     use openraft::{LogId,impls::leader_id_adv::LeaderId};
     fn id(term:u64,node_id:u64,index:u64)->Id{LogId::new(LeaderId{term,node_id},index)}
+    #[test]fn exact_startup_vote_covers_prior_committed_leader(){
+        use openraft::impls::Vote;
+        let last=id(2,3,11);
+        for vote in [None,Some(Vote::new_committed(1,9)),Some(Vote::new_committed(2,2)),Some(Vote::new(2,3))]{
+            assert!(validate_vote(vote,Some(last),false).is_err());
+        }
+        for vote in [Vote::new_committed(2,3),Vote::new(2,4),Vote::new(3,1)]{
+            assert!(validate_vote(Some(vote),Some(last),false).is_ok());
+        }
+        assert!(validate_vote(Some(Vote::new_committed(u64::MAX,1)),None,false).is_err());
+        assert!(validate_vote(None,None,false).is_ok());
+        assert!(validate_vote(None,Some(id(0,1,0)),true).is_ok());
+        assert!(validate_vote(None,Some(id(0,1,0)),false).is_err());
+        assert!(validate_vote(None,Some(id(1,1,0)),true).is_err());
+        assert!(validate_vote(None,Some(id(0,1,1)),true).is_err());
+    }
     #[test]fn exact_local_startup_relation_and_exhaustion(){
         let p=id(1,0,1);let a=id(2,0,2);let t=id(2,1,3);
         let read=|i|match i{2=>Ok(a),3=>Ok(t),_=>Err(bad("unexpected retained index"))};

@@ -105,6 +105,7 @@ MANDATORY=(
     "backup_provider_client::floor_preflight::floor_preflight_tests::original_bucket_default_protection_must_cover_exact_new_backup_horizon",
     "root_backup_supervisor::continuity_admission::continuity_tests::actual_local_recovery_workflow_overlap_and_cancellation_release_admission",
     "root_emergency_operator::tests::exact_operator_timeout_bound",
+    "store_adapter::startup::tests::exact_startup_vote_covers_prior_committed_leader",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

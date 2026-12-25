@@ -192,6 +192,14 @@ fn archive_safety_replica_body()->::std::pin::Pin<Box<dyn ::std::future::Future<
  let make=|f:&Fixture|{let f=(f.dir.clone(),f.place.clone(),f.batch,f.entry,f.apply,f.snapshot,f.runtime,f.crypto.clone());async move{StateMachine::create_new(&f.0,&f.1,f.2,f.3,f.4,f.5,f.6,Arc::new(tokio::sync::Semaphore::new(2)),f.7).await.unwrap()}};
  let(db1,mut sm1)=make(&f1).await;let(db2,mut sm2)=make(&f2).await;let(db3,mut sm3)=make(&f3).await;
  let(root,mut entries)={let mut copies=[(f2.place.clone(),&mut sm2),(f3.place.clone(),&mut sm3)];root::qualify_initial_root_replicated_at_with_signer(&db1,&mut sm1,&f1.place,&mut copies,f1.entry.membership,f1.apply,f1.snapshot,t(0),sha(&root_operator()),1).await};
+ // Initial Ready selected a genuine original full-ID artifact on each
+ // physical replica. Later committed floor changes need not change selectors.
+ let ready=[&db1,&db2,&db3].map(|db|db.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().unwrap());
+ let ready_log=PersistedLogId{term:1,node_id:1,index:2};
+ for sm in [&mut sm1,&mut sm2,&mut sm3]{
+  let current=sm.get_current_snapshot().await.unwrap().unwrap();
+  assert_eq!(current.meta.last_log_id.map(|id|crate::codec::log_from_library(&id)),Some(ready_log));
+ }
  let mut e={let mut copies=[(f2.place.clone(),&mut sm2),(f3.place.clone(),&mut sm3)];Box::pin(super::execution_domain_native::qualify_execution_domain_replicated(&db1,&mut sm1,&f1.place,&mut copies,&mut entries,root,f1.entry.membership,f1.snapshot,f1.apply,&f1.crypto)).await};
  let g=generation(&db1);let q=ScopeRecoveryQualified::decode(&value(&db1,Family::State,&scope_recovery_qualified_key(g,scope()).unwrap())).unwrap();let current=root_directory_model::ScopeRoute::decode(&value(&db1,Family::State,&root_directory_model::scope_key(g,scope()).unwrap())).unwrap();let(policy,raw)=archive_policy(&db1);let prior=crate::codec::log_from_library(&sm1.applied_state().await.unwrap().0.unwrap());let witness=ScopedArchiveAuthority::from_selected(&q,&current,&policy,&budget(&db1),prior).unwrap();
  let i=RoleIntent{route:e.route.clone(),issuer_credential:e.root.actor.credential_sha256,expected_role:None,deadline:t(190),action:RoleAction::IssueScopedArchive{actor:e.root.actor.actor.clone(),capabilities:INSTALL|RETENTION,expires_at:t(190),witness,expected_policy_sha256:sha(&raw)}};
@@ -212,12 +220,21 @@ fn archive_safety_replica_body()->::std::pin::Pin<Box<dyn ::std::future::Future<
  store.arm_live(&sm1,LiveHorizon::new(10_000,100).unwrap(),runtime).await.unwrap();
  // Actual production host separates provider hydration from the Raft
  // snapshot builder. Only replica one performs this independently.
- assert!(sm1.get_current_snapshot().await.unwrap().is_none());
+ assert_eq!(db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().as_ref(),Some(&ready[0]));
+ assert_eq!(sm1.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id.map(|id|crate::codec::log_from_library(&id)),Some(ready_log));
+ assert!(backup.applied().index>ready_log.index);
  let deadline=super::read_deadline::ReadDeadline::start_recovery(t(30),t(90),std::time::Duration::from_secs(60)).unwrap();
  let plan=sm1.plan_floor_hydration(deadline).await.unwrap().unwrap();
  let prepared=plan.execute().await.unwrap();sm1.publish_floor_hydration(prepared).await.unwrap();
  {let mut builder=sm1.get_snapshot_builder().await;let _selected=builder.build_snapshot().await.unwrap();}
- let local=db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();assert!(local.is_some());assert!(db2.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().is_none());assert!(db3.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().is_none());
+ let local=db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap();
+ let selected=local.as_ref().unwrap();assert_ne!(selected,&ready[0]);backup.require_selected_manifest(selected,f1.snapshot).unwrap();
+ assert_eq!(sm1.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id.map(|id|crate::codec::log_from_library(&id)),Some(backup.applied()));
+ assert_eq!(db2.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().as_ref(),Some(&ready[1]));
+ assert_eq!(db3.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap().as_ref(),Some(&ready[2]));
+ for sm in [&mut sm2,&mut sm3]{
+  assert_eq!(sm.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id.map(|id|crate::codec::log_from_library(&id)),Some(ready_log));
+ }
  let wrong=control(&db1,&e.route,&authority,ArchiveAction::IssueSafetyBarrier{backup:old},30);denied(root::apply_replicated(&[&sm1,&sm2,&sm3],&mut entries,e.root.next_index,wrong).await);e.root.next_index+=1;
  let c=control(&db1,&e.route,&authority,ArchiveAction::IssueSafetyBarrier{backup},30);updated(root::apply_replicated(&[&sm1,&sm2,&sm3],&mut entries,e.root.next_index,c).await);
  let key=state_model::archive_safety_key(g,scope()).unwrap();let exact=value(&db1,Family::State,&key);assert_eq!(value(&db2,Family::State,&key),exact);assert_eq!(value(&db3,Family::State,&key),exact);assert_eq!(db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),local);

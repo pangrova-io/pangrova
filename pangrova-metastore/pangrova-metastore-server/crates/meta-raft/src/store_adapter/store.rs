@@ -328,9 +328,12 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         *epoch=next;self.delivery_epoch.store(next,Ordering::Release);
         match result.map_err(ioerr)?{CommitOutcome::Applied=>Ok(true),CommitOutcome::CompareFailed=>Ok(false)}
     }
-    fn vote(&self)->io::Result<Option<VoteOf<C>>> {
-        self.db.read(Family::HardState,self.codec.marker_key(Marker::Vote)).map_err(ioerr)?
+    fn vote_at(&self,view:&ReadView<'_>)->io::Result<Option<VoteOf<C>>> {
+        view.read(Family::HardState,self.codec.marker_key(Marker::Vote)).map_err(ioerr)?
             .map(|b|self.codec.decode_vote(&b).or_else(|_|self.corrupt("invalid durable vote"))).transpose()
+    }
+    fn vote(&self)->io::Result<Option<VoteOf<C>>> {
+        self.vote_at(&self.db.read_view().map_err(ioerr)?)
     }
     fn page(&self,requested:(u64,u64),limited:bool)->io::Result<Vec<C::Entry>> {
         let v=self.db.read_view().map_err(ioerr)?;
@@ -711,9 +714,32 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
             let view=s.db.read_view().map_err(ioerr)?;
             let m=s.meta(&view)?;
             let committed=s.read_id(&view,Marker::Committed)?;
-            if s.vote()?.is_some_and(|v|v.leader_id.term==u64::MAX){return s.corrupt("live Raft vote term exhausted")}
+            let vote=s.vote_at(&view)?;
             let exact=|i|s.read_entry(&view,i).map(|e|e.log_id());
-            let result=super::startup::validate(m.first,m.last,m.purged,committed,applied,exact);
+            let result=super::startup::validate(m.first,m.last,m.purged,committed,applied,exact).and_then(|relation|{
+                let boundary=[m.first,m.last,m.purged,committed,applied].into_iter().flatten().max_by_key(|id|id.leader_id);
+                // Only the original signed, not-yet-committed membership
+                // entry can predate persistence of an election vote.
+                let mut signed_initial=false;
+                if let Some(id)=boundary.filter(|id|id.leader_id.term==0&&id.index==0){
+                    if m.first==Some(id)&&m.last==Some(id)&&m.purged.is_none()&&committed.is_none()&&applied.is_none(){
+                        use meta_protocol::{root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},group_provision_model::{GROUP_BOOTSTRAP_KEY,GroupBootstrapMarker}};
+                        if let openraft::entry::EntryPayload::Membership(membership)=s.read_entry(&view,0)?.payload{
+                            let stored=crate::codec::stored_from_library(&openraft::StoredMembership::new(Some(id),membership));
+                            let limits=s.codec.membership_limits();
+                            let root=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(ioerr)?;
+                            let target=view.read(Family::HardState,GROUP_BOOTSTRAP_KEY).map_err(ioerr)?;
+                            signed_initial=match(root,target){
+                                (Some(raw),None)=>{let marker=RootGenesisCommitment::decode(&raw).map_err(ioerr)?;marker.committed_at.is_none()&&marker.require_initial_membership(&stored,limits).is_ok()},
+                                (None,Some(raw))=>{let marker=GroupBootstrapMarker::decode(&raw).map_err(ioerr)?;marker.committed_at.is_none()&&marker.require_initial_membership(&stored,limits).is_ok()},
+                                _=>false,
+                            };
+                        }
+                    }
+                }
+                super::startup::validate_vote(vote,boundary,signed_initial)?;
+                Ok(relation)
+            });
             if result.is_err(){s.db.quarantine();}
             result
         }).await
