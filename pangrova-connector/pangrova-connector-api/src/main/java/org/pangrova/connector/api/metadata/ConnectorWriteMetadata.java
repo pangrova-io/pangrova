@@ -31,6 +31,17 @@ public interface ConnectorWriteMetadata {
         throw new UnsupportedOperationException("createTable not supported");
     }
 
+    /**
+     * Stage the original SDK CREATE identity without publishing a catalog entry.
+     * The caller must obtain any required external authority before commit.
+     * An unsupported connector is rejected before an effect, never approximated
+     * by creating a table and looking it up by name.
+     */
+    default org.pangrova.connector.api.write.PreparedTableCreate prepareCreateTable(
+            ConnectorSession session, ConnectorTableMetadata metadata) {
+        throw new UnsupportedOperationException("Atomic staged table CREATE is not supported");
+    }
+
     /** Connector-owned atomic generated-row write contract; absence is not a capability. */
     @org.pangrova.common.api.annotation.Experimental
     default Optional<ConnectorFormat> synchronousGeneratedWriteFormat(

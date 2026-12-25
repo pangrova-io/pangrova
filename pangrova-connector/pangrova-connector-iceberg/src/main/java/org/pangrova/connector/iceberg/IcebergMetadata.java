@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.iceberg.enums.IcebergOriginalWriteMode;
+import org.pangrova.connector.api.write.PreparedTableCreate;
+import org.pangrova.connector.iceberg.write.IcebergPreparedTableCreate;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
@@ -124,6 +126,16 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
+        return prepareCreateTable(session, metadata).commit();
+    }
+
+    @Override
+    public PreparedTableCreate prepareCreateTable(ConnectorSession session, ConnectorTableMetadata metadata) {
+        // The selected internal read identity never authorizes CREATE. Its native
+        // writer must consume the original Raft-issued create allocation first.
+        if (acceptedPublications.selectedInternal()) {
+            throw new IllegalStateException("Internal Iceberg CREATE requires its original consumed allocation");
+        }
         Map<String, String> declaredProperties = IcebergSchemaBuilder.declaredTableProperties(
                 metadata.typedColumns(), metadata.properties());
         Schema schema = TypeUtil.assignIncreasingFreshIds(
@@ -134,12 +146,11 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         org.apache.iceberg.SortOrder sortOrder = IcebergSchemaBuilder.buildSortOrder(schema, declaredProperties);
         Map<String, String> icebergProps =
                 IcebergFormatVersions.creationProperties(schema, declaredProperties);
-        Table table = icebergProps.isEmpty()
-                ? catalog.createTable(id, schema, spec)
-                : catalog.createTable(id, schema, spec, icebergProps);
-        IcebergSchemaBuilder.applySortOrder(table, schema, sortOrder);
-        return IcebergTableHandleFactory.outputFromTable(
-                metadata.table().schema(), metadata.table().table(), table, schema);
+        // Configure order in the initial metadata; never publish an unsorted
+        // intermediate table and run a second catalog transaction to alter it.
+        var transaction = catalog.buildTable(id, schema).withPartitionSpec(spec)
+                .withSortOrder(sortOrder).withProperties(icebergProps).createTransaction();
+        return new IcebergPreparedTableCreate(metadata.table(), schema, transaction);
     }
 
     @Override

@@ -1,0 +1,41 @@
+package org.pangrova.connector.iceberg.write;
+
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Transaction;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.write.PreparedTableCreate;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+
+/** Binds the actual SDK transaction's version-zero metadata before publishing anything. */
+@Internal
+public final class IcebergPreparedTableCreate implements PreparedTableCreate {
+    private final Transaction transaction;
+    private final ConnectorOutputTableHandle output;
+    private final AtomicBoolean committedOrUnknown = new AtomicBoolean();
+
+    public IcebergPreparedTableCreate(SchemaTableName name, Schema schema, Transaction transaction) {
+        this.transaction = Objects.requireNonNull(transaction, "transaction");
+        // Transaction.table() exposes the staged metadata. Do not re-open its public
+        // name after commit: a concurrent drop/recreate could then return a different UUID.
+        this.output = IcebergTableHandleFactory.outputFromTable(name.schema(), name.table(), transaction.table(), schema);
+    }
+
+    @Override
+    public ConnectorOutputTableHandle output() {
+        return output;
+    }
+
+    @Override
+    public ConnectorOutputTableHandle commit() {
+        if (!committedOrUnknown.compareAndSet(false, true)) {
+            throw new IllegalStateException("Original Iceberg CREATE transaction was already consumed");
+        }
+        transaction.commitTransaction();
+        return output;
+    }
+}
