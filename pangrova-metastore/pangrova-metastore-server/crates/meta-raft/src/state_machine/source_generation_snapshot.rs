@@ -67,6 +67,10 @@ impl<'a,'b> SourceGeneration<'a,'b>{
    }
    baseline_through=r.admitted.index;
   }
+  // New native policy is structurally recognized, but no portable/current
+  // source generation can claim original SDK proof before its actual
+  // provider+root admission/physical closure are implemented.
+  if read(view,meta_protocol::managed_format_policy::native_proof_policy_key(g).map_err(err)?)?.is_some(){return Err(err("native proof policy requires actual qualified original provider closure"))}
   let config=read(view,source_qualification_model::catalog_config_qualification_key(g).map_err(err)?)?;
   if let Some(raw)=config.as_ref(){let(r,q)=InstallCatalogConfigQualification::decode(raw).map_err(err)?;prior(r,id)?;q.verify(&policy,provider).map_err(err)?;}
   if complete&&config.is_none(){return Err(err("complete source lacks signed catalog configuration qualification"))}
@@ -107,8 +111,9 @@ pub(super) fn future_fixed(g:u64)->io::Result<(u64,u64)>{
  (source_bootstrap_receipt::source_bootstrap_receipt_key(g).map_err(err)?,max_encoded_envelope_bytes(source_bootstrap_receipt::MAX_RECEIPT_BYTES).map_err(err)?),
  (source_bootstrap_import::source_bootstrap_import_progress_key(g).map_err(err)?,source_bootstrap_import::max_encoded_progress_bytes().map_err(err)?),
  (source_qualification_model::catalog_config_qualification_key(g).map_err(err)?,max_encoded_envelope_bytes(source_qualification_model::MAX_CATALOG_CONFIG_QUALIFICATION_BYTES).map_err(err)?),
+ (meta_protocol::managed_format_policy::native_proof_policy_key(g).map_err(err)?,max_encoded_envelope_bytes(meta_protocol::managed_format_policy::MAX_NATIVE_PROOF_POLICY_BYTES).map_err(err)?),
  ];
  let bytes=slots.into_iter().try_fold(0u64,|a,(k,v)|a.checked_add(u64::try_from(k.len().checked_add(v).ok_or_else(||err("source fixed bytes overflow"))?).map_err(err)?).ok_or_else(||err("source fixed bytes overflow")))?;
- Ok((3,bytes))
+ Ok((4,bytes))
 }
 pub(super) fn owns(rec:&ValidatedRelativeRecord)->bool{matches!(&rec.value,RelativeValue::SourceAuthority(r) if !matches!(r.value,SourceRelativeValue::Budget(_)))||matches!(&rec.value,RelativeValue::SourceScope(r) if !matches!(r.value,source_scope_policy::SourceScopeRelativeValue::Policy(_)))}

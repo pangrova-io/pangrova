@@ -17,7 +17,7 @@ impl Fixture{
   let path=std::env::temp_dir().join(format!("meta-native-authority-test-{}-{}",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));
   let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&path).unwrap();
   let root=fs::canonicalize(path).unwrap();let dir=GroupDirectory::new(&root,std::ffi::OsStr::new("db")).unwrap();
-  let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};let features=1|4|8|32|64|128|256|meta_protocol::query_journal_acceptance::FEATURE_QUERY_JOURNAL;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
+  let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|meta_protocol::query_journal_acceptance::FEATURE_QUERY_JOURNAL;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
   Self{root,dir,placement:GroupPlacementIdentity{cluster_incarnation:b"actual-native-authority".to_vec(),group_id:b"control-group".to_vec(),node_id:1,storage_generation:1},
    batch:BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap(),
    entry,

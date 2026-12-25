@@ -1,5 +1,9 @@
 //! Same original security/source authority and storage batch. No detached
 //! ACL precheck, copied grants, external I/O or independent commit.
+#[path="managed_format_apply.rs"]
+mod managed_format_apply;
+#[path="managed_native_policy_apply.rs"]
+mod managed_native_policy_apply;
 use meta_protocol::{
  command_model::{TypedResponse,MetaScopeRoute},
  root_directory_model::{self,ScopeRoute,RouteState,RootActorEnrollment,RootActorProcess,RootActorRole,GroupDescriptor,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},
@@ -476,8 +480,8 @@ pub fn qualify_source_transport(
   Ok(&h.source==source)
  }
  fn require_task_subject(s:&mut Selected<'_, '_>,p:&meta_protocol::source_task_model::OriginalTaskOwner,target:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue)->io::Result<bool>{
-  let Some(o)=load_subject(s,p.execution.as_bytes())?else{return Ok(false)};
-  Ok(o.current(target,now)?.require(target,&o.subject).is_ok()&&o.subject.principal==p.principal&&o.subject.tenant==p.source.table.tenant&&o.subject.original_query_admission_sha256==p.query_admission_sha256)
+  let Ok(lance)=p.source.lance()else{return Ok(false)};let Some(o)=load_subject(s,p.execution.as_bytes())?else{return Ok(false)};
+  Ok(o.current(target,now)?.require(target,&o.subject).is_ok()&&o.subject.principal==p.principal&&o.subject.tenant==lance.table.tenant&&o.subject.original_query_admission_sha256==p.query_admission_sha256)
  }
  match intent{
   SourceIntent::Accept(i)=>{
@@ -509,22 +513,22 @@ pub fn qualify_source_transport(
   },
   SourceIntent::Task(i)=>{
    use meta_protocol::source_task_model::SourceTaskAction;
-   let p=&i.plan.authority;if !require_write(&mut selected,&p.source,&p.principal,&owner(&p.execution,&p.owner,&p.owner_incarnation,p.fence,p.coordinator_certificate_sha256,p.coordinator_enrollment_revision),target,now)?||!require_task_subject(&mut selected,p,target,now)?{no!()}
+   let p=&i.plan.authority;let Ok(lance)=p.source.lance()else{no!()};if !require_write(&mut selected,lance,&p.principal,&owner(&p.execution,&p.owner,&p.owner_incarnation,p.fence,p.coordinator_certificate_sha256,p.coordinator_enrollment_revision),target,now)?||!require_task_subject(&mut selected,p,target,now)?{no!()}
    let worker=match &i.action{
     SourceTaskAction::Issue{task}=>Some((task.worker.clone(),true)),
     SourceTaskAction::Finish{task_id,..}=>{let Some(SourceCell::Task(t))=selected.source(source_publication_model::original_task_key(g,&p.execution,task_id).map_err(err)?)?else{no!()};Some((t.worker,false))},
     _=>None
    };
    if let Some((worker,issuing))=worker{
-    let stable=p.source.stable_scope(&p.base_schema_sha256).map_err(err)?;
+    let stable=lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
     let Some(current)=selected.stage_worker(&worker,stable,target,now,provider)?else{no!()};
     if current.current(target,now).require_stable(&worker,stable,issuing).is_err(){no!()}
     let(role,cert,_)=intent.transport_subject();if role==RootActorRole::Worker&&cert!=worker.certificate_sha256{no!()}
    }
   },
   SourceIntent::TaskFrame(i)=>{
-   let p=&i.owner;if !require_write(&mut selected,&p.source,&p.principal,&owner(&p.execution,&p.owner,&p.owner_incarnation,p.fence,p.coordinator_certificate_sha256,p.coordinator_enrollment_revision),target,now)?||!require_task_subject(&mut selected,p,target,now)?{no!()}
-   if selected.qualification(p.source.stable_scope(&p.base_schema_sha256).map_err(err)?,provider)?.is_none(){no!()}
+   let p=&i.owner;let Ok(lance)=p.source.lance()else{no!()};if !require_write(&mut selected,lance,&p.principal,&owner(&p.execution,&p.owner,&p.owner_incarnation,p.fence,p.coordinator_certificate_sha256,p.coordinator_enrollment_revision),target,now)?||!require_task_subject(&mut selected,p,target,now)?{no!()}
+   if selected.qualification(lance.stable_scope(&p.base_schema_sha256).map_err(err)?,provider)?.is_none(){no!()}
   },
   SourceIntent::RevokeInsertRestrict(i)=>{
    if selected.ddl_owner(&i.owner,target,now)?.is_none()||!active_tenant_member(&mut selected,&i.table.tenant,&i.actor_principal)?{no!()}
@@ -562,7 +566,9 @@ pub fn qualify_source_transport(
    if c.require_lance_source(&i.source.table,&i.source.deployment_incarnation,i.source.deployment_revision,&i.source.dataset_uri).is_err(){no!()}
   },
   // Dedicated pending root-admin entry is not an ordinary status/prepare.
+  SourceIntent::ManagedFormat(i)=>{if managed_format_apply::select(&mut selected,i,target,now)?.is_none(){no!()}},
   SourceIntent::QualifyCatalogConfig(_)=>no!(),
+  SourceIntent::QualifyNativeProofPolicy(i)=>{let _signature_only=managed_native_policy_apply::verify_signature_cut(&mut selected,i,target,now,provider)?;no!()},
  }
  Ok(!selected.exhausted)
 }
@@ -618,6 +624,8 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
   decision
  }}}
  let mut catalog_watch=None;
+ let mut format_domain=domain;
+ let mut native_reserve=None;
  let mutation=match &cmd.intent{
   SourceIntent::Accept(i)=>{
    let Some(acl)=load_acl(&mut selected,&i.source.table.tenant,&i.principal)?else{deny!()};
@@ -740,27 +748,27 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
   }
   SourceIntent::Task(i)=>{
    use meta_protocol::source_task_model::{SourceTaskAction,CurrentSourceTask,CurrentTaskCommand,TaskFrameRole};
-   let p=&i.plan;
-   let Some(acl)=load_acl(&mut selected,&p.source.table.tenant,&p.principal)?else{deny!()};
+   let p=&i.plan;let Ok(lance)=p.source.lance()else{deny!()};
+   let Some(acl)=load_acl(&mut selected,&lance.table.tenant,&p.principal)?else{deny!()};
    let refs=acl.refs();let current_acl=acl.view(&refs);
-   if current_acl.require_insert(&p.principal,&p.source.table).is_err(){deny!()}
+   if current_acl.require_insert(&p.principal,&lance.table).is_err(){deny!()}
    if !selected.coordinator_owner(p.coordinator_certificate_sha256,p.coordinator_enrollment_revision,&p.owner,&p.owner_incarnation,&route,clock)?{deny!();}
    let Some((execution_route,_))=selected.active_route(&p.execution_scope)?else{deny!()};
    let Some(anchor)=selected.original_execution_anchor(&p.execution,&p.owner,&p.owner_incarnation,p.fence)?else{deny!()};
-   let Some(SourceCell::Head(head))=selected.source(source_publication_model::source_head_key(g,&p.source).map_err(err)?)?else{deny!()};
-   let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&p.source.table.catalog).map_err(err)?)?else{deny!()};
+   let Some(SourceCell::Head(head))=selected.source(source_publication_model::source_head_key(g,lance).map_err(err)?)?else{deny!()};
+   let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&lance.table.catalog).map_err(err)?)?else{deny!()};
    let Some(admission)=selected.admission(p.execution.as_bytes())?else{deny!()};
    // Foreground issuer selected from the original authenticated request;
    // bare Coordinator process role is insufficient for source admission.
    let Some(subject)=load_subject(&mut selected,p.execution.as_bytes())?else{deny!()};
    let issuer=subject.current(&route,clock)?;
-   if issuer.require(&route,&subject.subject).is_err()||subject.subject.tenant!=p.source.table.tenant||subject.subject.principal!=p.principal{deny!()}
+   if issuer.require(&route,&subject.subject).is_err()||subject.subject.tenant!=lance.table.tenant||subject.subject.principal!=p.principal{deny!()}
    let plan=match selected.source(source_publication_model::original_task_plan_key(g,&p.execution).map_err(err)?)?{
     None=>None,Some(SourceCell::TaskPlan(plan))=>Some(plan),_=>return Err(err("source original task plan wrong kind"))};
    let journal=match selected.source(source_publication_model::original_journal_key(g,&p.execution).map_err(err)?)?{
     None=>None,Some(SourceCell::Journal(journal))=>Some(journal),_=>return Err(err("source original elected journal wrong kind"))};
    let(mut task,mut partition,mut worker,mut roster)=(None,None,None,Vec::new());
-   let stable=p.source.stable_scope(&p.base_schema_sha256).map_err(err)?;
+   let stable=lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
    match &i.action{
     SourceTaskAction::FreezePlan=>{},
     SourceTaskAction::Issue{task:t}=>{
@@ -804,20 +812,20 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
   }
   SourceIntent::TaskFrame(i)=>{
    use meta_protocol::source_task_model::CurrentTaskFrame;
-   let p=&i.owner;
-   let Some(acl)=load_acl(&mut selected,&p.source.table.tenant,&p.principal)?else{deny!()};
+   let p=&i.owner;let Ok(lance)=p.source.lance()else{deny!()};
+   let Some(acl)=load_acl(&mut selected,&lance.table.tenant,&p.principal)?else{deny!()};
    let refs=acl.refs();let current_acl=acl.view(&refs);
-   if current_acl.require_insert(&p.principal,&p.source.table).is_err(){deny!()}
+   if current_acl.require_insert(&p.principal,&lance.table).is_err(){deny!()}
    if !selected.coordinator_owner(p.coordinator_certificate_sha256,p.coordinator_enrollment_revision,&p.owner,&p.owner_incarnation,&route,clock)?{deny!();}
    let Some((execution_route,_))=selected.active_route(&p.execution_scope)?else{deny!()};
    let Some(anchor)=selected.original_execution_anchor(&p.execution,&p.owner,&p.owner_incarnation,p.fence)?else{deny!()};
-   let Some(SourceCell::Head(head))=selected.source(source_publication_model::source_head_key(g,&p.source).map_err(err)?)?else{deny!()};
-   let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&p.source.table.catalog).map_err(err)?)?else{deny!()};
+   let Some(SourceCell::Head(head))=selected.source(source_publication_model::source_head_key(g,lance).map_err(err)?)?else{deny!()};
+   let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&lance.table.catalog).map_err(err)?)?else{deny!()};
    let Some(admission)=selected.admission(p.execution.as_bytes())?else{deny!()};
    let Some(subject)=load_subject(&mut selected,p.execution.as_bytes())?else{deny!()};
    let issuer=subject.current(&route,clock)?;
-   if issuer.require(&route,&subject.subject).is_err()||subject.subject.tenant!=p.source.table.tenant||subject.subject.principal!=p.principal{deny!()}
-   let stable=p.source.stable_scope(&p.base_schema_sha256).map_err(err)?;
+   if issuer.require(&route,&subject.subject).is_err()||subject.subject.tenant!=lance.table.tenant||subject.subject.principal!=p.principal{deny!()}
+   let stable=lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
    let Some(qualification)=selected.qualification(stable,provider)?else{deny!()};
    let plan=match selected.source(source_publication_model::original_task_plan_key(g,&p.execution).map_err(err)?)?{
     None=>None,Some(SourceCell::TaskPlan(plan))=>Some(plan),_=>return Err(err("source original task plan wrong kind"))};
@@ -963,7 +971,14 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let mut changes=Vec::new();if let Some(v)=new{changes.push(Change::Put(sql::sql_query_admission_key(g,&v.query_operation_id).map_err(err)?,v.encode(revision).map_err(err)?));}
    Mutation{changes,receipt,entered_now:false}
   }
+  SourceIntent::ManagedFormat(i)=>{
+   let Some(facts)=managed_format_apply::select(&mut selected,i,&route,clock)?else{deny!()};
+   let decision=gate_here!();let old=old_receipt(&decision)?;
+   let Some((next_domain,reserve,mutation))=managed_format_apply::plan(facts,i,cmd,old,applied,g,format_domain)?else{deny!()};
+   format_domain=next_domain;native_reserve=Some(reserve);mutation
+  }
   SourceIntent::QualifyCatalogConfig(_)=>{deny!();}
+  SourceIntent::QualifyNativeProofPolicy(i)=>{let _signature_only=managed_native_policy_apply::verify_signature_cut(&mut selected,i,&route,clock,provider)?;deny!();}
   SourceIntent::Qualify(i)=>{
    let Some((root,_))=selected.active_route(ROOT_DIRECTORY_SCOPE)?else{deny!()};
    let Some(raw)=selected.get(root_directory_model::actor_enrollment_key(g,i.administrator_certificate_sha256).map_err(err)?)?else{deny!()};
@@ -1036,7 +1051,7 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
   let size=|len:usize|->io::Result<u64>{u64::try_from(key.len().checked_add(len).ok_or_else(||err("source domain cell size overflow"))?).map_err(err)};
   deltas.push((before.as_ref().map(|v|size(v.len())).transpose()?,after.map(size).transpose()?,key.starts_with(&catalog::catalog_current_prefix(g).map_err(err)?)));
  }
- let next_domain=if proven_new{domain.apply(&deltas).map_err(err)?}else{Some(domain)};
+ let next_domain=if proven_new{if let Some((old,new))=native_reserve{format_domain.apply_with_native_reserve(&deltas,old,new).map_err(err)?}else{format_domain.apply(&deltas).map_err(err)?}}else{Some(domain)};
  selected.compare(batch)?;
  if !proven_new{
   if !mutation.changes.is_empty(){return Err(err("exact source replay attempted mutation"));}
@@ -1139,7 +1154,7 @@ mod physical_authority_tests {
   let group=GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),replica_nodes:vec![ReplicaNode{
     placement:GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),node_id:1,storage_generation:1},
     voter:true,failure_domain:"zone".into(),peer_endpoint:"node:1".into(),peer_certificate_sha256:[9;32],process_incarnation:b"peer-1".to_vec()}],
-    voter_configs:vec![vec![1]],membership_log_id:id,minimum_distinct_voter_domains:1,capability_set:256};
+    voter_configs:vec![vec![1]],membership_log_id:id,minimum_distinct_voter_domains:1,capability_set:meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES};
   let membership=PersistedStoredMembership{log_id:Some(id),membership:PersistedMembership{configs:vec![vec![1]],nodes:vec![(1,"node:1".into())]}};
   let cert=[3;32];let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cert,
     role:RootActorRole::Coordinator,logical_id:"owner".into(),process_incarnation:"inc".into(),worker_admission_domain_id:None,

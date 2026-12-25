@@ -190,6 +190,8 @@ impl StorageConfig{
         let log=StoreLimits{batch,max_entries:self.log_entries,max_bytes:self.log_bytes,page_entries:self.log_page_entries,page_bytes:self.log_page_bytes,recovery_timeout:finite(self.recovery_ms)?};
         let horizon=LiveHorizon::new(self.max_live_index,self.max_live_term)?;
         let apply=ApplyLimits{max_anchors:self.apply.max_anchors,max_receipt_bytes:self.apply.max_receipt_bytes,scan_records:self.apply.scan_records,scan_bytes:self.apply.scan_bytes};
+        meta_protocol::managed_format_model::require_source_feature_pair(entry.supported_features)
+            .map_err(|_|invalid("source publication and managed format schema capabilities must activate together"))?;
         if entry.supported_features&meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION!=0{
             meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(apply.scan_records,apply.scan_bytes)
                 .map_err(|_|invalid("actual selected source capacity cannot verify all original SQL session quota heads"))?;
@@ -254,7 +256,10 @@ mod tests{
         assert!(validate(&longer).err().unwrap().to_string().contains("two complete root recovery operations"));
         assert!(!root.join("group-zero").exists()); // never create on config validation
         let mut insufficient_source=fixture.clone();
-        insufficient_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION);
+        let mut legacy_source=fixture.clone();
+        legacy_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION);
+        assert!(validate(&legacy_source).err().unwrap().to_string().contains("managed format schema capabilities must activate together"));
+        insufficient_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES);
         insufficient_source["groups"][0]["storage"]["apply"]["scan_records"]=serde_json::json!(64);
         insufficient_source["groups"][0]["storage"]["apply"]["scan_bytes"]=serde_json::json!(8*1024*1024);
         assert!(validate(&insufficient_source).err().unwrap().to_string().contains("all original SQL session quota heads"));

@@ -229,6 +229,10 @@ public final class SourceTaskIntentCodec {
     }
 
     private static void writeOwner(DataOutputStream out, Owner owner) throws IOException {
+        // The sole current task authority encodes explicit original Lance
+        // ownership. Native SDK ownership is a separate typed variant, not
+        // an alias of this SourceIdentity or an untagged compatibility path.
+        out.writeByte(1);
         SourcePublicationIntentCodec.writeSourceSubject(out, owner.source(), owner.coordinator(), owner.principal());
         out.writeLong(owner.coordinator().anchor().fencingToken());
         out.writeLong(owner.coordinator().enrollmentRevision());

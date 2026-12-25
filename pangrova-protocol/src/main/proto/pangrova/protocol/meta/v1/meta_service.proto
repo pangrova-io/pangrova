@@ -1880,6 +1880,7 @@ message SourcePrepareOperationIntent { bytes canonical_original_body = 1; }
 message SourceStageOperationIntent { bytes canonical_original_body = 1; }
 message SourceTaskOperationIntent { bytes canonical_original_body = 1; }
 message SourceQualificationOperationIntent { bytes canonical_original_body = 1; }
+message ManagedFormatOperationIntent { bytes canonical_original_body = 1; }
 message SourceAuthorityMutationRequest {
   ReadRoute route = 1;
   bytes operation_id = 2;
@@ -1896,6 +1897,7 @@ message SourceAuthorityMutationRequest {
     SourceStageOperationIntent stage = 17;
     SourceTaskOperationIntent task = 18;
     SourceQualificationOperationIntent qualify = 19;
+    ManagedFormatOperationIntent managed_format = 20;
   }
 }
 message SourceAcceptedOutcome {
@@ -1960,6 +1962,23 @@ message SourceCatalogConfigProgressOutcome {
   optional uint32 phase = 2;
   bytes transfer_sha256 = 3;
 }
+message ManagedFormatOutcome {
+  enum Format {
+    FORMAT_UNSPECIFIED = 0;
+    ICEBERG = 1;
+    PAIMON = 2;
+  }
+  Format format = 1;
+  optional uint32 action = 2;
+  bytes journal_sha256 = 3;
+  bytes head_sha256 = 4;
+  optional bytes effect_state_sha256 = 5;
+}
+message NativeProofPolicyQualifiedOutcome {
+  bytes policy_sha256 = 1;
+  bytes exclusive_namespace_sha256 = 2;
+  bytes custody_root_sha256 = 3;
+}
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -1978,6 +1997,8 @@ message SourceAuthorityMutationReceipt {
     SourceTaskProgressOutcome task_progress = 19;
     SourceQualifiedOutcome qualified = 20;
     SourceCatalogConfigProgressOutcome catalog_config_progress = 21;
+    ManagedFormatOutcome managed_format = 22;
+    NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
   }
 }
 message SourceAuthorityEntered {
@@ -1986,6 +2007,7 @@ message SourceAuthorityEntered {
     STAGE = 1;
     TASK = 2;
     CATALOG_CONFIG = 3;
+    NATIVE_PROVIDER = 4;
   }
   Kind kind = 1;
   SourceAuthorityMutationReceipt receipt = 2;

@@ -67,16 +67,20 @@ impl std::fmt::Debug for ImmutableObjectRef {
     }
 }
 impl ImmutableObjectRef {
-    pub fn validate(&self, max_object_bytes: u64) -> Result<(), CodecError> {
+    pub fn validate(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,1)}
+    pub(crate) fn validate_native_slot(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,0)}
+    fn validate_min(&self, max_object_bytes: u64, minimum:i64) -> Result<(), CodecError> {
         require_object_key(&self.object_key)?;
         require_object_version(&self.version_id)?;
-        if self.size_bytes <= 0 || self.size_bytes as u64 > max_object_bytes {
+        if self.size_bytes < minimum || self.size_bytes as u64 > max_object_bytes {
             return Err(CodecError::Bounds);
         }
         Ok(())
     }
-    pub(crate) fn append(&self, out: &mut Vec<u8>, max_object_bytes: u64) -> Result<(), CodecError> {
-        self.validate(max_object_bytes)?;
+    pub(crate) fn append(&self,out:&mut Vec<u8>,max_object_bytes:u64)->Result<(),CodecError>{self.append_min(out,max_object_bytes,1)}
+    pub(crate) fn append_native_slot(&self,out:&mut Vec<u8>,max_object_bytes:u64)->Result<(),CodecError>{self.append_min(out,max_object_bytes,0)}
+    fn append_min(&self, out: &mut Vec<u8>, max_object_bytes: u64,minimum:i64) -> Result<(), CodecError> {
+        self.validate_min(max_object_bytes,minimum)?;
         out.push(self.provider as u8);
         out.extend(self.scope_sha256);
         framed(out, self.object_key.as_bytes())?;
@@ -85,7 +89,9 @@ impl ImmutableObjectRef {
         out.extend(self.content_sha256);
         Ok(())
     }
-    pub(crate) fn read(r: &mut Cursor<'_>, max_object_bytes: u64) -> Result<Self, CodecError> {
+    pub(crate) fn read(r:&mut Cursor<'_>,max_object_bytes:u64)->Result<Self,CodecError>{Self::read_min(r,max_object_bytes,1)}
+    pub(crate) fn read_native_slot(r:&mut Cursor<'_>,max_object_bytes:u64)->Result<Self,CodecError>{Self::read_min(r,max_object_bytes,0)}
+    fn read_min(r: &mut Cursor<'_>, max_object_bytes: u64,minimum:i64) -> Result<Self, CodecError> {
         let value = Self {
             provider: ObjectProvider::read(r)?,
             scope_sha256: read_hash(r)?,
@@ -94,7 +100,7 @@ impl ImmutableObjectRef {
             size_bytes: r.u64()? as i64,
             content_sha256: read_hash(r)?,
         };
-        value.validate(max_object_bytes)?;
+        value.validate_min(max_object_bytes,minimum)?;
         Ok(value)
     }
 }
@@ -118,15 +124,19 @@ impl std::fmt::Debug for ImmutableObjectTarget {
     }
 }
 impl ImmutableObjectTarget {
-    pub fn validate(&self, max_object_bytes: u64) -> Result<(), CodecError> {
+    pub fn validate(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,1)}
+    pub(crate) fn validate_native_slot(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,0)}
+    fn validate_min(&self, max_object_bytes: u64, minimum:i64) -> Result<(), CodecError> {
         require_object_key(&self.object_key)?;
-        if self.size_bytes <= 0 || self.size_bytes as u64 > max_object_bytes {
+        if self.size_bytes < minimum || self.size_bytes as u64 > max_object_bytes {
             return Err(CodecError::Bounds);
         }
         Ok(())
     }
-    pub(crate) fn append(&self, out: &mut Vec<u8>, max_object_bytes: u64) -> Result<(), CodecError> {
-        self.validate(max_object_bytes)?;
+    pub(crate) fn append(&self,out:&mut Vec<u8>,max_object_bytes:u64)->Result<(),CodecError>{self.append_min(out,max_object_bytes,1)}
+    pub(crate) fn append_native_slot(&self,out:&mut Vec<u8>,max_object_bytes:u64)->Result<(),CodecError>{self.append_min(out,max_object_bytes,0)}
+    fn append_min(&self, out: &mut Vec<u8>, max_object_bytes: u64,minimum:i64) -> Result<(), CodecError> {
+        self.validate_min(max_object_bytes,minimum)?;
         out.push(self.provider as u8);
         out.extend(self.scope_sha256);
         framed(out, self.object_key.as_bytes())?;
@@ -134,10 +144,12 @@ impl ImmutableObjectTarget {
         out.extend(self.content_sha256);
         Ok(())
     }
-    pub(crate) fn read(r: &mut Cursor<'_>, max_object_bytes: u64) -> Result<Self, CodecError> {
+    pub(crate) fn read(r:&mut Cursor<'_>,max_object_bytes:u64)->Result<Self,CodecError>{Self::read_min(r,max_object_bytes,1)}
+    pub(crate) fn read_native_slot(r:&mut Cursor<'_>,max_object_bytes:u64)->Result<Self,CodecError>{Self::read_min(r,max_object_bytes,0)}
+    fn read_min(r: &mut Cursor<'_>, max_object_bytes: u64,minimum:i64) -> Result<Self, CodecError> {
         let value = Self { provider: ObjectProvider::read(r)?, scope_sha256: read_hash(r)?,
             object_key: read_object_text(r)?, size_bytes: r.u64()? as i64, content_sha256: read_hash(r)? };
-        value.validate(max_object_bytes)?;
+        value.validate_min(max_object_bytes,minimum)?;
         Ok(value)
     }
     /// Verify only that a real immutable reference matches its frozen target.
@@ -198,6 +210,21 @@ pub(crate) const MAX_MEDIA_MEMBERS:u32=100_000_000;
 /// Bounded reference only: largest original Dataset names plus exact
 /// 1024-byte provider key/version and fixed digests. Never contains a roster.
 pub const MAX_ROOT_REF_BYTES:usize=8192;
+/// Exact upper bound for a native immutable object reference given the
+/// canonical key byte bound and original version maximum. Same wire codec.
+pub(crate) fn native_object_ref_max_bytes(key_bytes:usize)->Result<usize,CodecError>{
+ if key_bytes==0||key_bytes>MAX_OBJECT_TEXT_BYTES{return Err(CodecError::Bounds)}
+ Ok(1+32+2+key_bytes+2+MAX_OBJECT_TEXT_BYTES+8+32)
+}
+pub(crate) fn native_slot_checkpoint_root_max_bytes(key_bytes:usize)->Result<usize,CodecError>{
+ // Slot-roster roots forbid ancestor; same ManagedFormat owner encoding.
+ Ok(ROOT_REF_DOMAIN.len()+1+2+2+1+2+crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.len()+1+32+32+native_object_ref_max_bytes(key_bytes)?+8+8+32+1)
+}
+
+/// Global native custody root has no format byte and retains one exact
+/// previous root commitment (32 bytes). All existing domain bounds unchanged.
+pub(crate) fn native_global_name_root_max_bytes(key_bytes:usize)->Result<usize,CodecError>{native_slot_checkpoint_root_max_bytes(key_bytes)?.checked_add(31).ok_or(CodecError::Bounds)}
+
 
 /// Registered known domain root types only. Individual archive chunks and
 /// individual physical/media pages are ordinary ImmutableObjectRef objects;
@@ -208,11 +235,12 @@ pub enum RootType{
     DatasetPhysicalDirectory=1,
     DatasetExternalMediaDirectory=2,
     ReceiptArchiveIndex=3,
+    NativeFormatMembership=4,NativeFormatSlotRoster=5,NativePhysicalNameCustody=6,
 }
 impl RootType{
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
         match r.u8()?{1=>Ok(Self::DatasetPhysicalDirectory),2=>Ok(Self::DatasetExternalMediaDirectory),
-            3=>Ok(Self::ReceiptArchiveIndex),_=>Err(CodecError::Kind)}
+            3=>Ok(Self::ReceiptArchiveIndex),4=>Ok(Self::NativeFormatMembership),5=>Ok(Self::NativeFormatSlotRoster),6=>Ok(Self::NativePhysicalNameCustody),_=>Err(CodecError::Kind)}
     }
 }
 
@@ -220,6 +248,8 @@ impl RootType{
 pub enum RootOwner{
     Dataset{scope_id:Vec<u8>,dataset:DatasetVersion},
     ReceiptArchive{scope_id:Vec<u8>},
+    ManagedFormat{scope_id:Vec<u8>,format:u8,stable_table_sha256:Hash},
+    NativePhysicalNames{scope_id:Vec<u8>,exclusive_namespace_sha256:Hash},
 }
 impl RootOwner{
     fn append(&self,kind:RootType,out:&mut Vec<u8>)->Result<(),CodecError>{
@@ -230,6 +260,11 @@ impl RootOwner{
             (RootType::ReceiptArchiveIndex,Self::ReceiptArchive{scope_id})=>{
                 opaque(scope_id)?;out.push(2);framed(out,scope_id)?;
             }
+            (RootType::NativeFormatMembership|RootType::NativeFormatSlotRoster,Self::ManagedFormat{scope_id,format,stable_table_sha256})=>{
+                if scope_id!=crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE||!matches!(*format,1|2)||*stable_table_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+                out.push(3);framed(out,scope_id)?;out.push(*format);out.extend(stable_table_sha256);
+            }
+            (RootType::NativePhysicalNameCustody,Self::NativePhysicalNames{scope_id,exclusive_namespace_sha256})=>{if scope_id!=crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE||*exclusive_namespace_sha256==[0;32]{return Err(CodecError::Inconsistent)}out.push(5);framed(out,scope_id)?;out.extend(exclusive_namespace_sha256);}
             _=>return Err(CodecError::Kind)
         }
         Ok(())
@@ -238,12 +273,14 @@ impl RootOwner{
         let value=match r.u8()?{
             1=>Self::Dataset{scope_id:read_frame(r,128)?,dataset:DatasetVersion::read(r)?},
             2=>Self::ReceiptArchive{scope_id:read_frame(r,128)?},
+            3=>Self::ManagedFormat{scope_id:read_frame(r,128)?,format:r.u8()?,stable_table_sha256:read_hash(r)?},
+            5=>Self::NativePhysicalNames{scope_id:read_frame(r,128)?,exclusive_namespace_sha256:read_hash(r)?},
             _=>return Err(CodecError::Kind)
         };
         value.append(kind,&mut Vec::new())?;Ok(value)
     }
     pub fn scope_id(&self)->&[u8]{
-        match self{Self::Dataset{scope_id,..}|Self::ReceiptArchive{scope_id}=>scope_id}
+        match self{Self::Dataset{scope_id,..}|Self::ReceiptArchive{scope_id}|Self::ManagedFormat{scope_id,..}|Self::NativePhysicalNames{scope_id,..}=>scope_id}
     }
 }
 
@@ -293,6 +330,8 @@ impl ImmutableRootRef{
             RootType::DatasetPhysicalDirectory if self.member_count>MAX_PHYSICAL_MEMBERS=>return Err(CodecError::Bounds),
             RootType::DatasetExternalMediaDirectory if self.member_count==0||self.member_count>MAX_MEDIA_MEMBERS as u64=>return Err(CodecError::Bounds),
             RootType::ReceiptArchiveIndex if self.member_count==0=>return Err(CodecError::Bounds),
+            RootType::NativeFormatMembership|RootType::NativeFormatSlotRoster=>{let RootOwner::ManagedFormat{format,..}=&self.owner else{return Err(CodecError::Kind)};let max=match format{1=>100_000,2=>1_048_576,_=>return Err(CodecError::Kind)};if self.member_count==0||self.member_count>max||self.required_features!=crate::managed_format_model::MANAGED_SOURCE_FEATURES{return Err(CodecError::Bounds)}},
+            RootType::NativePhysicalNameCustody if self.member_count==0||self.required_features!=crate::managed_format_model::MANAGED_SOURCE_FEATURES=>return Err(CodecError::Bounds),
             _=>{}
         }
         let mut out=ROOT_REF_DOMAIN.to_vec();
@@ -394,7 +433,9 @@ mod tests {
         let owner=match kind{
             RootType::DatasetPhysicalDirectory|RootType::DatasetExternalMediaDirectory=>
                 RootOwner::Dataset{scope_id:b"tenant-dataset".to_vec(),dataset:dataset()},
-            RootType::ReceiptArchiveIndex=>RootOwner::ReceiptArchive{scope_id:b"original-ledger".to_vec()}
+            RootType::ReceiptArchiveIndex=>RootOwner::ReceiptArchive{scope_id:b"original-ledger".to_vec()},
+            RootType::NativeFormatMembership|RootType::NativeFormatSlotRoster=>RootOwner::ManagedFormat{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),format:1,stable_table_sha256:[7;32]},
+            RootType::NativePhysicalNameCustody=>RootOwner::NativePhysicalNames{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),exclusive_namespace_sha256:[8;32]}
         };
         ImmutableRootRef{root_type:kind,owner,writer_schema_version:1,format_version:1,semantic_root_sha256:[3;32],
             object:object(ObjectProvider::S3),member_count:1,required_features:2,accepted_source_sha256:[4;32],ancestor_sha256:None}

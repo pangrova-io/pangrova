@@ -252,7 +252,7 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-execution-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
- let features=1|4|8|32|64|128|256|1024;
+ let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|1024;
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};
@@ -327,7 +327,7 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
  let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-full-sql-quota".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
- let features=1|4|8|32|64|128|256|1024;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
+ let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|1024;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let(scan_records,scan_bytes)=meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap();
  assert_eq!(scan_records,145);assert!(meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(64,scan_bytes).is_err());
@@ -389,7 +389,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-query-journal-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
- let features=1|4|8|32|64|128|256|1024;
+ let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|1024;
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};

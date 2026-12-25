@@ -1086,7 +1086,7 @@ pub(crate) mod tests{
   let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
   let place=GroupPlacementIdentity{cluster_incarnation:b"source-pending-repair".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
   let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
-  let features=1|4|8|32|64|128|256;
+  let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES;
   let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
   let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
   let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};

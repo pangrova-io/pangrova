@@ -76,19 +76,19 @@ fn original_java_source_preparation_acceptance_and_stage_vectors(){
 #[test]
 fn original_java_source_task_and_frame_vectors(){
     use crate::immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget,ObjectProvider};
-    use crate::source_task_model::{OriginalTaskOwner,OriginalSourceTaskPlan,OriginalSourceTask,OriginalTaskTerminal,
+    use crate::source_task_model::{OriginalTaskSource,OriginalTaskOwner,OriginalSourceTaskPlan,OriginalSourceTask,OriginalTaskTerminal,
         SourceTaskIntent,SourceTaskAction,SourceTaskFrameIntent,TaskFrameRole,TaskFrameAction};
     let source=SourceIdentity{table:TableIdentity{tenant:"tenant".into(),catalog:"lake".into(),schema:"raw".into(),table:"events".into()},
         table_id:"table-id".into(),dataset_uri:"s3://bucket/dataset".into(),generation:1,deployment_incarnation:"deployment".into(),
         deployment_revision:7,exact_storage_scope_sha256:[0xaa;32]};
-    let owner=OriginalTaskOwner{source,execution_scope:EXECUTION_OWNER_SCOPE.to_vec(),execution:"query".into(),principal:"writer".into(),
+    let owner=OriginalTaskOwner{source:OriginalTaskSource::Lance(source),execution_scope:EXECUTION_OWNER_SCOPE.to_vec(),execution:"query".into(),principal:"writer".into(),
         owner:"coord".into(),owner_incarnation:"inc".into(),fence:5,coordinator_certificate_sha256:[4;32],coordinator_enrollment_revision:6,
         query_admission_sha256:[0x14;32],authorization_receipt_sha256:[0x15;32],base_head_revision:8,base_version:9,base_schema_sha256:[0x16;32]};
     let object=|key:&str,version:&str,size_bytes:i64,content:u8|ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[0x18;32],
         object_key:key.into(),version_id:version.into(),size_bytes,content_sha256:[content;32]};
     let plan=OriginalSourceTaskPlan{authority:owner.clone(),logical_allocation_sha256:[0x17;32],
         original_write_binding:object("frames/logical","v1",64,0x19),partitions:vec![(0,1)]};
-    assert_eq!(hex(&plan.commitment().unwrap()),"874b2146bc475f52d06d18cb7d26086c5f279559c75b0a16bd5dc8eb56a38316");
+    assert_eq!(hex(&plan.commitment().unwrap()),"b447f7aab5d8081f98d5989681af6f9aaaba4b100864becdfd9449ebafcbed32");
     let request=object("frames/request","v2",128,0x1e);
     let task=OriginalSourceTask{execution:"query".into(),task_id:"task".into(),stage:0,partition:1,plan_sha256:plan.commitment().unwrap(),
         worker:StageWorker{fence:WorkerFence{identity:WorkerIdentity{worker_id:"worker".into(),
@@ -105,17 +105,20 @@ fn original_java_source_task_and_frame_vectors(){
     let target=ImmutableObjectTarget{provider:ObjectProvider::S3,scope_sha256:[0x18;32],object_key:"frames/request".into(),
         size_bytes:128,content_sha256:[0x1e;32]};
     let vectors=[
-        (command(SourceTaskAction::FreezePlan,4),"freeze",501,"49625849e853ab89ca3becf06acf58bcab9338e5d7a45137c99682a24193c81b","21020cbed28cd641d21ca04be0ade3b636f9bbbc644550648e9a92084b091d14"),
-        (command(SourceTaskAction::Issue{task},4),"issue",932,"976c262cf5245b643d17e36e75f2f505055cc7bf050be39cc5c1d8fed3e6b90b","ebad1f554990945dbf178912e935b755f05a5b36c490811949468a0b3cc84d60"),
-        (command(SourceTaskAction::Finish{task_id:"task".into(),terminal},0x12),"finish",659,"1fa324cfc850efa92aff225d125b41dfb061677378b7dec36aa32e12ae99aa1a","47705c0a07c1a4968b1cb17b01a3ad3e7c68764b491b68bc164efca665a6caad"),
-        (command(SourceTaskAction::Elect{fingerprint:[5;32]},4),"elect",533,"0219b00b475d14758461f44dab03ca332f1862a4f8a134d4ebd7a5e80e2eab67","f0b707e10e964c88419ad48a7af390ef889e9cad8b88423885f9a3a3917d8ced"),
-        (frame(TaskFrameAction::Reserve{target}),"reserve",470,"ebfbd7f3a13bfde6818b8cb9c26318e4667925b4d7d88c0c8c6ff3fc981c45ca","58b429d803ce9ca60a66d95e6607590d3b93a362dc9fe344ea1f4ebd618938c9"),
-        (frame(TaskFrameAction::Start),"start",381,"968787054772e4d709876d7c7af63fa0da07d35c5859e7cc9d71e100b938999e","11e545ccdaa668dcb38e6c884af6d0007046c31ed9874cc5752cb900c862268a"),
-        (frame(TaskFrameAction::Ack{start_sha256:[0x21;32],revision:request.clone()}),"ack",506,"47ed38eca7242e8d9a3365e15a7b13abc064cee4774e474a35012c089d8905f0","bb4996ac0ceac029c65eade29a1f1d97e1999c6c43e2e5bda8b86798b17745b6"),
-        (frame(TaskFrameAction::Verify{start_sha256:[0x21;32],revision:request}),"verify",506,"e3980df00bef6a72babe1d862b500df29fa742c25bd644f23ed41515b006e413","1c638a2553a451bb2a9efec1b3ccf5f3dd9d8096b244804c554695d7c47ff17d")];
+        (command(SourceTaskAction::FreezePlan,4),"freeze",502,"4a8fbfd459e825e6cfcff9c007a7a46e8dc865732069f93fae27d09551d5423e","32dab915064e92f6881897b23dedfc9469cc032300ed8cd1606ff968ff779bb2"),
+        (command(SourceTaskAction::Issue{task},4),"issue",933,"e061296ee76af1ec628daca87802a3b5ae2aaeedaefb849b548d43281fbf2be5","23aec1a3570df1896485c6cd5f6da858cf6aaedf0b9adda46c930c7a883952a2"),
+        (command(SourceTaskAction::Finish{task_id:"task".into(),terminal},0x12),"finish",660,"45181a6ba10d7e44cb6c2743c7178ac1ac2a7c5fb926abac8c08197f8b39d805","81ed00e79d95668c3a9ae578a6c76bc2ca0e53c29965b2b2baee7fe75784255d"),
+        (command(SourceTaskAction::Elect{fingerprint:[5;32]},4),"elect",534,"36b549dbb1b704bbdc2ebf8eb1077a9d59c2f24f777a0516c64c10a17ca6a29d","9fa883239e2100f282073b77637649b0cf945c91b6dd5cec31e4ae9de9755fa6"),
+        (frame(TaskFrameAction::Reserve{target}),"reserve",471,"443d6618cefe95984ec1ddd5970a2e416246b1a3df21089c74bcc9c6fbbafeca","0f51a9dc22a04f9ae6ebf3a27c174a6f5b5346883944a1ae466f82b2bdba6297"),
+        (frame(TaskFrameAction::Start),"start",382,"ccbb4623d413667593871088069fbcabdb0640b322a697a296fd971678782800","8ffd8fab5ae87ef15a0afeefc3952595ebaa19d63cb0edebca6d5b6df4df85bc"),
+        (frame(TaskFrameAction::Ack{start_sha256:[0x21;32],revision:request.clone()}),"ack",507,"8b166032ca80b1933074829360572607ffb332f506d5b69306f2aa3c77639f65","96ba830206bdb14fa716a7424446abfc742dcd568658966677d9a3f56dd537f1"),
+        (frame(TaskFrameAction::Verify{start_sha256:[0x21;32],revision:request}),"verify",507,"ed1d197865f958f7cff9cf1055b38bb080ade96ace879ef6bd63085df283adee","13212d9e0a1d518d4137c81c4bc373e605f3fc8ead8fe4a93d89fe7cbcd5089f")];
     for (intent,operation,bytes,body_sha,intent_sha) in vectors{
         let raw=intent.encode_body().unwrap();assert_eq!(raw.len(),bytes);assert_eq!(sha(&raw),body_sha);
         assert_eq!(SourceIntent::decode_body(30,&raw).unwrap(),intent);
+        assert_eq!(raw[1],1); // one exact original Lance source discriminator
+        let mut untagged=raw.clone();untagged.remove(1);assert!(SourceIntent::decode_body(30,&untagged).is_err());
+        let mut unknown=raw.clone();unknown[1]=0xff;assert!(SourceIntent::decode_body(30,&unknown).is_err());
         let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),
             scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:2};
         let transport_actor=test_transport_actor(&intent,&route);

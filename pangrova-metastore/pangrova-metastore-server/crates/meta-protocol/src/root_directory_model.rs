@@ -34,6 +34,7 @@ impl GroupDescriptor{
  /// remain committed by OpenRaft, never inferred from a directory codec.
  pub fn validate(&self)->Result<(),CodecError>{
   exact_id(&self.cluster_incarnation)?;exact_id(&self.group_id)?;
+  crate::managed_format_model::require_source_feature_pair(self.capability_set)?;
   if self.replica_nodes.is_empty()||self.replica_nodes.len()>32{return Err(CodecError::Bounds)}
   let mut last=None;let mut certs=BTreeSet::new();let mut endpoints=BTreeSet::new();let mut voters=BTreeSet::new();
   for node in &self.replica_nodes{

@@ -49,6 +49,11 @@ pub mod source_input_frame;
 pub mod source_prepare_model;
 
 pub mod source_publication_model;
+pub mod managed_format_model;
+pub mod managed_format_slots;
+pub mod managed_format_policy;
+pub mod native_global_name_custody;
+pub mod native_origin_policy;
 
 pub mod source_qualification_model;
 

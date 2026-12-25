@@ -28,7 +28,7 @@ final class SourceTaskIntentCodecTest {
     void exactOriginalTaskAndFrameCommands() throws Exception {
         var plan = plan();
         assertThat(plan.commitment()).isEqualTo(
-                "874b2146bc475f52d06d18cb7d26086c5f279559c75b0a16bd5dc8eb56a38316");
+                "b447f7aab5d8081f98d5989681af6f9aaaba4b100864becdfd9449ebafcbed32");
         var worker = new SourcePublicationIntentCodec.StageWorker("worker",
                 UUID.fromString("10101010-1010-1010-1010-101010101010"),
                 UUID.fromString("11111111-1111-1111-1111-111111111111"), 1, 2, "12".repeat(32), 3, 4);
@@ -50,22 +50,22 @@ final class SourceTaskIntentCodecTest {
                 frame(role, new SourceTaskIntentCodec.Ack("21".repeat(32), request), "ack"),
                 frame(role, new SourceTaskIntentCodec.Verify("21".repeat(32), request), "verify"));
         var vectors = List.of(
-                new Vector(501, "49625849e853ab89ca3becf06acf58bcab9338e5d7a45137c99682a24193c81b",
-                        "21020cbed28cd641d21ca04be0ade3b636f9bbbc644550648e9a92084b091d14"),
-                new Vector(932, "976c262cf5245b643d17e36e75f2f505055cc7bf050be39cc5c1d8fed3e6b90b",
-                        "ebad1f554990945dbf178912e935b755f05a5b36c490811949468a0b3cc84d60"),
-                new Vector(659, "1fa324cfc850efa92aff225d125b41dfb061677378b7dec36aa32e12ae99aa1a",
-                        "47705c0a07c1a4968b1cb17b01a3ad3e7c68764b491b68bc164efca665a6caad"),
-                new Vector(533, "0219b00b475d14758461f44dab03ca332f1862a4f8a134d4ebd7a5e80e2eab67",
-                        "f0b707e10e964c88419ad48a7af390ef889e9cad8b88423885f9a3a3917d8ced"),
-                new Vector(470, "ebfbd7f3a13bfde6818b8cb9c26318e4667925b4d7d88c0c8c6ff3fc981c45ca",
-                        "58b429d803ce9ca60a66d95e6607590d3b93a362dc9fe344ea1f4ebd618938c9"),
-                new Vector(381, "968787054772e4d709876d7c7af63fa0da07d35c5859e7cc9d71e100b938999e",
-                        "11e545ccdaa668dcb38e6c884af6d0007046c31ed9874cc5752cb900c862268a"),
-                new Vector(506, "47ed38eca7242e8d9a3365e15a7b13abc064cee4774e474a35012c089d8905f0",
-                        "bb4996ac0ceac029c65eade29a1f1d97e1999c6c43e2e5bda8b86798b17745b6"),
-                new Vector(506, "e3980df00bef6a72babe1d862b500df29fa742c25bd644f23ed41515b006e413",
-                        "1c638a2553a451bb2a9efec1b3ccf5f3dd9d8096b244804c554695d7c47ff17d"));
+                new Vector(502, "4a8fbfd459e825e6cfcff9c007a7a46e8dc865732069f93fae27d09551d5423e",
+                        "32dab915064e92f6881897b23dedfc9469cc032300ed8cd1606ff968ff779bb2"),
+                new Vector(933, "e061296ee76af1ec628daca87802a3b5ae2aaeedaefb849b548d43281fbf2be5",
+                        "23aec1a3570df1896485c6cd5f6da858cf6aaedf0b9adda46c930c7a883952a2"),
+                new Vector(660, "45181a6ba10d7e44cb6c2743c7178ac1ac2a7c5fb926abac8c08197f8b39d805",
+                        "81ed00e79d95668c3a9ae578a6c76bc2ca0e53c29965b2b2baee7fe75784255d"),
+                new Vector(534, "36b549dbb1b704bbdc2ebf8eb1077a9d59c2f24f777a0516c64c10a17ca6a29d",
+                        "9fa883239e2100f282073b77637649b0cf945c91b6dd5cec31e4ae9de9755fa6"),
+                new Vector(471, "443d6618cefe95984ec1ddd5970a2e416246b1a3df21089c74bcc9c6fbbafeca",
+                        "0f51a9dc22a04f9ae6ebf3a27c174a6f5b5346883944a1ae466f82b2bdba6297"),
+                new Vector(382, "ccbb4623d413667593871088069fbcabdb0640b322a697a296fd971678782800",
+                        "8ffd8fab5ae87ef15a0afeefc3952595ebaa19d63cb0edebca6d5b6df4df85bc"),
+                new Vector(507, "8b166032ca80b1933074829360572607ffb332f506d5b69306f2aa3c77639f65",
+                        "96ba830206bdb14fa716a7424446abfc742dcd568658966677d9a3f56dd537f1"),
+                new Vector(507, "ed1d197865f958f7cff9cf1055b38bb080ade96ace879ef6bd63085df283adee",
+                        "13212d9e0a1d518d4137c81c4bc373e605f3fc8ead8fe4a93d89fe7cbcd5089f"));
         for (int i = 0; i < vectors.size(); i++) {
             var action = actions.get(i);
             var expected = vectors.get(i);

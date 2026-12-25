@@ -17,7 +17,7 @@ const BRANCH_DOMAIN:&[u8]=b"PANGROVA-META-AUTH-INDEX-V1\0BRANCH\0";
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 #[repr(u8)]
-pub enum IndexDomain{ReceiptArchive=1,DatasetCustody=2}
+pub enum IndexDomain{ReceiptArchive=1,DatasetCustody=2,NativeFormatSlots=3,NativePhysicalNameCustody=4}
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum IndexError{Bounds,Identity,RootMismatch}
@@ -50,7 +50,14 @@ fn framed_digest(context:&[u8],domain:IndexDomain,prefix:&[&[u8]],body:&[u8],max
 /// resulting path is domain-separated and cannot be reinterpreted as another
 /// typed index's identity. A leaf body must also bind full identity.
 pub fn key(domain:IndexDomain,canonical_identity:&[u8])->Result<IndexKey,IndexError>{
-    Ok(IndexKey{domain,path:framed_digest(KEY_DOMAIN,domain,&[],canonical_identity,MAX_IDENTITY_BYTES)?})
+    let mut path=framed_digest(KEY_DOMAIN,domain,&[],canonical_identity,MAX_IDENTITY_BYTES)?;
+    // NativeFormatSlots v1 has a typed primary/derived partition within
+    // ONE authenticated root. Full leaf identity remains canonical; a
+    // path collision never establishes equality or absence.
+    if domain==IndexDomain::NativeFormatSlots {
+        match canonical_identity.get(32){Some(1)=>path[0]&=0x7f,Some(2)=>path[0]|=0x80,_=>return Err(IndexError::Identity)}
+    }
+    Ok(IndexKey{domain,path})
 }
 pub fn leaf(key:IndexKey,canonical_body:&[u8])->Result<LeafHash,IndexError>{
     Ok(LeafHash{key,digest:framed_digest(LEAF_DOMAIN,key.domain,&[&key.path],canonical_body,MAX_LEAF_BYTES)?})
@@ -64,7 +71,9 @@ fn branch(domain:IndexDomain,height:u16,left:&Hash,right:&Hash)->Hash{
 fn empty_hashes(domain:IndexDomain)->&'static[Hash;DEPTH+1]{
     static ARCHIVE:OnceLock<[Hash;DEPTH+1]>=OnceLock::new();
     static CUSTODY:OnceLock<[Hash;DEPTH+1]>=OnceLock::new();
-    let cache=match domain{IndexDomain::ReceiptArchive=>&ARCHIVE,IndexDomain::DatasetCustody=>&CUSTODY};
+    static NATIVE_SLOTS:OnceLock<[Hash;DEPTH+1]>=OnceLock::new();
+    static NATIVE_NAMES:OnceLock<[Hash;DEPTH+1]>=OnceLock::new();
+    let cache=match domain{IndexDomain::ReceiptArchive=>&ARCHIVE,IndexDomain::DatasetCustody=>&CUSTODY,IndexDomain::NativeFormatSlots=>&NATIVE_SLOTS,IndexDomain::NativePhysicalNameCustody=>&NATIVE_NAMES};
     cache.get_or_init(||{
         let mut hashes=[[0;32];DEPTH+1];hashes[0]=empty_leaf(domain);
         for h in 1..=DEPTH{hashes[h]=branch(domain,h as u16,&hashes[h-1],&hashes[h-1]);}

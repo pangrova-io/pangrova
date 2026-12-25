@@ -1431,6 +1431,8 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;
     let worker_enabled=entry.supported_features&worker_model::FEATURE_WORKER_REGISTRY!=0;
     let source_enabled=entry.supported_features&meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION!=0;
+    meta_protocol::managed_format_model::require_source_feature_pair(entry.supported_features).map_err(ioerr)?;
+    meta_protocol::managed_format_model::require_source_feature_pair(snapshot.supported_features).map_err(ioerr)?;
     if (worker_enabled||source_enabled)!=(entry.supported_features&FEATURE_WATCH_JOURNAL!=0){return Err(err("Worker/source domains and mandatory watch feature must activate together"))}
     if entry.supported_features&(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT)!=(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT){return Err(err("current scope requires archive and original snapshot-install grant features"))}
     grant_scope_capacity(batch,snapshot)?;

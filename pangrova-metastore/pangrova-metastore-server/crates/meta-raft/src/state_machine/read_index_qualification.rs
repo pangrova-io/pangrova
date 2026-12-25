@@ -111,7 +111,7 @@ fn fixture_limits()->(BatchLimits,EntryLimits,ApplyLimits,SnapshotLimits,Snapsho
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
  // Actual source, Coordinator, execution, Watch and full group/scope recovery
  // capacities; not the former undersized three-scope synthetic snapshot.
- let features=1|4|8|32|64|128|256|meta_protocol::query_journal_acceptance::FEATURE_QUERY_JOURNAL;
+ let features=1|4|8|32|64|128|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES|meta_protocol::query_journal_acceptance::FEATURE_QUERY_JOURNAL;
  let batch=BatchLimits::new(4096,16384,5*1024*1024,128*1024*1024).unwrap();
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:meta_protocol::source_scope_policy::sql_roster_required_scan_bounds().unwrap().0,scan_bytes:8*1024*1024};

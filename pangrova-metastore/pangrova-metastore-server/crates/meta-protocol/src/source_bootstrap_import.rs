@@ -48,6 +48,12 @@ impl SourceBootstrapCell{
  pub fn encode_selected(&self,generation:u64,revision:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{
   let(key,raw)=match self{
    Self::Acl(v)=>(v.identity().key(generation)?,v.encode(revision)?),
+   // No baseline importer may manufacture a live format journal or a
+   // destination full LogId. A verified native SDK migration/retained
+   // historical proof is a separate qualification not yet installed.
+   Self::Source(SourceCell::IcebergHead(_)|SourceCell::PaimonHead(_)|SourceCell::NativeNameIndex(_)|SourceCell::ManagedFormatJournal(_)|SourceCell::NativeNameCustody(_))=>return Err(CodecError::Inconsistent),
+   Self::Source(SourceCell::TaskPlan(v))if v.source.lance().is_err()=>return Err(CodecError::Inconsistent),
+   Self::Source(SourceCell::TaskFrame(v))if v.owner.source.lance().is_err()=>return Err(CodecError::Inconsistent),
    Self::Source(v)=>(v.key(generation)?,v.encode(revision)?),
    Self::Subject(v)=>(crate::source_subject_model::source_subject_key(generation,&v.query_operation_id)?,v.encode(revision)?),
    Self::Session(v)=>(v.key(generation)?,v.encode(revision)?),
@@ -232,7 +238,7 @@ mod tests{
   let grant=OriginalGrant{id:1,privilege:"INSERT".into(),object_type:"TABLE".into(),catalog:Some("lake".into()),
    schema:Some("raw".into()),table:Some("events".into()),column:None,with_grant_option:true,cascade_revoke:false,
    granted_by:Some("owner".into()),granted_at:InstantValue{epoch_second:1,nano:0},parent_grant_id:None};
-  let mut catalog=CatalogDescriptor{name:"lake".into(),catalog_type:CatalogType::Connector,provider:"lance".into(),state:CatalogState::Active,
+  let mut catalog=CatalogDescriptor{native_format_owner:None,name:"lake".into(),catalog_type:CatalogType::Connector,provider:"lance".into(),state:CatalogState::Active,
    deployment_use:DeploymentUse::Serving,incarnation:"catalog-inc".into(),revision:1,allowed_tenants:vec!["tenant-a".into()],
    storage:Some(CatalogStorageContract{provider:"lance".into(),revision:1,s3:RoutePolicy::RequireStandardBinding,oss:RoutePolicy::RequireStandardBinding,other:RoutePolicy::ValidateOnly}),
    content:ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[6;32],object_key:"private/config".into(),version_id:"config-version".into(),size_bytes:42,content_sha256:[7;32]},

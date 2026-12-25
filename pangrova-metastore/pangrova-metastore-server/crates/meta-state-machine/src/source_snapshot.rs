@@ -9,9 +9,11 @@ use meta_protocol::{
  source_publication_model::{self as source,SourceCell,SourceIdentity,SourceRelativeRecord,SourceRelativeValue,WriteState,NativeWriteFinalization},
  source_sql_session_model::{self as sql,SqlSessionCell},
  source_catalog_model::{self as catalog,CatalogCell},
+ managed_format_model::{ManagedFormat,ManagedFormatHead,ManagedFormatIdentity,ManagedFormatJournalPhase,NativeNameIndex,PaimonReferenceRevision},
 };
 use meta_storage::{ReadView,Family};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+fn original_native_phase_precedes_revocation(active:bool,revision:u64,at:meta_protocol::storage_model::PersistedLogId)->bool{active||revision>at.index}
 /// All per-record checks are bounded independently. Global uniqueness and
 /// grant-child index equality are streamed separately by the aggregate below.
 pub struct SourceSnapshotContext<'a,'b>{
@@ -65,8 +67,57 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     &identity.table.catalog,&identity.deployment_incarnation,identity.deployment_revision).map_err(err)?)?else{return Err(err("source snapshot missing immutable catalog revision"))};
   self.require_catalog_configuration(Some(&c))?;c.require_lance_source(&identity.table,&identity.deployment_incarnation,identity.deployment_revision,&identity.dataset_uri).map_err(err)
  }
+ fn native_historical_actor(&mut self,actor:&meta_protocol::managed_format_slots::NativeSlotActor,at:meta_protocol::storage_model::PersistedLogId)->io::Result<RootActorEnrollment>{
+  use sha2::{Digest,Sha256};
+  let raw=self.raw(&root_directory_model::actor_enrollment_key(self.generation,actor.certificate_sha256).map_err(err)?)?;
+  let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(err)?;
+  let expected=RootActorProcess::for_actor(&enrollment).map_err(err)?;
+  let process_raw=self.raw(&expected.key(self.generation).map_err(err)?)?;
+  let(process_revision,process)=RootActorProcess::decode(&process_raw).map_err(err)?;
+  if revision>self.applied||revision<actor.enrollment_revision||actor.enrollment_revision>at.index||!original_native_phase_precedes_revocation(enrollment.active,revision,at)||
+   enrollment.certificate_sha256!=actor.certificate_sha256||process_revision!=actor.enrollment_revision||process_revision>revision||process!=expected||
+   <[u8;32]>::from(Sha256::digest(&process_raw))!=actor.permanent_process_sha256{return Err(err("native historical actor/process evidence differs"))}
+  Ok(enrollment)
+ }
+ fn native_slot_actor_history(&mut self,write:&meta_protocol::managed_format_model::ManagedFormatWrite,slot:&meta_protocol::managed_format_slots::NativeSlot)->io::Result<()>{
+  use meta_protocol::managed_format_slots::NativeSlotPhase;
+  let(start,admission,ack,verified)=match &slot.phase{
+   NativeSlotPhase::Reserved=>return Ok(()),NativeSlotPhase::Started(v)=>(v,None,None,None),
+   NativeSlotPhase::Admitted(v)=>(&v.start,Some(v),None,None),
+   NativeSlotPhase::Acknowledged(v)=>(&v.admission.start,Some(&v.admission),Some(v),None),
+   NativeSlotPhase::Verified(v)=>(&v.ack.admission.start,Some(&v.ack.admission),Some(&v.ack),Some(v)),
+  };
+  let producer=self.native_historical_actor(&start.actor,start.at)?;
+  if producer.role!=RootActorRole::Coordinator||producer.logical_id!=write.owner.owner_id||producer.process_incarnation!=write.owner.owner_incarnation{return Err(err("native original START historical owner differs"))}
+  let provider=if let Some(a)=admission{Some(self.native_historical_actor(&a.provider,a.at)?)}else{None};
+  if let Some(a)=ack{self.native_historical_actor(&a.admission.provider,a.at)?;}
+  if let Some(v)=verified{
+   let observer=self.native_historical_actor(&v.observer,v.at)?;
+   if observer.process_incarnation==producer.process_incarnation||provider.as_ref().is_some_and(|p|p.process_incarnation==observer.process_incarnation){return Err(err("native independent observer physical process differs"))}
+  }Ok(())
+ }
+ fn managed_head(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<ManagedFormatHead>{
+  let key=source::source_head_identity_key(self.generation,&id.table,&id.deployment_incarnation).map_err(err)?;
+  let head=match self.source(key)?{SourceCell::IcebergHead(v)=>ManagedFormatHead::Iceberg(v),SourceCell::PaimonHead(v)=>ManagedFormatHead::Paimon(v),_=>return Err(err("managed format head kind differs"))};
+  if head.format()!=format||head.identity()!=id{return Err(err("managed format head identity differs"))}Ok(head)
+ }
+ fn managed_identity(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<()>{
+  let SourceRelativeValue::Catalog(CatalogCell::Revision(c))=self.related(catalog::catalog_revision_key(self.generation,&id.table.catalog,&id.deployment_incarnation,id.deployment_revision).map_err(err)?)?else{return Err(err("managed format missing immutable catalog revision"))};
+  self.require_catalog_configuration(Some(&c))?;id.require_catalog_projection(format,&c).map_err(err)
+ }
+ fn managed_indexes(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<()>{
+  self.managed_identity(id,format)?;
+  for expected in NativeNameIndex::for_head(id,format).map_err(err)?{
+   let SourceCell::NativeNameIndex(actual)=self.source(source::native_name_index_key(self.generation,&expected).map_err(err)?)?else{return Err(err("managed format missing original native uniqueness index"))};
+   if actual!=expected{return Err(err("native uniqueness index differs"))}
+  }Ok(())
+ }
  pub fn check(&mut self,record:&SourceRelativeRecord)->io::Result<()>{
   if record.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE||record.revision>self.applied{return Err(err("source snapshot scope/revision mismatch"))}
+  // No actual original native external provider qualification has been
+  // installed in this source-only batch. A checksum-valid isolated head,
+  // journal or derived index must not bypass the denied global custody row.
+  if matches!(&record.value,SourceRelativeValue::Source(SourceCell::IcebergHead(_)|SourceCell::PaimonHead(_)|SourceCell::NativeNameIndex(_)|SourceCell::ManagedFormatJournal(_)|SourceCell::NativeNameCustody(_))){return Err(err("managed native authority requires qualified original SDK and external recovery proof"))}
   match &record.value{
    SourceRelativeValue::Budget(b)=>{
     self.require_catalog_configuration(None)?;
@@ -192,6 +243,43 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
      }
     }
    },
+   SourceRelativeValue::Source(SourceCell::IcebergHead(h))=>{self.managed_indexes(&h.identity,ManagedFormat::Iceberg)?;},
+   SourceRelativeValue::Source(SourceCell::PaimonHead(h))=>{self.managed_indexes(&h.identity,ManagedFormat::Paimon)?;},
+   SourceRelativeValue::Source(SourceCell::NativeNameIndex(i))=>{
+    let format=i.format();let h=self.managed_head(&i.identity,format)?;
+    i.require_head(h.identity(),h.format()).map_err(err)?;
+   },
+   SourceRelativeValue::Source(SourceCell::NativeNameCustody(_))=>return Err(err("native global name custody requires qualified original provider closure")),
+   SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j))=>{
+    let w=&j.write;self.managed_identity(&w.identity,w.format)?;
+    let head=self.managed_head(&w.identity,w.format)?;
+    if j.current_applied().index!=record.revision||w.base_head_revision>head.revision(){return Err(err("managed format journal revision/head mismatch"))}
+    let SourceRelativeValue::Admission(a)=self.related(sql::sql_query_admission_key(self.generation,w.owner.execution_id.as_bytes()).map_err(err)?)?else{return Err(err("managed format journal missing original query admission"))};
+    if a.commitment().map_err(err)?!=w.query_admission_sha256{return Err(err("managed format query admission mismatch"))}
+    let SourceRelativeValue::Subject(subject)=self.related(meta_protocol::source_subject_model::source_subject_key(self.generation,w.owner.execution_id.as_bytes()).map_err(err)?)?else{return Err(err("managed format journal missing exact subject"))};
+    if subject.commitment().map_err(err)?!=w.subject_attestation_sha256||subject.principal!=w.principal||subject.tenant!=w.identity.table.tenant{return Err(err("managed format historical subject mismatch"))}
+    let raw=self.raw(&root_directory_model::actor_enrollment_key(self.generation,w.owner.coordinator_certificate_sha256).map_err(err)?)?;
+    let (actor_revision,actor)=RootActorEnrollment::decode(&raw).map_err(err)?;
+    let process=RootActorProcess::for_actor(&actor).map_err(err)?;
+    let (process_revision,actual_process)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
+    if actor_revision>self.applied||actor_revision<w.owner.coordinator_enrollment_revision||actor.certificate_sha256!=w.owner.coordinator_certificate_sha256||actor.role!=RootActorRole::Coordinator||actor.logical_id!=w.owner.owner_id||actor.process_incarnation!=w.owner.owner_incarnation||process_revision>actor_revision||actual_process!=process{return Err(err("managed format journal historical coordinator mismatch"))}
+    if let ManagedFormatJournalPhase::Staging{window,fold,changed_at}=&j.phase{
+      window.validate(w).map_err(err)?;
+      if window.checkpoint.completed_at.is_some_and(|at|!at.at_or_before(*changed_at))||window.active.iter().any(|s|!s.current_applied().at_or_before(*changed_at)){return Err(err("managed active slot beyond selected applied cut"))}
+      for slot in &window.active{self.native_slot_actor_history(w,slot)?;}
+      if let Some(fold)=fold{let mut raw=Vec::new();fold.append(&mut raw,w,window).map_err(err)?;if !fold.begun_at.at_or_before(*changed_at)||fold.last_confirmed.is_some_and(|at|!at.at_or_before(*changed_at))||fold.pending_page.as_ref().is_some_and(|s|!s.current_applied().at_or_before(*changed_at)){return Err(err("managed fold checkpoint beyond selected applied cut"))}if let Some(slot)=&fold.pending_page{self.native_slot_actor_history(w,slot)?;}}
+    }
+    if let ManagedFormatJournalPhase::Prepared(preparation)|ManagedFormatJournalPhase::Accepted{preparation,..}=&j.phase{
+      let producer=self.native_historical_actor(&preparation.producer,preparation.prepared_at)?;
+      let observer=self.native_historical_actor(&preparation.observer,preparation.prepared_at)?;
+      if producer.role!=RootActorRole::Coordinator||producer.logical_id!=w.owner.owner_id||producer.process_incarnation!=w.owner.owner_incarnation||observer.process_incarnation==producer.process_incarnation{return Err(err("native original SDK preparation historical process differs"))}
+    }
+    if let ManagedFormatJournalPhase::Accepted{head_sha256,preparation,published_reference,..}=&j.phase{
+      let next=w.base_head_revision.checked_add(1).ok_or_else(||err("managed head revision overflow"))?;
+      if head.revision()<next{return Err(err("managed accepted journal beyond current head"))}
+      if head.revision()==next{if head.commitment().map_err(err)?!=*head_sha256{return Err(err("managed accepted journal/current pointer mismatch"))}preparation.require_published_head(w,&head,*published_reference).map_err(err)?;}
+    }
+   },
    SourceRelativeValue::Source(SourceCell::Head(h))=>{
     self.catalog_revision(&h.source)?;
     if let Some(root)=&h.accepted{
@@ -215,8 +303,9 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     // The immutable signed release is still not a current source grant.
    },
    SourceRelativeValue::Source(SourceCell::TaskPlan(plan))=>{
-    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,&plan.source).map_err(err)?)?else{return Err(err("original task plan lacks source head"))};
-    if !same_source(&head.source,&plan.source)||plan.base_head_revision>head.head_revision||plan.base_version>head.version{return Err(err("original task plan differs from selected source"))}
+    let lance=plan.source.lance().map_err(|_|err("native task plan unqualified"))?;
+    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,lance).map_err(err)?)?else{return Err(err("original task plan lacks source head"))};
+    if !same_source(&head.source,lance)||plan.base_head_revision>head.head_revision||plan.base_version>head.version{return Err(err("original task plan differs from selected source"))}
     let SourceRelativeValue::Admission(admission)=self.related(sql::sql_query_admission_key(self.generation,plan.execution.as_bytes()).map_err(err)?)?else{return Err(err("original task plan lacks source query admission"))};
     if admission.commitment().map_err(err)?!=plan.query_admission_sha256{return Err(err("original task plan lacks admitted query identity"))}
     let role=meta_protocol::source_task_model::TaskFrameRole::Logical;
@@ -249,8 +338,9 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
     }
    },
    SourceRelativeValue::Source(SourceCell::TaskFrame(frame))=>{
-    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,&frame.owner.source).map_err(err)?)?else{return Err(err("original task frame lacks source head"))};
-    if !same_source(&head.source,&frame.owner.source)||frame.owner.base_head_revision>head.head_revision||frame.owner.base_version>head.version{return Err(err("original task frame differs from source history"))}
+    let lance=frame.owner.source.lance().map_err(|_|err("native task frame unqualified"))?;
+    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,lance).map_err(err)?)?else{return Err(err("original task frame lacks source head"))};
+    if !same_source(&head.source,lance)||frame.owner.base_head_revision>head.head_revision||frame.owner.base_version>head.version{return Err(err("original task frame differs from source history"))}
     let SourceRelativeValue::Admission(admission)=self.related(sql::sql_query_admission_key(self.generation,frame.owner.execution.as_bytes()).map_err(err)?)?else{return Err(err("original task frame lacks source query admission"))};
     if admission.commitment().map_err(err)?!=frame.owner.query_admission_sha256{return Err(err("original task frame admission mismatch"))}
     if let Some((stage,partition,task))=frame.role.task(){
@@ -363,7 +453,7 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
    SourceRelativeValue::Source(SourceCell::Journal(j))=>{
     self.catalog_revision(&j.source)?;
     let SourceCell::TaskPlan(plan)=self.source(source::original_task_plan_key(self.generation,&j.execution_id).map_err(err)?)?else{return Err(err("elected journal lacks original task plan"))};
-    if plan.source!=j.source||plan.principal!=j.principal||plan.owner!=j.owner_id||plan.owner_incarnation!=j.owner_incarnation||plan.fence!=j.fence||plan.authorization_receipt_sha256!=j.authorization_receipt_sha256{
+    if plan.source.lance().map_err(err)?!=&j.source||plan.principal!=j.principal||plan.owner!=j.owner_id||plan.owner_incarnation!=j.owner_incarnation||plan.fence!=j.fence||plan.authorization_receipt_sha256!=j.authorization_receipt_sha256{
      return Err(err("original elected journal differs from source task plan"))
     }
     let mut tasks=Vec::with_capacity(plan.partitions.len());
@@ -397,13 +487,18 @@ pub struct SourceSnapshotProof{
  max_records:usize,max_bytes:usize,records:usize,bytes:usize,catalog_records:usize,catalog_bytes:usize,
  grants:BTreeMap<u64,Option<u64>>,children:BTreeMap<u64,Vec<u64>>,authorization_revision:bool,
  budget:Option<meta_protocol::source_domain_budget::SourceDomainBudget>,
+ native_heads:BTreeSet<[u8;32]>,native_accepted:BTreeSet<[u8;32]>,native_active_sequences:BTreeSet<u64>,native_highwater:u64,native_reserved_bytes:u64,paimon_sequences:BTreeMap<PaimonReferenceRevision,[u8;32]>,
  stage_counts:BTreeMap<[u8;32],u16>,stage_slots:BTreeMap<[u8;32],BTreeSet<u16>>,
  tenant_commitments:BTreeSet<[u8;32]>,session_rosters:BTreeSet<[u8;32]>,
 }
 impl SourceSnapshotProof{
  pub fn new(max_records:usize,max_bytes:usize)->io::Result<Self>{
   if max_records==0||max_bytes==0{return Err(err("source snapshot aggregate bounds"))}
-  Ok(Self{max_records,max_bytes,records:0,bytes:0,catalog_records:0,catalog_bytes:0,grants:BTreeMap::new(),children:BTreeMap::new(),authorization_revision:false,budget:None,stage_counts:BTreeMap::new(),stage_slots:BTreeMap::new(),tenant_commitments:BTreeSet::new(),session_rosters:BTreeSet::new()})
+  Ok(Self{max_records,max_bytes,records:0,bytes:0,catalog_records:0,catalog_bytes:0,grants:BTreeMap::new(),children:BTreeMap::new(),authorization_revision:false,budget:None,native_heads:BTreeSet::new(),native_accepted:BTreeSet::new(),native_active_sequences:BTreeSet::new(),native_highwater:0,native_reserved_bytes:0,paimon_sequences:BTreeMap::new(),stage_counts:BTreeMap::new(),stage_slots:BTreeMap::new(),tenant_commitments:BTreeSet::new(),session_rosters:BTreeSet::new()})
+ }
+ fn observe_reference(&mut self,reference:PaimonReferenceRevision,identity:[u8;32])->io::Result<()>{
+  reference.sequence().map_err(err)?;
+  if self.paimon_sequences.insert(reference,identity).is_some_and(|old|old!=identity){return Err(err("duplicate original Paimon reference revision"))}Ok(())
  }
  pub fn observe(&mut self,r:&SourceRelativeRecord,encoded_bytes:usize)->io::Result<()>{
   if r.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Err(err("source snapshot aggregate foreign scope"))}
@@ -430,6 +525,25 @@ impl SourceSnapshotProof{
     if self.grants.insert(grant.id,grant.parent_grant_id).is_some(){return Err(err("duplicate original grant identity"))}
    }},
    SourceRelativeValue::Acl(AclCell::GrantChildren(v))=>{if self.children.insert(v.parent,v.children.clone()).is_some(){return Err(err("duplicate original grant children row"))}},
+   SourceRelativeValue::Source(SourceCell::IcebergHead(h))=>{if h.accepted.is_some(){self.native_heads.insert(h.commitment().map_err(err)?);}},
+   SourceRelativeValue::Source(SourceCell::PaimonHead(h))=>{
+    let sha=h.commitment().map_err(err)?;if h.accepted.is_some(){self.native_heads.insert(sha);}self.observe_reference(h.reference_revision,sha)?;
+   },
+   SourceRelativeValue::Source(SourceCell::NativeNameCustody(v))=>{self.native_highwater=self.native_highwater.max(v.issued_highwater().map_err(err)?);self.native_reserved_bytes=self.native_reserved_bytes.checked_add(v.future_domain_reserve().map_err(err)?).ok_or_else(||err("native global reserve overflow"))?;if let Some(f)=&v.active{for slot in f.first_verified_slot.iter().chain(f.pending_page.iter()){let seq=slot.plan.reservation.sequence().map_err(err)?.ok_or_else(||err("global native page lacks original sequence"))?;if !self.native_active_sequences.insert(seq){return Err(err("duplicate active global native page identity"))}self.native_highwater=self.native_highwater.max(seq);}}},
+   SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j))=>{
+    self.native_highwater=self.native_highwater.max(j.native_issued_highwater().map_err(err)?);
+    self.native_reserved_bytes=self.native_reserved_bytes.checked_add(j.future_domain_reserve().map_err(err)?).ok_or_else(||err("native future reserve overflow"))?;
+    if let ManagedFormatJournalPhase::Staging{window,fold,..}=&j.phase{
+     for slot in window.active.iter().chain(fold.iter().flat_map(|f|f.pending_page.iter())){
+      let seq=slot.plan.reservation.sequence().map_err(err)?.ok_or_else(||err("native active slot lacks original issued sequence"))?;
+      if !self.native_active_sequences.insert(seq){return Err(err("duplicate active original native identity sequence"))}
+     }
+    }
+    if let ManagedFormatJournalPhase::Accepted{head_sha256,published_reference,..}=j.phase{
+     if !self.native_accepted.insert(head_sha256){return Err(err("duplicate original accepted format journal"))}
+     if let Some(reference)=published_reference{self.observe_reference(reference,head_sha256)?;}
+    }
+   },
    SourceRelativeValue::Source(SourceCell::Stage(s))=>{
     let count=if matches!(s.phase(),1|6){0}else{s.initial.as_ref().ok_or_else(||err("stage missing initial count"))?.count
       .checked_add(u16::from(s.terminal.is_some())).ok_or_else(||err("source stage slot count overflow"))?};
@@ -448,6 +562,9 @@ impl SourceSnapshotProof{
   if budget.used_records!=u64::try_from(self.records).map_err(err)?||budget.used_bytes!=u64::try_from(self.bytes).map_err(err)?||budget.used_catalog_records!=u64::try_from(self.catalog_records).map_err(err)?||budget.used_catalog_bytes!=u64::try_from(self.catalog_bytes).map_err(err)?{
    return Err(err("source-domain budget differs from exact selected primary occupancy"))
   }
+  if !self.native_heads.is_subset(&self.native_accepted){return Err(err("managed format current accepted head missing original journal"))}
+  if self.native_highwater>budget.native_identity_highwater||self.native_reserved_bytes!=budget.reserved_native_bytes{return Err(err("native checkpoint issued highwater/future-byte reserve differs from selected source budget"))}
+  for reference in self.paimon_sequences.keys(){if reference.sequence().map_err(err)?.is_some_and(|seq|seq>budget.native_identity_highwater||self.native_active_sequences.contains(&seq)){return Err(err("Paimon reference conflicts with original global native identity sequence"))}}
   if !self.authorization_revision{return Err(err("missing original authorization revision"))}
   if self.tenant_commitments!=self.session_rosters{return Err(err("source tenant/SQL session roster set mismatch"))}
   let mut derived=BTreeMap::<u64,BTreeSet<u64>>::new();
@@ -484,7 +601,7 @@ mod tests{
   let make_roster=|name:&str|SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Session(SqlSessionCell::TenantRoster(sql::SqlTenantRoster::empty(name).unwrap()))};
   let roster=make_roster("tenant-a");let foreign=make_roster("tenant-b");
   let check=|rows:&[&SourceRelativeRecord]|->io::Result<_>{
-   let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(meta_protocol::source_domain_budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:rows.len()as u64,used_bytes:64*rows.len()as u64,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0})};
+   let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(meta_protocol::source_domain_budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:rows.len()as u64,used_bytes:64*rows.len()as u64,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0,native_identity_highwater:0,reserved_native_bytes:0})};
    let mut proof=SourceSnapshotProof::new(10,8192)?;proof.observe(&budget,64)?;for r in rows{proof.observe(r,64)?}proof.finish()
   };
   assert!(check(&[&auth,&tenant,&roster]).is_ok());
@@ -500,11 +617,21 @@ mod tests{
     row(AclCell::GrantChildren(GrantChildren{parent:1,children:vec![2]})),
     row(AclCell::GrantChildren(GrantChildren{parent:2,children:vec![]}))];
   let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(
-   meta_protocol::source_domain_budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:5,used_bytes:320,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0})};
+   meta_protocol::source_domain_budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:5,used_bytes:320,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0,native_identity_highwater:0,reserved_native_bytes:0})};
   let mut proof=SourceSnapshotProof::new(5,4096).unwrap();proof.observe(&budget,100).unwrap();for r in &rows{proof.observe(r,64).unwrap()}assert_eq!(proof.finish().unwrap(),Some((10,8192)));
   let mut missing=SourceSnapshotProof::new(5,4096).unwrap();missing.observe(&budget,100).unwrap();for r in &rows[..4]{missing.observe(r,64).unwrap()}assert!(missing.finish().is_err());
   let mut duplicate=SourceSnapshotProof::new(5,4096).unwrap();duplicate.observe(&rows[1],64).unwrap();assert!(duplicate.observe(&rows[1],64).is_err());
   let mut cyclic=SourceSnapshotProof::new(5,4096).unwrap();assert!(cyclic.observe(&row(AclCell::RoleGrants(RoleGrants{role:"cycle".into(),grants:vec![grant(1,Some(2))]})),64).is_err());
   let mut capacity=SourceSnapshotProof::new(1,4096).unwrap();capacity.observe(&rows[0],64).unwrap();assert!(capacity.observe(&rows[1],64).is_err());
  }
+}
+
+#[cfg(test)]
+#[test]
+fn historical_native_phase_cannot_follow_exact_revocation(){
+ let at=meta_protocol::storage_model::PersistedLogId{term:1,node_id:1,index:12};
+ assert!(original_native_phase_precedes_revocation(true,12,at));
+ assert!(!original_native_phase_precedes_revocation(false,11,at));
+ assert!(!original_native_phase_precedes_revocation(false,12,at));
+ assert!(original_native_phase_precedes_revocation(false,13,at));
 }

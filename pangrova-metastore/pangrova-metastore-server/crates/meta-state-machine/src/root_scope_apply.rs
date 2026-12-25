@@ -229,8 +229,10 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
    if config_key.len().saturating_sub(9)>snapshot.max_key_bytes||config_value>snapshot.max_value_bytes||view.read(Family::State,&config_key).map_err(err)?.is_some(){return Err(err("catalog config qualification physical bound or unexpected preimage"))}
    batch.compare(Family::State,&config_key,None).map_err(err)?;
    let config_bytes=u64::try_from(config_key.len().checked_add(config_value).ok_or_else(||err("catalog config qualification bytes overflow"))?).map_err(err)?;
-   count=count.checked_add(domain.max_records).and_then(|n|n.checked_add(wm.max_events)).and_then(|n|n.checked_add(3)).ok_or_else(||err("source scope count overflow"))?;
-   bytes=bytes.checked_add(domain.max_bytes).and_then(|n|n.checked_add(wm.max_bytes)).and_then(|n|n.checked_add(proof_bytes)).and_then(|n|n.checked_add(progress_bytes)).and_then(|n|n.checked_add(config_bytes)).ok_or_else(||err("source scope bytes overflow"))?;
+   let native_key=meta_protocol::managed_format_policy::native_proof_policy_key(g).map_err(err)?;let native_value=meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::managed_format_policy::MAX_NATIVE_PROOF_POLICY_BYTES).map_err(err)?;
+   if native_key.len().saturating_sub(9)>snapshot.max_key_bytes||native_value>snapshot.max_value_bytes||view.read(Family::State,&native_key).map_err(err)?.is_some(){return Err(err("native proof policy physical bound or unexpected preimage"))}batch.compare(Family::State,&native_key,None).map_err(err)?;let native_bytes=u64::try_from(native_key.len().checked_add(native_value).ok_or_else(||err("native proof policy bytes overflow"))?).map_err(err)?;
+   count=count.checked_add(domain.max_records).and_then(|n|n.checked_add(wm.max_events)).and_then(|n|n.checked_add(4)).ok_or_else(||err("source scope count overflow"))?;
+   bytes=bytes.checked_add(domain.max_bytes).and_then(|n|n.checked_add(wm.max_bytes)).and_then(|n|n.checked_add(proof_bytes)).and_then(|n|n.checked_add(progress_bytes)).and_then(|n|n.checked_add(config_bytes)).and_then(|n|n.checked_add(native_bytes)).ok_or_else(||err("source scope bytes overflow"))?;
   }
  }
  for(k,v,bound)in &rows{

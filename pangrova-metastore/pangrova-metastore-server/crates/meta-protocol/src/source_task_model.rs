@@ -13,9 +13,22 @@ fn h(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(
 fn st(p:&mut Vec<u8>,s:&str)->Result<(),CodecError>{text(s)?;if s.len()>4096||s.contains('\0'){return Err(CodecError::Bounds)}framed(p,s.as_bytes())}
 fn rs(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(r,4096)?).map_err(|_|CodecError::Utf8)?;st(&mut Vec::new(),&s)?;Ok(s)}
 pub const MAX_WINNER_FRAME_BYTES:u64=4*1024*1024;
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub struct OriginalTaskOwner{
- pub source:SourceIdentity,pub execution_scope:Vec<u8>,pub execution:String,pub principal:String,
+/// Format discriminator on the SAME original task owner and partition journal.
+/// The current Lance issuer cannot authorize a native task or a synthetic SourceIdentity.
+#[derive(Clone,Debug,Eq,PartialEq)]pub enum OriginalTaskSource{
+ Lance(SourceIdentity),
+ ManagedNative{format:crate::managed_format_model::ManagedFormat,identity:crate::managed_format_model::ManagedFormatIdentity,head_sha256:Hash,declaration_sha256:Hash},
+}
+impl OriginalTaskSource{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
+  Self::Lance(v)=>{p.push(1);v.append(p)},
+  Self::ManagedNative{format,identity,head_sha256,declaration_sha256}=>{p.push(2);p.push(match format{crate::managed_format_model::ManagedFormat::Iceberg=>1,crate::managed_format_model::ManagedFormat::Paimon=>2});identity.append(p)?;nz(head_sha256)?;nz(declaration_sha256)?;p.extend(head_sha256);p.extend(declaration_sha256);Ok(())},
+ }}
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match r.u8()?{1=>Self::Lance(SourceIdentity::read(r)?),2=>{let format=match r.u8()?{1=>crate::managed_format_model::ManagedFormat::Iceberg,2=>crate::managed_format_model::ManagedFormat::Paimon,_=>return Err(CodecError::Kind)};Self::ManagedNative{format,identity:crate::managed_format_model::ManagedFormatIdentity::read(r)?,head_sha256:h(r)?,declaration_sha256:h(r)?}},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
+ pub fn lance(&self)->Result<&SourceIdentity,CodecError>{match self{Self::Lance(v)=>Ok(v),_=>Err(CodecError::Kind)}}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]pub struct OriginalTaskOwner{
+ pub source:OriginalTaskSource,pub execution_scope:Vec<u8>,pub execution:String,pub principal:String,
  pub owner:String,pub owner_incarnation:String,pub fence:i64,pub coordinator_certificate_sha256:Hash,pub coordinator_enrollment_revision:u64,
  pub query_admission_sha256:Hash,pub authorization_receipt_sha256:Hash,pub base_head_revision:u64,pub base_version:u64,pub base_schema_sha256:Hash,
 }
@@ -23,12 +36,12 @@ impl OriginalTaskOwner{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.source.append(p)?;opaque(&self.execution_scope)?;if self.execution_scope!=crate::root_directory_model::EXECUTION_OWNER_SCOPE||crate::state_model::execution_owner_scope(&self.execution)?!=crate::root_directory_model::EXECUTION_OWNER_SCOPE{return Err(CodecError::Inconsistent)}framed(p,&self.execution_scope)?;
   for s in [&self.execution,&self.principal,&self.owner,&self.owner_incarnation]{st(p,s)?;}
-  if self.fence<=0||self.coordinator_enrollment_revision==0||self.base_head_revision==0||self.base_version==0{return Err(CodecError::Bounds)}
+  if self.fence<=0||self.coordinator_enrollment_revision==0||self.base_head_revision==0||matches!(self.source,OriginalTaskSource::Lance(_))&&self.base_version==0{return Err(CodecError::Bounds)}
   p.extend(self.fence.to_be_bytes());p.extend(self.coordinator_enrollment_revision.to_be_bytes());p.extend(self.base_head_revision.to_be_bytes());p.extend(self.base_version.to_be_bytes());
   for h in [&self.coordinator_certificate_sha256,&self.query_admission_sha256,&self.authorization_receipt_sha256,&self.base_schema_sha256]{nz(h)?;p.extend(h);}Ok(())
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-  let source=SourceIdentity::read(r)?;let execution_scope=read_frame(r,128)?;let execution=rs(r)?;let principal=rs(r)?;let owner=rs(r)?;let owner_incarnation=rs(r)?;
+  let source=OriginalTaskSource::read(r)?;let execution_scope=read_frame(r,128)?;let execution=rs(r)?;let principal=rs(r)?;let owner=rs(r)?;let owner_incarnation=rs(r)?;
   let fence=r.u64()? as i64;let coordinator_enrollment_revision=r.u64()?;let base_head_revision=r.u64()?;let base_version=r.u64()?;
   let coordinator_certificate_sha256=h(r)?;let query_admission_sha256=h(r)?;let authorization_receipt_sha256=h(r)?;let base_schema_sha256=h(r)?;
   let v=Self{source,execution_scope,execution,principal,owner,owner_incarnation,fence,coordinator_certificate_sha256,coordinator_enrollment_revision,query_admission_sha256,authorization_receipt_sha256,base_head_revision,base_version,base_schema_sha256};
@@ -36,7 +49,14 @@ impl OriginalTaskOwner{
  }
  pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"PANGROVA-META-ORIGINAL-SOURCE-TASK-OWNER-V17\0".to_vec();self.append(&mut p)?;Ok(sha(&p))}
  pub fn require_head(&self,head:&SourceHead)->Result<(),CodecError>{
-  if self.source!=head.source||self.base_head_revision!=head.head_revision||self.base_version!=head.version||self.base_schema_sha256!=head.schema_sha256||head.accepted.is_none(){return Err(CodecError::Inconsistent)}Ok(())
+  if self.source.lance()?!=&head.source||self.base_head_revision!=head.head_revision||self.base_version!=head.version||self.base_schema_sha256!=head.schema_sha256||head.accepted.is_none(){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ /// Exact pointer/declaration comparison; verified SDK/schema arguments
+ /// must come from the actual selected Native read proof, never caller wire.
+ pub fn require_native_head(&self,head:&crate::managed_format_model::ManagedFormatHead,verified_schema:Hash,verified_declaration:Hash)->Result<(),CodecError>{
+  self.commitment()?;let OriginalTaskSource::ManagedNative{format,identity,head_sha256,declaration_sha256}=&self.source else{return Err(CodecError::Kind)};
+  if *format!=head.format()||identity!=head.identity()||*head_sha256!=head.commitment()?||self.base_head_revision!=head.revision()||self.base_schema_sha256!=verified_schema||*declaration_sha256!=verified_declaration{return Err(CodecError::Inconsistent)}
+  match head{crate::managed_format_model::ManagedFormatHead::Iceberg(v)=>{if verified_declaration!=v.declaration_sha256||self.base_version!=v.accepted.as_ref().map_or(0,|a|a.snapshot_id){return Err(CodecError::Inconsistent)}},crate::managed_format_model::ManagedFormatHead::Paimon(v)=>{if verified_schema!=v.schema_fingerprint||self.base_version!=v.snapshot_id{return Err(CodecError::Inconsistent)}}}Ok(())
  }
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -132,18 +152,18 @@ impl CurrentSourceTask<'_>{
   p.commitment()?;self.require_owner(&p.authority)
  }
  pub fn require_owner(&self,p:&OriginalTaskOwner)->Result<(),CodecError>{
-  p.commitment()?;p.require_head(self.head)?;self.route.validate()?;self.execution_route.validate()?;self.current_at.validate()?;
-  self.acl.require_insert(&p.principal,&p.source.table)?;
-  self.catalog.require_lance_source(&p.source.table,&p.source.deployment_incarnation,p.source.deployment_revision,&p.source.dataset_uri)?;
+  p.commitment()?;p.require_head(self.head)?;let lance=p.source.lance()?;self.route.validate()?;self.execution_route.validate()?;self.current_at.validate()?;
+  self.acl.require_insert(&p.principal,&lance.table)?;
+  self.catalog.require_lance_source(&lance.table,&lance.deployment_incarnation,lance.deployment_revision,&lance.dataset_uri)?;
   let a=&self.anchor.anchor;let q=self.admission;
   if self.route.scope_id!=crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE||self.execution_route.scope_id!=p.execution_scope||self.route.group_id!=self.execution_route.group_id||self.route.cluster_incarnation!=self.execution_route.cluster_incarnation||
    self.coordinator_certificate_sha256!=p.coordinator_certificate_sha256||self.coordinator_enrollment_revision!=p.coordinator_enrollment_revision
    ||a.execution_id!=p.execution||a.owner_id!=p.owner||a.owner_incarnation!=p.owner_incarnation||a.fencing_token!=p.fence||self.current_at<a.acquired_at||self.current_at>=a.expires_at
-   ||q.owner.tenant!=p.source.table.tenant||q.owner.principal!=p.principal||q.query_operation_id!=p.execution.as_bytes()||q.commitment()?!=p.query_admission_sha256||
+   ||q.owner.tenant!=lance.table.tenant||q.owner.principal!=p.principal||q.query_operation_id!=p.execution.as_bytes()||q.commitment()?!=p.query_admission_sha256||
    self.current_at<q.admitted_at||self.current_at>=q.expires_at{return Err(CodecError::Inconsistent)}Ok(())
  }
  pub fn require_worker(&self,p:&OriginalSourceTaskPlan,w:&StageWorker,selected:&CurrentStageWorker<'_>,issuing:bool)->Result<(),CodecError>{
-  self.require(p)?;selected.require_stable(w,p.source.stable_scope(&p.base_schema_sha256)?,issuing)
+  self.require(p)?;selected.require_stable(w,p.source.lance()?.stable_scope(&p.base_schema_sha256)?,issuing)
  }
 }
 
@@ -158,7 +178,7 @@ pub fn verify_original_task_issue(
 )->Result<OriginalSourceTask,CodecError>{
  use crate::original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding,write_output_binding::Binding,Checksum};
  use prost::Message;
- current.require_worker(plan,&worker,selected,true)?;
+ current.require_worker(plan,&worker,selected,true)?;let lance=plan.source.lance()?;
  if raw_request.is_empty()||raw_request.len() as u64>MAX_INPUT_FRAME_BYTES||raw_seal.is_empty()||raw_seal.len()>64*1024||
   raw_original_write.is_empty()||raw_original_write.len() as u64>MAX_INPUT_FRAME_BYTES{return Err(CodecError::Bounds)}
  exact_request.validate(MAX_INPUT_FRAME_BYTES)?;
@@ -182,7 +202,7 @@ pub fn verify_original_task_issue(
   attempt.task_id.is_empty()||attempt.plan_epoch==0||attempt.control_epoch==0||attempt.fencing_token==0||
   owner.owner_id!=plan.owner||owner.owner_incarnation!=plan.owner_incarnation||owner.fencing_token!=plan.fence as u64||
   worker_identity.admission_domain_id!=worker.fence.identity.admission_domain_id||worker_identity.incarnation_id!=worker.fence.identity.incarnation_id||
-  sec.tenant_id!=plan.source.table.tenant||sec.principal!=plan.principal||request.task_kind!=2||
+  sec.tenant_id!=lance.table.tenant||sec.principal!=plan.principal||request.task_kind!=2||
   !request.worker_local_storage_bindings.is_empty()||request.worker_local_copy_input.is_some()||request.worker_local_retained_file.is_some()||
   request.worker_local_generated_input_witness_read.is_some()||request.cdc_ingest.is_some()||request.compaction_stage.is_some(){
   return Err(CodecError::Inconsistent)
@@ -200,20 +220,20 @@ pub fn verify_original_task_issue(
  let attempt_sha=sha(&attempt.encode_to_vec());let issued_sha=sha(&issued.encode_to_vec());
  let prefix=format!("{}/attempt-{}",original.allocation_staging_prefix,crate::source_publication_model::hex(&attempt_sha));
  let root=format!("{}/{}/original-arrow",original.dataset_uri,prefix);
- let expected_table=format!("{}.{}.{}",plan.source.table.catalog,plan.source.table.schema,plan.source.table.table);
+ let expected_table=format!("{}.{}.{}",lance.table.catalog,lance.table.schema,lance.table.table);
  let grant=request.resource_grant.as_ref().ok_or(CodecError::Inconsistent)?;
- let oss=plan.source.dataset_uri.starts_with("oss://");
+ let oss=lance.dataset_uri.starts_with("oss://");
  if original.original_input_task.is_some()||original.ordinary_file.is_some()||!original.ordinary_file_vectors.is_empty()||
-  original.operation!=2||original.expected_read_version!=plan.base_version||original.dataset_uri!=plan.source.dataset_uri||original.write_id.is_empty()||
+  original.operation!=2||original.expected_read_version!=plan.base_version||original.dataset_uri!=lance.dataset_uri||original.write_id.is_empty()||
   original.generation.is_empty()||original.allocation_staging_prefix.is_empty()||!matches(original.schema_fence_sha256.as_ref(),&plan.base_schema_sha256)||
-  base.closure_profile!=2||base.dataset_uri!=plan.source.dataset_uri||base.version!=plan.base_version||base.table_id!=plan.source.table_id||
-  base.tenant_id!=plan.source.table.tenant||base.table_generation!=plan.source.generation||base.catalog.as_ref()!=Some(catalog)||
+  base.closure_profile!=2||base.dataset_uri!=lance.dataset_uri||base.version!=plan.base_version||base.table_id!=lance.table_id||
+  base.tenant_id!=lance.table.tenant||base.table_generation!=lance.generation||base.catalog.as_ref()!=Some(catalog)||
   base.membership_id!=crate::source_publication_model::hex(&accepted.membership_id)||base.manifest_relative_path!=accepted.manifest_relative_path||
   base.size_bytes!=accepted.manifest.size_bytes as u64||!matches(base.manifest_sha256.as_ref(),&accepted.manifest.content_sha256)||
-  base.naming_scheme!="V2"||base.accepted_origin_catalog_revision!=plan.source.deployment_revision||
-  base.exact_revision_scope_sha256!=plan.source.exact_storage_scope_sha256||!matches(base.physical_schema_sha256.as_ref(),&plan.base_schema_sha256)||
-  catalog.catalog_name!=plan.source.table.catalog||catalog.catalog_incarnation_id!=plan.source.deployment_incarnation||
-  catalog.catalog_revision!=plan.source.deployment_revision||catalog.connector_provider!="lance"||
+  base.naming_scheme!="V2"||base.accepted_origin_catalog_revision!=lance.deployment_revision||
+  base.exact_revision_scope_sha256!=lance.exact_storage_scope_sha256||!matches(base.physical_schema_sha256.as_ref(),&plan.base_schema_sha256)||
+  catalog.catalog_name!=lance.table.catalog||catalog.catalog_incarnation_id!=lance.deployment_incarnation||
+  catalog.catalog_revision!=lance.deployment_revision||catalog.connector_provider!="lance"||
   !matches(catalog.configuration_fingerprint.as_ref(),&current.catalog.configuration_fingerprint_sha256)||
   output.payload.is_empty()||!matches(output.payload_checksum.as_ref(),&sha(&output.payload))||output.write_column_names!=original.write_column_names||
   allocation.write_id!=original.write_id||allocation.generation!=original.generation||!matches(allocation.dataset_schema_fence_sha256.as_ref(),&plan.base_schema_sha256)||
@@ -232,7 +252,7 @@ pub fn verify_original_task_issue(
  }
  let mut expected=original.clone();expected.transaction_staging_prefix=prefix;expected.original_input_task=Some(issued.clone());if &expected!=bound{return Err(CodecError::Inconsistent)}
  let mut inventory=b"PANGROVA-META-ORIGINAL-PHYSICAL-WRITE-ISSUANCE-V17\0".to_vec();
- for s in [&plan.source.table.tenant,&catalog.connector_provider,&catalog.catalog_name,&catalog.catalog_incarnation_id,&expected_table,
+ for s in [&lance.table.tenant,&catalog.connector_provider,&catalog.catalog_name,&catalog.catalog_incarnation_id,&expected_table,
             &original.write_id,&original.generation,&issued.object_uris[0]]{st(&mut inventory,s)?;}
  inventory.extend(catalog.catalog_revision.to_be_bytes());inventory.extend(original.expected_read_version.to_be_bytes());
  inventory.extend(sha(&output.payload));inventory.extend(issued_sha);inventory.extend((issued.object_uris.len() as u32).to_be_bytes());
@@ -390,7 +410,7 @@ impl SourceTaskIntent{
     let cohort_sha256=selected.commitment()?;
     let elected_fragments_sha256=selected.fragments_sha256()?;
     let rows=selected.rows()?;
-    vec![SourceCell::Journal(OriginalWriteJournal{source:self.plan.source.clone(),execution_id:self.plan.execution.clone(),principal:self.plan.principal.clone(),
+    vec![SourceCell::Journal(OriginalWriteJournal{source:self.plan.source.lance()?.clone(),execution_id:self.plan.execution.clone(),principal:self.plan.principal.clone(),
      owner_id:self.plan.owner.clone(),owner_incarnation:self.plan.owner_incarnation.clone(),fence:self.plan.fence,fingerprint:*fingerprint,
      authorization_receipt_sha256:self.plan.authorization_receipt_sha256,elected_fragments_sha256,elected_cohort_sha256:cohort_sha256,elected_rows:rows,
      source_hold_sha256:None,source_hold_released:false,state:WriteState::Pending,finalization:None})]
@@ -485,7 +505,7 @@ pub struct CurrentTaskFrame<'a>{
 impl SourceTaskFrameIntent{
  pub fn require_current(&self,c:&CurrentTaskFrame<'_>)->Result<(),CodecError>{
   self.append(&mut Vec::new())?;c.current.require_owner(&self.owner)?;
-  if self.accepted_actor_certificate_sha256!=self.owner.coordinator_certificate_sha256||c.signed_source.stable_scope_sha256!=self.owner.source.stable_scope(&self.owner.base_schema_sha256)?{
+  if self.accepted_actor_certificate_sha256!=self.owner.coordinator_certificate_sha256||c.signed_source.stable_scope_sha256!=self.owner.source.lance()?.stable_scope(&self.owner.base_schema_sha256)?{
    return Err(CodecError::Inconsistent)
   }
   if let Some(f)=c.frame{if f.owner!=self.owner||f.role!=self.role||f.provider_authority_sha256!=c.signed_source.frame_authority_sha256{return Err(CodecError::Inconsistent)}}
@@ -532,5 +552,17 @@ impl SourceTaskFrameIntent{
   };
   next.append(&mut Vec::new())?;cells.push(SourceCell::TaskFrame(next));
   Ok(TaskCommandPlan{cells,entered_now:matches!(self.action,TaskFrameAction::Start)})
+ }
+}
+#[cfg(test)]mod native_task_owner_tests{
+ use super::*;
+ use crate::{managed_format_model::{ManagedFormat,ManagedFormatIdentity,ManagedFormatHead,PaimonHead,PaimonReferenceRevision},immutable_root_ref::ObjectProvider,source_acl_model::TableIdentity};
+ #[test]fn native_seed_task_zero_version_exact_pointer_not_lance(){
+  let identity=ManagedFormatIdentity{table:TableIdentity{tenant:"tenant".into(),catalog:"native".into(),schema:"db".into(),table:"t".into()},deployment_incarnation:"catalog".into(),deployment_revision:1,table_uuid:[7;16],table_root:"s3://bucket/db/t".into(),storage_namespace_sha256:[8;32],native_catalog_namespace_id:b"original-sdk".to_vec()};
+  let head=ManagedFormatHead::Paimon(PaimonHead{identity:identity.clone(),head_revision:1,reference_revision:PaimonReferenceRevision::from_sequence(1).unwrap(),snapshot_id:0,schema_id:0,schema_fingerprint:[9;32],initial_schema:ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[8;32],object_key:"db/t/schema/schema-0".into(),version_id:"v1".into(),size_bytes:10,content_sha256:[10;32]},accepted:None});
+  let owner=OriginalTaskOwner{source:OriginalTaskSource::ManagedNative{format:ManagedFormat::Paimon,identity,head_sha256:head.commitment().unwrap(),declaration_sha256:[11;32]},execution_scope:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),execution:"execution".into(),principal:"principal".into(),owner:"coord".into(),owner_incarnation:"one".into(),fence:1,coordinator_certificate_sha256:[12;32],coordinator_enrollment_revision:1,query_admission_sha256:[13;32],authorization_receipt_sha256:[14;32],base_head_revision:1,base_version:0,base_schema_sha256:[9;32]};
+  let mut bytes=Vec::new();owner.append(&mut bytes).unwrap();let mut r=Cursor::new(&bytes);assert_eq!(OriginalTaskOwner::read(&mut r).unwrap(),owner);r.finish().unwrap();
+  owner.require_native_head(&head,[9;32],[11;32]).unwrap();assert!(owner.source.lance().is_err());assert!(owner.require_native_head(&head,[15;32],[11;32]).is_err());assert!(owner.require_native_head(&head,[9;32],[15;32]).is_err());
+  let mut wrong=owner;wrong.base_version=1;assert!(wrong.require_native_head(&head,[9;32],[11;32]).is_err());
  }
 }

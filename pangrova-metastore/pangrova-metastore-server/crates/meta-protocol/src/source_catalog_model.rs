@@ -37,7 +37,7 @@ impl CatalogStorageContract{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CatalogProjection{
  pub name:String,pub catalog_type:CatalogType,pub provider:String,pub state:CatalogState,pub deployment_use:DeploymentUse,
- pub incarnation:String,pub revision:u64,pub allowed_tenants:Vec<String>,pub storage:Option<CatalogStorageContract>,
+ pub incarnation:String,pub revision:u64,pub allowed_tenants:Vec<String>,pub storage:Option<CatalogStorageContract>,pub native_format_owner:Option<crate::managed_format_model::ManagedNativeAuthority>,
 }
 impl CatalogProjection{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
@@ -54,6 +54,14 @@ impl CatalogProjection{
             if self.catalog_type!=CatalogType::Connector||storage.provider!=self.provider{return Err(CodecError::Inconsistent);}
             p.push(1);storage.append(p)?;
         }}
+        // Existing provider discriminator chooses exact format-specific
+        // required canonical bytes. Non-native providers keep their own
+        // original signed projection, not a compatibility interpretation.
+        match (self.provider.as_str(),&self.native_format_owner){
+         ("iceberg"|"paimon",Some(owner)) if self.catalog_type==CatalogType::Connector=>owner.append(p)?,
+         ("iceberg"|"paimon",_)|(_,Some(_))=>return Err(CodecError::Inconsistent),
+         (_,None)=>(),
+        }
         Ok(())
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
@@ -62,7 +70,8 @@ impl CatalogProjection{
         let revision=r.u64()?;let n=r.u16()? as usize;if n>4096{return Err(CodecError::Bounds);}let mut allowed_tenants=Vec::with_capacity(n);
         for _ in 0..n{allowed_tenants.push(read_string(r)?);}
         let storage=match r.u8()?{0=>None,1=>Some(CatalogStorageContract::read(r)?),_=>return Err(CodecError::NonCanonical)};
-        let v=Self{name,catalog_type,provider,state,deployment_use,incarnation,revision,allowed_tenants,storage};v.append(&mut Vec::new())?;Ok(v)
+        let native_format_owner=if matches!(provider.as_str(),"iceberg"|"paimon"){Some(crate::managed_format_model::ManagedNativeAuthority::read(r)?)}else{None};
+        let v=Self{name,catalog_type,provider,state,deployment_use,incarnation,revision,allowed_tenants,storage,native_format_owner};v.append(&mut Vec::new())?;Ok(v)
  }
 }
 
@@ -72,13 +81,13 @@ impl CatalogProjection{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CatalogDescriptor{
     pub name:String,pub catalog_type:CatalogType,pub provider:String,pub state:CatalogState,pub deployment_use:DeploymentUse,
-    pub incarnation:String,pub revision:u64,pub allowed_tenants:Vec<String>,pub storage:Option<CatalogStorageContract>,
+    pub incarnation:String,pub revision:u64,pub allowed_tenants:Vec<String>,pub storage:Option<CatalogStorageContract>,pub native_format_owner:Option<crate::managed_format_model::ManagedNativeAuthority>,
     pub content:ImmutableObjectRef,pub configuration_fingerprint_sha256:Hash,pub verified_descriptor_receipt:Hash,
 }
 impl CatalogDescriptor{
     pub fn projection(&self)->CatalogProjection{
         CatalogProjection{name:self.name.clone(),catalog_type:self.catalog_type,provider:self.provider.clone(),state:self.state,
-          deployment_use:self.deployment_use,incarnation:self.incarnation.clone(),revision:self.revision,allowed_tenants:self.allowed_tenants.clone(),storage:self.storage.clone()}
+          deployment_use:self.deployment_use,incarnation:self.incarnation.clone(),revision:self.revision,allowed_tenants:self.allowed_tenants.clone(),storage:self.storage.clone(),native_format_owner:self.native_format_owner.clone()}
     }
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         self.projection().append(p)?;
@@ -88,7 +97,7 @@ impl CatalogDescriptor{
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
         let v=CatalogProjection::read(r)?;
         let d=Self{name:v.name,catalog_type:v.catalog_type,provider:v.provider,state:v.state,deployment_use:v.deployment_use,incarnation:v.incarnation,
-          revision:v.revision,allowed_tenants:v.allowed_tenants,storage:v.storage,content:ImmutableObjectRef::read(r,4*1024*1024)?,
+          revision:v.revision,allowed_tenants:v.allowed_tenants,storage:v.storage,native_format_owner:v.native_format_owner,content:ImmutableObjectRef::read(r,4*1024*1024)?,
           configuration_fingerprint_sha256:hash(r)?,verified_descriptor_receipt:hash(r)?};d.append(&mut Vec::new())?;Ok(d)
     }
     pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"PANGROVA-META-CURRENT-CATALOG-DESCRIPTOR-V17\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(p).into())}
@@ -133,7 +142,7 @@ impl CatalogDraft{
  pub fn finish(&self,content:&ImmutableObjectRef,receipt:Hash)->Result<CatalogDescriptor,CodecError>{
   self.target.require_matches(content,4*1024*1024)?;let n=&self.projection;
   let d=CatalogDescriptor{name:n.name.clone(),catalog_type:n.catalog_type,provider:n.provider.clone(),state:n.state,deployment_use:n.deployment_use,
-   incarnation:n.incarnation.clone(),revision:n.revision,allowed_tenants:n.allowed_tenants.clone(),storage:n.storage.clone(),content:content.clone(),
+   incarnation:n.incarnation.clone(),revision:n.revision,allowed_tenants:n.allowed_tenants.clone(),storage:n.storage.clone(),native_format_owner:n.native_format_owner.clone(),content:content.clone(),
    configuration_fingerprint_sha256:self.configuration_fingerprint_sha256,verified_descriptor_receipt:receipt};d.commitment()?;Ok(d)
  }
 }
@@ -242,14 +251,15 @@ impl CatalogConfigTransfer{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum CatalogCell{Current(CatalogDescriptor),Revision(CatalogDescriptor),ConfigTransfer(CatalogConfigTransfer)}
 impl CatalogCell{
+ pub fn required_features(&self)->u64{let native=match self{Self::Current(c)|Self::Revision(c)=>c.native_format_owner.is_some(),Self::ConfigTransfer(t)=>t.draft.projection.native_format_owner.is_some()};if native{crate::managed_format_model::MANAGED_SOURCE_FEATURES}else{FEATURE_SOURCE_PUBLICATION}}
     pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
         if revision==0{return Err(CodecError::Bounds);}let mut p=Vec::new();match self{Self::Current(v)=>{p.push(1);v.append(&mut p)?;},Self::Revision(v)=>{p.push(2);v.append(&mut p)?;},Self::ConfigTransfer(v)=>{v.require_revision(revision)?;p.push(4);v.append(&mut p)?;}}
-        storage_model::encode(Kind::SourceCatalogDescriptor,revision,FEATURE_SOURCE_PUBLICATION,&p,MAX)
+        storage_model::encode(Kind::SourceCatalogDescriptor,revision,self.required_features(),&p,MAX)
     }
     pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
-        let(rev,f,p)=storage_model::decode(Kind::SourceCatalogDescriptor,bytes,FEATURE_SOURCE_PUBLICATION,MAX)?;
-        if f!=FEATURE_SOURCE_PUBLICATION{return Err(CodecError::Feature);}let mut r=Cursor::new(p);let v=match r.u8()?{1=>Self::Current(CatalogDescriptor::read(&mut r)?),2=>Self::Revision(CatalogDescriptor::read(&mut r)?),4=>Self::ConfigTransfer(CatalogConfigTransfer::read(&mut r)?),_=>return Err(CodecError::Kind)};
-        r.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
+        let(rev,f,p)=storage_model::decode(Kind::SourceCatalogDescriptor,bytes,crate::managed_format_model::MANAGED_SOURCE_FEATURES,MAX)?;
+        let mut r=Cursor::new(p);let v=match r.u8()?{1=>Self::Current(CatalogDescriptor::read(&mut r)?),2=>Self::Revision(CatalogDescriptor::read(&mut r)?),4=>Self::ConfigTransfer(CatalogConfigTransfer::read(&mut r)?),_=>return Err(CodecError::Kind)};
+        r.finish()?;if f!=v.required_features(){return Err(CodecError::Feature)}if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
     }
     pub fn key(&self,g:u64)->Result<Vec<u8>,CodecError>{match self{Self::Current(v)=>catalog_current_key(g,&v.name),Self::Revision(v)=>catalog_revision_key(g,&v.name,&v.incarnation,v.revision),Self::ConfigTransfer(v)=>catalog_config_transfer_key(g,&v.draft.projection.name)}}
 }
@@ -395,7 +405,7 @@ mod interop_current_catalog{
  use super::*;
  use crate::immutable_root_ref::ObjectProvider;
  #[test]fn exact_current_catalog_java_fixture(){
-  let d=CatalogDescriptor{name:"lake-地".into(),catalog_type:CatalogType::Connector,provider:"lance".into(),state:CatalogState::Active,
+  let d=CatalogDescriptor{native_format_owner:None,name:"lake-地".into(),catalog_type:CatalogType::Connector,provider:"lance".into(),state:CatalogState::Active,
    deployment_use:DeploymentUse::Serving,incarnation:"catalog-inc".into(),revision:7,allowed_tenants:vec!["tenant-a".into(),"租户".into()],
    storage:Some(CatalogStorageContract{provider:"lance".into(),revision:2,s3:RoutePolicy::RequireStandardBinding,oss:RoutePolicy::RequireStandardBinding,other:RoutePolicy::ValidateOnly}),
    content:ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[0x22;32],object_key:"private/config/descriptor".into(),version_id:"immutable-version".into(),size_bytes:42,content_sha256:[0x33;32]},

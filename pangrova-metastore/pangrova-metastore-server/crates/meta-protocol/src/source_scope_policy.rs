@@ -202,20 +202,22 @@ impl SourceScopePolicy{
   let budget_key=crate::source_domain_budget::source_domain_budget_key(1)?.len();
   let progress_key=crate::source_bootstrap_import::source_bootstrap_import_progress_key(1)?.len();
   let config_key=crate::source_qualification_model::catalog_config_qualification_key(1)?.len();
+  let native_key=crate::managed_format_policy::native_proof_policy_key(1)?.len();
+  let native_value=storage_model::max_encoded_envelope_bytes(crate::managed_format_policy::MAX_NATIVE_PROOF_POLICY_BYTES)?;
   let config_value=storage_model::max_encoded_envelope_bytes(crate::source_qualification_model::MAX_CATALOG_CONFIG_QUALIFICATION_BYTES)?;
   let policy_value=storage_model::max_encoded_envelope_bytes(MAX_POLICY_BYTES)?;
   let receipt_value=storage_model::max_encoded_envelope_bytes(crate::source_bootstrap_receipt::MAX_RECEIPT_BYTES)?;
-  let budget_value=storage_model::max_encoded_envelope_bytes(64)?;
+  let budget_value=storage_model::max_encoded_envelope_bytes(80)?;
   let progress_value=crate::source_bootstrap_import::max_encoded_progress_bytes()?;
-  let overhead=policy_key+receipt_key+budget_key+progress_key+policy_value+receipt_value+budget_value+progress_value+config_key+config_value;
-  Ok(SourceActivationBounds{primary_records:n(a.records)?.checked_add(5).ok_or(CodecError::Bounds)?,
+  let overhead=policy_key+receipt_key+budget_key+progress_key+policy_value+receipt_value+budget_value+progress_value+config_key+config_value+native_key+native_value;
+  Ok(SourceActivationBounds{primary_records:n(a.records)?.checked_add(6).ok_or(CodecError::Bounds)?,
    primary_bytes:n(a.bytes)?.checked_add(overhead).ok_or(CodecError::Bounds)?,
-   max_key_bytes:n(a.max_key_bytes)?.max(policy_key).max(receipt_key).max(budget_key).max(progress_key).max(config_key),
-   max_value_bytes:n(a.max_value_bytes)?.max(policy_value).max(receipt_value).max(budget_value).max(progress_value).max(config_value),
+   max_key_bytes:n(a.max_key_bytes)?.max(policy_key).max(receipt_key).max(budget_key).max(progress_key).max(config_key).max(native_key),
+   max_value_bytes:n(a.max_value_bytes)?.max(policy_value).max(receipt_value).max(budget_value).max(progress_value).max(config_value).max(native_value),
    reference_records:n(a.reference_records)?,reference_bytes:n(a.reference_bytes)?})
  }
  pub fn domain_budget(&self)->Result<SourceDomainBudget,CodecError>{
-  let b=SourceDomainBudget{max_records:self.maximum_records,max_bytes:self.maximum_bytes,used_records:0,used_bytes:0,max_catalog_records:self.catalog_baseline_max_records,max_catalog_bytes:self.catalog_baseline_max_bytes,used_catalog_records:0,used_catalog_bytes:0};b.validate()?;Ok(b)
+  let b=SourceDomainBudget{max_records:self.maximum_records,max_bytes:self.maximum_bytes,used_records:0,used_bytes:0,max_catalog_records:self.catalog_baseline_max_records,max_catalog_bytes:self.catalog_baseline_max_bytes,used_catalog_records:0,used_catalog_bytes:0,native_identity_highwater:0,reserved_native_bytes:0};b.validate()?;Ok(b)
  }
  pub fn initial_watch(&self)->Result<WatchWatermark,CodecError>{WatchWatermark::initial(self.watch_events)}
  pub fn frame_policy_sha256(&self)->Result<Hash,CodecError>{frame_policy_sha256(&self.frame_provider)}
@@ -303,6 +305,7 @@ pub enum SourceScopeRelativeValue{
  BootstrapReceipt(crate::source_bootstrap_receipt::SourceBootstrapReceipt),
  ImportProgress(crate::source_bootstrap_import::SourceBootstrapImportProgress),
  CatalogConfigQualification(crate::source_qualification_model::InstallCatalogConfigQualification),
+ NativeProofPolicy(crate::managed_format_policy::SignedNativeProofPolicy),
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SourceScopeRelativeRecord{pub revision:u64,pub value:SourceScopeRelativeValue}
@@ -315,6 +318,7 @@ pub fn validate_source_scope_relative_record(auxiliary:bool,key:&[u8],raw:&[u8])
   Some(3)=>{let(r,v)=crate::source_bootstrap_import::SourceBootstrapImportProgress::decode(raw)?;
    (r,crate::source_bootstrap_import::source_bootstrap_import_progress_key(1)?,SourceScopeRelativeValue::ImportProgress(v))},
   Some(4)=>{let(r,v)=crate::source_qualification_model::InstallCatalogConfigQualification::decode(raw)?;(r,crate::source_qualification_model::catalog_config_qualification_key(1)?,SourceScopeRelativeValue::CatalogConfigQualification(v))},
+  Some(5)=>{let(r,v)=crate::managed_format_policy::SignedNativeProofPolicy::decode(raw)?;(r,crate::managed_format_policy::native_proof_policy_key(1)?,SourceScopeRelativeValue::NativeProofPolicy(v))},
   _=>return Err(CodecError::Kind),
  };
  if canonical.get(9..)!=Some(key){return Err(CodecError::Inconsistent)}
