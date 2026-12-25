@@ -75,5 +75,124 @@ class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed.is_set())
 
 
+    async def _loop_tick(self):
+        tick = asyncio.Event()
+        asyncio.get_running_loop().call_soon(tick.set)
+        await tick.wait()
+
+    async def _check_cancel_keeps_event_loop_live(self, output, task, entered, release, closed):
+        watchdog_fired = threading.Event()
+
+        def release_if_loop_blocks():
+            watchdog_fired.set()
+            release.set()
+
+        # The independent watchdog lets a broken implementation finish instead
+        # of hanging the suite: only this event loop should release I/O.
+        watchdog = threading.Timer(5, release_if_loop_blocks)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            for _ in range(3):
+                task.cancel()
+                # A distinct callback must make progress before the I/O can
+                # finish, even after repeated cancellation of the consumer.
+                await self._loop_tick()
+                self.assertFalse(watchdog_fired.is_set(), "cancellation blocked the event loop")
+                self.assertFalse(task.done(), "the owning thread must still be joined")
+                self.assertFalse(closed.is_set())
+        finally:
+            release.set()
+            watchdog.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await output.aclose()
+        self.assertTrue(closed.is_set())
+
+    async def test_repeated_cancellation_does_not_block_other_tasks(self):
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        @contextmanager
+        def reader():
+            calls.append(("enter", threading.get_ident()))
+            try:
+                def values():
+                    calls.append(("next", threading.get_ident()))
+                    entered.set()
+                    if not release.wait(8):
+                        raise RuntimeError("test timed out")
+                    yield 1
+                yield values()
+            finally:
+                calls.append(("close", threading.get_ident()))
+                closed.set()
+
+        output = bridge.pull_batches(reader)
+        task = asyncio.create_task(anext(output))
+        await self._check_cancel_keeps_event_loop_live(output, task, entered, release, closed)
+        self.assertEqual([call[0] for call in calls], ["enter", "next", "close"])
+        self.assertEqual(len({call[1] for call in calls}), 1)
+
+    async def test_cancelling_close_does_not_block_other_tasks(self):
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        @contextmanager
+        def reader():
+            calls.append(("enter", threading.get_ident()))
+            try:
+                def values():
+                    calls.append(("next", threading.get_ident()))
+                    yield 1
+                    raise AssertionError("must not prefetch")
+                yield values()
+            finally:
+                calls.append(("close", threading.get_ident()))
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("test timed out")
+                closed.set()
+
+        output = bridge.pull_batches(reader)
+        self.assertEqual(await anext(output), 1)
+        task = asyncio.create_task(output.aclose())
+        await self._check_cancel_keeps_event_loop_live(output, task, entered, release, closed)
+        self.assertEqual([call[0] for call in calls], ["enter", "next", "close"])
+        self.assertEqual(len({call[1] for call in calls}), 1)
+
+    async def test_close_error_is_not_hidden_by_cancellation(self):
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        @contextmanager
+        def reader():
+            try:
+                def values():
+                    entered.set()
+                    if not release.wait(2):
+                        raise RuntimeError("test timed out")
+                    raise ValueError("in-flight read error")
+                    yield
+                yield values()
+            finally:
+                closed.set()
+                raise RuntimeError("reader close error")
+
+        output = bridge.pull_batches(reader)
+        task = asyncio.create_task(anext(output))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        task.cancel()
+        await self._loop_tick()
+        task.cancel()
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "reader close error"):
+            await task
+        self.assertTrue(closed.is_set())
+        await output.aclose()
+        # The failed in-flight pull remains observed even when close raises.
+        await self._loop_tick()
+
+
 if __name__ == "__main__":
     unittest.main()
