@@ -94,12 +94,14 @@ class MaterializationStatus(TypedDict):
 
 # Exact ordered SQL metadata schemas, including the physical integer widths.
 # Keep Arrow optional until the cursor opens its result.
-INDEX_STATUS_FIELDS = (
+INDEX_DESCRIPTOR_FIELDS = (
     ("index_name", "string"), ("index_type", "string"), ("columns", "string"),
     ("state", "string"), ("stale_reason", "string"), ("created_at", "string"),
     ("algorithm", "string"), ("metric", "string"), ("index_id", "string"),
     ("generation", "int32"), ("build_snapshot_id", "string"),
     ("last_indexed_snapshot_id", "string"), ("updated_at", "string"),
+)
+INDEX_STATUS_FIELDS = INDEX_DESCRIPTOR_FIELDS + (
     ("current_snapshot_id", "string"), ("publication_generation", "int32"),
     ("publication_snapshot_id", "string"), ("published_at", "string"),
     ("freshness_status", "string"), ("coverage_status", "string"),

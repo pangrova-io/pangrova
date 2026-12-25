@@ -11,6 +11,7 @@ from test_flight import result_server, streaming_status
 TABLE = ("lake", "raw", "items")
 INDEX_SQL = 'SHOW INDEXES FROM "lake"."raw"."items" WITH STATUS'
 MATERIALIZATION_SQL = "SHOW MATERIALIZATIONS"
+INDEX_DESCRIPTOR_SQL = 'SHOW INDEXES FROM "lake"."raw"."items"'
 
 # These ordered fields are the published SQL metadata contracts, independent of
 # the Python implementation's schema validator.
@@ -26,6 +27,7 @@ INDEX_SCHEMA = pa.schema([
     ("published_source_objects", pa.int64()), ("current_files", pa.int64()),
     ("covered_files", pa.int64()), ("coverage_ratio", pa.float64()),
 ])
+INDEX_DESCRIPTOR_SCHEMA = pa.schema(list(INDEX_SCHEMA)[:13])
 MATERIALIZATION_SCHEMA = pa.schema([
     ("name", pa.string()), ("tenant_id", pa.string()), ("kind", pa.string()), ("state", pa.string()),
     ("object_revision", pa.int64()), ("definition_revision", pa.int64()), ("definer", pa.string()),
@@ -203,3 +205,52 @@ class CatalogStatusMetadataTest(unittest.TestCase):
                 client.list_indexes_with_status(TABLE, limits=CatalogCollectionLimits(max_rows=1))
             self.assertEqual(sql, [INDEX_SQL])
             self.assertEqual(len(cancels), 1)
+
+
+class IndexDescriptorMetadataTest(unittest.TestCase):
+    def test_descriptor_preserves_ordered_nullable_typed_values_and_empty(self):
+        index_rows, _ = rows_fixture()
+        index_rows[0]["generation"] = 2**31 - 1
+        with statuses([complete(INDEX_DESCRIPTOR_SCHEMA, index_rows),
+                       complete(INDEX_DESCRIPTOR_SCHEMA, index_rows),
+                       empty(INDEX_DESCRIPTOR_SCHEMA)]) as (client, sql, cancels):
+            with client.iter_indexes(TABLE) as cursor:
+                first, second = list(cursor)
+                self.assertEqual(tuple(first), tuple(INDEX_DESCRIPTOR_SCHEMA.names))
+                self.assertEqual(len(first), 13)
+                self.assertEqual(first["index_name"], "vec")
+                self.assertEqual(first["generation"], 2**31 - 1)
+                self.assertIs(type(first["generation"]), int)
+                self.assertEqual(first["stale_reason"], "")
+                self.assertEqual(second["generation"], 0)
+                self.assertIsNone(second["algorithm"])
+                self.assertIsNone(second["build_snapshot_id"])
+            self.assertEqual(client.list_indexes(TABLE), [first, second])
+            self.assertEqual(client.list_indexes(TABLE), [])
+            self.assertEqual(sql, [INDEX_DESCRIPTOR_SQL] * 3)
+            self.assertEqual(cancels, [])
+
+    def test_descriptor_rejects_wrong_width_order_name_and_physical_type_without_fallback(self):
+        wrong_name = INDEX_DESCRIPTOR_SCHEMA.set(0, pa.field("incorrect_name", pa.string()))
+        wrong_width = INDEX_DESCRIPTOR_SCHEMA.set(9, pa.field("generation", pa.int64()))
+        wrong_type = INDEX_DESCRIPTOR_SCHEMA.set(9, pa.field("generation", pa.string()))
+        short = pa.schema(list(INDEX_DESCRIPTOR_SCHEMA)[:12])
+        reordered = pa.schema([INDEX_DESCRIPTOR_SCHEMA.field(1), INDEX_DESCRIPTOR_SCHEMA.field(0),
+                               *list(INDEX_DESCRIPTOR_SCHEMA)[2:]])
+        replies = [empty(schema) for schema in (wrong_name, wrong_width, short, reordered, INDEX_SCHEMA)]
+        replies.append(complete(wrong_type, [{"index_name": "vec", "generation": "3"}]))
+        for reply in replies:
+            with self.subTest(schema=reply[0]), statuses([reply]) as (client, sql, cancels):
+                with self.assertRaises(ProtocolError):
+                    client.list_indexes(TABLE)
+                self.assertEqual(sql, [INDEX_DESCRIPTOR_SQL])
+                self.assertEqual(len(cancels), 1)
+
+    def test_descriptor_uses_original_query_failure(self):
+        index_rows, _ = rows_fixture()
+        with statuses([(INDEX_DESCRIPTOR_SCHEMA, [record(INDEX_DESCRIPTOR_SCHEMA, index_rows)], True)]) as (
+                client, sql, cancels):
+            with self.assertRaisesRegex(QueryError, "fixture terminal failure"):
+                client.list_indexes(TABLE)
+            self.assertEqual(sql, [INDEX_DESCRIPTOR_SQL])
+            self.assertEqual(cancels, [])

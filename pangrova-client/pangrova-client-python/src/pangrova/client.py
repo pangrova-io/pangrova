@@ -23,7 +23,7 @@ from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
                       IndexStatus, MaterializationStatus,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
-                      INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS,
+                      INDEX_DESCRIPTOR_FIELDS, INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._arrow_ipc import require_ipc_output, write_ipc_batches
@@ -796,7 +796,7 @@ class Client:
         return collect(self.iter_table_controls(namespace, timeout=timeout), limits)
 
     def iter_indexes(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
-        return self._table_metadata("SHOW INDEXES FROM ", table, timeout)
+        return self._table_metadata("SHOW INDEXES FROM ", table, timeout, expected_fields=INDEX_DESCRIPTOR_FIELDS)
 
     def list_indexes(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
                    timeout: float | None = None) -> list[dict]:
