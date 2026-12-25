@@ -31,6 +31,15 @@ import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerFenced;
 import org.pangrova.protocol.meta.v1.WorkerKnownAbsent;
 import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityResponse;
+import org.pangrova.protocol.meta.v1.WorkerExecutionAuthorityObservation;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerListPage;
 import org.pangrova.protocol.meta.v1.WorkerMemberApplied;
@@ -177,6 +186,9 @@ final class RegistryClientTlsTest {
         volatile boolean wrongStatic;
         final AtomicInteger points = new AtomicInteger();
         volatile int telemetryMode;
+        volatile boolean pauseTelemetry;
+        final CountDownLatch telemetryEntered = new CountDownLatch(1);
+        final CountDownLatch releaseTelemetry = new CountDownLatch(1);
         volatile int privateMode;
         final AtomicInteger privateReads = new AtomicInteger();
 
@@ -286,6 +298,15 @@ final class RegistryClientTlsTest {
         @Override
         public void verifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest request,
                                               StreamObserver<VerifyWorkerTelemetryPeerResponse> out) {
+            if (pauseTelemetry) {
+                telemetryEntered.countDown();
+                try {
+                    if (!releaseTelemetry.await(4, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out");
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(stopped);
+                }
+            }
             var response = VerifyWorkerTelemetryPeerResponse.newBuilder();
             if (telemetryMode == 5) {
                 response.setUnavailable(WorkerUnavailable.newBuilder()
@@ -436,12 +457,59 @@ final class RegistryClientTlsTest {
         }
     }
 
+    // Real local mTLS typed transport. The fixture is not a Rust selected state or authorization oracle.
+    private static final class ExecutionProofFixture extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
+        final AtomicInteger reads = new AtomicInteger();
+        volatile WorkerLease ready;
+        volatile int malformed;
+
+        @Override public void readWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest request,
+                StreamObserver<ReadWorkerExecutionAuthorityResponse> out) {
+            reads.incrementAndGet();
+            assertEquals(request.getAttemptSha256(), ByteString.copyFrom(
+                    org.pangrova.common.crypto.Sha256Digests.sha256().digest(request.getCanonicalAttemptBody().toByteArray())));
+            if (malformed >= 10) {
+                var failure = ReadWorkerExecutionAuthorityResponse.newBuilder();
+                if (malformed != 40) {
+                    failure.setUnavailable(org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable.newBuilder()
+                            .setReasonValue(malformed - 10));
+                }
+                out.onNext(failure.build());
+                out.onCompleted();
+                return;
+            }
+            var worker = ready.getFence();
+            var observation = WorkerExecutionAuthorityObservation.newBuilder()
+                    .setRootRoute(request.getRootRoute()).setWorkerRegistryRoute(request.getWorkerRegistryRoute())
+                    .setSelectedSourceRoute(WIRE_ROUTE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1")))
+                    .setSelectedExecutionRoute(WIRE_ROUTE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/execution-owner/v1"))
+                            .setAuthorityEpoch(request.getOriginalControlEpoch()))
+                    .setApplied(log(40)).setObservedAt(at(Instant.now().minusMillis(1)))
+                    .setExpiresAt(at(Instant.now().plusMillis(1000))).setTaskRevision(20)
+                    .setWorkerEnrollmentRevision(1).setWorkerRegistrationRevision(ready.getRegistrationRevision())
+                    .setSelectedWorker(worker).setAttemptSha256(request.getAttemptSha256())
+                    .setOriginalRequestSha256(request.getOriginalRequestSha256()).setAdmissionSealSha256(request.getAdmissionSealSha256())
+                    .setOriginalControlEpoch(request.getOriginalControlEpoch());
+            switch (malformed) {
+                case 1 -> observation.setSelectedWorker(worker.toBuilder().setFencingToken(worker.getFencingToken() + 1));
+                case 2 -> observation.setTaskRevision(41);
+                case 3 -> observation.setWorkerEnrollmentRevision(41);
+                case 4 -> observation.setExpiresAt(at(Instant.now().plusSeconds(60)));
+                case 5 -> observation.setOriginalControlEpoch(request.getOriginalControlEpoch() + 1);
+                default -> { }
+            }
+            out.onNext(ReadWorkerExecutionAuthorityResponse.newBuilder().setObservation(observation).build());
+            out.onCompleted();
+        }
+    }
+
     private final class Fixture implements AutoCloseable {
         final TestTlsAuthority authority;
         final io.grpc.Server server;
         final MetaClient client;
         final FixtureService service = new FixtureService();
         final RootFixture root = new RootFixture();
+        final ExecutionProofFixture taskProof = new ExecutionProofFixture();
 
         Fixture() throws Exception {
             authority = new TestTlsAuthority(temporary);
@@ -451,7 +519,7 @@ final class RegistryClientTlsTest {
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).addService(service).addService(root).build().start();
+                    .sslContext(ssl).addService(service).addService(root).addService(taskProof).build().start();
             client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
@@ -791,6 +859,91 @@ final class RegistryClientTlsTest {
         }
     }
 
+    @Test void originalSelectedWorkerTaskUsesCurrentReadyAndStrictPrivateProof() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            var host = new WorkerHardMembership(session, Duration.ofSeconds(30), Duration.ofSeconds(3),
+                    Duration.ofSeconds(2), executor);
+            try {
+                var ready = host.registerReady(java.util.Optional.empty());
+                var root = new MetaRoute(new byte[]{1}, new byte[]{2},
+                        "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
+                var client = f.client.workerExecutionAuthority(root, ROUTE);
+                var local = ready.getFence().getIdentity();
+                var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("execution").setTaskId("task")
+                        .setControlEpoch(1).setPlanEpoch(1).setFencingToken(1).setAttemptId(1)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                                .setOwnerIncarnation("original").setFencingToken(1))
+                        .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(local.getAdmissionDomainId())
+                                .setIncarnationId(local.getIncarnationId()));
+                var seal = TaskAdmissionSealRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(Instant.now().plusSeconds(20).toEpochMilli())
+                        .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithmValue(1).setDigest(ByteString.copyFromUtf8("12345678901234567890123456789012"))).build();
+                f.taskProof.ready = host.currentReadyLease();
+                assertEquals(1, client.read(seal, f.taskProof.ready, Duration.ofSeconds(3)).originalControlEpoch());
+                var renewed = session.renew(Instant.now().plusSeconds(3));
+                assertEquals(renewed, host.currentReadyLease());
+                f.taskProof.ready = renewed;
+                client.read(seal, renewed, Duration.ofSeconds(3)).requireFresh();
+                for (int malformed = 1; malformed <= 5; malformed++) {
+                    f.taskProof.malformed = malformed;
+                    assertThrows(RuntimeException.class, () -> client.read(seal, renewed, Duration.ofSeconds(3)));
+                }
+                assertThrows(RuntimeException.class, () -> client.read(seal,
+                        renewed.toBuilder().setLifecycle(WorkerLifecycle.WORKER_REGISTERED).build(), Duration.ofSeconds(3)));
+                assertEquals(7, f.taskProof.reads.get());
+                var expected = java.util.Map.of(10, io.grpc.Status.Code.DATA_LOSS, 11, io.grpc.Status.Code.UNAVAILABLE,
+                        12, io.grpc.Status.Code.UNAVAILABLE, 13, io.grpc.Status.Code.UNAVAILABLE,
+                        14, io.grpc.Status.Code.PERMISSION_DENIED, 15, io.grpc.Status.Code.DEADLINE_EXCEEDED,
+                        16, io.grpc.Status.Code.DATA_LOSS, 40, io.grpc.Status.Code.DATA_LOSS);
+                for (var entry : expected.entrySet()) {
+                    f.taskProof.malformed = entry.getKey();
+                    var failure = assertThrows(io.grpc.StatusRuntimeException.class,
+                            () -> client.read(seal, renewed, Duration.ofSeconds(3)));
+                    assertEquals(entry.getValue(), failure.getStatus().getCode());
+                }
+                assertEquals(15, f.taskProof.reads.get());
+                host.beginDrain();
+                assertThrows(IllegalStateException.class, host::currentReadyLease);
+                host.unregisterAfterDrain();
+                host.close();
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test void existingMembershipOnlySurvivesDrainForTheExactOriginalProcess() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            var host = new WorkerHardMembership(session, Duration.ofSeconds(30), Duration.ofSeconds(3),
+                    Duration.ofSeconds(2), executor);
+            try {
+                var ready = host.registerReady(java.util.Optional.empty());
+                assertEquals(ready, host.requireSameMembership(ready));
+                host.beginDrain();
+                assertFalse(host.admissionOpen());
+                assertThrows(IllegalStateException.class, host::currentReadyLease);
+                var existing = host.requireSameMembership(ready);
+                assertEquals(WorkerLifecycle.WORKER_DRAINING, existing.getLifecycle());
+                assertThrows(IllegalStateException.class, () -> host.requireSameMembership(existing));
+                assertThrows(IllegalStateException.class, () -> host.requireSameMembership(ready.toBuilder()
+                        .setRegistrationRevision(ready.getRegistrationRevision() + 1).build()));
+                assertThrows(IllegalStateException.class, () -> host.requireSameMembership(ready.toBuilder()
+                        .setFence(ready.getFence().toBuilder().setGeneration(ready.getFence().getGeneration() + 1))
+                        .build()));
+                assertThrows(IllegalStateException.class, () -> host.requireSameMembership(ready.toBuilder()
+                        .setRegistrationRecordSha256(ByteString.copyFrom(new byte[32])).build()));
+                host.unregisterAfterDrain();
+                assertThrows(IllegalStateException.class, () -> host.requireSameMembership(ready));
+                host.close();
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
     @Test void delayedLostKnownWorkerLeaseNeverReanchorsAdmission() throws Exception {
         try (var f = new Fixture()) {
             var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofMillis(100));
@@ -881,6 +1034,151 @@ final class RegistryClientTlsTest {
             f.service.telemetryMode = 5;
             assertTrue(f.client.verifyWorkerTelemetryPeer(ROUTE, request)
                     instanceof WorkerTelemetryVerification.Unavailable);
+        }
+    }
+
+    @Test void discoveryUsesCurrentReadyMemberAndRejectsAnOlderSubsequentList() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(3))) {
+            var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
+            var original = identity("a", 2);
+            var id = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    original.getAdmissionDomainId(), original.getIncarnationId());
+            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, id);
+            assertFalse(discovery.recordWorkerTelemetry(leaf, sample, Instant.now().plusSeconds(3)));
+            discovery.resync(Instant.now().plusSeconds(3));
+            assertTrue(discovery.recordWorkerTelemetry(leaf, sample, Instant.now().plusSeconds(3)));
+            assertEquals(sample, discovery.currentWorkerTelemetry("a").orElseThrow());
+            assertTrue(discovery.currentWorkerTelemetry("b").isEmpty());
+            f.service.changedStatic = true;
+            discovery.follow(Instant.now().plusSeconds(3));
+            assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
+
+            // The fixture's original List remains at index 10 after Watch has applied index 12.
+            // An older cut must not resurrect the selected worker or its advisory sample.
+            assertThrows(IllegalArgumentException.class, () -> discovery.resync(Instant.now().plusSeconds(3)));
+            assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
+        }
+    }
+
+    @Test void completedTelemetryCannotRepublishAfterDiscoveryCloses() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(3))) {
+            var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
+            var original = identity("a", 2);
+            var id = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    original.getAdmissionDomainId(), original.getIncarnationId());
+            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, id);
+            discovery.resync(Instant.now().plusSeconds(3));
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                f.service.pauseTelemetry = true;
+                var pending = executor.submit(() -> discovery.recordWorkerTelemetry(
+                        leaf, sample, Instant.now().plusSeconds(3)));
+                assertTrue(f.service.telemetryEntered.await(3, TimeUnit.SECONDS));
+                discovery.close();
+                f.service.releaseTelemetry.countDown();
+                assertThrows(java.util.concurrent.ExecutionException.class, () -> pending.get(4, TimeUnit.SECONDS));
+                assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
+            } finally {
+                f.service.releaseTelemetry.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test void delayedAuthenticatedSampleCannotCrossIdenticalRosterResync() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(4))) {
+            var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
+            var identity = identity("a", 2);
+            var process = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    identity.getAdmissionDomainId(), identity.getIncarnationId());
+            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, process);
+            discovery.resync(Instant.now().plusSeconds(4));
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                f.service.pauseTelemetry = true;
+                var pending = executor.submit(() -> discovery.recordWorkerTelemetry(
+                        leaf, sample, Instant.now().plusSeconds(4)));
+                assertTrue(f.service.telemetryEntered.await(3, TimeUnit.SECONDS));
+                discovery.resync(Instant.now().plusSeconds(3));
+                f.service.releaseTelemetry.countDown();
+                assertFalse(pending.get(4, TimeUnit.SECONDS));
+                assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
+            } finally {
+                f.service.releaseTelemetry.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test void advisorySoftSamplesRespectBytesOrderAndResyncBarrier() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(4))) {
+            var view = discovery.resync(Instant.now().plusSeconds(4));
+            var member = view.members().get("a");
+            var identity = identity("a", 2);
+            var process = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    identity.getAdmissionDomainId(), identity.getIncarnationId());
+            var current = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, process);
+            var old = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "HIGH", 0.90, 3, 0, process);
+            var oversized = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128,
+                    java.util.Collections.nCopies(64, "x".repeat(1024)), java.util.List.of(), process);
+            assertThrows(IllegalArgumentException.class, () -> RegistrySoftTelemetry.weight(oversized));
+            var state = new RegistrySoftTelemetry(4);
+            var budget = MetaCallDeadline.start(Instant.now().plusSeconds(4), Duration.ofSeconds(4));
+            long earlier = state.begin("a");
+            long later = state.begin("a");
+            var observed = Instant.now();
+            var shortNanos = new java.util.concurrent.atomic.AtomicLong();
+            var shorter = MetaCallDeadline.fromOriginalSample(observed.plusSeconds(2), Duration.ofNanos(100),
+                    observed, 0, observed, () -> observed, shortNanos::get);
+            assertTrue(state.publish(current, later, RegistrySoftTelemetry.weight(current),
+                    view.cut(), member.lease(), view, shorter));
+            assertFalse(state.publish(old, earlier, RegistrySoftTelemetry.weight(old),
+                    view.cut(), member.lease(), view, budget));
+            assertEquals(current, state.current("a", view).orElseThrow());
+            // The later sample disappears while an older RPC still has an unexpired original budget.
+            shortNanos.set(100);
+            assertTrue(state.current("a", view).isEmpty());
+            budget.requireLive();
+            assertFalse(state.publish(old, earlier, RegistrySoftTelemetry.weight(old),
+                    view.cut(), member.lease(), view, budget));
+            state.finish("a");
+            state.finish("a");
+            long beforeResync = state.begin("a");
+            state.clear();
+            assertFalse(state.publish(old, beforeResync, RegistrySoftTelemetry.weight(old),
+                    view.cut(), member.lease(), view, budget));
+            assertTrue(state.current("a", view).isEmpty());
+            state.finish("a");
+        }
+    }
+
+    @Test void heldTelemetryObservationExpiresOnTheOriginalClockBeforeOneUse() throws Exception {
+        try (var f = new Fixture()) {
+            var request = VerifyWorkerTelemetryPeerRequest.newBuilder().setRoute(WIRE_ROUTE)
+                    .setOriginalLeafSha256(WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("worker leaf")))
+                    .setExpected(identity("a", 2)).setAbsoluteDeadline(expires()).build();
+            var original = ((WorkerTelemetryVerification.Verified)
+                    f.client.verifyWorkerTelemetryPeer(ROUTE, request)).claim();
+            var wall = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+            var nano = new java.util.concurrent.atomic.AtomicLong();
+            for (boolean clockRollback : new boolean[] {true, false}) {
+                var now = wall.get();
+                var deadline = MetaCallDeadline.fromOriginalSample(now.plusSeconds(5), Duration.ofSeconds(2),
+                        now, nano.get(), now, wall::get, nano::get);
+                var held = new WorkerTelemetryVerification.Verified(original, deadline);
+                if (clockRollback) {
+                    wall.set(now.minusMillis(1));
+                } else {
+                    nano.addAndGet(Duration.ofSeconds(2).toNanos());
+                }
+                assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                        held::claim).getStatus().getCode());
+                assertThrows(IllegalStateException.class, held::claim);
+            }
         }
     }
 

@@ -50,6 +50,9 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         workers = client.resolveScopeRoute(root, WORKERS, deadline);
     }
 
+    /** The only selected current registry route owned by this Worker. */
+    public MetaRoute workerRegistryRoute() { return workers; }
+
     /** Exact physical local process and actual published listeners. No old HTTP request is sent. */
     public synchronized WorkerLease register(WorkerRegistrationRequest original, Optional<WorkerProcessFence> prior) {
         return registerSelected(project(original), prior);
@@ -86,6 +89,14 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         var value = hard;
         return value != null && value.admissionOpen();
     }
+    /** Latest actual committed Ready lease after renewal. */
+    public WorkerLease currentReadyLease() { return requireHard().currentReadyLease(); }
+
+    /** Only the same existing Ready/Draining process, never a new task grant. */
+    public WorkerLease requireSameMembership(WorkerLease originallyReady) {
+        return requireHard().requireSameMembership(originallyReady);
+    }
+
     public void requireLive() { requireHard().requireLive(); }
     public void beginDrain() {
         var value = hard;

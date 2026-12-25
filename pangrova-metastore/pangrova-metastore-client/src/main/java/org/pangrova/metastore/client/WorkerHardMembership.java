@@ -85,6 +85,23 @@ public final class WorkerHardMembership implements AutoCloseable {
         return !draining.get() && !permanentlyFenced.get() && session.admissionOpen();
     }
 
+    /** The exact currently committed Ready lease, never a startup-only copy. */
+    public WorkerLease currentReadyLease() {
+        requireLive();
+        var current = session.admissionReadyLease().orElseThrow();
+        requireLive();
+        return current;
+    }
+
+    /** Same ongoing process membership; never sufficient to accept new work or to prove task ownership. */
+    public WorkerLease requireSameMembership(WorkerLease originallyReady) {
+        if (permanentlyFenced.get()) throw new IllegalStateException("Original Worker registration is fenced");
+        var lease = session.existingMembership(originallyReady)
+                .orElseThrow(() -> new IllegalStateException("Original Worker registration is no longer current"));
+        if (permanentlyFenced.get()) throw new IllegalStateException("Original Worker registration is fenced");
+        return lease;
+    }
+
     public void requireLive() {
         if (!admissionOpen()) throw new IllegalStateException("Original Worker hard Meta lease not ready");
     }

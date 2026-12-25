@@ -11,18 +11,29 @@ public sealed interface WorkerTelemetryVerification
         permits WorkerTelemetryVerification.Verified, WorkerTelemetryVerification.Unavailable {
     final class Verified implements WorkerTelemetryVerification {
         private final WorkerTelemetryPeerGrant observation;
+        private final MetaCallDeadline deadline;
         private final AtomicBoolean consumed = new AtomicBoolean();
 
-        Verified(WorkerTelemetryPeerGrant observation) {
+        Verified(WorkerTelemetryPeerGrant observation, MetaCallDeadline originalDeadline) {
             this.observation = Objects.requireNonNull(observation);
+            this.deadline = Objects.requireNonNull(originalDeadline);
         }
 
+        MetaCallDeadline originalBudget() { return deadline; }
+
         /** One use by the actual local receiver; no repeated freshness from a prior observation. */
-        public WorkerTelemetryPeerGrant claim() {
+        WorkerTelemetryPeerGrant claim() {
             if (!consumed.compareAndSet(false, true)) {
                 throw new IllegalStateException("Telemetry proof already consumed");
             }
-            return observation;
+            try {
+                // This is the same clock budget that began before the original mTLS RPC.
+                deadline.requireLive();
+                return observation;
+            } catch (io.grpc.StatusRuntimeException stale) {
+                throw io.grpc.Status.UNAVAILABLE.withDescription("Worker telemetry observation expired")
+                        .withCause(stale).asRuntimeException();
+            }
         }
     }
 

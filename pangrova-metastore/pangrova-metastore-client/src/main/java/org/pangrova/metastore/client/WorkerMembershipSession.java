@@ -40,7 +40,10 @@ public final class WorkerMembershipSession {
     private MetaCallDeadline leaseDeadline;
     private boolean terminal;
     // Task admission never waits on the membership RPC monitor.
-    private volatile MetaCallDeadline admissionDeadline;
+
+    private record LiveMember(WorkerLease lease, MetaCallDeadline deadline) {}
+
+    private volatile LiveMember admission;
 
     WorkerMembershipSession(MetaClient client, MetaRoute route, WorkerRegistration registration, Duration lease) {
         this.client = Objects.requireNonNull(client);
@@ -116,15 +119,32 @@ public final class WorkerMembershipSession {
 
     /** Local fail-closed hard-lease gate; an unresolved mutation always suspends admission. */
     public boolean admissionOpen() {
-        MetaCallDeadline observed = admissionDeadline;
-        if (observed == null) return false;
+        return admissionReadyLease().isPresent();
+    }
+
+    /** Atomic local Ready snapshot; never waits on the membership RPC monitor. */
+    Optional<WorkerLease> admissionReadyLease() {
+        return liveMembership().filter(lease -> lease.getLifecycle() == WorkerLifecycle.WORKER_READY);
+    }
+
+    /** Only a membership observation: a task still needs an exact active admission and a current owner proof. */
+    Optional<WorkerLease> existingMembership(WorkerLease originallyReady) {
+        if (originallyReady.getLifecycle() != WorkerLifecycle.WORKER_READY || !originallyReady.hasFence()
+                || !originallyReady.hasRegistrationRevision() || originallyReady.getRegistrationRevision() == 0
+                || originallyReady.getRegistrationRecordSha256().size() != 32) return Optional.empty();
+        return liveMembership().filter(lease -> lease.getFence().equals(originallyReady.getFence())
+                && lease.getRegistrationRevision() == originallyReady.getRegistrationRevision()
+                && lease.getRegistrationRecordSha256().equals(originallyReady.getRegistrationRecordSha256()));
+    }
+
+    private Optional<WorkerLease> liveMembership() {
+        LiveMember observed = admission;
+        if (observed == null) return Optional.empty();
         try {
-            synchronized (observed) {
-                observed.requireLive();
-            }
-            return admissionDeadline == observed;
+            observed.deadline().requireLive();
+            return admission == observed ? Optional.of(observed.lease()) : Optional.empty();
         } catch (RuntimeException unavailable) {
-            return false;
+            return Optional.empty();
         }
     }
 
@@ -149,7 +169,7 @@ public final class WorkerMembershipSession {
         pendingStartNanos = System.nanoTime();
         pendingClockFailed = false;
         pending = client.prepareWorkerMutation(route, request.build());
-        admissionDeadline = null;
+        admission = null;
         var response = client.mutateWorker(route, pending);
         if (!response.hasReceipt()) throw new IllegalStateException("Worker operation outcome is unknown");
         return accept(response.getReceipt());
@@ -201,8 +221,11 @@ public final class WorkerMembershipSession {
         admittedPool = nextPool;
         pending = null;
         terminal = current.getLifecycle() == WorkerLifecycle.WORKER_RETIRED;
-        if (!terminal && current.getLifecycle() == WorkerLifecycle.WORKER_READY) {
-            admissionDeadline = leaseDeadline;
+        if (!terminal && (current.getLifecycle() == WorkerLifecycle.WORKER_READY
+                || current.getLifecycle() == WorkerLifecycle.WORKER_DRAINING) && leaseDeadline != null) {
+            admission = new LiveMember(current, leaseDeadline);
+        } else {
+            admission = null;
         }
         return current;
     }

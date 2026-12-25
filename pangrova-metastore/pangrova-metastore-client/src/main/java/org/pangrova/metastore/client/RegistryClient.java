@@ -105,15 +105,19 @@ final class RegistryClient {
         return unary(RESOLVE, request, deadline, response -> RegistryReplyCodec.resolve(request, response));
     }
 
-    VerifyWorkerTelemetryPeerResponse verifyTelemetryPeer(MetaRoute route,
-                                                          VerifyWorkerTelemetryPeerRequest request) {
+    WorkerTelemetryVerification verifyTelemetryPeer(MetaRoute route, VerifyWorkerTelemetryPeerRequest request) {
         var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
         var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
         requireWire(request, MAX_CONTROL_FRAME);
         WorkerRegistryIntentCodec.requireDigest(request.getOriginalLeafSha256());
         WorkerRegistryIntentCodec.identity(request.getExpected());
-        return unary(TELEMETRY_PEER, request, deadline,
+        var verified = unary(TELEMETRY_PEER, request, deadline,
                 response -> RegistryReplyCodec.telemetryPeer(request, response));
+        if (verified.hasUnavailable()) return new WorkerTelemetryVerification.Unavailable(verified.getUnavailable());
+        var grant = verified.getGrant();
+        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(grant.getCut().getExpiresAt()));
+        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(grant.getLease().getCommittedExpiresAt()));
+        return new WorkerTelemetryVerification.Verified(grant, deadline);
     }
 
     WorkerPrivatePeerVerification verifyPrivatePeer(MetaRoute route, CoordinatorProcessFence expectedCoordinator,

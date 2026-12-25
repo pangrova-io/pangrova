@@ -123,9 +123,7 @@ public final class MetaClient implements AutoCloseable {
     public WorkerTelemetryVerification verifyWorkerTelemetryPeer(MetaRoute route,
             org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest request) {
         requireRoute(route);
-        var verified = registryClient.verifyTelemetryPeer(route, request);
-        return verified.hasGrant() ? new WorkerTelemetryVerification.Verified(verified.getGrant())
-                : new WorkerTelemetryVerification.Unavailable(verified.getUnavailable());
+        return registryClient.verifyTelemetryPeer(route, request);
     }
 
     /** Identity only for an existing private task purpose, never a task or provider grant. */
@@ -190,6 +188,13 @@ public final class MetaClient implements AutoCloseable {
     public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);
         return new SourceCatalogAuthorityClient(channel, route);
+    }
+
+    /** Exact original Worker role2 selected task authority on this authenticated channel. */
+    public WorkerExecutionAuthorityClient workerExecutionAuthority(MetaRoute root, MetaRoute registry) {
+        requireRoute(root);
+        requireRoute(registry);
+        return new WorkerExecutionAuthorityClient(channel, root, registry);
     }
 
     /** Original managed source publication and stage authority on this same authenticated channel. */

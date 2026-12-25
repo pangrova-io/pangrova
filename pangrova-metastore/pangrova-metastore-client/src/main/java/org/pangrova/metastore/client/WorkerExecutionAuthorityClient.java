@@ -1,0 +1,245 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import io.grpc.stub.ClientCalls;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityResponse;
+import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Exact originally committed Worker role2 task status; cannot issue another dispatch or I/O grant.
+ */
+public final class WorkerExecutionAuthorityClient {
+    private static final int MAX_BYTES = 4096;
+    private static final ByteString SOURCE =
+            ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final ByteString EXECUTION =
+            ByteString.copyFromUtf8("system/execution-owner/v1");
+    private static final MethodDescriptor<
+                    ReadWorkerExecutionAuthorityRequest, ReadWorkerExecutionAuthorityResponse>
+            READ =
+                    MetaWireCodec.strict(
+                            ExecutionOwnerServiceGrpc.getReadWorkerExecutionAuthorityMethod(),
+                            ReadWorkerExecutionAuthorityResponse.parser(),
+                            MAX_BYTES);
+    private final Channel channel;
+    private final MetaRoute root;
+    private final MetaRoute registry;
+
+    WorkerExecutionAuthorityClient(Channel channel, MetaRoute root, MetaRoute registry) {
+        this.channel = Objects.requireNonNull(channel);
+        this.root = Objects.requireNonNull(root);
+        this.registry = Objects.requireNonNull(registry);
+    }
+
+    public static final class SelectedTask {
+        private final MetaRoute sourceRoute;
+        private final MetaRoute executionRoute;
+        private final long originalControlEpoch;
+        private final Instant expiresAt;
+        private final MetaCallDeadline originalProof;
+
+        private SelectedTask(
+                MetaRoute sourceRoute,
+                MetaRoute executionRoute,
+                long originalControlEpoch,
+                Instant expiresAt,
+                MetaCallDeadline originalProof) {
+            this.sourceRoute = sourceRoute;
+            this.executionRoute = executionRoute;
+            this.originalControlEpoch = originalControlEpoch;
+            this.expiresAt = expiresAt;
+            this.originalProof = originalProof;
+        }
+
+        public MetaRoute sourceRoute() {
+            return sourceRoute;
+        }
+
+        public MetaRoute executionRoute() {
+            return executionRoute;
+        }
+
+        public long originalControlEpoch() {
+            return originalControlEpoch;
+        }
+
+        public Instant expiresAt() {
+            return expiresAt;
+        }
+
+        public void requireFresh() {
+            originalProof.requireLive();
+        }
+    }
+
+    /**
+     * Same original admission seal and committed request checksum; exact current Ready Worker
+     * fence.
+     */
+    public SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, Duration cap) {
+        if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
+                || localLease.getLifecycle() != org.pangrova.protocol.meta.v1.WorkerLifecycle.WORKER_READY
+                || !localLease.hasCommittedExpiresAt()) {
+            throw denied();
+        }
+        var localFence = localLease.getFence();
+        if (!seal.hasAttempt() || !seal.hasCanonicalRequestChecksum() || !localFence.hasIdentity()) {
+            throw denied();
+        }
+        var attempt = seal.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var worker = localFence.getIdentity();
+        if (!attempt.hasExecutionOwner()
+                || !attempt.hasWorkerExecutionIdentity()
+                || !worker.getAdmissionDomainId()
+                        .equals(attempt.getWorkerExecutionIdentity().getAdmissionDomainId())
+                || !worker.getIncarnationId()
+                        .equals(attempt.getWorkerExecutionIdentity().getIncarnationId())
+                || attempt.getControlEpoch() <= 0
+                || owner.getFencingToken() <= 0) throw denied();
+        ByteString requestSha = seal.getCanonicalRequestChecksum().getDigest();
+        if (requestSha.size() != 32 || seal.getCanonicalRequestChecksum().getAlgorithmValue() != 1) {
+            throw denied();
+        }
+        ByteString attemptSha =
+                ByteString.copyFrom(Sha256Digests.sha256().digest(attempt.toByteArray()));
+        ByteString sealSha = ByteString.copyFrom(Sha256Digests.sha256().digest(seal.toByteArray()));
+        Instant absolute = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
+        var localExpiry = CurrentAnchorReplyCodec.decodeInstant(localLease.getCommittedExpiresAt());
+        if (localExpiry.isBefore(absolute)) {
+            absolute = localExpiry;
+        }
+        var startWall = Instant.now();
+        var statusDeadline =
+                startWall.plus(cap).isBefore(absolute) ? startWall.plus(cap) : absolute;
+        var workflow = MetaCallDeadline.start(statusDeadline, cap);
+        var original =
+                ReadWorkerExecutionAuthorityRequest.newBuilder()
+                        .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(root))
+                        .setWorkerRegistryRoute(CurrentAnchorReplyCodec.encodeRoute(registry))
+                        .setExecutionId(attempt.getQueryOrJobId())
+                        .setTaskId(attempt.getTaskId())
+                        .setOwnerId(owner.getOwnerId())
+                        .setOwnerIncarnation(owner.getOwnerIncarnation())
+                        .setFencingToken(owner.getFencingToken())
+                        .setAttemptSha256(attemptSha)
+                        .setCanonicalAttemptBody(attempt.toByteString())
+                        .setOriginalRequestSha256(requestSha)
+                        .setAdmissionSealSha256(sealSha)
+                        .setOriginalControlEpoch(attempt.getControlEpoch())
+                        .setStatusDeadline(
+                                AnchorInstant.newBuilder()
+                                        .setEpochSecond(statusDeadline.getEpochSecond())
+                                        .setNano(statusDeadline.getNano()))
+                        .build();
+        if (original.getSerializedSize() > MAX_BYTES) throw denied();
+        var response =
+                ClientCalls.blockingUnaryCall(
+                        channel,
+                        READ,
+                        CallOptions.DEFAULT.withDeadlineAfter(
+                                workflow.remainingNanos(), TimeUnit.NANOSECONDS),
+                        original);
+        workflow.requireLive();
+        if (response.hasUnavailable()) {
+            var status = switch (response.getUnavailable().getReason()) {
+                case PERMISSION_DENIED -> Status.PERMISSION_DENIED;
+                case DEADLINE_EXCEEDED -> Status.DEADLINE_EXCEEDED;
+                case NO_QUORUM, UNAVAILABLE, STALE_ROUTE -> Status.UNAVAILABLE;
+                case REASON_UNSPECIFIED, UNRECOGNIZED -> Status.DATA_LOSS;
+            };
+            throw status.withDescription("No current original Worker task observation").asRuntimeException();
+        }
+        if (!response.hasObservation()) {
+            throw Status.DATA_LOSS.withDescription("Missing original Worker task response").asRuntimeException();
+        }
+        var v = response.getObservation();
+        if (!v.hasRootRoute()
+                || !v.getRootRoute().equals(original.getRootRoute())
+                || !v.hasWorkerRegistryRoute()
+                || !v.getWorkerRegistryRoute().equals(original.getWorkerRegistryRoute())
+                || !v.hasApplied()
+                || !v.getApplied().hasTerm()
+                || !v.getApplied().hasNodeId()
+                || !v.getApplied().hasIndex()
+                || !v.hasTaskRevision()
+                || v.getTaskRevision() == 0
+                || Long.compareUnsigned(v.getTaskRevision(), v.getApplied().getIndex()) > 0
+                || !v.hasWorkerEnrollmentRevision()
+                || v.getWorkerEnrollmentRevision() == 0
+                || Long.compareUnsigned(v.getWorkerEnrollmentRevision(), v.getApplied().getIndex())
+                        > 0
+                || !v.hasWorkerRegistrationRevision()
+                || v.getWorkerRegistrationRevision() != localLease.getRegistrationRevision()
+                || Long.compareUnsigned(
+                                v.getWorkerRegistrationRevision(), v.getApplied().getIndex())
+                        > 0
+                || Long.compareUnsigned(
+                                v.getWorkerEnrollmentRevision(), v.getWorkerRegistrationRevision())
+                        > 0
+                || !v.hasSelectedWorker()
+                || !v.getSelectedWorker().equals(localFence)
+                || !v.getAttemptSha256().equals(attemptSha)
+                || !v.getOriginalRequestSha256().equals(requestSha)
+                || !v.getAdmissionSealSha256().equals(sealSha)
+                || !v.hasOriginalControlEpoch()
+                || v.getOriginalControlEpoch() != attempt.getControlEpoch()
+                || !v.hasObservedAt()
+                || !v.hasExpiresAt()) throw denied();
+        if (!v.hasSelectedSourceRoute() || !v.hasSelectedExecutionRoute()) throw denied();
+        var source = selected(v.getSelectedSourceRoute(), SOURCE);
+        var execution = selected(v.getSelectedExecutionRoute(), EXECUTION);
+        if (execution.authorityEpoch() != attempt.getControlEpoch()) throw denied();
+        Instant observed = CurrentAnchorReplyCodec.decodeInstant(v.getObservedAt());
+        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(v.getExpiresAt());
+        if (observed.isAfter(Instant.now())
+                || !expiry.isAfter(observed)
+                || expiry.isAfter(statusDeadline)
+                || expiry.isAfter(startWall.plusSeconds(5))) throw denied();
+        workflow.limit(expiry);
+        workflow.requireLive();
+        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow);
+    }
+
+    private MetaRoute selected(ReadRoute actual, ByteString scope) {
+        if (!actual.getScopeId().equals(scope)
+                || !Arrays.equals(root.groupId(), actual.getGroupId().toByteArray())
+                || !Arrays.equals(
+                        root.clusterIncarnation(), actual.getClusterIncarnation().toByteArray())
+                || !actual.hasOwnerEpoch()
+                || !actual.hasDirectoryRevision()
+                || !actual.hasAuthorityEpoch()) throw denied();
+        return new MetaRoute(
+                actual.getClusterIncarnation().toByteArray(),
+                actual.getGroupId().toByteArray(),
+                actual.getScopeId().toByteArray(),
+                actual.getOwnerEpoch(),
+                actual.getDirectoryRevision(),
+                actual.getAuthorityEpoch());
+    }
+
+    private static RuntimeException denied() {
+        return Status.PERMISSION_DENIED
+                .withDescription("Original selected Worker task authority unavailable")
+                .asRuntimeException();
+    }
+}
