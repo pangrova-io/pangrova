@@ -111,6 +111,17 @@ final class MetaSqlSessionStoreTest {
             assertEquals(1L, rev1.selection().revision());
             assertEquals(Map.of("catalog", "lake", "schema", "analytics"), rev1.properties());
 
+            // 4b. Exact assignment replay does not depend on a live execution owner
+            var replayWithoutOwner = new MetaSqlSessionStore(
+                    fixture.client.sourceIssuerAuthority(ROUTE), id -> Optional.empty());
+            SqlSessionState replayedSet = replayWithoutOwner.set(OWNER, new SqlSessionState.Mutation(
+                    opId, opened.selection(), "schema", "analytics"));
+            assertEquals(rev1, replayedSet);
+            SqlSessionException noOwner = assertThrows(SqlSessionException.class,
+                    () -> replayWithoutOwner.set(OWNER, new SqlSessionState.Mutation(
+                            UUID.randomUUID().toString(), rev1.selection(), "schema", "other")));
+            assertEquals(SqlSessionFailureReason.UNAVAILABLE, noOwner.reason());
+
             SqlSessionException stale = assertThrows(SqlSessionException.class,
                     () -> store.current(OWNER, opened.selection()));
             assertEquals(SqlSessionFailureReason.REVISION_CONFLICT, stale.reason());
