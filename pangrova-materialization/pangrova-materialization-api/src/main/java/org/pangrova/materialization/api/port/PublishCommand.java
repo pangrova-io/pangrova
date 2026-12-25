@@ -1,6 +1,5 @@
 package org.pangrova.materialization.api.port;
 
-import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -38,9 +37,7 @@ public record PublishCommand(
         if (!object.equals(generation.object()) || !object.equals(attempt.object())) {
             throw new IllegalArgumentException("publication entities belong to different objects");
         }
-        if (!attempt.id().equals(attemptIdOf(generation))) {
-            throw new IllegalArgumentException("generation was not produced by the publishing attempt");
-        }
+        PublicationVerification.requireOriginalAllocation(generation, attempt);
         if (attempt.evidence().isPresent() && !attempt.evidence().get().equals(evidence)) {
             throw new IllegalArgumentException("evidence does not match the attempt receipt");
         }
@@ -49,7 +46,4 @@ public record PublishCommand(
         }
     }
 
-    private static AttemptId attemptIdOf(Generation generation) {
-        return generation.producingAttempt();
-    }
 }
