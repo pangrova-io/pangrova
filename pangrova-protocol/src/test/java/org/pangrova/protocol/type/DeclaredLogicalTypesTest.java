@@ -95,6 +95,36 @@ class DeclaredLogicalTypesTest {
         assertThat(DeclaredLogicalTypes.logicalType(array).getCanonicalSql()).isEqualTo("ARRAY(VECTOR(3))");
     }
 
+    @Test
+    void rejectsWideTypeParametersAsInvalidDeclarationsWithoutNarrowing() {
+        for (long parameter : new long[]{Long.MIN_VALUE, Integer.MIN_VALUE - 1L,
+                Integer.MAX_VALUE + 1L, (1L << 32) + 3, Long.MAX_VALUE}) {
+            for (String base : List.of("VARCHAR", "CHAR", "TIMESTAMP", "TIMESTAMP_TZ")) {
+                var signature = new TypeSignature(base, List.of(TypeSignature.TypeParameter.ofLong(parameter)));
+                assertThatThrownBy(() -> DeclaredLogicalTypes.logicalType(
+                        new DeclaredType(signature, true, List.of())))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            for (var signature : List.of(new TypeSignature("DECIMAL", List.of(
+                    TypeSignature.TypeParameter.ofLong(parameter), TypeSignature.TypeParameter.ofLong(0))),
+                    new TypeSignature("DECIMAL", List.of(
+                            TypeSignature.TypeParameter.ofLong(38), TypeSignature.TypeParameter.ofLong(parameter))))) {
+                assertThatThrownBy(() -> DeclaredLogicalTypes.logicalType(
+                        new DeclaredType(signature, true, List.of())))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            var element = scalar("FLOAT", false);
+            var vector = new TypeSignature("VECTOR", List.of(TypeSignature.TypeParameter.ofLong(parameter),
+                    TypeSignature.TypeParameter.ofType(element.signature())));
+            assertThatThrownBy(() -> DeclaredLogicalTypes.logicalType(
+                    new DeclaredType(vector, true, List.of(element))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var varchar = new TypeSignature("VARCHAR", List.of(TypeSignature.TypeParameter.ofLong(Integer.MAX_VALUE)));
+        assertThat(DeclaredLogicalTypes.logicalType(new DeclaredType(varchar, true, List.of())).getCanonicalSql())
+                .isEqualTo("VARCHAR(2147483647)");
+    }
+
     private static DeclaredType scalar(String base, boolean nullable) {
         return new DeclaredType(new TypeSignature(base), nullable, List.of());
     }
