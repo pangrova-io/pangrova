@@ -431,14 +431,42 @@ This value is not the historical read default or an expression to execute.
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
 `list_table_controls`, `list_snapshots`, `list_data_files`, `list_manifests`,
-`list_partitions`, `list_indexes`, `list_branches`, `list_tags`,
-`list_streams` and `describe_stream`. Each stream description includes
+`list_partitions`, `list_indexes`, `list_indexes_with_status`, `list_branches`, `list_tags`,
+`list_materializations`, `list_streams` and `describe_stream`. Each stream description includes
 `target_kind` and `event_worker_capacity`. See the
 [capacity states](../../sql-reference/streaming.md#describe-stream)
 before interpreting a running stream's current placement limits.
 Table-scoped methods take the three
 identifier components; namespace-scoped methods take catalog and schema.
 Connector-specific unsupported metadata raises the actual server error.
+
+To inspect index publication and coverage, use
+`iter_indexes_with_status(table)` or its bounded `list_indexes_with_status`
+counterpart. They submit `SHOW INDEXES FROM ... WITH STATUS` and validate the
+23-column typed result, including integer generation and file counts, floating
+coverage ratio, and SQL nulls for unknown or restricted measurements.
+`iter_materializations()` and `list_materializations()` submit
+`SHOW MATERIALIZATIONS` and validate its 33-column typed result, including
+unpublished objects, exact integer revisions and boolean publication status.
+A null is returned as `None`, never a fabricated zero or false. Both methods
+report the original query failure rather than substituting a different relation.
+
+```python
+import os
+
+from pangrova import CatalogCollectionLimits, Client
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    with client.iter_indexes_with_status(("lakehouse", "raw", "samples"), timeout=30) as indexes:
+        for index in indexes:
+            print(index["index_name"], index["freshness_status"], index["coverage_ratio"])
+
+    for materialization in client.list_materializations(
+        limits=CatalogCollectionLimits(max_rows=1000), timeout=30
+    ):
+        print(materialization["name"], materialization["object_revision"], materialization["published_readable"])
+```
+
 Use the context-managed `iter_*` methods for large metadata results. They
 detach one row at a time from bounded Arrow batches and preserve server result
 order. A catalog-wide `iter_tables` first completely consumes and drains its
