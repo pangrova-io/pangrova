@@ -37,12 +37,12 @@ public final class DeferredPolicyReader {
     public PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
                                   TablePermission permission) throws SQLException {
         return observe(connection, principal, roles, permission,
-                () -> current.readRows(connection, permission), masks -> masks);
+                () -> current.readRows(connection, permission), () -> current.readMasks(connection, permission));
     }
 
     /** Owner adapter supplies identity-bound masks while rendering stays in the security owner. */
     public PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
-            TablePermission permission, RowReader rows, MaskProjection projection) throws SQLException {
+            TablePermission permission, RowReader rows, MaskReader readMasks) throws SQLException {
         // The principal is the persisted authenticated subject, not a maintenance identity.
         // Groups and ephemeral authentication attributes are deliberately not reconstructed.
         var subject = restorePrincipal(principal, null);
@@ -53,7 +53,7 @@ public final class DeferredPolicyReader {
         if (permission.columns().isEmpty()) {
             return new PolicySnapshot(rowFilter, Map.of());
         }
-        var byColumn = projection.apply(current.readMasks(connection, permission)).stream()
+        var byColumn = readMasks.read().stream()
                 .collect(Collectors.groupingBy(ColumnMask::columnName));
         Map<String, Optional<String>> masks = new TreeMap<>();
         for (String column : permission.columns()) {
@@ -71,8 +71,8 @@ public final class DeferredPolicyReader {
     }
 
     @FunctionalInterface
-    public interface MaskProjection {
-        List<ColumnMask> apply(List<ColumnMask> masks) throws SQLException;
+    public interface MaskReader {
+        List<ColumnMask> read() throws SQLException;
     }
 
 }

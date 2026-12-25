@@ -50,6 +50,27 @@ class JdbcColumnMaskStoreTest extends ContainerTestBase {
         assertThat(store.getTableMasks("cat", "sch", "orders")).hasSize(1);
     }
 
+    @Test
+    void aCapturedTableIdOwnsMasksAcrossNamesButNeverCapturesAReplacementTable() throws Exception {
+        var source = MigratedPostgres.create();
+        var store = new JdbcColumnMaskStore(source);
+        var current = java.util.UUID.randomUUID();
+        var other = java.util.UUID.randomUUID();
+        store.saveColumnMask(new ColumnMask(0, "origin", "cat", "db", "old", "email", "'x'",
+                List.of(), List.of(), true, current));
+        store.saveColumnMask(new ColumnMask(0, "replacement", "cat", "db", "new", "email", "'y'",
+                List.of(), List.of(), true, other));
+        store.saveColumnMask(mask("unbound", "cat", "db", "new", "extra", true));
+        assertThat(store.getMasksForCurrentTable(current, "cat", "db", "new"))
+                .extracting(ColumnMask::maskName).containsExactly("origin", "unbound");
+        assertThat(store.getMasksForCurrentTable(null, "cat", "db", "new"))
+                .extracting(ColumnMask::maskName).containsExactly("replacement", "unbound");
+        try (var tx = source.getConnection()) {
+            assertThat(JdbcColumnMaskStore.listForCurrentTable(tx, current, "cat", "db", "new",
+                    java.util.Set.of("email"))).extracting(ColumnMask::maskName).containsExactly("origin");
+        }
+    }
+
     private static ColumnMask mask(String name, String catalog, String schema, String table, String column,
             boolean enabled) {
         return new ColumnMask(0, name, catalog, schema, table, column, "NULL", List.of(), List.of(), enabled, null);

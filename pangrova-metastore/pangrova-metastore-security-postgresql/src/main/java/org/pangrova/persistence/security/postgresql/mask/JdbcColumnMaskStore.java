@@ -14,7 +14,7 @@ import java.util.Set;
 import javax.sql.DataSource;
 
 import org.pangrova.security.api.mask.ColumnMask;
-import org.pangrova.persistence.security.api.mask.EnrichedColumnMaskStore;
+import org.pangrova.persistence.security.api.mask.IdentityColumnMaskStore;
 
 /**
  * Column masking policy store persisted on the shared SQL state (SI-4). Replaces
@@ -22,11 +22,14 @@ import org.pangrova.persistence.security.api.mask.EnrichedColumnMaskStore;
  * and enforce. Selected by {@code SecurityBootstrap} per config; until then masking remains inert.
  */
 public final class JdbcColumnMaskStore extends JdbcPolicyStoreBase
-        implements EnrichedColumnMaskStore {
+        implements IdentityColumnMaskStore {
     private static final String MASK_COLUMNS = "SELECT mask_id, mask_name, catalog_name, schema_name, table_name, "
             + "column_name, mask_expression, apply_to_roles, exempt_roles, enabled, table_id FROM column_mask ";
     private static final String TABLE_MASKS = MASK_COLUMNS
             + "WHERE catalog_name=? AND schema_name=? AND table_name=? AND enabled=TRUE";
+    private static final String IDENTITY_MASKS = MASK_COLUMNS
+            + "WHERE enabled AND (table_id=CAST(? AS uuid) OR "
+            + "(table_id IS NULL AND catalog_name=? AND schema_name=? AND table_name=?))";
     private static final String MASK_ORDER = " ORDER BY mask_id";
 
     public JdbcColumnMaskStore(DataSource dataSource) {
@@ -56,6 +59,39 @@ public final class JdbcColumnMaskStore extends JdbcPolicyStoreBase
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed loading table masks for " + catalog + "." + schema + "." + table, e);
+        }
+    }
+
+    @Override
+    public List<ColumnMask> getMasksForCurrentTable(java.util.UUID tableId, String catalog,
+            String schema, String table) {
+        try (var connection = dataSource.getConnection()) {
+            return listForCurrentTable(connection, tableId, catalog, schema, table, null);
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed loading identity-scoped column masks", failure);
+        }
+    }
+
+    /** Uses only the caller's selected identity and SQL transaction; null columns means all. */
+    public static List<ColumnMask> listForCurrentTable(Connection connection, java.util.UUID tableId,
+            String catalog, String schema, String table, Set<String> columns) throws SQLException {
+        if (columns != null && columns.isEmpty()) return List.of();
+        String predicate = tableId == null ? TABLE_MASKS : IDENTITY_MASKS;
+        try (var statement = connection.prepareStatement(predicate
+                + (columns == null ? "" : " AND column_name=ANY(?)") + MASK_ORDER)) {
+            int pos = 1;
+            if (tableId != null) statement.setObject(pos++, tableId);
+            statement.setString(pos++, catalog);
+            statement.setString(pos++, schema);
+            statement.setString(pos++, table);
+            if (columns == null) return readMasks(statement);
+            Array names = connection.createArrayOf("text", columns.toArray(String[]::new));
+            try {
+                statement.setArray(pos, names);
+                return readMasks(statement);
+            } finally {
+                names.free();
+            }
         }
     }
 
