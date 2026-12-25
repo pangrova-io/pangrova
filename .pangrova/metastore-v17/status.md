@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-26
-- Reference commit: `aa79c75855` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `a33bcc98f7` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -65,7 +65,7 @@ required before Coordinator membership can reach Ready.
 | S16 | P2 | P2 | Immutable facts/roots | E | `immutable_root_ref`, publication/root models; data-layer chain not wired |
 | S17 | P2 | P5/P6 | Stage/FILE physical evidence | E | `source_stage_model`, `source_input_frame`; no real new-Meta chain |
 | S18 | P2 | P6 | Business state extraction | E | 14 PostgreSQL persistence modules remain; extraction open |
-| S19 | P2 | P2/P4 | Receipt retention/archive | E | archive/receipt retention models; real archive qualification open |
+| S19 | P2 | P2/P4 | Receipt retention/archive | V | Existing immutable archive protocol now admits completed SourceAuthority receipts under `SECURITY_SOURCE_PUBLICATION_SCOPE` with conservative terminal classification and outcome-aware retention (session/frozen-query receipts retained through committed expiry plus deadline; eligible receipts strictly before policy `safe_before`/`safe_through_revision`; in-flight stage/task/frame/bootstrap/catalog-transfer/managed-format slots and UNKNOWN stay hot). Added exact archive proof verification for historical SQL session OPEN/assignment and source-bootstrap receipt resolution (committed policy/root/transfer/route revision checks, root commitment + Merkle leaf/path proof, canonical original receipt bytes, operation-id/revision binding); missing/stale/forged/wrong-operation proof returns unavailable, never absence/reissue; Source preflight/status accept exact `ArchiveAdmissionEvidence` via `decide_selected`. Verified `source_archive_qualification` 1/1 in main (3.72s, real GroupDb/StateMachine/root+source+execution fixture, hot duplicate/conflict, expiry retention, UNKNOWN held, root CAS retirement, archived replay, historical SQL OPEN, missing/stale proof denial, proven non-membership), `meta-protocol` 235, `meta-state-machine` 14, `meta-service` 28, `meta-raft --all-features` 79/79, `meta-server --lib` 15/15. Open: remote provider cold-admission wire enum/client for SourceAuthority receipts and generation lookup are not wired (production Source RPCs without supplied internal evidence stay unavailable when Source archive root is non-empty); backup-root native-version retain barrier/GC original-owner qualification and full provider-backed Source archive coverage traversal remain open |
 | S20 | P2 | P1/P5 | Catalog/effective ACL | E | `source_acl_model`, `source_authority_apply`; production entries not wired |
 | S21 | P2 | P5 | Iceberg native catalog | E | `managed_format_model/iceberg_head`; production SDK path still PG-backed |
 | S22 | P2 | P5 | Paimon native catalog | E | `paimon_head`; production chain not under Meta |
