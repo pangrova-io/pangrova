@@ -184,7 +184,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 > org.pangrova.protocol.catalog.IcebergCdcReadParent.MAX_MEMBERS) {
             return Optional.empty();
         }
-        return acceptedPublications.withTable(parent, table -> {
+        return acceptedPublications.withTable(session, parent, table -> {
             var metadata = table.operations().current();
             if (metadata.formatVersion() != 2 || metadata.spec().isPartitioned()
                     || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
@@ -214,7 +214,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
             throw new IllegalArgumentException("First original Iceberg write must target its exact empty CREATE seed");
         }
-        return acceptedPublications.withInitialTable(seed, table -> {
+        return acceptedPublications.withInitialTable(session, seed, table -> {
             var metadata = table.operations().current();
             if (metadata.spec().isPartitioned() || !metadata.sortOrder().isUnsorted()
                     || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
@@ -771,8 +771,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             long start = System.nanoTime();
             return acceptedPublications.runRewrite(session, name, run,
                     () -> maintenanceProcedures.execute(procedureName, arguments), snapshot -> {
-                        if ("compact".equalsIgnoreCase(procedureName) && !acceptedPublications.withTable(snapshot,
-                                table -> requiresCompact(table, run))) {
+                        if ("compact".equalsIgnoreCase(procedureName)
+                                && !acceptedPublications.withTable(session, snapshot,
+                                    table -> requiresCompact(table, run))) {
                             var empty = new IcebergCompactionExecutor.CompactionSummary(0, 0, 0L, 0L, 0);
                             return IcebergMaintenanceProcedures.compactResult(target, empty,
                                     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
