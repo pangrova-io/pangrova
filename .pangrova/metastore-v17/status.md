@@ -1,0 +1,100 @@
+# Distributed Metastore V17 - S01-S43 progress ledger
+
+Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
+updated as each batch lands. It is not a claim of production qualification.
+
+- Last updated: 2026-12-25
+- Reference commit: `c1be475fc1` (branch `feat/v17-distributed-metastore`)
+- Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
+  review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
+  architecture/acceptance.
+
+## Status vocabulary
+
+| Label | Meaning |
+|---|---|
+| E | Encoded in source, unit-local only, not wired to a production entry |
+| W | Wired to an actual production entry |
+| V | Locally verified at the reference commit or a named commit |
+| Q | Independently qualified with reproducible evidence (artifact/digest/run) |
+| M | Missing |
+
+A cell records the strongest verified status plus the evidence anchor.
+
+## V17 architecture phases (do not mix with Ledger-P priorities)
+
+- V17-P0: S01-S06 foundation, data ownership, atomic semantics, deps, wire, baseline
+- V17-P1: S07-S15 standalone service, durable state, consensus, ingress, auth, List/Watch, Java client, Coordinator non-PG assembly
+- V17-P2: S16-S29 native facts, connectors, external commit, registry, tasks, budgets, Stage/FILE
+- V17-P3: S30-S34 product scenarios: Dataset/Tensor/Flight/REST/Python, ANN/Generation, CDC/MV, Shuffle/GC, ecosystem
+- C-core: real positive/negative evidence for core features and entries before V17-P4
+- V17-P4: S35-S37 final Rust tiered storage/meta-recovery, S3/OSS/HDFS, remove legacy recovery
+- V17-P5: S38-S40 online growth, group move/split/merge, storage migration, versioning, G6 same-SHA qualification
+- V17-P6: S41-S43 fresh deploy of the final sole architecture, fault replay, monitoring, retirement
+
+## S01-S43 ledger
+
+| S | V17 | Ledger | Scope | Status | Evidence at reference commit |
+|---|---|---|---|---|---|
+| S01 | P0 | P0 | Tree/asset/ownership baseline | V | `.pangrova/metastore-v17/r0-source-baseline.json`, `installed-schema/*`; full release/asset closure missing |
+| S02 | P0 | P1 | Atomic contracts and boundaries | E | `ownership/atomic-contracts.md`; no formal complete service contract set |
+| S03 | P0 | P0 | ADR, exact deps, build baseline | V | 6-crate workspace + pinned `Cargo.lock`, `rust-toolchain.toml`; full release/SBOM/multi-platform closure missing |
+| S04 | P0 | P5 | Neutral semantic ports | E/W | `meta-protocol` types; Java typed client; real host wired only for SQL sessions partially |
+| S05 | P0 | P0/P1 | Cross-language typed wire | V | Java<->Rust live mTLS interop test (`RustMetaServerInteropTest`, 1/1 pass on release SHA `b1d9f2d7...`); full golden matrix open |
+| S06 | P0 | P2/P4 | Behavioral oracle | E | `.pangrova/metastore-v17/ownership/s06/README.md`, Rust/Java qualification suites; no complete PG<->Meta oracle |
+| S07 | P1 | P1 | Standalone Rust server | V | `meta-server` binary: `serve`, `fresh-root`, `resume-root`, `prepare-genesis`, `probe-ready`; bare-metal OS-process tests; no signed release artifact packaging |
+| S08 | P1 | P2 | Durable Raft log/vote storage | E/V | RocksDB `meta-storage`, `meta-raft` store adapter suites; actual S08 qualification workflow result not re-captured at reference commit |
+| S09 | P1 | P2 | Deterministic Apply/CAS | E/V | `meta-state-machine` typed apply; crate tests; formal closure open |
+| S10 | P1 | P2 | Snapshot/compaction/backup | E | `snapshot_artifact`, `snapshot_install_*`, snapshot retention; real backup/restore qualification open |
+| S11 | P1 | P2 | 1/3/5 consensus, ReadIndex, membership | V | `crates/meta-server/tests/bare_metal_process_qualification.rs` (1/3/5 voter real `--release` OS processes, passed on `05e77b2e4d`; rerun needed at final SHA); S1 perf recorded there |
+| S12 | P1 | P2 | Storage/fault qualification | E | `meta-storage` tests; disk/crash/long-run qualification open |
+| S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 113/113 tests (JDK 17) + Checkstyle clean at `177d4ca9e5`; live interop test |
+| S14 | P1 | P2 | List/Watch/replay | E | `RegistryDiscovery`, watch projection in Java/Meta protocol; live Rust+Java watch qualification open |
+| S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing; Meta-side execution owner/query journal admission not wired |
+| S16 | P2 | P2 | Immutable facts/roots | E | `immutable_root_ref`, publication/root models; data-layer chain not wired |
+| S17 | P2 | P5/P6 | Stage/FILE physical evidence | E | `source_stage_model`, `source_input_frame`; no real new-Meta chain |
+| S18 | P2 | P6 | Business state extraction | E | 14 PostgreSQL persistence modules remain; extraction open |
+| S19 | P2 | P2/P4 | Receipt retention/archive | E | archive/receipt retention models; real archive qualification open |
+| S20 | P2 | P1/P5 | Catalog/effective ACL | E | `source_acl_model`, `source_authority_apply`; production entries not wired |
+| S21 | P2 | P5 | Iceberg native catalog | E | `managed_format_model/iceberg_head`; production SDK path still PG-backed |
+| S22 | P2 | P5 | Paimon native catalog | E | `paimon_head`; production chain not under Meta |
+| S23 | P2 | P5 | Lance native namespace | E | `lance_dataset_root` protocol model; no real chain |
+| S24 | P2 | P2/P5 | External/composite commit | E | transfer/archive proof models; real lost-ACK/concurrency E2E open |
+| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | E/V | Rust `WorkerRegistryService` mounted in `runtime.rs`; Java `WorkerMetaMembershipDeployment` exists; Worker still registers over HTTP to Coordinator |
+| S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; Coordinator discovery/registration still legacy; no 2-Coordinator live E2E |
+| S27 | P2 | P1/P4 | Global budgets/admission | E | scope budgets + runtime admissions; multi-node budget qualification open |
+| S28 | P2 | P1/P2 | TaskWindow/scope recovery | M/E | only protocol models; TaskWindow runtime not implemented |
+| S29 | P2 | P5/P6 | FILE/Stage lifecycle | E | stage/input-frame models; full runtime open |
+| S30 | P3 | P5/P6 | Dataset/Tensor/Flight | E | protocol roots; public SQL/REST/Flight chain still legacy authority |
+| S31 | P3 | P5/P6 | Index/Generation/ANN | E | client read-only index status (remote `a5c8a3440b`); generation runtime not under Meta |
+| S32 | P3 | P2/P5 | Materialization/CDC | E | client read-only materialization status (remote `53409704f7`); CDC first-refresh runtime open |
+| S33 | P3 | P2/P5 | Shuffle/retention/GC | M | no Rust Meta shuffle implementation |
+| S34 | P3 | P6 | Ecosystem and acceleration | E | Python packages exist; not connected to new Meta authority |
+| S35 | P4 | P6 | Module cleanup/wiring | E | no `meta-recovery` crate yet (V17-P4 after C-core); 14 PG modules and Java backup provider remain |
+| S36 | P4 | P3/P4 | Zero-PG deployment | E | `docs/deployment/meta-server-bare-metal.md`, `deploy/helm/pangrova-meta`; no signed release artifact/real deployment |
+| S37 | P4 | support | CI/release/docs | E | bare-metal deploy doc + S08 workflow; full same-SHA CI qualification open |
+| S38 | P5 | P7 | Future online migration | M/E | transfer oracle scripts + `original_transfer_cuts`/`archive_transfer`; no runtime move/split/merge |
+| S39 | P5 | P4/P7 | Target install/reconcile | M/E | target-apply/restore/spool oracle scripts; no runtime |
+| S40 | P5 | P4/P7 | G6 full qualification | E | `record-g6.py`, `acceptance-map.json`; strict acceptance 0/43 |
+| S41 | P6 | P7 | Fresh deploy/sole authority | M | no evidence |
+| S42 | P6 | P4/P7 | Monitoring/revalidation | E/V | structured stderr events + read-only `probe-ready`; production long-run monitoring open |
+| S43 | P6 | P6 | Proven retirement | E | retirement preflight script; legacy PG/provider paths still present |
+
+## MetaServer five independent bare-metal gates
+
+| Gate | Status | Evidence |
+|---|---|---|
+| 1. Exact-SHA release artifact and process identity | V (prior SHA) | `bare_metal_process_qualification.rs` verifies `--release` binary SHA/digest and process identity; passed at `05e77b2e4d`; must be re-run on final SHA |
+| 2. Ready + public RPC call/status | V (prior SHA) | non-admin pinned mTLS `probe-ready` + real `RootDirectoryReadService` calls; passed at `05e77b2e4d` |
+| 3. Single durable process start/read/restart | V (prior SHA) | RPO=0 SIGTERM+restart test; passed at `05e77b2e4d` |
+| 4. 3/5-voter consistency/recovery/stability | V (prior SHA) | 3-voter and 5-voter real-process quorum, leader kill, minority fail-closed, rejoin; passed at `05e77b2e4d` |
+| 5. Process isolation/resource/shutdown/host deploy | V (prior SHA) | process isolation, owner drain, shutdown checks; passed at `05e77b2e4d` |
+
+## Immediate next work packages
+
+1. S15/S04/S13: Coordinator production Meta deployment for SQL sessions, including Meta execution-owner + query-journal admission so `SET` works end to end; remove PG SQL-session store path under Meta deployment.
+2. S25/S26/S14: Worker hard Meta registration/renewal/drain/unregister and Coordinator Meta registry discovery instead of legacy HTTP/JDBC registration.
+3. S08-S12: Re-run and capture same-SHA actual storage/consensus qualification plus release artifact packaging.
+4. S20-S24: Catalog/ACL and native format authority through typed Meta source clients.
+5. S28-S29: TaskWindow/scope recovery and Stage/FILE runtime.
+6. S30-S34: C-core business entry wiring and real evidence before any V17-P4 work.
