@@ -4,7 +4,7 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-25
-- Reference commit: `6e4a856b87` (branch `feat/v17-distributed-metastore`)
+- Reference commit: `2c6b4876cf` (branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -49,7 +49,7 @@ A cell records the strongest verified status plus the evidence anchor.
 | S11 | P1 | P2 | 1/3/5 consensus, ReadIndex, membership | V | `crates/meta-server/tests/bare_metal_process_qualification.rs` (1/3/5 voter real `--release` OS processes, passed on `05e77b2e4d`; rerun needed at final SHA); S1 perf recorded there |
 | S12 | P1 | P2 | Storage/fault qualification | E | `meta-storage` tests; disk/crash/long-run qualification open |
 | S13 | P1 | P5 | Java Meta client/RPC | V | `pangrova-metastore-client` 114/114 tests (JDK 17) + Checkstyle 0; live Java<->Rust mTLS interop now also proves root `readAdministrator` + `enroll` (exact replay, pre-release non-provider denial, unenrolled leaf denial) |
-| S14 | P1 | P2 | List/Watch/replay | E | `RegistryDiscovery`, watch projection in Java/Meta protocol; live Rust+Java watch qualification open |
+| S14 | P1 | P2 | List/Watch/replay | E/V | `RegistryDiscovery` + watch projection; new `registry_membership_qualification.rs` proves live production `WorkerRegistryService` List fixed-cut pages (3 pages), Watch events, point current/fenced/absent, and negative TLS reads on the real signed-root mTLS listener; Java live Watch qualification open |
 | S15 | P1 | P5 | Domain assembly/host | E/W | `MetaSqlSessionStore` + `QueryRuntimeFactory` Meta-first selection; `QueryBootstrap.configureMetaSqlSessionStore` production caller missing; Meta-side execution owner/query journal admission not wired |
 
 S15 prerequisite evidence captured at `57c1b53ad8`: MetaServer `SourceAuthorityService` SQL
@@ -71,8 +71,8 @@ required before Coordinator membership can reach Ready.
 | S22 | P2 | P5 | Paimon native catalog | E | `paimon_head`; production chain not under Meta |
 | S23 | P2 | P5 | Lance native namespace | E | `lance_dataset_root` protocol model; no real chain |
 | S24 | P2 | P2/P5 | External/composite commit | E | transfer/archive proof models; real lost-ACK/concurrency E2E open |
-| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W | Production `PangrovaWorkerMain` installs `WorkerMetaMembershipAdapter` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration; wiring tests 18/18 pass. Live Rust server Worker register/restart still unverified; first-process `retiredIncarnations` intentionally fails closed |
-| S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; Coordinator discovery/registration still legacy; no 2-Coordinator live E2E |
+| S25 | P2 | P1/P5 | Worker registry/lease/telemetry | W/V | Production `PangrovaWorkerMain` installs `WorkerMetaMembershipAdapter` when `meta.client.host` is set; `WorkerHeartbeatBootstrap`/`WorkerBootstrapCleanup` use hard Register/Renew/Drain/Unregister without HTTP registration; wiring tests 18/18 pass. Live production listener `WorkerRegistryService` Register/MarkReady/Renew/Replace/Fence/Drain/Unregister proven by `registry_membership_qualification.rs` (1/1, 216.80s); Java-to-Rust worker registration, task authority, and restart predecessor still open |
+| S26 | P2 | P1/P5 | Active-Active/query owner | E/V | Rust `CoordinatorMembershipService` mounted; new `registry_membership_qualification.rs` proves live production listener Register -> catalog baseline -> Ready -> Renew -> Drain -> Retire -> Replace, exact receipt resolve, and stale-fence/permission denials over signed-root mTLS; Coordinator production wiring and 2-Coordinator live E2E still open |
 | S27 | P2 | P1/P4 | Global budgets/admission | E | scope budgets + runtime admissions; multi-node budget qualification open |
 | S28 | P2 | P1/P2 | TaskWindow/scope recovery | M/E | only protocol models; TaskWindow runtime not implemented |
 | S29 | P2 | P5/P6 | FILE/Stage lifecycle | E | stage/input-frame models; full runtime open |

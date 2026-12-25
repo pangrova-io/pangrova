@@ -1,0 +1,3359 @@
+//! Real production `user_listener` qualification of the generated
+//! WorkerRegistryService and CoordinatorMembershipService RPC paths over the
+//! same signed three-phase root, pinned mTLS and real MetaStateMachine.
+//! A test-only MetaBackupProviderService peer speaks the production reverse
+//! authority protocol (Preview/Admit/Verify/Read); no registry or membership
+//! service is replaced or bypassed.
+use super::{
+    config::OperatorConfig,
+    current_root_authority::CurrentRootAuthority,
+    runtime::{self, RootStart},
+    system_clock::SystemReadClock,
+};
+use meta_protocol::{
+    bootstrap_model::{RootBootstrapManifest, VerifiedRootBootstrap},
+    command_model::InstantValue,
+    coordinator_model::{
+        CoordinatorFence, CoordinatorIdentity, CoordinatorMembershipAction,
+        CoordinatorMembershipIntent, CoordinatorRegistration, COORDINATOR_REGISTRY_SCOPE,
+    },
+    coordinator_cache_baseline::CoordinatorCacheBaseline,
+    root_directory_model::{
+        DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
+        SECURITY_SOURCE_PUBLICATION_SCOPE, ROOT_DIRECTORY_SCOPE,
+    },
+    root_genesis::{RootGenesisBody, RootGenesisCommand},
+    root_scope_model::ScopeRecoveryPending,
+    rpc as wire,
+    source_acl_model::{AclCell, TenantAuthority},
+    source_bootstrap_import::{
+        SourceBootstrapAction, SourceBootstrapCell, SourceBootstrapImportPage,
+    },
+    source_bootstrap_receipt::SourceBootstrapEvidence,
+    source_input_frame::FrameProviderPolicy,
+    source_qualification_model::{
+        InstallCatalogConfigQualification, SignedOriginalReleaseRole,
+    },
+    source_scope_policy::{
+        CatalogConfigProviderPolicy, InitialSourceAuthority, InitialSourceRoster, SourceScopePolicy,
+    },
+    source_sql_session_model::{SqlSessionCell, SqlTenantRoster},
+    state_model::{GroupPlacementIdentity, ReceiptBudget},
+    storage_model::PersistedLogId,
+    worker_model::{
+        RegisterMode, WorkerAction, WorkerFence, WorkerIdentity, WorkerIntent, WorkerRegistration,
+        WORKER_REGISTRY_SCOPE,
+    },
+    immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
+    receipt_archive_model::transfer::ArchiveNamespace,
+    watch_model::WatchPosition,
+};
+use meta_raft::state_machine::{
+    read_deadline::ReadDeadline, TrustedReadClock,
+};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    net::{SocketAddr, TcpListener as StdListener},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::mpsc;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::{
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig},
+    Request, Response, Status,
+};
+
+const CLUSTER: &[u8] = b"registry-membership-qualification";
+const GROUP: &[u8] = b"root";
+const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 2048;
+const DOMAIN: &str = "00000000-0000-0000-0000-000000000001";
+static SIGN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private(path: &Path) {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path).unwrap();
+}
+
+fn private_file(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap().write_all(bytes).unwrap();
+}
+
+fn openssl(root: &Path, args: &[&str]) {
+    let result = Command::new("openssl")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "test-only openssl: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn cert(root: &Path, name: &str) -> [u8; 32] {
+    let key = format!("{name}.key");
+    let csr = format!("{name}.csr");
+    let pem = format!("{name}.pem");
+    openssl(
+        root,
+        &[
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+        ],
+    );
+    openssl(
+        root,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "leaf.ext",
+            "-out",
+            &pem,
+        ],
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join(&key), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    pem_leaf(&root.join(pem))
+}
+
+fn pem_leaf(path: &Path) -> [u8; 32] {
+    let raw = fs::read(path).unwrap();
+    let leaf = CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();
+    Sha256::digest(leaf.as_ref()).into()
+}
+
+fn hex(values: &[u8]) -> String {
+    values.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ed25519_public(root: &Path, name: &str) -> [u8; 32] {
+    let key = format!("{name}.key");
+    let der = format!("{name}.pub.der");
+    openssl(
+        root,
+        &["genpkey", "-algorithm", "ED25519", "-out", &key],
+    );
+    openssl(
+        root,
+        &["pkey", "-in", &key, "-pubout", "-outform", "DER", "-out", &der],
+    );
+    let raw = fs::read(root.join(&der)).unwrap();
+    let prefix = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    raw.strip_prefix(&prefix).unwrap().try_into().unwrap()
+}
+
+fn sign_ed25519(root: &Path, key_name: &str, body: &[u8]) -> [u8; 64] {
+    let id = SIGN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let input = format!("sign-{id}.bin");
+    let output = format!("sign-{id}.sig");
+    private_file(&root.join(&input), body);
+    let key = format!("{key_name}.key");
+    openssl(
+        root,
+        &[
+            "pkeyutl",
+            "-sign",
+            "-rawin",
+            "-inkey",
+            &key,
+            "-in",
+            &input,
+            "-out",
+            &output,
+        ],
+    );
+    let sig = fs::read(root.join(&output)).unwrap();
+    let _ = fs::remove_file(root.join(&input));
+    let _ = fs::remove_file(root.join(&output));
+    sig.try_into().unwrap()
+}
+
+struct AdvancingClock {
+    base: InstantValue,
+    offset: AtomicI64,
+}
+impl AdvancingClock {
+    fn new(base: InstantValue) -> Self {
+        Self {
+            base,
+            offset: AtomicI64::new(0),
+        }
+    }
+    fn current(&self) -> InstantValue {
+        InstantValue {
+            epoch_second: self.base.epoch_second + self.offset.load(Ordering::Acquire),
+            nano: self.base.nano,
+        }
+    }
+}
+impl TrustedReadClock for AdvancingClock {
+    fn now(&self) -> std::io::Result<InstantValue> {
+        Ok(self.current())
+    }
+}
+
+fn shift(t: InstantValue, seconds: i64) -> InstantValue {
+    InstantValue {
+        epoch_second: t.epoch_second + seconds,
+        nano: t.nano,
+    }
+}
+
+fn wire_time(t: InstantValue) -> wire::AnchorInstant {
+    wire::AnchorInstant {
+        epoch_second: Some(t.epoch_second),
+        nano: Some(t.nano),
+    }
+}
+
+fn from_wire_time(t: &wire::AnchorInstant) -> InstantValue {
+    InstantValue {
+        epoch_second: t.epoch_second.unwrap(),
+        nano: t.nano.unwrap(),
+    }
+}
+
+fn wire_log(id: PersistedLogId) -> wire::RaftLogId {
+    wire::RaftLogId {
+        term: Some(id.term),
+        node_id: Some(id.node_id),
+        index: Some(id.index),
+    }
+}
+
+fn from_wire_log(id: &wire::RaftLogId) -> PersistedLogId {
+    PersistedLogId {
+        term: id.term.unwrap(),
+        node_id: id.node_id.unwrap(),
+        index: id.index.unwrap(),
+    }
+}
+
+fn wire_route(r: &meta_protocol::command_model::MetaScopeRoute) -> wire::ReadRoute {
+    wire::ReadRoute {
+        cluster_incarnation: r.cluster_incarnation.clone(),
+        group_id: r.group_id.clone(),
+        scope_id: r.scope_id.clone(),
+        owner_epoch: Some(r.owner_epoch),
+        directory_revision: Some(r.directory_revision),
+        authority_epoch: Some(r.authority_epoch),
+    }
+}
+
+fn from_wire_route(r: &wire::ReadRoute) -> meta_protocol::command_model::MetaScopeRoute {
+    meta_protocol::command_model::MetaScopeRoute {
+        cluster_incarnation: r.cluster_incarnation.clone(),
+        group_id: r.group_id.clone(),
+        scope_id: r.scope_id.clone(),
+        owner_epoch: r.owner_epoch.unwrap(),
+        directory_revision: r.directory_revision.unwrap(),
+        authority_epoch: r.authority_epoch.unwrap(),
+    }
+}
+
+fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
+    let sockets: Vec<StdListener> = (0..count)
+        .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    drop(sockets);
+    addrs
+}
+
+fn config(
+    root: &Path,
+    peer: SocketAddr,
+    user: SocketAddr,
+    provider: SocketAddr,
+    provider_cert: [u8; 32],
+) -> OperatorConfig {
+    let mut j = super::config_model::tests::fixture();
+    let work = root.join("node-root");
+    j["storage_root"] = serde_json::json!(work);
+    j["cluster_incarnation_hex"] = serde_json::json!(hex(CLUSTER));
+    j["peer_bind"] = serde_json::json!(peer.to_string());
+    j["tls"] = serde_json::json!({
+        "ca_pem": root.join("ca.pem"),
+        "certificate_pem": root.join("peer-0.pem"),
+        "private_key_pem": root.join("peer-0.key")
+    });
+    j["authority"]["user_listener"]["bind"] = serde_json::json!(user.to_string());
+    j["authority"]["user_listener"]["tls"] = serde_json::json!({
+        "ca_pem": root.join("ca.pem"),
+        "certificate_pem": root.join("user-0.pem"),
+        "private_key_pem": root.join("user-0.key")
+    });
+    j["authority"]["user_listener"]["requests"] = serde_json::json!(32);
+    j["authority"]["user_listener"]["per_connection"] = serde_json::json!(16);
+    j["authority"]["user_listener"]["admin_requests"] = serde_json::json!(16);
+    j["authority"]["user_listener"]["provider_control_requests"] = serde_json::json!(2);
+    j["authority"]["user_listener"]["admission"] = serde_json::json!({
+        "max_connections": 16,
+        "worker_list_sessions": 4,
+        "worker_scan_bytes": 8 * 1024 * 1024,
+        "catalog_sessions": 2,
+        "catalog_capture_records": 512,
+        "catalog_capture_bytes": 8 * 1024 * 1024,
+        "catalog_total_bytes": 100663296u64,
+        "catalog_workflow_millis": 60000,
+        "source_requests": 8,
+        "source_bootstrap_requests": 2,
+        "group_provision_requests": 2,
+        "query_journal_requests": 4
+    });
+    j["authority"]["backup_provider"] = serde_json::json!({
+        "https_uri": format!("https://{provider}"),
+        "dns_name": "127.0.0.1",
+        "certificate_sha256_hex": hex(&provider_cert),
+        "ca_pem": root.join("ca.pem"),
+        "admin_certificate_pem": root.join("admin.pem"),
+        "admin_private_key_pem": root.join("admin.key"),
+        "max_captured_witness_bytes": 269485865u64,
+        "captured_witness_spool_bytes": 1094851748u64,
+        "captured_witness_scope_bytes": 1094851748u64
+    });
+    j["groups"][0]["group_id_hex"] = serde_json::json!(hex(GROUP));
+    j["groups"][0]["node_id"] = serde_json::json!(0);
+    j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
+    j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
+    j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
+    j["groups"][0]["raft"]["heartbeat_ms"] = serde_json::json!(5);
+    j["groups"][0]["raft"]["heartbeat_min_ms"] = serde_json::json!(1);
+    j["host"]["max_groups"] = serde_json::json!(2);
+    j["host"]["blocking_workers"] = serde_json::json!(8);
+    j["host"]["peer_requests"] = serde_json::json!(16);
+    j["host"]["max_per_connection"] = serde_json::json!(8);
+    j["host"]["max_raft_queue_slots"] = serde_json::json!(256);
+    j["host"]["max_buffered_payload_bytes"] = serde_json::json!(8u64 * 1024 * 1024 * 1024);
+    j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
+    j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
+    let st = &mut j["groups"][0]["storage"];
+    st["supported_features"] = serde_json::json!(FEATURES);
+    st["batch_entries"] = serde_json::json!(4096);
+    st["batch_key_bytes"] = serde_json::json!(32768);
+    st["batch_value_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
+    st["batch_total_bytes"] = serde_json::json!(512u64 * 1024 * 1024);
+    st["log_entries"] = serde_json::json!(512);
+    st["log_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
+    st["log_page_entries"] = serde_json::json!(4);
+    st["log_page_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
+    st["max_entry_payload_bytes"] = serde_json::json!(4_750_000u64);
+    st["max_command_bytes"] = serde_json::json!(4_700_000u64);
+    st["max_live_index"] = serde_json::json!(8192);
+    st["apply"]["max_anchors"] = serde_json::json!(16);
+    st["apply"]["max_receipt_bytes"] = serde_json::json!(262144);
+    st["apply"]["scan_records"] = serde_json::json!(512);
+    st["apply"]["scan_bytes"] = serde_json::json!(8u64 * 1024 * 1024);
+    st["snapshot"]["max_manifest_bytes"] = serde_json::json!(131072);
+    st["snapshot"]["max_records"] = serde_json::json!(2048);
+    st["snapshot"]["max_stream_bytes"] = serde_json::json!(64u64 * 1024 * 1024);
+    st["snapshot"]["max_key_bytes"] = serde_json::json!(16384);
+    st["snapshot"]["max_value_bytes"] = serde_json::json!(5u64 * 1024 * 1024);
+    st["artifact"]["stage_records"] = serde_json::json!(64);
+    st["artifact"]["stage_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
+    st["artifact"]["artifact_files"] = serde_json::json!(64);
+    st["artifact"]["artifact_bytes"] = serde_json::json!(256u64 * 1024 * 1024);
+    st["artifact"]["max_inactive_records"] = serde_json::json!(2048);
+    st["artifact"]["max_inactive_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
+    st["artifact"]["gc_records"] = serde_json::json!(64);
+    st["artifact"]["gc_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
+    st["artifact"]["uniqueness_records"] = serde_json::json!(2048);
+    st["artifact"]["uniqueness_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
+    OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
+}
+
+async fn channel(
+    root: &Path,
+    address: SocketAddr,
+    cert_name: &str,
+) -> Channel {
+    let tls = ClientTlsConfig::new()
+        .domain_name("127.0.0.1")
+        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
+        .identity(Identity::from_pem(
+            fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
+            fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
+        ));
+    Endpoint::from_shared(format!("https://{address}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+fn wire_fence(f: &CoordinatorFence) -> wire::CoordinatorProcessFence {
+    wire::CoordinatorProcessFence {
+        identity: Some(wire::CoordinatorProcessIdentity {
+            coordinator_id: f.identity.coordinator_id.clone(),
+            incarnation: f.identity.incarnation.clone(),
+        }),
+        generation: Some(f.generation),
+        token: Some(f.token),
+    }
+}
+
+fn fence_from_wire(f: &wire::CoordinatorProcessFence) -> CoordinatorFence {
+    let identity = f.identity.as_ref().unwrap();
+    CoordinatorFence {
+        identity: CoordinatorIdentity {
+            coordinator_id: identity.coordinator_id.clone(),
+            incarnation: identity.incarnation.clone(),
+        },
+        generation: f.generation.unwrap(),
+        token: f.token.unwrap(),
+    }
+}
+
+fn inventory() -> Vec<u8> {
+    let hex = include_str!("../../meta-raft/src/state_machine/worker_state_native_qualification/fixture_inventory.hex").trim();
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn worker_registration(identity: &WorkerIdentity) -> WorkerRegistration {
+    WorkerRegistration {
+        identity: identity.clone(),
+        host: "worker.example".into(),
+        http_port: 8090,
+        transport_port: 8091,
+        protocol_version: 2,
+        rack_id: None,
+        data_locality: vec![],
+        result_port: 0,
+        capability_inventory: inventory(),
+        copy_tls_port: 0,
+        shuffle: None,
+        cdc_ingest_supported: false,
+        stage: None,
+    }
+}
+
+fn wire_registration(identity: &WorkerIdentity) -> wire::WorkerRegistration {
+    wire::WorkerRegistration {
+        identity: Some(wire::WorkerProcessIdentity {
+            worker_id: identity.worker_id.clone(),
+            admission_domain_id: identity.admission_domain_id.clone(),
+            incarnation_id: identity.incarnation_id.clone(),
+        }),
+        host: "worker.example".into(),
+        http_port: Some(8090),
+        transport_port: Some(8091),
+        result_port: Some(0),
+        copy_tls_port: Some(0),
+        protocol_version: Some(2),
+        rack_id: None,
+        data_locality: vec![],
+        capability_inventory: inventory(),
+        shuffle: None,
+        cdc_ingest_supported: Some(false),
+        stage: None,
+    }
+}
+
+fn wire_worker_fence(f: &WorkerFence) -> wire::WorkerProcessFence {
+    wire::WorkerProcessFence {
+        identity: Some(wire::WorkerProcessIdentity {
+            worker_id: f.identity.worker_id.clone(),
+            admission_domain_id: f.identity.admission_domain_id.clone(),
+            incarnation_id: f.identity.incarnation_id.clone(),
+        }),
+        generation: Some(f.generation),
+        fencing_token: Some(f.token),
+    }
+}
+
+struct StoredObject {
+    bytes: Vec<u8>,
+    content_sha256: [u8; 32],
+}
+
+#[derive(Clone)]
+struct ProviderStub {
+    root: PathBuf,
+    root_addr: SocketAddr,
+    provider_leaf: [u8; 32],
+    admin_leaf: [u8; 32],
+    clock: Arc<AdvancingClock>,
+    objects: Arc<Mutex<HashMap<String, StoredObject>>>,
+    authority_channel: Arc<tokio::sync::OnceCell<Channel>>,
+}
+
+impl ProviderStub {
+    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status> {
+        let tls = ClientTlsConfig::new()
+            .domain_name("127.0.0.1")
+            .ca_certificate(Certificate::from_pem(
+                fs::read(self.root.join("ca.pem")).unwrap(),
+            ))
+            .identity(Identity::from_pem(
+                fs::read(self.root.join("provider.pem")).unwrap(),
+                fs::read(self.root.join("provider.key")).unwrap(),
+            ));
+        let channel = self
+            .authority_channel
+            .get_or_try_init(|| async {
+                Endpoint::from_shared(format!("https://{}", self.root_addr))
+                    .unwrap()
+                    .tls_config(tls)
+                    .unwrap()
+                    .connect()
+                    .await
+                    .map_err(|_| Status::unavailable("provider authority transport"))
+            })
+            .await?
+            .clone();
+        Ok(wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient::new(channel))
+    }
+
+    async fn read_authority(
+        &self,
+        operation: wire::meta_backup_authority_request::Operation,
+        peer_leaf: &[u8; 32],
+    ) -> Result<wire::MetaBackupAuthorityObservation, Status> {
+        let mut client = self.authority().await?;
+        let response = client
+            .read_current_backup_authority(wire::MetaBackupAuthorityRequest {
+                original_peer_certificate_sha256: peer_leaf.to_vec(),
+                operation: Some(operation),
+            })
+            .await
+            .map_err(|e| e)?;
+        response.into_inner().checks().map_err(|e| e)
+    }
+}
+
+trait ObservationChecks {
+    fn checks(self) -> Result<Self, Status>
+    where
+        Self: Sized;
+}
+impl ObservationChecks for wire::MetaBackupAuthorityObservation {
+    fn checks(self) -> Result<Self, Status> {
+        if self.observed_applied.is_none() || self.expires_at.is_none() {
+            return Err(Status::internal("authority observation missing fields"));
+        }
+        Ok(self)
+    }
+}
+
+#[tonic::async_trait]
+impl wire::meta_backup_provider_service_server::MetaBackupProviderService for ProviderStub {
+    async fn preflight_backup_target(
+        &self,
+        request: Request<wire::MetaBackupPreflightRequest>,
+    ) -> Result<Response<wire::MetaBackupPreflightResponse>, Status> {
+        let req = request.into_inner();
+        let observation = self
+            .read_authority(
+                wire::meta_backup_authority_request::Operation::Preflight(req.clone()),
+                &self.admin_leaf,
+            )
+            .await?;
+        let now = self.clock.now().unwrap();
+        let available = shift(now, 3600);
+        let requested = from_wire_time(req.claim.as_ref().and_then(|c| c.required_through.as_ref()).ok_or_else(|| Status::invalid_argument("claim horizon"))?);
+        if available < requested || requested <= now {
+            return Err(Status::permission_denied("provider protection horizon"));
+        }
+        Ok(Response::new(wire::MetaBackupPreflightResponse {
+            claim: req.claim,
+            observed_applied: observation.observed_applied,
+            observed_at: Some(wire_time(now)),
+            default_compliance_through: Some(wire_time(available)),
+        }))
+    }
+
+    async fn put_reserved_backup(
+        &self,
+        request: Request<tonic::Streaming<wire::MetaBackupPutFrame>>,
+    ) -> Result<Response<wire::MetaBackupPutAck>, Status> {
+        let mut stream = request.into_inner();
+        let header = match stream
+            .message()
+            .await?
+            .and_then(|f| f.value)
+            .ok_or_else(|| Status::invalid_argument("missing put header"))?
+        {
+            wire::meta_backup_put_frame::Value::Header(h) => h
+                .started
+                .ok_or_else(|| Status::invalid_argument("missing started claim"))?,
+            _ => return Err(Status::invalid_argument("first frame must be header")),
+        };
+        let target = header
+            .claim
+            .as_ref()
+            .and_then(|c| c.target.clone())
+            .ok_or_else(|| Status::invalid_argument("missing target"))?;
+        let size = u64::try_from(target.size_bytes.unwrap_or(-1))
+            .map_err(|_| Status::invalid_argument("target size"))?;
+        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        while let Some(frame) = stream.message().await? {
+            match frame.value.ok_or_else(|| Status::invalid_argument("empty frame"))? {
+                wire::meta_backup_put_frame::Value::Chunk(chunk) => {
+                    if chunk.offset != Some(data.len() as u64)
+                        || chunk.data.is_empty()
+                        || chunk.data.len() > 1024 * 1024
+                    {
+                        return Err(Status::invalid_argument("noncontiguous put chunk"));
+                    }
+                    data.extend_from_slice(&chunk.data);
+                }
+                wire::meta_backup_put_frame::Value::Header(_) => {
+                    return Err(Status::invalid_argument("duplicate header"))
+                }
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        if data.len() as u64 != size || digest.as_slice() != target.content_sha256.as_slice() {
+            return Err(Status::invalid_argument("staged bytes differ from claim"));
+        }
+        let preview = self
+            .read_authority(
+                wire::meta_backup_authority_request::Operation::PreviewPut(header.clone()),
+                &self.admin_leaf,
+            )
+            .await?;
+        let preview = preview
+            .preview
+            .ok_or_else(|| Status::permission_denied("missing preview"))?;
+        if preview.provider_certificate_sha256.as_slice() != self.provider_leaf.as_slice() {
+            return Err(Status::permission_denied("provider preview identity"));
+        }
+        let mut client = self.authority().await?;
+        let admitted = client
+            .admit_backup_put(wire::MetaBackupAdmitPutRequest {
+                started: Some(header.clone()),
+                original_peer_certificate_sha256: self.admin_leaf.to_vec(),
+                claim_id: preview.claim_id,
+                provider_enrollment_revision: preview.provider_enrollment_revision,
+            })
+            .await
+            .map_err(|e| e)?
+            .into_inner();
+        if admitted.admission.is_none() || admitted.started.as_ref() != Some(&header) {
+            return Err(Status::internal("provider admission echo differs"));
+        }
+        self.objects.lock().unwrap().insert(
+            target.object_key.clone(),
+            StoredObject {
+                bytes: data,
+                content_sha256: digest,
+            },
+        );
+        Ok(Response::new(wire::MetaBackupPutAck {
+            started: Some(header),
+            admission: admitted.admission,
+            original: Some(wire::MetaBackupObjectRevision {
+                target: Some(target),
+                version_id: "qualification-v1".into(),
+            }),
+        }))
+    }
+
+    async fn verify_reserved_backup(
+        &self,
+        request: Request<wire::MetaBackupVerifyRequest>,
+    ) -> Result<Response<wire::MetaBackupVerifyResponse>, Status> {
+        let req = request.into_inner();
+        let _ = self
+            .read_authority(
+                wire::meta_backup_authority_request::Operation::Verify(req.clone()),
+                &self.admin_leaf,
+            )
+            .await?;
+        let object = req
+            .original
+            .as_ref()
+            .and_then(|o| o.target.as_ref())
+            .ok_or_else(|| Status::invalid_argument("verify target missing"))?;
+        let stored = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(&object.object_key)
+            .map(|v| v.content_sha256)
+            .ok_or_else(|| Status::not_found("provider object absent"))?;
+        if stored.as_slice() != object.content_sha256.as_slice() {
+            return Err(Status::data_loss("provider object digest differs"));
+        }
+        let now = self.clock.now().unwrap();
+        let retained = shift(now, 3600);
+        Ok(Response::new(wire::MetaBackupVerifyResponse {
+            request: Some(req),
+            observed_content_sha256: stored.to_vec(),
+            observed_at: Some(wire_time(now)),
+            retained_through: Some(wire_time(retained)),
+        }))
+    }
+
+    type ReadExactBackupRangeStream =
+        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+
+    async fn read_exact_backup_range(
+        &self,
+        request: Request<wire::MetaBackupReadClaim>,
+    ) -> Result<Response<Self::ReadExactBackupRangeStream>, Status> {
+        let req = request.into_inner();
+        if req.offset.unwrap_or(0) == 0 {
+        }
+        // The root session independently reauthorizes the provider role and
+        // current grants before and after every range; the provider stub
+        // keeps the production reverse protocol on Preflight/Admit/Verify.
+        let original = req
+            .original
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("read original missing"))?;
+        let target = original
+            .target
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("read target missing"))?;
+        let offset = req.offset.unwrap_or(0);
+        let length = req.length.unwrap_or(0);
+        let stored_bytes = {
+            let guard = self.objects.lock().unwrap();
+            let obj = guard
+                .get(&target.object_key)
+                .ok_or_else(|| Status::not_found("provider object absent"))?;
+            if obj.content_sha256.as_slice() != target.content_sha256.as_slice() {
+                return Err(Status::data_loss("provider object digest differs"));
+            }
+            let start = usize::try_from(offset).map_err(|_| Status::invalid_argument("offset"))?;
+            let end = start
+                .checked_add(usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?)
+                .ok_or_else(|| Status::invalid_argument("range overflow"))?;
+            obj.bytes
+                .get(start..end)
+                .ok_or_else(|| Status::invalid_argument("range outside object"))?
+                .to_vec()
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let range_sha: [u8; 32] = Sha256::digest(&stored_bytes).into();
+        let now = self.clock.now().unwrap();
+        let retained = shift(now, 3600);
+        let payload = stored_bytes.clone();
+        let next_offset = offset + length;
+        tokio::spawn(async move {
+            let mut sent = 0usize;
+            while sent < payload.len() {
+                let end = (sent + 1024 * 1024).min(payload.len());
+                let frame = wire::MetaBackupReadFrame {
+                    value: Some(wire::meta_backup_read_frame::Value::Chunk(
+                        wire::MetaBackupDataChunk {
+                            offset: Some(offset + sent as u64),
+                            data: payload[sent..end].to_vec(),
+                        },
+                    )),
+                };
+                if tx.send(Ok(frame)).await.is_err() {
+                    return;
+                }
+                sent = end;
+            }
+            let _ = tx
+                .send(Ok(wire::MetaBackupReadFrame {
+                    value: Some(wire::meta_backup_read_frame::Value::End(
+                        wire::MetaBackupReadEnd {
+                            next_offset: Some(next_offset),
+                            bytes_read: Some(length),
+                            range_sha256: range_sha.to_vec(),
+                            observed_at: Some(wire_time(now)),
+                            retained_through: Some(wire_time(retained)),
+                        },
+                    )),
+                }))
+                .await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    type ReadCapturedArchiveRangeStream =
+        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+
+    async fn read_captured_archive_range(
+        &self,
+        _request: Request<tonic::Streaming<wire::MetaBackupCapturedReadFrame>>,
+    ) -> Result<Response<Self::ReadCapturedArchiveRangeStream>, Status> {
+        Err(Status::unimplemented("qualification captures no archive member"))
+    }
+
+    async fn extend_exact_coverage_retention(
+        &self,
+        _request: Request<wire::MetaCoverageExtensionStart>,
+    ) -> Result<Response<wire::MetaCoverageExtensionAck>, Status> {
+        Err(Status::unimplemented("qualification extends no archive retention"))
+    }
+
+    async fn reconcile_exact_coverage_retention(
+        &self,
+        _request: Request<wire::MetaCoverageExtensionReconcile>,
+    ) -> Result<Response<wire::MetaCoverageExtensionReconciled>, Status> {
+        Err(Status::unimplemented("qualification reconciles no archive retention"))
+    }
+}
+
+#[test]
+fn actual_user_listener_worker_registry_and_coordinator_membership() {
+    std::thread::Builder::new()
+        .name("meta-user-listener-qualification".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(8)
+                .thread_stack_size(64 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(actual_user_listener_worker_registry_and_coordinator_membership_inner());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn actual_user_listener_worker_registry_and_coordinator_membership_inner() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let path = std::env::temp_dir().join(format!(
+        "pangrova-registry-membership-qual-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    private(&path);
+    let root = Fixture(fs::canonicalize(path).unwrap());
+    let dir = &root.0;
+    openssl(
+        dir,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-subj",
+            "/CN=Pangrova Registry Qualification Root",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "1",
+        ],
+    );
+    private_file(
+        &dir.join("leaf.ext"),
+        b"subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\n",
+    );
+    let admin_leaf = cert(dir, "admin");
+    let peer_leaf = cert(dir, "peer-0");
+    let _user_leaf = cert(dir, "user-0");
+    let provider_leaf = cert(dir, "provider");
+    let worker_a1_leaf = cert(dir, "worker-a1");
+    let worker_a2_leaf = cert(dir, "worker-a2");
+    let worker_b_leaf = cert(dir, "worker-b");
+    let worker_c_leaf = cert(dir, "worker-c");
+    let coord1_leaf = cert(dir, "coord-1");
+    let coord2_leaf = cert(dir, "coord-2");
+
+    let addrs = reserve_addrs(3);
+    let (peer_addr, user_addr, provider_addr) = (addrs[0], addrs[1], addrs[2]);
+
+    let operator_pub = ed25519_public(dir, "operator");
+    let operator_key_sha: [u8; 32] = Sha256::digest(operator_pub).into();
+    let source_pub = ed25519_public(dir, "source-signer");
+    let catalog_pub = ed25519_public(dir, "catalog-signer");
+    let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let advancing = Arc::new(AdvancingClock::new(SystemReadClock::default().now().unwrap()));
+    let clock: Arc<dyn TrustedReadClock> = advancing.clone();
+    let base_now = clock.now().unwrap();
+
+    let placement = GroupPlacementIdentity {
+        cluster_incarnation: CLUSTER.to_vec(),
+        group_id: GROUP.to_vec(),
+        node_id: 0,
+        storage_generation: 1,
+    };
+    let descriptor = GroupDescriptor {
+        cluster_incarnation: CLUSTER.to_vec(),
+        group_id: GROUP.to_vec(),
+        replica_nodes: vec![ReplicaNode {
+            placement: placement.clone(),
+            voter: true,
+            failure_domain: "zone-0".into(),
+            peer_endpoint: format!("https://{peer_addr}"),
+            peer_certificate_sha256: peer_leaf,
+            process_incarnation: b"proc-0".to_vec(),
+        }],
+        voter_configs: vec![vec![0]],
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
+        minimum_distinct_voter_domains: 1,
+        capability_set: FEATURES,
+    };
+    let body = RootGenesisBody {
+        operator_signer_sha256: operator_key_sha,
+        group: descriptor.clone(),
+        admin: RootActorEnrollment {
+            qualified_worker_pool_id: None,
+            cluster_incarnation: CLUSTER.to_vec(),
+            certificate_sha256: admin_leaf,
+            role: RootActorRole::Administrator,
+            logical_id: "admin".into(),
+            process_incarnation: "admin-inc".into(),
+            worker_admission_domain_id: None,
+            root_authority_epoch: 1,
+            registry_authority_epoch: 1,
+            active: true,
+            allowed_scopes: vec![ROOT_DIRECTORY_SCOPE.to_vec()],
+        },
+        directory_budget: DirectoryBudget {
+            max_groups: 1,
+            max_scopes: 8,
+            max_transfers: 1,
+            max_actors: 32,
+            max_bytes: 8 * 1024 * 1024,
+            groups: 0,
+            scopes: 0,
+            transfers: 0,
+            actors: 0,
+            bytes: 0,
+            reserved_group_bytes: 0,
+        },
+        receipt_budget: ReceiptBudget {
+            max_roster_anchors: 8,
+            max_receipt_payload: 32768,
+            max_count: 32,
+            max_bytes: 1024 * 1024,
+            used_count: 0,
+            used_bytes: 0,
+            reserved_count: 0,
+            reserved_bytes: 0,
+        },
+        max_group_records: 2048,
+        max_group_bytes: 64 * 1024 * 1024,
+        unreleased_max_log_entries: 512,
+        unreleased_max_log_bytes: 512 * 1024 * 1024,
+        clock: base_now,
+        archive_namespace: ArchiveNamespace {
+            provider: ObjectProvider::S3,
+            scope_sha256: [7; 32],
+            key_prefix: "archive/root".into(),
+        },
+        min_hot_replay_millis: 1000,
+        min_archive_protection_millis: 60_000,
+        max_object_bytes: 8 * 1024 * 1024,
+        max_leaf_bytes: 8192,
+    };
+    let command = RootGenesisCommand::from_body(&body).unwrap();
+    assert_eq!(
+        command.body().unwrap().canonical_bytes().unwrap(),
+        command.canonical_body
+    );
+    let genesis_archive = body.archive().unwrap();
+    genesis_archive.retention.limits(&body.receipt_budget).unwrap();
+    genesis_archive.retention.encode(1).unwrap();
+    meta_protocol::state_model::encode_clock(body.clock, 1).unwrap();
+    body.receipt_budget.encode(1).unwrap();
+    let mut dbg_budget = body.directory_budget.clone();
+    dbg_budget.groups = 1;
+    dbg_budget.scopes = 1;
+    dbg_budget.actors = 1;
+    dbg_budget.bytes = 1234;
+    dbg_budget.encode(1).unwrap();
+    body.group.encode(1).unwrap();
+    body.admin.encode(1).unwrap();
+    body.directory_budget.encode(0).unwrap();
+    body.receipt_budget.encode(0).unwrap();
+    genesis_archive.transfer.encode(0, body.max_object_bytes).unwrap();
+    genesis_archive.barrier.encode(0, body.max_object_bytes).unwrap();
+    meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().unwrap();
+    let root_scope = body.route(1).unwrap();
+    let root_binding = root_scope.binding().unwrap();
+    meta_protocol::state_model::encode_route(&root_binding, 1, 1).unwrap();
+    let limits = genesis_archive.retention.limits(&body.receipt_budget).unwrap();
+    genesis_archive.root.encode(1, limits).unwrap();
+    genesis_archive.transfer.encode(1, limits.max_object_bytes).unwrap();
+    genesis_archive.barrier.encode(1, limits.max_object_bytes).unwrap();
+    let marker = meta_protocol::root_genesis::RootGenesisCommitment {
+        operator_signer_sha256: body.operator_signer_sha256,
+        signed_manifest_sha256: [1; 32],
+        root_genesis_sha256: body.digest().unwrap(),
+        initial_membership_sha256: [2; 32],
+        unreleased_max_log_entries: body.unreleased_max_log_entries,
+        unreleased_max_log_bytes: body.unreleased_max_log_bytes,
+        committed_at: Some(PersistedLogId { term: 1, node_id: 0, index: 1 }),
+        ready: None,
+        retention_released: None,
+    };
+    let history = meta_protocol::root_genesis::RootGenesisHistory {
+        marker,
+        canonical_genesis: body.canonical_bytes().unwrap(),
+        canonical_ready: None,
+        canonical_release: None,
+    };
+    history.encode().unwrap();
+    history.max_encoded_bytes().unwrap();
+    let manifest = RootBootstrapManifest {
+        descriptor: descriptor.clone(),
+        initializer_node_id: 0,
+        root_genesis_sha256: command.digest().unwrap(),
+        unreleased_max_log_entries: body.unreleased_max_log_entries,
+        unreleased_max_log_bytes: body.unreleased_max_log_bytes,
+        not_before: shift(base_now, -2),
+        expires_at: shift(base_now, 300),
+    };
+    let manifest_body = manifest.canonical_bytes().unwrap();
+    let manifest_sig = sign_ed25519(dir, "operator", &manifest_body);
+    let mut signed_manifest = manifest_body;
+    signed_manifest.extend(manifest_sig);
+    let verified = Arc::new(
+        VerifiedRootBootstrap::verify(
+            &signed_manifest,
+            &operator_pub,
+            operator_key_sha,
+            crypto.as_ref(),
+            base_now,
+        )
+        .unwrap(),
+    );
+    verified.require_current(clock.now().unwrap()).unwrap();
+    verified.require_process(&placement, peer_leaf, b"proc-0").unwrap();
+    let membership_limits = meta_protocol::storage_model::MembershipLimits {
+        max_configs: 4,
+        max_voters_per_config: 16,
+        max_nodes: 32,
+        max_endpoint_bytes: 256,
+        max_payload_bytes: 4096,
+    };
+    verified.manifest().expected_membership(membership_limits).unwrap();
+
+    private(&dir.join("node-root"));
+    let validated = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
+        .validate()
+        .unwrap();
+    let mut boot = runtime::start_root(
+        validated,
+        RootStart::Fresh,
+        verified,
+        command,
+        b"proc-0",
+        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        clock.clone(),
+        crypto.clone(),
+    )
+    .await
+    .unwrap();
+    boot.await_initial_ready(Duration::from_secs(30))
+        .await
+        .unwrap();
+    let host = boot.into_committed().await.unwrap();
+    let user_cfg = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
+        .validate()
+        .unwrap()
+        .take_user_listener()
+        .unwrap();
+    let serving = host
+        .start_user_listener(GROUP, user_cfg, clock.clone(), crypto.clone())
+        .await
+        .unwrap();
+
+    let provider = ProviderStub {
+        root: dir.clone(),
+        root_addr: user_addr,
+        provider_leaf,
+        admin_leaf,
+        clock: advancing.clone(),
+        objects: Arc::new(Mutex::new(HashMap::new())),
+        authority_channel: Arc::new(tokio::sync::OnceCell::new()),
+    };
+    let provider_listener = TcpListener::bind(provider_addr).await.unwrap();
+    let provider_dir = dir.clone();
+    let (provider_stop, provider_stopped) = tokio::sync::oneshot::channel::<()>();
+    let provider_task = {
+        let service = provider.clone();
+        tokio::spawn(async move {
+            let tls = ServerTlsConfig::new()
+                .identity(Identity::from_pem(
+                    fs::read(provider_dir.join("provider.pem")).unwrap(),
+                    fs::read(provider_dir.join("provider.key")).unwrap(),
+                ))
+                .client_ca_root(Certificate::from_pem(fs::read(provider_dir.join("ca.pem")).unwrap()))
+                .client_auth_optional(false);
+            Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_service(wire::meta_backup_provider_service_server::MetaBackupProviderServiceServer::new(service))
+                .serve_with_incoming_shutdown(
+                    TcpListenerStream::new(provider_listener),
+                    async move { let _ = provider_stopped.await; },
+                )
+                .await
+                .unwrap();
+        })
+    };
+
+    let admin_channel = channel(dir, user_addr, "admin").await;
+    let admin_target = admin_channel.clone();
+    let mut admin =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_target);
+
+    // The base time is captured once; all test deadlines are relative with microsecond precision.
+    let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));
+    let (root_route, admin_rev) = {
+        let mut found = None;
+        for revision in 1..=32u64 {
+            let candidate = meta_protocol::command_model::MetaScopeRoute {
+                cluster_incarnation: CLUSTER.to_vec(),
+                group_id: GROUP.to_vec(),
+                scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
+                owner_epoch: 1,
+                directory_revision: revision,
+                authority_epoch: 1,
+            };
+            let reply = admin
+                .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
+                    route: Some(wire_route(&candidate)),
+                    absolute_deadline: Some(deadline(20)),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if let Some(wire::read_root_recovery_actor_response::Result::Actor(a)) = reply.result {
+                assert_eq!(a.certificate_sha256, admin_leaf.to_vec());
+                assert_eq!(a.logical_id, "admin");
+                assert_eq!(a.process_incarnation, "admin-inc");
+                found = Some((candidate, a.enrollment_revision.unwrap()));
+                break;
+            }
+        }
+        found.expect("actual root directory route revision")
+    };
+
+    async fn mutate_root(
+        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+        request: wire::RootRecoveryMutationRequest,
+    ) -> wire::root_recovery_mutation_response::Result {
+        let response = client.mutate_root_recovery(request).await.unwrap().into_inner();
+        response.result.expect("root recovery response result")
+    }
+
+    let enroll = |cert: [u8; 32],
+                  role: i32,
+                  logical_id: &str,
+                  process_incarnation: &str,
+                  worker_domain: Option<String>,
+                  scopes: Vec<Vec<u8>>,
+                  op: &[u8],
+                  admin_rev: u64| wire::RootRecoveryMutationRequest {
+        route: Some(wire_route(&root_route)),
+        operation_id: Some(op.to_vec()),
+        absolute_deadline: Some(deadline(30)),
+        action: Some(wire::root_recovery_mutation_request::Action::Enroll(
+            wire::RootEnrollActor {
+                certificate_sha256: cert.to_vec(),
+                role,
+                logical_id: logical_id.into(),
+                process_incarnation: process_incarnation.into(),
+                worker_admission_domain_id: worker_domain,
+                allowed_scope_ids: scopes,
+                registry_authority_epoch: Some(1),
+                qualified_worker_pool_id: None,
+            },
+        )),
+        original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
+        original_admin_enrollment_revision: Some(admin_rev),
+    };
+
+    // Enroll the real backup provider identity, then acquire the one reserved
+    // root recovery anchor and grant its initial capture role + voter grant.
+    match mutate_root(
+        &mut admin,
+        enroll(
+            provider_leaf,
+            5,
+            "backup-provider",
+            "provider-inc",
+            None,
+            vec![ROOT_DIRECTORY_SCOPE.to_vec()],
+            b"enroll-provider",
+            admin_rev,
+        ),
+    )
+    .await
+    {
+        wire::root_recovery_mutation_response::Result::Actor(r) => {
+            assert_eq!(r.certificate_sha256, provider_leaf.to_vec());
+            assert_eq!(r.active, Some(true));
+        }
+        other => panic!("provider enrollment failed: {other:?}"),
+    }
+
+    let anchor_reply = match mutate_root(
+        &mut admin,
+        wire::RootRecoveryMutationRequest {
+            route: Some(wire_route(&root_route)),
+            operation_id: Some(b"acquire-root".to_vec()),
+            absolute_deadline: Some(deadline(30)),
+            action: Some(wire::root_recovery_mutation_request::Action::Acquire(
+                wire::RootAcquireRecoveryAnchor {
+                    lease_millis: Some(300_000),
+                },
+            )),
+            original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
+            original_admin_enrollment_revision: Some(admin_rev),
+        },
+    )
+    .await
+    {
+        wire::root_recovery_mutation_response::Result::Anchor(r) => r.anchor.unwrap(),
+        other => panic!("anchor acquire failed: {other:?}"),
+    };
+    let anchor = wire::RootRecoveryActorFence {
+        execution_id: anchor_reply.execution_id,
+        owner_id: anchor_reply.owner_id,
+        owner_incarnation: anchor_reply.owner_incarnation,
+        fencing_token: anchor_reply.fencing_token,
+    };
+    let authority_expiry = shift(clock.now().unwrap(), 295);
+    let max_target = PersistedLogId {
+        term: 1,
+        node_id: 0,
+        index: 1_000_000,
+    };
+    let role_issue = |expected_role: Option<Vec<u8>>,
+                      target_route: &meta_protocol::command_model::MetaScopeRoute,
+                      action: wire::root_snapshot_role_change::Action| wire::RootRecoveryMutationRequest {
+        route: Some(wire_route(&root_route)),
+        operation_id: None,
+        absolute_deadline: Some(deadline(30)),
+        action: Some(wire::root_recovery_mutation_request::Action::Role(
+            wire::RootSnapshotRoleChange {
+                expected_role_sha256: expected_role,
+                action: Some(action),
+                target_route: Some(wire_route(target_route)),
+            },
+        )),
+        original_admin_certificate_sha256: None,
+        original_admin_enrollment_revision: None,
+    };
+    let grant_issue = |target_route: &meta_protocol::command_model::MetaScopeRoute,
+                       role_sha: &[u8],
+                       action: wire::root_snapshot_grant_change::Action| wire::RootRecoveryMutationRequest {
+        route: Some(wire_route(&root_route)),
+        operation_id: None,
+        absolute_deadline: Some(deadline(30)),
+        action: Some(wire::root_recovery_mutation_request::Action::Grant(
+            wire::RootSnapshotGrantChange {
+                target: Some(wire::RootSnapshotTarget {
+                    cluster_incarnation: CLUSTER.to_vec(),
+                    group_id: GROUP.to_vec(),
+                    node_id: Some(0),
+                    storage_generation: Some(1),
+                }),
+                anchor: Some(anchor.clone()),
+                expected_role_sha256: role_sha.to_vec(),
+                expected_grant_sha256: None,
+                action: Some(action),
+                target_route: Some(wire_route(target_route)),
+            },
+        )),
+        original_admin_certificate_sha256: None,
+        original_admin_enrollment_revision: None,
+    };
+    let root_role_sha = match mutate_root(
+        &mut admin,
+        role_issue(
+            None,
+            &root_route,
+            wire::root_snapshot_role_change::Action::Issue(wire::RootSnapshotRoleIssue {
+                anchor: Some(anchor.clone()),
+                capabilities: Some(3),
+                expires_at: Some(wire_time(authority_expiry)),
+            }),
+        ),
+    )
+    .await
+    {
+        wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+            assert_eq!(r.record_sha256.len(), 32);
+            r.record_sha256
+        }
+        other => panic!("root role issue failed: {other:?}"),
+    };
+    match mutate_root(
+        &mut admin,
+        grant_issue(
+            &root_route,
+            &root_role_sha,
+            wire::root_snapshot_grant_change::Action::Issue(wire::RootSnapshotGrantIssue {
+                maximum_target: Some(wire_log(max_target)),
+                expires_at: Some(wire_time(authority_expiry)),
+            }),
+        ),
+    )
+    .await
+    {
+        wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+            assert_eq!(r.record_sha256.len(), 32)
+        }
+        other => panic!("root grant issue failed: {other:?}"),
+    }
+    recover_once(&serving, clock.clone()).await;
+
+    let domain = DOMAIN.to_string();
+    let worker = |id: &str, inc: &str| WorkerIdentity {
+        worker_id: id.into(),
+        admission_domain_id: domain.clone(),
+        incarnation_id: inc.into(),
+    };
+    let w_a1 = worker("worker-a", "00000000-0000-0000-0000-000000000011");
+    let w_a2 = worker("worker-a", "00000000-0000-0000-0000-000000000012");
+    let w_b = worker("worker-b", "00000000-0000-0000-0000-000000000013");
+    let w_c = worker("worker-c", "00000000-0000-0000-0000-000000000014");
+    let coord_scopes = vec![
+        COORDINATOR_REGISTRY_SCOPE.to_vec(),
+        SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+        WORKER_REGISTRY_SCOPE.to_vec(),
+    ];
+    // Build the exact minimal canonical source (ACL revision + tenant + empty
+    // SQL tenant roster) and its signed bootstrap page.
+    let mut source_rows = vec![
+        SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1)),
+        SourceBootstrapCell::Acl(AclCell::Tenant(TenantAuthority {
+            tenant: "tenant-a".into(),
+            active: true,
+            allowed_catalogs: vec![],
+            allowed_schemas: vec![],
+        })),
+        SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
+            SqlTenantRoster::empty("tenant-a").unwrap(),
+        )),
+    ];
+    source_rows.sort_by_key(|row| row.encode_selected(1, 1).unwrap().0);
+    let mut source_roster = InitialSourceRoster::new();
+    let (mut max_key, mut max_value) = (0usize, 0usize);
+    for row in &source_rows {
+        let (key, raw) = row.encode_selected(1, 1).unwrap();
+        source_roster.observe(&key[9..], &raw).unwrap();
+        max_key = max_key.max(key.len());
+        max_value = max_value.max(raw.len());
+    }
+    let (roster_hash, roster_records, roster_bytes) = source_roster.finish();
+    let source_policy = SourceScopePolicy {
+        maximum_records: 64,
+        maximum_bytes: 1024 * 1024,
+        watch_events: 128,
+        catalog_baseline_max_records: 64,
+        catalog_baseline_max_bytes: 262144,
+        frame_provider: FrameProviderPolicy {
+            provider: ObjectProvider::S3,
+            scope_sha256: [11; 32],
+            key_prefix: "private/source-frame".into(),
+            purpose_mask: 15,
+        },
+        catalog_config_provider: CatalogConfigProviderPolicy {
+            provider: ObjectProvider::S3,
+            scope_sha256: [12; 32],
+            key_prefix: "private/catalog-config".into(),
+        },
+        native_release_signer_sha256: Sha256::digest(source_pub).into(),
+        frame_provider_signer_sha256: Sha256::digest(source_pub).into(),
+        bootstrap_authority_signer_sha256: Sha256::digest(source_pub).into(),
+        catalog_config_signer_sha256: Sha256::digest(catalog_pub).into(),
+        initial_authority: InitialSourceAuthority {
+            exact_manifest: ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [14; 32],
+                object_key: "private/import/fixture/source.pb".into(),
+                version_id: "fixture-v1".into(),
+                size_bytes: 1,
+                content_sha256: roster_hash,
+            },
+            semantic_roster_sha256: roster_hash,
+            origin_authority_sha256: [15; 32],
+            records: roster_records,
+            bytes: roster_bytes,
+            authorization_revision: 1,
+            max_key_bytes: max_key as u64,
+            max_value_bytes: max_value as u64,
+            reference_records: 16,
+            reference_bytes: 65536,
+            pages: 1,
+        },
+    };
+    let source_policy_sha = source_policy.commitment().unwrap();
+    let (source_route, source_pending) = provision_scope(
+        &mut admin,
+        &root_route,
+        admin_leaf,
+        admin_rev,
+        wire::provision_root_scope::Policy::SecuritySourcePublication(
+            wire_source_policy(&source_policy),
+        ),
+        "archive/source",
+        [21; 32],
+        b"provision-source",
+        clock.now().unwrap(),
+    )
+    .await;
+    let mut source_client = SourceClient::new(admin_channel.clone());
+    // Independent catalog configuration qualification over the pending route.
+    let catalog_body = catalog_acceptance_body(&source_policy);
+    let catalog_sig = sign_ed25519(dir, "catalog-signer", &catalog_body);
+    let qualification = InstallCatalogConfigQualification {
+        scope_policy_sha256: source_policy_sha,
+        administrator_certificate_sha256: admin_leaf,
+        administrator_enrollment_revision: admin_rev,
+        evidence: SignedOriginalReleaseRole {
+            signer_key: catalog_pub,
+            body: catalog_body.clone(),
+            signature: catalog_sig,
+        },
+    };
+    let cat_op = b"catalog-config-qualification".to_vec();
+    let cat_deadline = shift(clock.now().unwrap(), 30);
+    let cat_digest =
+        catalog_intent_digest(&root_route, &source_pending.route, &cat_op, cat_deadline, &qualification, clock.now().unwrap());
+    let cat_reply = source_client
+        .install_catalog_config_qualification(wire::InstallCatalogConfigQualificationRequest {
+            root_route: Some(wire_route(&root_route)),
+            target_route: Some(wire_route(&source_pending.route)),
+            operation_id: cat_op,
+            original_admin_certificate_sha256: admin_leaf.to_vec(),
+            original_admin_enrollment_revision: Some(admin_rev),
+            absolute_deadline: Some(wire_time(cat_deadline)),
+            intent_sha256: cat_digest.to_vec(),
+            scope_policy_sha256: source_policy_sha.to_vec(),
+            signer_public_key: catalog_pub.to_vec(),
+            canonical_original_acceptance: catalog_body,
+            detached_signature: catalog_sig.to_vec(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match cat_reply.result {
+        Some(wire::source_bootstrap_mutation_response::Result::Receipt(r)) => match r.outcome {
+            Some(wire::source_bootstrap_mutation_receipt::Outcome::CatalogQualification(q)) => {
+                assert_eq!(q.policy_sha256, source_policy_sha.to_vec());
+            }
+            other => panic!("catalog qualification outcome differs: {other:?}"),
+        },
+        other => panic!("catalog qualification failed: {other:?}"),
+    }
+    // Import the signed page, then complete and verify the signed authority.
+    let mut page = SourceBootstrapImportPage {
+        pending: source_pending.clone(),
+        policy_sha256: source_policy_sha,
+        verified_original_authority: source_policy.initial_authority.clone(),
+        ordinal: 0,
+        rows: source_rows.clone(),
+        signer_key: source_pub,
+        signature: [0; 64],
+    };
+    let page_body = page.canonical_signed_body().unwrap();
+    page.signature = sign_ed25519(dir, "source-signer", &page_body);
+    let page_bytes = page.encode().unwrap();
+    let page_deadline = shift(clock.now().unwrap(), 30);
+    let page_intent = meta_protocol::source_bootstrap_command::SourceBootstrapIntent {
+        administrator_certificate: admin_leaf,
+        administrator_revision: admin_rev,
+        absolute_deadline: page_deadline,
+        target_route: source_pending.route.clone(),
+        action: SourceBootstrapAction::ImportPage(page.clone()),
+    };
+    let page_digest = page_intent.digest().unwrap();
+    let page_reply = source_client
+        .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest {
+            root_route: Some(wire_route(&root_route)),
+            target_route: Some(wire_route(&source_pending.route)),
+            original_admin_certificate_sha256: admin_leaf.to_vec(),
+            original_admin_enrollment_revision: Some(admin_rev),
+            absolute_deadline: Some(wire_time(page_deadline)),
+            intent_sha256: page_digest.to_vec(),
+            action: Some(wire::source_bootstrap_mutation_request::Action::ImportPage(
+                wire::SourceBootstrapImport {
+                    signed_canonical_page: page_bytes,
+                },
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match page_reply.result {
+        Some(wire::source_bootstrap_mutation_response::Result::Receipt(r)) => match r.outcome {
+            Some(wire::source_bootstrap_mutation_receipt::Outcome::Page(_)) => {}
+            other => panic!("source page outcome differs: {other:?}"),
+        },
+        other => panic!("source page import failed: {other:?}"),
+    }
+    let mut evidence = SourceBootstrapEvidence {
+        pending: source_pending.clone(),
+        observed_cut: source_pending.created,
+        policy_sha256: source_policy_sha,
+        verified_original_authority: source_policy.initial_authority.clone(),
+        signer_key: source_pub,
+        signature: [0; 64],
+    };
+    let evidence_body = evidence.canonical_signed_body().unwrap();
+    evidence.signature = sign_ed25519(dir, "source-signer", &evidence_body);
+    let evidence_bytes = evidence.encode().unwrap();
+    let complete_deadline = shift(clock.now().unwrap(), 30);
+    let complete_intent = meta_protocol::source_bootstrap_command::SourceBootstrapIntent {
+        administrator_certificate: admin_leaf,
+        administrator_revision: admin_rev,
+        absolute_deadline: complete_deadline,
+        target_route: source_pending.route.clone(),
+        action: SourceBootstrapAction::VerifyComplete(evidence),
+    };
+    let complete_digest = complete_intent.digest().unwrap();
+    let complete_reply = source_client
+        .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest {
+            root_route: Some(wire_route(&root_route)),
+            target_route: Some(wire_route(&source_pending.route)),
+            original_admin_certificate_sha256: admin_leaf.to_vec(),
+            original_admin_enrollment_revision: Some(admin_rev),
+            absolute_deadline: Some(wire_time(complete_deadline)),
+            intent_sha256: complete_digest.to_vec(),
+            action: Some(wire::source_bootstrap_mutation_request::Action::VerifyComplete(
+                wire::SourceBootstrapComplete {
+                    signed_canonical_evidence: evidence_bytes,
+                },
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match complete_reply.result {
+        Some(wire::source_bootstrap_mutation_response::Result::Receipt(r)) => match r.outcome {
+            Some(wire::source_bootstrap_mutation_receipt::Outcome::Complete(_)) => {}
+            other => panic!("source completion outcome differs: {other:?}"),
+        },
+        other => panic!("source completion failed: {other:?}"),
+    }
+    let staging_routes = vec![source_pending.route.clone()];
+    stage_scope_recovery(
+        &mut admin,
+        &root_route,
+        &anchor,
+        &staging_routes,
+        &source_pending,
+        authority_expiry,
+        max_target,
+        clock.now().unwrap(),
+    )
+    .await;
+    recover_once(&serving, clock.clone()).await;
+    let mut active_nonroot = vec![source_route.clone()];
+
+    let (worker_route, worker_pending) = provision_scope(
+        &mut admin,
+        &root_route,
+        admin_leaf,
+        admin_rev,
+        wire::provision_root_scope::Policy::Worker(wire::RootWorkerScopePolicy {
+            max_lease_millis: Some(60_000),
+            max_members: Some(8),
+            max_retired_identities: Some(8),
+            max_bytes: Some(1024 * 1024),
+            max_watch_events: Some(256),
+        }),
+        "archive/worker",
+        [22; 32],
+        b"provision-worker",
+        clock.now().unwrap(),
+    )
+    .await;
+    let mut staging_routes = active_nonroot.clone();
+    staging_routes.push(worker_pending.route.clone());
+    stage_scope_recovery(
+        &mut admin,
+        &root_route,
+        &anchor,
+        &staging_routes,
+        &worker_pending,
+        authority_expiry,
+        max_target,
+        clock.now().unwrap(),
+    )
+    .await;
+    recover_once(&serving, clock.clone()).await;
+    active_nonroot.push(worker_route.clone());
+
+    let (coord_route, coord_pending) = provision_scope(
+        &mut admin,
+        &root_route,
+        admin_leaf,
+        admin_rev,
+        wire::provision_root_scope::Policy::Coordinator(wire::RootCoordinatorScopePolicy {
+            max_lease_millis: Some(60_000),
+            max_members: Some(8),
+            max_retired: Some(8),
+            max_credentials: Some(16),
+            max_bytes: Some(1024 * 1024),
+        }),
+        "archive/coordinator",
+        [23; 32],
+        b"provision-coordinator",
+        clock.now().unwrap(),
+    )
+    .await;
+    let mut staging_routes = active_nonroot.clone();
+    staging_routes.push(coord_pending.route.clone());
+    stage_scope_recovery(
+        &mut admin,
+        &root_route,
+        &anchor,
+        &staging_routes,
+        &coord_pending,
+        authority_expiry,
+        max_target,
+        clock.now().unwrap(),
+    )
+    .await;
+    recover_once(&serving, clock.clone()).await;
+    active_nonroot.push(coord_route.clone());
+    assert_eq!(active_nonroot.len(), 3);
+
+    let actor_plans = [
+        (
+            worker_a1_leaf,
+            2,
+            "worker-a",
+            w_a1.incarnation_id.as_str(),
+            Some(domain.clone()),
+            vec![WORKER_REGISTRY_SCOPE.to_vec()],
+            b"enroll-worker-a1".as_slice(),
+        ),
+        (
+            worker_a2_leaf,
+            2,
+            "worker-a",
+            w_a2.incarnation_id.as_str(),
+            Some(domain.clone()),
+            vec![WORKER_REGISTRY_SCOPE.to_vec()],
+            b"enroll-worker-a2".as_slice(),
+        ),
+        (
+            worker_b_leaf,
+            2,
+            "worker-b",
+            w_b.incarnation_id.as_str(),
+            Some(domain.clone()),
+            vec![WORKER_REGISTRY_SCOPE.to_vec()],
+            b"enroll-worker-b".as_slice(),
+        ),
+        (
+            worker_c_leaf,
+            2,
+            "worker-c",
+            w_c.incarnation_id.as_str(),
+            Some(domain.clone()),
+            vec![WORKER_REGISTRY_SCOPE.to_vec()],
+            b"enroll-worker-c".as_slice(),
+        ),
+        (
+            coord1_leaf,
+            1,
+            "coordinator-a",
+            "inc-one",
+            None,
+            coord_scopes.clone(),
+            b"enroll-coord-1".as_slice(),
+        ),
+        (
+            coord2_leaf,
+            1,
+            "coordinator-a",
+            "inc-two",
+            None,
+            coord_scopes.clone(),
+            b"enroll-coord-2".as_slice(),
+        ),
+    ];
+    for (leaf, role, logical, process, admission, scopes, op) in actor_plans {
+        match mutate_root(
+            &mut admin,
+            enroll(leaf, role, logical, process, admission, scopes, op, admin_rev),
+        )
+        .await
+        {
+            wire::root_recovery_mutation_response::Result::Actor(receipt) => {
+                assert_eq!(receipt.certificate_sha256, leaf.to_vec());
+                assert_eq!(receipt.active, Some(true));
+            }
+            other => panic!("actor enrollment {logical} failed: {other:?}"),
+        }
+    }
+
+    let worker_a1_channel = channel(dir, user_addr, "worker-a1").await;
+    let worker_a2_channel = channel(dir, user_addr, "worker-a2").await;
+    let worker_b_channel = channel(dir, user_addr, "worker-b").await;
+    let worker_c_channel = channel(dir, user_addr, "worker-c").await;
+    let coord1_channel = channel(dir, user_addr, "coord-1").await;
+    let coord2_channel = channel(dir, user_addr, "coord-2").await;
+    let mut worker_a1_client = WorkerClient::new(worker_a1_channel.clone());
+    let mut worker_a2_client = WorkerClient::new(worker_a2_channel.clone());
+    let mut worker_b_client = WorkerClient::new(worker_b_channel.clone());
+    let mut worker_c_client = WorkerClient::new(worker_c_channel.clone());
+    let mut coord1_client = CoordClient::new(coord1_channel.clone());
+    let mut coord2_client = CoordClient::new(coord2_channel.clone());
+    let mut registry_client = WorkerClient::new(coord2_channel.clone());
+
+    // Worker Register -> MarkReady (wrong revision/digest first) -> Renew.
+    let w_deadline = || shift(clock.now().unwrap(), 20);
+    let receipt = worker_mutate(
+        &mut worker_a1_client,
+        true,
+        &worker_route,
+        b"w-a1-register",
+        &w_a1,
+        WorkerAction::Register {
+            mode: RegisterMode::Initial,
+            expected: None,
+            registration: worker_registration(&w_a1),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    let registered = worker_member(&receipt);
+    assert_eq!(registered.lease.as_ref().unwrap().lifecycle, 1);
+    let fence_a1 = member_fence(registered);
+    assert_eq!(fence_a1.generation, 1);
+    assert_eq!(fence_a1.token, 1);
+    let registration_revision = registered
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_revision
+        .unwrap();
+    let record_sha: [u8; 32] = registered
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_record_sha256
+        .clone()
+        .try_into()
+        .unwrap();
+    // Duplicate initial registration is fenced and never replaces state.
+    let duplicate = worker_mutate(
+        &mut worker_a1_client,
+        true,
+        &worker_route,
+        b"w-a1-duplicate",
+        &w_a1,
+        WorkerAction::Register {
+            mode: RegisterMode::Initial,
+            expected: None,
+            registration: worker_registration(&w_a1),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_rejected(&duplicate),
+        wire::worker_mutation_rejected::Reason::Fenced as i32
+    );
+    // MarkReady with the wrong registration revision or digest fails closed.
+    let wrong_revision = worker_mutate(
+        &mut worker_a1_client,
+        false,
+        &worker_route,
+        b"w-a1-ready-rev",
+        &w_a1,
+        WorkerAction::MarkReady {
+            expected: fence_a1.clone(),
+            registration_revision: registration_revision + 1,
+            registration_record_sha256: record_sha,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_rejected(&wrong_revision),
+        wire::worker_mutation_rejected::Reason::QualificationMismatch as i32
+    );
+    let wrong_digest = worker_mutate(
+        &mut worker_a1_client,
+        false,
+        &worker_route,
+        b"w-a1-ready-sha",
+        &w_a1,
+        WorkerAction::MarkReady {
+            expected: fence_a1.clone(),
+            registration_revision,
+            registration_record_sha256: [9; 32],
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_rejected(&wrong_digest),
+        wire::worker_mutation_rejected::Reason::QualificationMismatch as i32
+    );
+    let ready = worker_mutate(
+        &mut worker_a1_client,
+        false,
+        &worker_route,
+        b"w-a1-ready",
+        &w_a1,
+        WorkerAction::MarkReady {
+            expected: fence_a1.clone(),
+            registration_revision,
+            registration_record_sha256: record_sha,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_member(&ready).lease.as_ref().unwrap().lifecycle,
+        2
+    );
+    let renewed = worker_mutate(
+        &mut worker_a1_client,
+        false,
+        &worker_route,
+        b"w-a1-renew",
+        &w_a1,
+        WorkerAction::Renew {
+            expected: fence_a1.clone(),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(worker_member(&renewed).lease.as_ref().unwrap().lifecycle, 2);
+    // Replacement by a new enrolled process of the same worker id fences the
+    // predecessor generation; the old process and old fence are then rejected.
+    let replaced = worker_mutate(
+        &mut worker_a2_client,
+        true,
+        &worker_route,
+        b"w-a2-replace",
+        &w_a2,
+        WorkerAction::Register {
+            mode: RegisterMode::Replace,
+            expected: Some(fence_a1.clone()),
+            registration: worker_registration(&w_a2),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    let replaced_member = worker_member(&replaced);
+    let fence_a2 = member_fence(replaced_member);
+    assert_eq!(fence_a2.generation, 2);
+    assert_eq!(fence_a2.token, 2);
+    assert_eq!(fence_a2.identity.incarnation_id, w_a2.incarnation_id);
+    let stale_renew = worker_mutate(
+        &mut worker_a1_client,
+        false,
+        &worker_route,
+        b"w-a1-stale-renew",
+        &w_a1,
+        WorkerAction::Renew {
+            expected: fence_a1.clone(),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_rejected(&stale_renew),
+        wire::worker_mutation_rejected::Reason::Fenced as i32
+    );
+    let a2_registration_revision = replaced_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_revision
+        .unwrap();
+    let a2_record_sha: [u8; 32] = replaced_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_record_sha256
+        .clone()
+        .try_into()
+        .unwrap();
+    let a2_ready = worker_mutate(
+        &mut worker_a2_client,
+        false,
+        &worker_route,
+        b"w-a2-ready",
+        &w_a2,
+        WorkerAction::MarkReady {
+            expected: fence_a2.clone(),
+            registration_revision: a2_registration_revision,
+            registration_record_sha256: a2_record_sha,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_member(&a2_ready).lease.as_ref().unwrap().lifecycle,
+        2
+    );
+    let a2_renew = worker_mutate(
+        &mut worker_a2_client,
+        false,
+        &worker_route,
+        b"w-a2-renew",
+        &w_a2,
+        WorkerAction::Renew {
+            expected: fence_a2.clone(),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_member(&a2_renew).lease.as_ref().unwrap().lifecycle,
+        2
+    );
+    // Complete drain/unregister lifecycle on worker-b.
+    let b_register = worker_mutate(
+        &mut worker_b_client,
+        true,
+        &worker_route,
+        b"w-b-register",
+        &w_b,
+        WorkerAction::Register {
+            mode: RegisterMode::Initial,
+            expected: None,
+            registration: worker_registration(&w_b),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    let b_member = worker_member(&b_register);
+    let fence_b = member_fence(b_member);
+    let b_registration_revision = b_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_revision
+        .unwrap();
+    let b_record_sha: [u8; 32] = b_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_record_sha256
+        .clone()
+        .try_into()
+        .unwrap();
+    let _ = worker_mutate(
+        &mut worker_b_client,
+        false,
+        &worker_route,
+        b"w-b-ready",
+        &w_b,
+        WorkerAction::MarkReady {
+            expected: fence_b.clone(),
+            registration_revision: b_registration_revision,
+            registration_record_sha256: b_record_sha,
+        },
+        w_deadline(),
+    )
+    .await;
+    let _ = worker_mutate(
+        &mut worker_b_client,
+        false,
+        &worker_route,
+        b"w-b-renew",
+        &w_b,
+        WorkerAction::Renew {
+            expected: fence_b.clone(),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    let b_drain = worker_mutate(
+        &mut worker_b_client,
+        false,
+        &worker_route,
+        b"w-b-drain",
+        &w_b,
+        WorkerAction::BeginDrain {
+            expected: fence_b.clone(),
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_member(&b_drain).lease.as_ref().unwrap().lifecycle,
+        3
+    );
+    let b_unregister = worker_mutate(
+        &mut worker_b_client,
+        false,
+        &worker_route,
+        b"w-b-unregister",
+        &w_b,
+        WorkerAction::Unregister {
+            expected: fence_b.clone(),
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_member(&b_unregister).lease.as_ref().unwrap().lifecycle,
+        4
+    );
+    // Short lease used later for real clock-expiry rejection.
+    let c_register = worker_mutate(
+        &mut worker_c_client,
+        true,
+        &worker_route,
+        b"w-c-register",
+        &w_c,
+        WorkerAction::Register {
+            mode: RegisterMode::Initial,
+            expected: None,
+            registration: worker_registration(&w_c),
+            lease_millis: 1500,
+        },
+        w_deadline(),
+    )
+    .await;
+    let fence_c = member_fence(worker_member(&c_register));
+
+    // Coordinator membership enrollment and lifecycle including replacement.
+    let read_enrollment = |client: &mut CoordClient,
+                           route: &meta_protocol::command_model::MetaScopeRoute,
+                           deadline: InstantValue| {
+        let mut client = client.clone();
+        let route = route.clone();
+        async move {
+            let reply = client
+                .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+                    route: Some(wire_route(&route)),
+                    absolute_deadline: Some(wire_time(deadline)),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            match reply.result {
+                Some(wire::read_coordinator_enrollment_response::Result::Enrollment(e)) => e,
+                other => panic!("coordinator enrollment read failed: {other:?}"),
+            }
+        }
+    };
+    let coord1_enrollment = read_enrollment(&mut coord1_client, &coord_route, w_deadline()).await;
+    let coord1_rev = coord1_enrollment.enrollment_revision.unwrap();
+    assert_eq!(coord1_enrollment.certificate_sha256, coord1_leaf.to_vec());
+    let coord2_enrollment = read_enrollment(&mut coord2_client, &coord_route, w_deadline()).await;
+    let coord2_rev = coord2_enrollment.enrollment_revision.unwrap();
+    assert_eq!(coord2_enrollment.certificate_sha256, coord2_leaf.to_vec());
+    let coord_reg = CoordinatorRegistration {
+        identity: CoordinatorIdentity {
+            coordinator_id: "coordinator-a".into(),
+            incarnation: "inc-one".into(),
+        },
+        host: "coordinator.example".into(),
+        http_port: 8080,
+        capabilities: None,
+    };
+    let coord1_register_deadline = shift(clock.now().unwrap(), 20);
+    let (action, wire_action) = coord_register(coord_reg.clone(), None, 60_000);
+    let coord1_register_request = coord_request(
+        &coord_route,
+        coord1_leaf,
+        coord1_rev,
+        b"coord-register-1",
+        coord1_register_deadline,
+        action,
+        wire_action,
+    );
+    let coord1_register_reply = coord1_client
+        .mutate_coordinator_membership(coord1_register_request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    let coord1_register_receipt = coord_receipt(coord1_register_reply);
+    assert_eq!(coord1_register_receipt.lifecycle, 1);
+    let fence1 = fence_from_wire(coord1_register_receipt.fence.as_ref().unwrap());
+    assert_eq!(fence1.generation, 1);
+    assert_eq!(fence1.token, 1);
+    // Renew with the exact current fence advances member version.
+    let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
+    let renew1 = coord_receipt(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-renew-1",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(renew1.lifecycle, 1);
+    assert_eq!(
+        renew1.member_version.unwrap(),
+        coord1_register_receipt.member_version.unwrap() + 1
+    );
+    // Wrong fence on renew is rejected without advancing membership.
+    let mut wrong_fence = fence1.clone();
+    wrong_fence.token += 1;
+    let (action, wire_action) = coord_renew(wrong_fence, 60_000);
+    let wrong_renew = coord_rejected(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-renew-wrong",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(wrong_renew, 6); // INVALID_TRANSITION
+    // BeginDrain -> Retire on the exact fence, then reject post-retire renew.
+    let (action, wire_action) = coord_drain(fence1.clone());
+    let drained = coord_receipt(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-drain-1",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(drained.lifecycle, 3);
+    let (action, wire_action) = coord_retire(fence1.clone());
+    let retired = coord_receipt(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-retire-1",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(retired.lifecycle, 4);
+    let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
+    let retired_renew = coord_rejected(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-renew-retired",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(retired_renew, 5); // FENCED
+    // Replacement by a new enrolled process of the same coordinator id.
+    let coord2_reg = CoordinatorRegistration {
+        identity: CoordinatorIdentity {
+            coordinator_id: "coordinator-a".into(),
+            incarnation: "inc-two".into(),
+        },
+        host: "coordinator.example".into(),
+        http_port: 8080,
+        capabilities: None,
+    };
+    let (action, wire_action) = coord_register(coord2_reg.clone(), Some(fence1.clone()), 60_000);
+    let replaced = coord_receipt(
+        coord_mutate(
+            &mut coord2_client,
+            &coord_route,
+            coord2_leaf,
+            coord2_rev,
+            b"coord-replace",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(replaced.lifecycle, 1);
+    let fence2 = fence_from_wire(replaced.fence.as_ref().unwrap());
+    assert_eq!(fence2.generation, 2);
+    assert_eq!(fence2.token, 2);
+    let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
+    let old_fence_renew = coord_rejected(
+        coord_mutate(
+            &mut coord1_client,
+            &coord_route,
+            coord1_leaf,
+            coord1_rev,
+            b"coord-renew-old-fence",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(old_fence_renew, 5); // FENCED
+    // Resolve exact original receipt and a known-missing operation.
+    let resolve_reply = coord1_client
+        .resolve_coordinator_membership(wire::ResolveCoordinatorMembershipRequest {
+            original: Some(coord1_register_request.clone()),
+            status_deadline: Some(wire_time(w_deadline())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match resolve_reply.result {
+        Some(wire::resolve_coordinator_membership_response::Result::Receipt(r)) => {
+            assert_eq!(r.operation_id, coord1_register_receipt.operation_id);
+            assert_eq!(r.applied_revision, coord1_register_receipt.applied_revision);
+            assert_eq!(r.fence, coord1_register_receipt.fence);
+        }
+        other => panic!("coordinator receipt resolve failed: {other:?}"),
+    }
+    let mut missing_request = coord1_register_request.clone();
+    missing_request.operation_id = b"coord-never-committed".to_vec();
+    let missing_intent = CoordinatorMembershipIntent {
+        operation_id: missing_request.operation_id.clone(),
+        certificate_sha256: coord1_leaf,
+        enrollment_revision: coord1_rev,
+        absolute_deadline: from_wire_time(missing_request.absolute_deadline.as_ref().unwrap()),
+        action: CoordinatorMembershipAction::Register {
+            registration: coord_reg.clone(),
+            expected: None,
+            lease_millis: 60_000,
+        },
+    };
+    missing_request.intent_sha256 = missing_intent.digest().unwrap().to_vec();
+    let missing_reply = coord1_client
+        .resolve_coordinator_membership(wire::ResolveCoordinatorMembershipRequest {
+            original: Some(missing_request),
+            status_deadline: Some(wire_time(w_deadline())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        missing_reply.result,
+        Some(wire::resolve_coordinator_membership_response::Result::Missing(_))
+    ));
+    // Negative authority: a Worker TLS identity is not a Coordinator.
+    let mut denied_coord = CoordClient::new(worker_c_channel.clone());
+    let denied_enrollment = denied_coord
+        .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+            route: Some(wire_route(&coord_route)),
+            absolute_deadline: Some(wire_time(w_deadline())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match denied_enrollment.result {
+        Some(wire::read_coordinator_enrollment_response::Result::Unavailable(u)) => {
+            assert_eq!(u.reason, 4) // PERMISSION_DENIED
+        }
+        other => panic!("worker TLS coordinator enrollment read should be denied: {other:?}"),
+    }
+    // Read the exact catalog baseline + seal as the registered Coordinator.
+    let baseline_reply = coord2_client
+        .read_coordinator_catalog_baseline(wire::ReadCoordinatorCatalogBaselineRequest {
+            registry_route: Some(wire_route(&coord_route)),
+            expected: Some(wire_fence(&fence2)),
+            absolute_deadline: Some(wire_time(w_deadline())),
+            max_page_records: Some(16),
+            max_response_bytes: Some(1024 * 1024),
+            start: Some(wire::read_coordinator_catalog_baseline_request::Start::Fresh(
+                wire::StartWorkerList {},
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let complete = match baseline_reply.result {
+        Some(wire::read_coordinator_catalog_baseline_response::Result::Page(page)) => {
+            match page.continuation {
+                Some(wire::coordinator_catalog_baseline_page::Continuation::Complete(c)) => c,
+                other => panic!("catalog baseline did not complete: {other:?}"),
+            }
+        }
+        other => panic!("catalog baseline failed: {other:?}"),
+    };
+    let baseline_wire = complete.baseline.clone().expect("baseline");
+    let baseline_rust = baseline_from_wire(&baseline_wire);
+    // Tampered baseline is rejected as superseded and keeps Registered state.
+    let mut tampered_wire = baseline_wire.clone();
+    tampered_wire.catalog_count = Some(tampered_wire.catalog_count.unwrap() + 1);
+    let tampered_rust = baseline_from_wire(&tampered_wire);
+    let (action, wire_action) = coord_mark_ready(
+        fence2.clone(),
+        tampered_rust,
+        tampered_wire,
+        complete.completed_seal.clone(),
+    );
+    let tampered = coord_rejected(
+        coord_mutate(
+            &mut coord2_client,
+            &coord_route,
+            coord2_leaf,
+            coord2_rev,
+            b"coord-ready-tampered",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(tampered, 8); // BASELINE_SUPERSEDED
+    let (action, wire_action) = coord_mark_ready(
+        fence2.clone(),
+        baseline_rust,
+        baseline_wire.clone(),
+        complete.completed_seal.clone(),
+    );
+    let ready_coord = coord_receipt(
+        coord_mutate(
+            &mut coord2_client,
+            &coord_route,
+            coord2_leaf,
+            coord2_rev,
+            b"coord-ready",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(ready_coord.lifecycle, 2);
+    assert_eq!(ready_coord.fence, Some(wire_fence(&fence2)));
+    let (action, wire_action) = coord_renew(fence2.clone(), 60_000);
+    let ready_renew = coord_receipt(
+        coord_mutate(
+            &mut coord2_client,
+            &coord_route,
+            coord2_leaf,
+            coord2_rev,
+            b"coord-ready-renew",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
+    );
+    assert_eq!(ready_renew.lifecycle, 2);
+
+    // Real generated Worker Registry List/Get/Watch on the same listener,
+    // authenticated by the current Ready Coordinator mTLS leaf.
+    let worker_route_wire = wire_route(&worker_route);
+    let mut list_request = wire::ListWorkersRequest {
+        route: Some(worker_route_wire.clone()),
+        absolute_deadline: Some(wire_time(w_deadline())),
+        max_members: Some(1),
+        max_response_bytes: Some(1024 * 1024),
+        start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+        minimum_applied: None,
+    };
+    let mut first_page_token = None;
+    let mut member_names = Vec::new();
+    let completed_cursor;
+    let mut page_count = 0usize;
+    let mut first_cut = None;
+    loop {
+        let reply = registry_client
+            .list_workers(list_request.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        let page = match reply.result {
+            Some(wire::list_workers_response::Result::Page(page)) => page,
+            other => panic!("worker list failed: {other:?}"),
+        };
+        let cut = page.cut.clone().expect("list cut");
+        if let Some(previous) = &first_cut {
+            assert_eq!(&cut, previous);
+        } else {
+            first_cut = Some(cut.clone());
+        }
+        assert_eq!(cut.route, Some(worker_route_wire.clone()));
+        for member in &page.members {
+            let registration = member.registration.as_ref().expect("registration");
+            member_names.push(registration.identity.as_ref().unwrap().worker_id.clone());
+            assert_eq!(member.transport_fenced, Some(false));
+            assert!(member.lease.is_some());
+        }
+        page_count += 1;
+        match page.continuation {
+            Some(wire::worker_list_page::Continuation::NextPageToken(token)) => {
+                if first_page_token.is_none() {
+                    first_page_token = Some(token.clone());
+                }
+                list_request.start = Some(wire::list_workers_request::Start::PageToken(token));
+            }
+            Some(wire::worker_list_page::Continuation::CompleteWatchCursor(cursor)) => {
+                completed_cursor = Some(cursor);
+                break;
+            }
+            None => panic!("worker list page without continuation"),
+        }
+    }
+    assert_eq!(page_count, 3);
+    assert_eq!(member_names, vec!["worker-a", "worker-b", "worker-c"]);
+    let cursor = completed_cursor.expect("complete watch cursor");
+    assert_eq!(cursor.route, Some(worker_route_wire.clone()));
+    assert!(!cursor.sealed_token.is_empty());
+    // Consumed page token cannot be replayed; stale route requires resync.
+    let replay = registry_client
+        .list_workers(wire::ListWorkersRequest {
+            route: Some(worker_route_wire.clone()),
+            absolute_deadline: Some(wire_time(w_deadline())),
+            max_members: Some(1),
+            max_response_bytes: Some(1024 * 1024),
+            start: Some(wire::list_workers_request::Start::PageToken(
+                first_page_token.unwrap(),
+            )),
+            minimum_applied: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        replay.result,
+        Some(wire::list_workers_response::Result::ResyncRequired(_))
+    ));
+    let mut stale_route = worker_route.clone();
+    stale_route.directory_revision += 1;
+    let stale_list = registry_client
+        .list_workers(wire::ListWorkersRequest {
+            route: Some(wire_route(&stale_route)),
+            absolute_deadline: Some(wire_time(w_deadline())),
+            max_members: Some(8),
+            max_response_bytes: Some(1024 * 1024),
+            start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+            minimum_applied: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        stale_list.result,
+        Some(wire::list_workers_response::Result::ResyncRequired(_))
+    ));
+    // Point reads: current Ready member, fenced retired predecessor, known absence.
+    let get = |room_route: &meta_protocol::command_model::MetaScopeRoute,
+               worker_id: &str,
+               expected: Option<&WorkerFence>| {
+        let route = route_wire_owned(room_route);
+        let worker_id = worker_id.to_owned();
+        let expected = expected.cloned();
+        let deadline = w_deadline();
+        let mut client = registry_client.clone();
+        async move {
+            client
+                .get_worker(wire::GetWorkerRequest {
+                    route: Some(route),
+                    worker_id,
+                    expected: expected.as_ref().map(wire_worker_fence),
+                    absolute_deadline: Some(wire_time(deadline)),
+                    minimum_applied: None,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    };
+    let point_member = get(&worker_route, "worker-a", Some(&fence_a2)).await;
+    match point_member.result {
+        Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
+            Some(wire::worker_point_observation::Value::Member(member)) => {
+                assert_eq!(member.lease.as_ref().unwrap().lifecycle, 2);
+                assert_eq!(member.transport_fenced, Some(false));
+            }
+            other => panic!("expected current worker-a member: {other:?}"),
+        },
+        other => panic!("get worker failed: {other:?}"),
+    }
+    let point_fenced = get(&worker_route, "worker-b", Some(&fence_b)).await;
+    match point_fenced.result {
+        Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
+            Some(wire::worker_point_observation::Value::Fenced(f)) => {
+                let expected = f.expected.expect("expected fence");
+                assert_eq!(expected.identity.unwrap().worker_id, "worker-b");
+            }
+            other => panic!("expected fenced worker-b: {other:?}"),
+        },
+        other => panic!("get worker failed: {other:?}"),
+    }
+    let point_absent = get(&worker_route, "missing-worker", None).await;
+    match point_absent.result {
+        Some(wire::get_worker_response::Result::Observation(obs)) => {
+            assert!(matches!(
+                obs.value,
+                Some(wire::worker_point_observation::Value::Absent(_))
+            ));
+        }
+        other => panic!("get absent worker failed: {other:?}"),
+    }
+    // Watch: create two new committed events after the List snapshot cursor,
+    // then consume both with max_events=1 and an authenticated sealed cursor.
+    for (index, op) in [b"w-a2-watch-1".as_slice(), b"w-a2-watch-2".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        let renewed = worker_mutate(
+            &mut worker_a2_client,
+            false,
+            &worker_route,
+            op,
+            &w_a2,
+            WorkerAction::Renew {
+                expected: fence_a2.clone(),
+                lease_millis: 60_000,
+            },
+            w_deadline(),
+        )
+        .await;
+        assert_eq!(
+            worker_member(&renewed).lease.as_ref().unwrap().lifecycle,
+            2,
+            "watch event renewal {index}"
+        );
+    }
+    let mut watch_cursor = cursor.clone();
+    let mut watched = 0usize;
+    let mut last_sequence = 0u64;
+    loop {
+        let mut stream = registry_client
+            .watch_workers(wire::WatchWorkersRequest {
+                route: Some(worker_route_wire.clone()),
+                absolute_deadline: Some(wire_time(w_deadline())),
+                cursor: Some(watch_cursor.clone()),
+                max_events: Some(1),
+                max_response_bytes: Some(1024 * 1024),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let reply = stream.message().await.unwrap().expect("watch response");
+        let page = match reply.result {
+            Some(wire::watch_workers_response::Result::Page(page)) => page,
+            other => panic!("watch failed: {other:?}"),
+        };
+        for event in &page.events {
+            let position = event.position.as_ref().expect("position");
+            let sequence = position.sequence.unwrap();
+            if watched > 0 {
+                assert_eq!(sequence, last_sequence + 1);
+            }
+            last_sequence = sequence;
+            let lease = event.lease.as_ref().expect("lease");
+            assert_eq!(
+                lease.fence.as_ref().unwrap().identity.as_ref().unwrap().worker_id,
+                "worker-a"
+            );
+            watched += 1;
+        }
+        let next = page.next.expect("next cursor");
+        let has_more = page.has_more.unwrap_or(false);
+        watch_cursor = next;
+        if !has_more {
+            break;
+        }
+        assert!(watched <= 2);
+    }
+    assert_eq!(watched, 2);
+    // Tampered sealed cursor cannot be reused and fails closed with resync.
+    let mut tampered_cursor = cursor.clone();
+    tampered_cursor.sealed_token[0] ^= 1;
+    let mut tampered_stream = registry_client
+        .watch_workers(wire::WatchWorkersRequest {
+            route: Some(worker_route_wire.clone()),
+            absolute_deadline: Some(wire_time(w_deadline())),
+            cursor: Some(tampered_cursor),
+            max_events: Some(8),
+            max_response_bytes: Some(1024 * 1024),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tampered_watch = tampered_stream.message().await.unwrap().expect("watch response");
+    assert!(matches!(
+        tampered_watch.result,
+        Some(wire::watch_workers_response::Result::ResyncRequired(_))
+    ));
+    // Negative reads: worker TLS identity and stale coordinator lease cannot publish.
+    let denied_point = worker_c_client
+        .get_worker(wire::GetWorkerRequest {
+            route: Some(worker_route_wire.clone()),
+            worker_id: "worker-a".into(),
+            expected: None,
+            absolute_deadline: Some(wire_time(w_deadline())),
+            minimum_applied: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match denied_point.result {
+        Some(wire::get_worker_response::Result::Unavailable(u)) => assert_eq!(u.reason, 4),
+        other => panic!("worker TLS read should be denied: {other:?}"),
+    }
+    // Real wall-clock lease expiry: advance the trusted clock 5s and reject
+    // renewal of worker-c's 1.5s lease while the root floor is still live.
+    advancing.offset.store(5, Ordering::Release);
+    let stale_lease = worker_mutate(
+        &mut worker_c_client,
+        false,
+        &worker_route,
+        b"w-c-expired-renew",
+        &w_c,
+        WorkerAction::Renew {
+            expected: fence_c.clone(),
+            lease_millis: 60_000,
+        },
+        w_deadline(),
+    )
+    .await;
+    assert_eq!(
+        worker_rejected(&stale_lease),
+        wire::worker_mutation_rejected::Reason::Fenced as i32
+    );
+
+    drop(admin);
+    drop(source_client);
+    drop(worker_a1_client);
+    drop(worker_a2_client);
+    drop(worker_b_client);
+    drop(worker_c_client);
+    drop(coord1_client);
+    drop(coord2_client);
+    let _ = provider_stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), provider_task).await;
+    serving.shutdown().await.unwrap();
+}
+
+type RootClient = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>;
+type SourceClient = wire::source_bootstrap_service_client::SourceBootstrapServiceClient<Channel>;
+type CoordClient = wire::coordinator_membership_service_client::CoordinatorMembershipServiceClient<Channel>;
+type WorkerClient = wire::worker_registry_service_client::WorkerRegistryServiceClient<Channel>;
+
+fn route_wire_owned(r: &meta_protocol::command_model::MetaScopeRoute) -> wire::ReadRoute {
+    wire_route(r)
+}
+
+async fn recover_once(serving: &super::runtime::RunningUserHost, clock: Arc<dyn TrustedReadClock>) {
+    let now = clock.now().unwrap();
+    let deadline = ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
+    let result = serving.run_root_recovery(deadline).await.unwrap();
+    assert!(result.released_at.index > 0);
+    result.floor_hydration.unwrap();
+}
+
+fn frame_u16(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+    out.extend(value);
+}
+
+fn catalog_acceptance_body(policy: &SourceScopePolicy) -> Vec<u8> {
+    let cohort = format!(
+        "META_CATALOG_CONFIG_V17:{}",
+        hex(&policy.catalog_config_provider.commitment().unwrap())
+    );
+    let source_commit = "e".repeat(40);
+    let hashes = [[1u8; 32], [2; 32], [3; 32], [4; 32]];
+    let acceptance = [9u8; 32];
+    let mut p = Vec::new();
+    for value in [
+        "pangrova-independent-role-acceptance-v1",
+        "META_CATALOG_CONFIG_PROVIDER",
+        source_commit.as_str(),
+        "fixture",
+        "osx-aarch_64",
+        "49",
+        "1",
+    ] {
+        frame_u16(&mut p, value.as_bytes());
+    }
+    for h in hashes {
+        frame_u16(&mut p, hex(&h).as_bytes());
+    }
+    frame_u16(&mut p, b"fixture-role");
+    frame_u16(&mut p, hex(&acceptance).as_bytes());
+    p.extend(1u32.to_be_bytes());
+    frame_u16(&mut p, cohort.as_bytes());
+    p
+}
+
+fn wire_object_revision(value: &ImmutableObjectRef) -> wire::MetaBackupObjectRevision {
+    wire::MetaBackupObjectRevision {
+        target: Some(wire::MetaBackupObjectTarget {
+            provider: value.provider as i32,
+            provider_scope_sha256: value.scope_sha256.to_vec(),
+            object_key: value.object_key.clone(),
+            size_bytes: Some(value.size_bytes),
+            content_sha256: value.content_sha256.to_vec(),
+        }),
+        version_id: value.version_id.clone(),
+    }
+}
+
+fn wire_source_policy(policy: &SourceScopePolicy) -> wire::RootSecuritySourceScopePolicy {
+    let authority = &policy.initial_authority;
+    wire::RootSecuritySourceScopePolicy {
+        max_records: Some(policy.maximum_records),
+        max_bytes: Some(policy.maximum_bytes),
+        max_watch_events: Some(policy.watch_events),
+        catalog_baseline_max_records: Some(policy.catalog_baseline_max_records),
+        catalog_baseline_max_bytes: Some(policy.catalog_baseline_max_bytes),
+        frame_provider: Some(wire::RootSourceFramePolicy {
+            provider: policy.frame_provider.provider as i32,
+            provider_scope_sha256: policy.frame_provider.scope_sha256.to_vec(),
+            exact_key_prefix: policy.frame_provider.key_prefix.clone(),
+            purpose_mask: Some(u32::from(policy.frame_provider.purpose_mask)),
+        }),
+        native_release_signer_sha256: policy.native_release_signer_sha256.to_vec(),
+        frame_provider_signer_sha256: policy.frame_provider_signer_sha256.to_vec(),
+        bootstrap_authority_signer_sha256: policy.bootstrap_authority_signer_sha256.to_vec(),
+        initial_authority: Some(wire::RootSourceAuthorityCheckpoint {
+            exact_manifest: Some(wire_object_revision(&authority.exact_manifest)),
+            semantic_roster_sha256: authority.semantic_roster_sha256.to_vec(),
+            origin_authority_sha256: authority.origin_authority_sha256.to_vec(),
+            records: Some(authority.records),
+            bytes: Some(authority.bytes),
+            authorization_revision: Some(authority.authorization_revision),
+            max_key_bytes: Some(authority.max_key_bytes),
+            max_value_bytes: Some(authority.max_value_bytes),
+            reference_records: Some(authority.reference_records),
+            reference_bytes: Some(authority.reference_bytes),
+            pages: Some(authority.pages),
+        }),
+        catalog_config_provider: Some(wire::RootCatalogConfigProviderPolicy {
+            provider: policy.catalog_config_provider.provider as i32,
+            provider_scope_sha256: policy.catalog_config_provider.scope_sha256.to_vec(),
+            exact_key_prefix: policy.catalog_config_provider.key_prefix.clone(),
+        }),
+        catalog_config_signer_sha256: policy.catalog_config_signer_sha256.to_vec(),
+    }
+}
+
+async fn provision_scope(
+    admin: &mut RootClient,
+    root_route: &meta_protocol::command_model::MetaScopeRoute,
+    admin_leaf: [u8; 32],
+    admin_rev: u64,
+    policy: wire::provision_root_scope::Policy,
+    archive_prefix: &str,
+    archive_scope: [u8; 32],
+    operation_id: &[u8],
+    now: InstantValue,
+) -> (
+    meta_protocol::command_model::MetaScopeRoute,
+    ScopeRecoveryPending,
+) {
+    let request = wire::RootRecoveryMutationRequest {
+        route: Some(wire_route(root_route)),
+        operation_id: Some(operation_id.to_vec()),
+        absolute_deadline: Some(wire_time(shift(now, 30))),
+        action: Some(
+            wire::root_recovery_mutation_request::Action::ProvisionScope(
+                wire::ProvisionRootScope {
+                    receipt: Some(wire::RootScopeReceiptPolicy {
+                        max_roster_anchors: Some(8),
+                        max_receipt_payload: Some(32768),
+                        max_count: Some(64),
+                        max_bytes: Some(4 * 1024 * 1024),
+                    }),
+                    archive: Some(wire::RootScopeArchivePolicy {
+                        provider: 1,
+                        provider_scope_sha256: archive_scope.to_vec(),
+                        exact_key_prefix: archive_prefix.into(),
+                        min_hot_replay_millis: Some(1000),
+                        min_archive_protection_millis: Some(60_000),
+                        max_object_bytes: Some(8 * 1024 * 1024),
+                        max_leaf_bytes: Some(8192),
+                    }),
+                    policy: Some(policy),
+                },
+            ),
+        ),
+        original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
+        original_admin_enrollment_revision: Some(admin_rev),
+    };
+    let result = admin
+        .mutate_root_recovery(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .expect("provision result");
+    let route = match result {
+        wire::root_recovery_mutation_response::Result::Scope(receipt) => {
+            assert_eq!(receipt.operation_id, operation_id.to_vec());
+            from_wire_route(receipt.provisioned_route.as_ref().expect("route"))
+        }
+        other => panic!("scope provisioning failed: {other:?}"),
+    };
+    let status = admin
+        .read_root_scope_status(wire::ReadRootScopeStatusRequest {
+            root_route: Some(wire_route(root_route)),
+            scope_id: route.scope_id.clone(),
+            absolute_deadline: Some(wire_time(shift(now, 30))),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let status = match status.result {
+        Some(wire::read_root_scope_status_response::Result::Status(s)) => s,
+        other => panic!("root scope status failed: {other:?}"),
+    };
+    match status.state {
+        Some(wire::root_scope_status::State::Pending(pending)) => {
+            let pending_route = from_wire_route(pending.route.as_ref().expect("pending route"));
+            assert_eq!(pending_route, route);
+            let created = from_wire_log(pending.created.as_ref().expect("created"));
+            let membership = from_wire_log(pending.membership.as_ref().expect("membership"));
+            let descriptor: [u8; 32] = pending
+                .group_descriptor_sha256
+                .clone()
+                .try_into()
+                .expect("descriptor sha");
+            (
+                route.clone(),
+                ScopeRecoveryPending {
+                    route,
+                    created,
+                    membership,
+                    group_descriptor_sha256: descriptor,
+                },
+            )
+        }
+        other => panic!("scope is not pending: {other:?}"),
+    }
+}
+
+async fn stage_scope_recovery(
+    admin: &mut RootClient,
+    root_route: &meta_protocol::command_model::MetaScopeRoute,
+    anchor: &wire::RootRecoveryActorFence,
+    routes: &[meta_protocol::command_model::MetaScopeRoute],
+    pending: &ScopeRecoveryPending,
+    expiry: InstantValue,
+    max_target: PersistedLogId,
+    now: InstantValue,
+) {
+    let attempt = wire::RootScopeRecoveryAttempt {
+        pending_scope_id: pending.route.scope_id.clone(),
+        created: Some(wire_log(pending.created)),
+    };
+    let mut role_shas = Vec::new();
+    for route in routes {
+        let change = wire::RootSnapshotRoleChange {
+            expected_role_sha256: None,
+            action: Some(wire::root_snapshot_role_change::Action::IssueRecovery(
+                wire::RootSnapshotRecoveryRoleIssue {
+                    attempt: Some(attempt.clone()),
+                    anchor: Some(anchor.clone()),
+                    expires_at: Some(wire_time(expiry)),
+                },
+            )),
+            target_route: Some(wire_route(route)),
+        };
+        let request = wire::RootRecoveryMutationRequest {
+            route: Some(wire_route(root_route)),
+            operation_id: None,
+            absolute_deadline: Some(wire_time(shift(now, 30))),
+            action: Some(wire::root_recovery_mutation_request::Action::Role(change)),
+            original_admin_certificate_sha256: None,
+            original_admin_enrollment_revision: None,
+        };
+        let result = admin
+            .mutate_root_recovery(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .result
+            .expect("role issue result");
+        let sha = match result {
+            wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+                assert_eq!(r.record_sha256.len(), 32);
+                r.record_sha256
+            }
+            other => panic!("scope recovery role {route:?} failed: {other:?}"),
+        };
+        role_shas.push((route.clone(), sha));
+    }
+    for (route, sha) in role_shas {
+        let change = wire::RootSnapshotGrantChange {
+            target: Some(wire::RootSnapshotTarget {
+                cluster_incarnation: CLUSTER.to_vec(),
+                group_id: GROUP.to_vec(),
+                node_id: Some(0),
+                storage_generation: Some(1),
+            }),
+            anchor: Some(anchor.clone()),
+            expected_role_sha256: sha,
+            expected_grant_sha256: None,
+            action: Some(wire::root_snapshot_grant_change::Action::IssueRecovery(
+                wire::RootSnapshotRecoveryGrantIssue {
+                    attempt: Some(attempt.clone()),
+                    maximum_target: Some(wire_log(max_target)),
+                    expires_at: Some(wire_time(expiry)),
+                },
+            )),
+            target_route: Some(wire_route(&route)),
+        };
+        let request = wire::RootRecoveryMutationRequest {
+            route: Some(wire_route(root_route)),
+            operation_id: None,
+            absolute_deadline: Some(wire_time(shift(now, 30))),
+            action: Some(wire::root_recovery_mutation_request::Action::Grant(change)),
+            original_admin_certificate_sha256: None,
+            original_admin_enrollment_revision: None,
+        };
+        let result = admin
+            .mutate_root_recovery(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .result
+            .expect("grant issue result");
+        match result {
+            wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+                assert_eq!(r.record_sha256.len(), 32)
+            }
+            other => panic!("scope recovery grant {route:?} failed: {other:?}"),
+        }
+    }
+    let _ = pending;
+}
+
+async fn worker_mutate(
+    client: &mut WorkerClient,
+    registration_method: bool,
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    operation_id: &[u8],
+    identity: &WorkerIdentity,
+    action: WorkerAction,
+    absolute_deadline: InstantValue,
+) -> wire::WorkerMutationReceipt {
+    let intent = WorkerIntent {
+        scope_id: WORKER_REGISTRY_SCOPE.to_vec(),
+        operation_id: operation_id.to_vec(),
+        identity: identity.clone(),
+        action: action.clone(),
+        absolute_deadline,
+    };
+    let digest = intent.digest().unwrap();
+    use wire::worker_mutation_request::Action as A;
+    let wire_action = match action {
+        WorkerAction::Register {
+            mode,
+            expected,
+            registration,
+            lease_millis,
+        } => match mode {
+            RegisterMode::Initial => A::Register(wire::RegisterWorker {
+                registration: Some(wire_registration(&registration.identity)),
+                lease_millis: Some(lease_millis),
+            }),
+            RegisterMode::Refresh => A::Refresh(wire::RefreshWorker {
+                expected: expected.as_ref().map(wire_worker_fence),
+                registration: Some(wire_registration(&registration.identity)),
+                lease_millis: Some(lease_millis),
+            }),
+            RegisterMode::Replace => A::Replace(wire::ReplaceWorker {
+                expected_predecessor: expected.as_ref().map(wire_worker_fence),
+                registration: Some(wire_registration(&registration.identity)),
+                lease_millis: Some(lease_millis),
+            }),
+        },
+        WorkerAction::Renew {
+            expected,
+            lease_millis,
+        } => A::Renew(wire::RenewWorker {
+            expected: Some(wire_worker_fence(&expected)),
+            lease_millis: Some(lease_millis),
+        }),
+        WorkerAction::MarkReady {
+            expected,
+            registration_revision,
+            registration_record_sha256,
+        } => A::MarkReady(wire::MarkWorkerReady {
+            expected: Some(wire_worker_fence(&expected)),
+            registration_revision: Some(registration_revision),
+            registration_record_sha256: registration_record_sha256.to_vec(),
+        }),
+        WorkerAction::BeginDrain { expected } => A::BeginDrain(wire::BeginWorkerDrain {
+            expected: Some(wire_worker_fence(&expected)),
+        }),
+        WorkerAction::Unregister { expected } => A::Unregister(wire::UnregisterWorker {
+            expected: Some(wire_worker_fence(&expected)),
+        }),
+    };
+    let request = wire::WorkerMutationRequest {
+        route: Some(wire_route(route)),
+        operation_id: operation_id.to_vec(),
+        intent_sha256: digest.to_vec(),
+        absolute_deadline: Some(wire_time(absolute_deadline)),
+        action: Some(wire_action),
+    };
+    let response = if registration_method {
+        client.mutate_worker_registration(request).await
+    } else {
+        client.mutate_worker(request).await
+    }
+    .unwrap()
+    .into_inner();
+    match response.result {
+        Some(wire::worker_mutation_response::Result::Receipt(receipt)) => receipt,
+        Some(wire::worker_mutation_response::Result::Unavailable(u)) => {
+            panic!("worker mutation unavailable: {u:?}")
+        }
+        None => panic!("worker mutation response missing"),
+    }
+}
+
+fn worker_member(receipt: &wire::WorkerMutationReceipt) -> &wire::WorkerMemberApplied {
+    match &receipt.outcome {
+        Some(wire::worker_mutation_receipt::Outcome::Member(m)) => m,
+        other => panic!("expected worker member receipt, got {other:?}"),
+    }
+}
+
+fn worker_rejected(receipt: &wire::WorkerMutationReceipt) -> i32 {
+    match &receipt.outcome {
+        Some(wire::worker_mutation_receipt::Outcome::Rejected(r)) => r.reason,
+        other => panic!("expected worker rejection receipt, got {other:?}"),
+    }
+}
+
+fn member_fence(member: &wire::WorkerMemberApplied) -> WorkerFence {
+    let fence = member
+        .lease
+        .as_ref()
+        .expect("lease")
+        .fence
+        .as_ref()
+        .expect("fence");
+    let identity = fence.identity.as_ref().expect("identity");
+    WorkerFence {
+        identity: WorkerIdentity {
+            worker_id: identity.worker_id.clone(),
+            admission_domain_id: identity.admission_domain_id.clone(),
+            incarnation_id: identity.incarnation_id.clone(),
+        },
+        generation: fence.generation.unwrap(),
+        token: fence.fencing_token.unwrap(),
+    }
+}
+
+fn catalog_intent_digest(
+    root_route: &meta_protocol::command_model::MetaScopeRoute,
+    target_route: &meta_protocol::command_model::MetaScopeRoute,
+    operation_id: &[u8],
+    deadline: InstantValue,
+    qualification: &InstallCatalogConfigQualification,
+    now: InstantValue,
+) -> [u8; 32] {
+    let transport = meta_protocol::source_transport_model::SourceTransportActor {
+        certificate_sha256: [1; 32],
+        enrollment_revision: 1,
+        enrollment_sha256: [2; 32],
+        permanent_process_sha256: [3; 32],
+        root_route: root_route.clone(),
+        registry_route: root_route.clone(),
+    };
+    let command = meta_protocol::source_publication_model::SourceAuthorityCommand {
+        transport_actor: transport,
+        route: target_route.clone(),
+        operation_id: operation_id.to_vec(),
+        absolute_deadline: deadline,
+        intent: meta_protocol::source_publication_model::SourceIntent::QualifyCatalogConfig(
+            qualification.clone(),
+        ),
+        intent_sha256: [0; 32],
+        observed_at: now,
+        activation_version: 1,
+        archive_evidence: None,
+    };
+    command.digest().unwrap()
+}
+
+fn coord_request(
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    certificate_sha256: [u8; 32],
+    enrollment_revision: u64,
+    operation_id: &[u8],
+    deadline: InstantValue,
+    action: CoordinatorMembershipAction,
+    wire_action: wire::coordinator_membership_mutation_request::Action,
+) -> wire::CoordinatorMembershipMutationRequest {
+    let intent = CoordinatorMembershipIntent {
+        operation_id: operation_id.to_vec(),
+        certificate_sha256,
+        enrollment_revision,
+        absolute_deadline: deadline,
+        action,
+    };
+    let digest = intent.digest().unwrap();
+    wire::CoordinatorMembershipMutationRequest {
+        route: Some(wire_route(route)),
+        operation_id: operation_id.to_vec(),
+        intent_sha256: digest.to_vec(),
+        absolute_deadline: Some(wire_time(deadline)),
+        original_certificate_sha256: certificate_sha256.to_vec(),
+        original_enrollment_revision: Some(enrollment_revision),
+        action: Some(wire_action),
+    }
+}
+
+async fn coord_mutate(
+    client: &mut CoordClient,
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    certificate_sha256: [u8; 32],
+    enrollment_revision: u64,
+    operation_id: &[u8],
+    deadline: InstantValue,
+    action: CoordinatorMembershipAction,
+    wire_action: wire::coordinator_membership_mutation_request::Action,
+) -> wire::CoordinatorMembershipMutationResponse {
+    let request = coord_request(
+        route,
+        certificate_sha256,
+        enrollment_revision,
+        operation_id,
+        deadline,
+        action,
+        wire_action,
+    );
+    client
+        .mutate_coordinator_membership(request)
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+fn coord_receipt(response: wire::CoordinatorMembershipMutationResponse) -> wire::CoordinatorMembershipReceipt {
+    match response.result {
+        Some(wire::coordinator_membership_mutation_response::Result::Receipt(r)) => r,
+        other => panic!("expected coordinator membership receipt, got {other:?}"),
+    }
+}
+
+fn coord_rejected(response: wire::CoordinatorMembershipMutationResponse) -> i32 {
+    match response.result {
+        Some(wire::coordinator_membership_mutation_response::Result::Rejected(o)) => o.reason,
+        other => panic!("expected coordinator membership rejection, got {other:?}"),
+    }
+}
+
+fn coord_register(
+    registration: CoordinatorRegistration,
+    expected: Option<CoordinatorFence>,
+    lease_millis: i64,
+) -> (
+    CoordinatorMembershipAction,
+    wire::coordinator_membership_mutation_request::Action,
+) {
+    let wire_registration = wire::CoordinatorRegistration {
+        identity: Some(wire::CoordinatorProcessIdentity {
+            coordinator_id: registration.identity.coordinator_id.clone(),
+            incarnation: registration.identity.incarnation.clone(),
+        }),
+        host: registration.host.clone(),
+        http_port: Some(u32::from(registration.http_port)),
+        capabilities: registration.capabilities.clone(),
+    };
+    (
+        CoordinatorMembershipAction::Register {
+            registration,
+            expected: expected.clone(),
+            lease_millis,
+        },
+        wire::coordinator_membership_mutation_request::Action::Register(
+            wire::CoordinatorRegister {
+                registration: Some(wire_registration),
+                expected: expected.as_ref().map(wire_fence),
+                lease_millis: Some(lease_millis),
+            },
+        ),
+    )
+}
+
+fn coord_renew(
+    expected: CoordinatorFence,
+    lease_millis: i64,
+) -> (
+    CoordinatorMembershipAction,
+    wire::coordinator_membership_mutation_request::Action,
+) {
+    (
+        CoordinatorMembershipAction::Renew {
+            expected: expected.clone(),
+            lease_millis,
+        },
+        wire::coordinator_membership_mutation_request::Action::Renew(
+            wire::CoordinatorRenew {
+                expected: Some(wire_fence(&expected)),
+                lease_millis: Some(lease_millis),
+            },
+        ),
+    )
+}
+
+fn coord_drain(
+    expected: CoordinatorFence,
+) -> (
+    CoordinatorMembershipAction,
+    wire::coordinator_membership_mutation_request::Action,
+) {
+    (
+        CoordinatorMembershipAction::BeginDrain {
+            expected: expected.clone(),
+        },
+        wire::coordinator_membership_mutation_request::Action::BeginDrain(
+            wire::CoordinatorBeginDrain {
+                expected: Some(wire_fence(&expected)),
+            },
+        ),
+    )
+}
+
+fn coord_retire(
+    expected: CoordinatorFence,
+) -> (
+    CoordinatorMembershipAction,
+    wire::coordinator_membership_mutation_request::Action,
+) {
+    (
+        CoordinatorMembershipAction::Retire {
+            expected: expected.clone(),
+        },
+        wire::coordinator_membership_mutation_request::Action::Retire(wire::CoordinatorRetire {
+            expected: Some(wire_fence(&expected)),
+        }),
+    )
+}
+
+fn coord_mark_ready(
+    expected: CoordinatorFence,
+    baseline: CoordinatorCacheBaseline,
+    baseline_wire: wire::CoordinatorCatalogBaseline,
+    completed_seal: Vec<u8>,
+) -> (
+    CoordinatorMembershipAction,
+    wire::coordinator_membership_mutation_request::Action,
+) {
+    (
+        CoordinatorMembershipAction::MarkReady {
+            expected: expected.clone(),
+            baseline,
+        },
+        wire::coordinator_membership_mutation_request::Action::MarkReady(
+            wire::CoordinatorMarkReady {
+                expected: Some(wire_fence(&expected)),
+                baseline: Some(baseline_wire),
+                completed_seal,
+            },
+        ),
+    )
+}
+
+fn baseline_from_wire(baseline: &wire::CoordinatorCatalogBaseline) -> CoordinatorCacheBaseline {
+    CoordinatorCacheBaseline {
+        catalog_route: from_wire_route(baseline.catalog_route.as_ref().expect("catalog route")),
+        applied: from_wire_log(baseline.applied.as_ref().expect("applied")),
+        generation: baseline.generation.unwrap(),
+        activation_version: baseline.activation_version.unwrap(),
+        newest: baseline.newest.as_ref().map(|p| WatchPosition {
+            sequence: p.sequence.unwrap(),
+            log: from_wire_log(p.producing_log.as_ref().expect("watch log")),
+        }),
+        registration_revision: baseline.registration_revision.unwrap(),
+        registration_sha256: baseline
+            .registration_sha256
+            .clone()
+            .try_into()
+            .expect("registration sha"),
+        catalog_count: baseline.catalog_count.unwrap(),
+        catalog_roster_sha256: baseline
+            .catalog_roster_sha256
+            .clone()
+            .try_into()
+            .expect("catalog roster sha"),
+    }
+}
