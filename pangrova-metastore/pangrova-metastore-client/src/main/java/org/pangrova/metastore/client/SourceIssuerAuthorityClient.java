@@ -467,7 +467,8 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static SubjectResult requireOriginalSubject(Issuer issuer, SourceIssuerIntentCodec.FrozenAdmission original,
-            Instant authenticatedAt, Instant subjectExpiresAt, String statementSha256, SourceAuthorityMutationReceipt receipt) {
+            Instant authenticatedAt, Instant subjectExpiresAt, String statementSha256,
+            SourceAuthorityMutationReceipt receipt) {
         String expected = SourceIssuerIntentCodec.subjectCommitment(issuer, original, authenticatedAt,
                 subjectExpiresAt,
                 statementSha256);
