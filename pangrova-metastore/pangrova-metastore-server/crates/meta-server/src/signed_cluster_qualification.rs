@@ -242,6 +242,21 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let at=shift(clock.now().unwrap(),10);let resolve_result=fresh.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(at.epoch_second),nano:Some(at.nano)})}).await.unwrap().into_inner().result;
  let Some(Response::Receipt(resolved))=resolve_result else{panic!("exact original current administrator receipt unavailable: {resolve_result:?}")};
  assert_eq!(resolved.canonical_receipt,first.canonical_receipt);
+ // Exercise the actual operator transport with the same original signed bytes
+ // and new/old TLS leaf, without opening another host or generating a new intent.
+ private_file(&dir.join("operator.raw"),&key);
+ let args_for=|mode:&str,leaf:&str|vec![mode.to_string(),format!("https://{address}"),"127.0.0.1".into(),hex(&pem_leaf(&dir.join(format!("user-{node}.pem")))),
+  dir.join("ca.pem").display().to_string(),dir.join(format!("{leaf}.pem")).display().to_string(),dir.join(format!("{leaf}.key")).display().to_string(),
+  dir.join("emergency.bin").display().to_string(),dir.join("operator.raw").display().to_string(),dir.join("emergency.sig").display().to_string(),"5000".into()];
+ assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
+ assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
+ assert!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","admin"),clock.as_ref()).await.is_err());
+ let mut forged=receipt.clone();forged.anchor.owner_id="foreign-owner".into();
+ let substituted=wire::RootEmergencyRecoveryReceipt{canonical_receipt:forged.encode(RootEmergencyReceipt::MAX_PAYLOAD_BYTES).unwrap(),observed_applied:first.observed_applied.clone()};
+ assert!(crate::root_emergency_operator::receipt_result(&emergency,wire::RootEmergencyRecoveryResponse{result:Some(Response::Receipt(substituted))}).is_err());
+ let mut wrong_pin=args_for("resolve-root-emergency","recovery-admin");wrong_pin[3]=hex(&admin_cert);
+ assert!(crate::root_emergency_operator::run_with_clock(&wrong_pin,clock.as_ref()).await.is_err());
+
  let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route,recovery_admin,d,clock.clone()).await.is_ok());
  drop(fresh);drop(wrong);drop(leader);serving.shutdown().await.unwrap();
  let mut closing=tokio::task::JoinSet::new();for h in hosts{closing.spawn(h.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}

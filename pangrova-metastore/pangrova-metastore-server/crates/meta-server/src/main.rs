@@ -20,6 +20,12 @@ fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
 async fn main()->io::Result<()>{
  let args=std::env::args().skip(1).collect::<Vec<_>>();
  if args.as_slice()==["--version"]{println!("meta-server {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
+  rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
+  let receipt=meta_server::root_emergency_operator::run(&args).await?;
+  for byte in receipt{print!("{byte:02x}")}
+  println!();return Ok(())
+ }
  if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
  let mode=args[0].as_str();
  if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root")||

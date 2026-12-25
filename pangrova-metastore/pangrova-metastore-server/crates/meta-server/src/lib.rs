@@ -16,3 +16,5 @@ pub mod remote_root_authority;
 mod user_admission;
 
 #[cfg(test)] mod signed_cluster_qualification;
+
+pub mod root_emergency_operator;
