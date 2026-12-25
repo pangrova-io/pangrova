@@ -16,13 +16,21 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 public final class IcebergPreparedTableCreate implements PreparedTableCreate {
     private final Transaction transaction;
     private final ConnectorOutputTableHandle output;
+    private final java.util.Optional<org.pangrova.connector.api.write.InitialWriteIdentity> initial;
     private final AtomicBoolean committedOrUnknown = new AtomicBoolean();
 
     public IcebergPreparedTableCreate(SchemaTableName name, Schema schema, Transaction transaction) {
         this.transaction = Objects.requireNonNull(transaction, "transaction");
         // Transaction.table() exposes the staged metadata. Do not re-open its public
         // name after commit: a concurrent drop/recreate could then return a different UUID.
-        this.output = IcebergTableHandleFactory.outputFromTable(name.schema(), name.table(), transaction.table(), schema);
+        var metadata = ((org.apache.iceberg.HasTableOperations) transaction.table()).operations().refresh();
+        this.output = IcebergTableHandleFactory.outputFromMetadata(name.schema(), name.table(), metadata, schema);
+        this.initial = IcebergInitialWriteIdentity.capture(name, metadata);
+    }
+
+    @Override
+    public java.util.Optional<org.pangrova.connector.api.write.InitialWriteIdentity> initialWriteIdentity() {
+        return initial;
     }
 
     @Override

@@ -213,8 +213,36 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         });
     }
 
+    @Override
+    public ConnectorOutputTableHandle beginInitialInsert(ConnectorSession session, ConnectorTableHandle table,
+            org.pangrova.connector.api.write.InitialWriteIdentity original) {
+        java.util.Objects.requireNonNull(original);
+        var handle = (IcebergTableHandle) table;
+        var selected = originalInitialOutput(session, handle, IcebergOriginalWriteMode.APPEND, Optional.of(original));
+        if (selected.isPresent()) return selected.orElseThrow();
+        // Ordinary catalog resolution still requires its original authority. Selected internal
+        // deployments cannot use this path when their original first-write seed is absent.
+        var physical = writeTable(session, handle);
+        var m = ((org.apache.iceberg.HasTableOperations) physical).operations().current();
+        requireInitialLayout(handle, m, original);
+        return IcebergTableHandleFactory.outputFromMetadata(handle.schemaName(), handle.tableName(), m, m.schema());
+    }
+
+    private static void requireInitialLayout(IcebergTableHandle handle, org.apache.iceberg.TableMetadata m,
+            org.pangrova.connector.api.write.InitialWriteIdentity original) {
+        var name = new SchemaTableName(handle.schemaName(), handle.tableName());
+        if (org.pangrova.connector.iceberg.write.IcebergInitialWriteIdentity.capture(name, m).filter(original::equals).isEmpty()) {
+            throw new IllegalStateException("Initial INSERT is not the physical table layout returned by CREATE");
+        }
+    }
+
     private Optional<IcebergOutputTableHandle> originalInitialOutput(
             ConnectorSession session, IcebergTableHandle handle, IcebergOriginalWriteMode mode) {
+        return originalInitialOutput(session, handle, mode, Optional.empty());
+    }
+
+    private Optional<IcebergOutputTableHandle> originalInitialOutput(ConnectorSession session, IcebergTableHandle handle,
+            IcebergOriginalWriteMode mode, Optional<org.pangrova.connector.api.write.InitialWriteIdentity> original) {
         if (mode != IcebergOriginalWriteMode.APPEND) return Optional.empty();
         var selected = acceptedPublications.initialWriteSeed(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()));
@@ -227,10 +255,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         }
         return acceptedPublications.withInitialTable(session, seed, table -> {
             var metadata = table.operations().current();
-            if (metadata.spec().isPartitioned() || !metadata.sortOrder().isUnsorted()
-                    || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
+            if (original.isPresent()) requireInitialLayout(handle, metadata, original.orElseThrow());
+            if (metadata.spec().isPartitioned() || !metadata.sortOrder().isUnsorted() || !metadata.encryptionKeys().isEmpty()) {
+                if (original.isPresent()) throw new IllegalStateException("Selected Iceberg first-write layout is not supported");
+                return Optional.empty();
+            }
             IcebergReadBinder.validateSelected(table, handle);
-            var result = (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, table);
+            var result = IcebergTableHandleFactory.outputFromMetadata(handle.schemaName(), handle.tableName(), metadata, metadata.schema());
             return Optional.of(result.asOriginalPublication());
         });
     }

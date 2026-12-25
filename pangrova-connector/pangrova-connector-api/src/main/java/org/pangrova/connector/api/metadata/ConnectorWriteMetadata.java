@@ -37,6 +37,7 @@ public interface ConnectorWriteMetadata {
      * An unsupported connector is rejected before an effect, never approximated
      * by creating a table and looking it up by name.
      */
+    @org.pangrova.common.api.annotation.Experimental
     default org.pangrova.connector.api.write.PreparedTableCreate prepareCreateTable(
             ConnectorSession session, ConnectorTableMetadata metadata) {
         throw new UnsupportedOperationException("Atomic staged table CREATE is not supported");
@@ -52,6 +53,17 @@ public interface ConnectorWriteMetadata {
     /** Begins an insert operation on an existing table. */
     default ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         throw new UnsupportedOperationException("beginInsert not supported");
+    }
+
+    /**
+     * Allocate a protected first INSERT only when the current SDK allocation equals the original CREATE.
+     * The implementation must compare the SDK layout and allocate the handle from the very same observation.
+     * Neither a table name nor the supplied digest confers write permission.
+     */
+    @org.pangrova.common.api.annotation.Experimental
+    default ConnectorOutputTableHandle beginInitialInsert(ConnectorSession session, ConnectorTableHandle table,
+            org.pangrova.connector.api.write.InitialWriteIdentity original) {
+        throw new UnsupportedOperationException("Original initial write identity is not supported");
     }
 
     /** Allocate a writer for updated rows carrying their original logical IDs. */
