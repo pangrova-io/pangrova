@@ -10,6 +10,7 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.slf4j.Logger;
@@ -218,6 +219,27 @@ final class PaimonFilterBuilder {
                 case INTEGER -> Math.toIntExact(bound);
                 default -> bound;
             };
+        }
+        return exactFloatingWrapper(value, fieldType);
+    }
+
+    /** The SQL domain may use a different floating wrapper than the selected SDK type. */
+    private static Object exactFloatingWrapper(Object value, DataType type) {
+        // Only exchange wrappers for a finite nonzero value with an exact roundtrip.
+        // Signed zero is normalized separately; never narrow an inexact bound or change
+        // the existing unsupported handling of non-finite and other incompatible values.
+        if (type.getTypeRoot() == DataTypeRoot.FLOAT
+                && value instanceof Double bound && Double.isFinite(bound) && bound != 0.0d) {
+            float narrowed = bound.floatValue();
+            if ((double) narrowed == bound) {
+                return narrowed;
+            }
+        } else if (type.getTypeRoot() == DataTypeRoot.DOUBLE
+                && value instanceof Float bound && Float.isFinite(bound) && bound != 0.0f) {
+            double widened = bound.doubleValue();
+            if ((float) widened == bound) {
+                return widened;
+            }
         }
         return value;
     }
