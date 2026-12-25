@@ -6,9 +6,9 @@ from importlib.metadata import version
 import pyarrow as pa
 from daft.io import DataSource, DataSourceTask
 from daft.recordbatch import RecordBatch
-from pangrova.integrations._input import InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory
-from pangrova.integrations._reader import (discover_physical_shards, open_complete_physical_shard_batches,
-                                           open_shard_batches)
+from pangrova.integrations import (InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory,
+                                   discover_physical_shards, open_shard_batches)
+from pangrova.integrations._reader import open_complete_physical_shard_batches
 
 from ._bridge import pull_batches
 from ._projection import native_scan_columns, projected_columns
