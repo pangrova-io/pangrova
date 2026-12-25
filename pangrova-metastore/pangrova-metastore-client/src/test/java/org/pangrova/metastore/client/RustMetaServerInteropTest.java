@@ -38,6 +38,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -254,6 +255,25 @@ final class RustMetaServerInteropTest {
                                     RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
                                     ((RootRecoveryAuthorityClient.Unavailable) unenrolledRead).reason());
                         }
+
+                        // 2c. Revoke the enrolled provider with the exact accepted revision
+                        byte[] revokeOperation = "revoke-backup-provider-1".getBytes(StandardCharsets.UTF_8);
+                        Instant revokeDeadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+                        var revoked = rootAdmin.revoke(revokeOperation, providerLeaf,
+                                actorReceipt.appliedRevision(), revokeDeadline,
+                                MetaCallDeadline.start(revokeDeadline, Duration.ofSeconds(10)));
+                        assertTrue(revoked instanceof RootRecoveryAuthorityClient.ActorReceipt,
+                                "Expected revoked backup provider receipt: " + revoked);
+                        var revokedReceipt = (RootRecoveryAuthorityClient.ActorReceipt) revoked;
+                        assertFalse(revokedReceipt.active());
+                        assertArrayEquals(providerLeaf, revokedReceipt.certificateSha256());
+                        var revokeReplay = rootAdmin.revoke(revokeOperation, providerLeaf,
+                                actorReceipt.appliedRevision(), revokeDeadline,
+                                MetaCallDeadline.start(revokeDeadline, Duration.ofSeconds(10)));
+                        assertTrue(revokeReplay instanceof RootRecoveryAuthorityClient.ActorReceipt,
+                                "Expected exact revoke replay: " + revokeReplay);
+                        assertEquals(revokedReceipt.appliedRevision(),
+                                ((RootRecoveryAuthorityClient.ActorReceipt) revokeReplay).appliedRevision());
 
                         // 3. QueryJournalService is live on the Rust listener (returns PERMISSION_DENIED, never UNIMPLEMENTED)
                         MetaRoute execRoute = new MetaRoute(CLUSTER, GROUP,
