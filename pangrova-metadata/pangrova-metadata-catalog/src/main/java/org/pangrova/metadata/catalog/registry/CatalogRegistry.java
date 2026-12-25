@@ -224,7 +224,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
             org.pangrova.connector.api.session.ConnectorSession session,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
             org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
-        var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
+        var owner = ConnectorMetadataScope.require(
                 session.getQueryAuthority().orElseThrow());
         org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check = (caller, table) -> {
             if (!key.equals(table)) throw new SecurityException("External read table changed during planning");

@@ -102,6 +102,7 @@ public final class TableControlColumnMaskStore implements EnrichedColumnMaskStor
         }
         var result = new java.util.ArrayList<ColumnMask>();
         record AuthoredKey(String column, String name) { }
+
         var authored = new java.util.LinkedHashMap<AuthoredKey, ColumnMask>();
         for (var mask : masks) {
             if (!tableId.equals(mask.tableId()) || mask.maskName().startsWith("auto_pii_")) continue;
