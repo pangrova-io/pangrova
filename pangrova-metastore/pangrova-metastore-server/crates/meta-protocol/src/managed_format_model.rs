@@ -2,6 +2,12 @@
 //! native metadata, snapshots/manifests and file selection. Meta holds one
 //! current typed pointer and the original accepted immutable membership root,
 //! never one authoritative row per file/snapshot or external writable catalog.
+mod iceberg_head;
+mod paimon_head;
+
+pub use iceberg_head::{IcebergAccepted, IcebergHead};
+pub use paimon_head::{PaimonAccepted, PaimonHead};
+
 use crate::{authenticated_index::Hash,command_model::{framed,read_frame},immutable_root_ref::{self,ImmutableObjectRef,ObjectProvider,ImmutableRootRef,RootLimits,RootType,RootOwner},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,source_acl_model::{TableIdentity,FEATURE_SOURCE_PUBLICATION},source_catalog_model::{CatalogDescriptor,CatalogType,CatalogState,DeploymentUse,RoutePolicy},source_publication_model::{self as source,DdlExecutionOwner},storage_model::{CodecError,Cursor}};
 use sha2::{Digest,Sha256};
 pub const FEATURE_MANAGED_FORMAT:u64=2048;
@@ -169,88 +175,6 @@ impl FormatMembership{
  }
  pub fn commitment(&self,identity:&ManagedFormatIdentity,format:ManagedFormat,fingerprint:Hash)->Result<Hash,CodecError>{let mut p=Vec::new();self.append(&mut p,identity,format,fingerprint)?;Ok(digest(b"PANGROVA-META-NATIVE-FORMAT-MEMBERSHIP-V1\0",&p))}
 }
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct IcebergAccepted{
- pub fingerprint:Hash,pub parent_fingerprint:Option<Hash>,pub snapshot_id:u64,pub sequence_number:u64,
- pub membership:FormatMembership,pub declaration_sha256:Hash,
-}
-impl IcebergAccepted{
- fn append(&self,p:&mut Vec<u8>,identity:&ManagedFormatIdentity)->Result<(),CodecError>{
-  nonzero(&self.fingerprint)?;nonzero(&self.declaration_sha256)?;
-  if self.snapshot_id==0||self.snapshot_id>i64::MAX as u64||self.sequence_number==0||self.sequence_number>i64::MAX as u64||(self.sequence_number==1)!=self.parent_fingerprint.is_none()||self.parent_fingerprint==Some(self.fingerprint){return Err(CodecError::Inconsistent)}
-  p.extend(self.fingerprint);optional_hash(p,self.parent_fingerprint)?;p.extend(self.snapshot_id.to_be_bytes());p.extend(self.sequence_number.to_be_bytes());self.membership.append(p,identity,ManagedFormat::Iceberg,self.fingerprint)?;p.extend(self.declaration_sha256);Ok(())
- }
- fn read(r:&mut Cursor<'_>,identity:&ManagedFormatIdentity)->Result<Self,CodecError>{let fingerprint=hash(r)?;let v=Self{fingerprint,parent_fingerprint:read_optional_hash(r)?,snapshot_id:r.u64()?,sequence_number:r.u64()?,membership:FormatMembership::read(r,identity,ManagedFormat::Iceberg,fingerprint)?,declaration_sha256:hash(r)?};v.append(&mut Vec::new(),identity)?;Ok(v)}
-}
-/// Exact SDK JDBC iceberg_tables pointer: current metadata_location, previous
-/// metadata_location, original TABLE identity. No independent external head.
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct IcebergHead{
- pub identity:ManagedFormatIdentity,pub head_revision:u64,pub metadata:ImmutableObjectRef,pub previous_metadata:Option<ImmutableObjectRef>,
- pub declaration_sha256:Hash,pub accepted:Option<IcebergAccepted>,
-}
-impl IcebergHead{
- pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  self.identity.append(p)?;if self.head_revision==0||self.head_revision>i64::MAX as u64{return Err(CodecError::Bounds)}nonzero(&self.declaration_sha256)?;
-  self.identity.require_original_object(&self.metadata,MAX_NATIVE_METADATA_BYTES)?;p.extend(self.head_revision.to_be_bytes());self.metadata.append(p,MAX_NATIVE_METADATA_BYTES)?;
-  match &self.previous_metadata {
-   None => p.push(0),
-   Some(previous) => {
-    self.identity.require_original_object(previous,MAX_NATIVE_METADATA_BYTES)?;
-    // Both are original members of this table. An Iceberg catalog pointer stores the URI,
-    // so a new provider version at the same object key is not a new metadata location.
-    if previous.object_key==self.metadata.object_key { return Err(CodecError::Inconsistent); }
-    p.push(1);previous.append(p,MAX_NATIVE_METADATA_BYTES)?;
-   }
-  }
-  match &self.accepted{None=>p.push(0),Some(accepted)=>{if self.previous_metadata.is_none()||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}p.push(1);accepted.append(p,&self.identity)?;}}
-  p.extend(self.declaration_sha256);Ok(())
- }
- pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let identity=ManagedFormatIdentity::read(r)?;let head_revision=r.u64()?;let metadata=ImmutableObjectRef::read(r,MAX_NATIVE_METADATA_BYTES)?;let previous_metadata=match r.u8()?{0=>None,1=>Some(ImmutableObjectRef::read(r,MAX_NATIVE_METADATA_BYTES)?),_=>return Err(CodecError::Kind)};let accepted=match r.u8()?{0=>None,1=>Some(IcebergAccepted::read(r,&identity)?),_=>return Err(CodecError::Kind)};let v=Self{identity,head_revision,metadata,previous_metadata,accepted,declaration_sha256:hash(r)?};v.append(&mut Vec::new())?;Ok(v)}
- pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=Vec::new();self.append(&mut p)?;Ok(digest(b"PANGROVA-META-ICEBERG-HEAD-V17\0",&p))}
- /// Original private SDK-proven ordinary append. Actual selected verified
- /// preparation must already have been produced by original stage owner.
- pub fn publish(&self,expected_head:Hash,base:&ImmutableObjectRef,next:ImmutableObjectRef,accepted:IcebergAccepted)->Result<Self,CodecError>{
-  if self.commitment()?!=expected_head||base!=&self.metadata||accepted.declaration_sha256!=self.declaration_sha256{return Err(CodecError::Inconsistent)}
-  let prior=self.accepted.as_ref();if accepted.parent_fingerprint!=prior.map(|p|p.fingerprint)||accepted.sequence_number!=prior.map_or(0,|p|p.sequence_number).checked_add(1).ok_or(CodecError::Bounds)?||prior.is_some_and(|p|p.snapshot_id==accepted.snapshot_id){return Err(CodecError::Inconsistent)}
-  let v=Self{identity:self.identity.clone(),head_revision:self.head_revision.checked_add(1).ok_or(CodecError::Bounds)?,metadata:next,previous_metadata:Some(base.clone()),declaration_sha256:self.declaration_sha256,accepted:Some(accepted)};v.append(&mut Vec::new())?;Ok(v)
- }
-}
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct PaimonAccepted{
- pub fingerprint:Hash,pub parent_revision:PaimonReferenceRevision,pub parent_snapshot:u64,pub reference_revision:PaimonReferenceRevision,pub snapshot_id:u64,
- pub request_wire:ImmutableObjectRef,pub request_digest:Hash,pub membership:FormatMembership,
-}
-impl PaimonAccepted{
- fn append(&self,p:&mut Vec<u8>,identity:&ManagedFormatIdentity)->Result<(),CodecError>{
-  nonzero(&self.fingerprint)?;nonzero(&self.request_digest)?;if self.parent_revision==self.reference_revision||self.parent_snapshot.checked_add(1)!=Some(self.snapshot_id)||self.snapshot_id>i64::MAX as u64{return Err(CodecError::Inconsistent)}
-  let request_key=self.membership.proof_namespace.request_key(identity,ManagedFormat::Paimon,self.fingerprint)?;self.membership.proof_namespace.require_object(&self.request_wire,&request_key,MAX_PAIMON_WIRE_BYTES)?;
-  p.extend(self.fingerprint);self.parent_revision.append(p)?;p.extend(self.parent_snapshot.to_be_bytes());self.reference_revision.append(p)?;p.extend(self.snapshot_id.to_be_bytes());self.request_wire.append(p,MAX_PAIMON_WIRE_BYTES)?;p.extend(self.request_digest);self.membership.append(p,identity,ManagedFormat::Paimon,self.fingerprint)
- }
- fn read(r:&mut Cursor<'_>,identity:&ManagedFormatIdentity)->Result<Self,CodecError>{let fingerprint=hash(r)?;let v=Self{fingerprint,parent_revision:PaimonReferenceRevision::read(r)?,parent_snapshot:r.u64()?,reference_revision:PaimonReferenceRevision::read(r)?,snapshot_id:r.u64()?,request_wire:ImmutableObjectRef::read(r,MAX_PAIMON_WIRE_BYTES)?,request_digest:hash(r)?,membership:FormatMembership::read(r,identity,ManagedFormat::Paimon,fingerprint)?};v.append(&mut Vec::new(),identity)?;Ok(v)}
-}
-/// Original main-only Paimon reference_revision/snapshot_id; nonempty head
-/// must bind exact same accepted publication. No mirrored native snapshot.
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct PaimonHead{
- pub identity:ManagedFormatIdentity,pub head_revision:u64,pub reference_revision:PaimonReferenceRevision,pub snapshot_id:u64,
- pub schema_id:u64,pub schema_fingerprint:Hash,pub initial_schema:ImmutableObjectRef,pub accepted:Option<PaimonAccepted>,
-}
-impl PaimonHead{
- pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-  self.identity.append(p)?;if self.head_revision==0||self.head_revision>i64::MAX as u64||self.snapshot_id>i64::MAX as u64||self.schema_id>i64::MAX as u64{return Err(CodecError::Bounds)}nonzero(&self.schema_fingerprint)?;
-  // The qualified Paimon SDK selects the main branch's precise schema by ID.
-  // Its unparsed JSON and native fingerprint remain independently verified by the connector.
-  let (_,_,prefix)=canonical_root(&self.identity.table_root)?;
-  self.identity.require_original_object(&self.initial_schema,MAX_PAIMON_WIRE_BYTES)?;
-  if self.initial_schema.object_key!=format!("{prefix}/schema/schema-{}",self.schema_id){return Err(CodecError::Inconsistent)}
-  p.extend(self.head_revision.to_be_bytes());self.reference_revision.append(p)?;p.extend(self.snapshot_id.to_be_bytes());p.extend(self.schema_id.to_be_bytes());p.extend(self.schema_fingerprint);self.initial_schema.append(p,MAX_PAIMON_WIRE_BYTES)?;
-  match &self.accepted{None if self.snapshot_id==0=>p.push(0),Some(a) if self.snapshot_id>0&&a.reference_revision==self.reference_revision&&a.snapshot_id==self.snapshot_id=>{p.push(1);a.append(p,&self.identity)?},_=>return Err(CodecError::Inconsistent)}Ok(())
- }
- pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let identity=ManagedFormatIdentity::read(r)?;let head_revision=r.u64()?;let reference_revision=PaimonReferenceRevision::read(r)?;let snapshot_id=r.u64()?;let schema_id=r.u64()?;let schema_fingerprint=hash(r)?;let initial_schema=ImmutableObjectRef::read(r,MAX_PAIMON_WIRE_BYTES)?;let accepted=match r.u8()?{0=>None,1=>Some(PaimonAccepted::read(r,&identity)?),_=>return Err(CodecError::Kind)};let v=Self{identity,head_revision,reference_revision,snapshot_id,schema_id,schema_fingerprint,initial_schema,accepted};v.append(&mut Vec::new())?;Ok(v)}
- pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=Vec::new();self.append(&mut p)?;Ok(digest(b"PANGROVA-META-PAIMON-HEAD-V17\0",&p))}
- pub fn publish(&self,expected_head:Hash,accepted:PaimonAccepted)->Result<Self,CodecError>{
-  if self.commitment()?!=expected_head||accepted.parent_revision!=self.reference_revision||accepted.parent_snapshot!=self.snapshot_id||accepted.reference_revision==self.reference_revision{return Err(CodecError::Inconsistent)}
-  let v=Self{identity:self.identity.clone(),head_revision:self.head_revision.checked_add(1).ok_or(CodecError::Bounds)?,reference_revision:accepted.reference_revision,snapshot_id:accepted.snapshot_id,schema_id:self.schema_id,schema_fingerprint:self.schema_fingerprint,initial_schema:self.initial_schema.clone(),accepted:Some(accepted)};v.append(&mut Vec::new())?;Ok(v)
- }
-}
-
 /// Original native uniqueness indexes, derived from the one current selected
 /// source head. The original Paimon name includes tenant (already the same
 /// source head key), but UUID/main and physical namespace/root are global.
