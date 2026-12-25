@@ -283,6 +283,10 @@ fn root_config(
     j["host"]["max_per_connection"] = serde_json::json!(8);
     j["host"]["max_raft_queue_slots"] = serde_json::json!(1024);
     j["host"]["max_buffered_payload_bytes"] = serde_json::json!(8u64 * 1024 * 1024 * 1024);
+    j["host"]["connect_ms"] = serde_json::json!(5000);
+    j["host"]["peer_rpc_ms"] = serde_json::json!(10000);
+    j["host"]["startup_ms"] = serde_json::json!(240000);
+    j["host"]["shutdown_ms"] = serde_json::json!(240000);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
     storage_limits(&mut j["groups"][0]["storage"]);
@@ -336,6 +340,10 @@ fn target_config(
     j["host"]["max_per_connection"] = serde_json::json!(8);
     j["host"]["max_raft_queue_slots"] = serde_json::json!(1024);
     j["host"]["max_buffered_payload_bytes"] = serde_json::json!(8u64 * 1024 * 1024 * 1024);
+    j["host"]["connect_ms"] = serde_json::json!(5000);
+    j["host"]["peer_rpc_ms"] = serde_json::json!(10000);
+    j["host"]["startup_ms"] = serde_json::json!(240000);
+    j["host"]["shutdown_ms"] = serde_json::json!(240000);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
     storage_limits(&mut j["groups"][0]["storage"]);
