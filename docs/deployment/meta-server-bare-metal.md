@@ -60,7 +60,9 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    that installation. Generate canonical unsigned genesis and manifest-body bytes
    offline with `meta-server prepare-genesis <spec.json> <genesis-out> <manifest-body-out>`,
    sign `<manifest-body-out>` externally with the operator Ed25519 key, and
-   initialize fresh voters with `fresh-root`. Ordinary `serve` expects an already
+   initialize fresh voters with `fresh-root`. The optional `max_scopes` genesis spec
+   field bounds the directory scope roster (default `1` when omitted; set it to the
+   complete number of provisioned scopes including the root directory). Ordinary `serve` expects an already
    admitted store and must not create one on error. Preserve the original
    directories and identities across a restart. The supervisor must allow the
    configured shutdown window to complete. Deployment or restart must not

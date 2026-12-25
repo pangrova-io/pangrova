@@ -234,6 +234,14 @@ public final class MetaClient implements AutoCloseable {
                 administratorEnrollmentRevision);
     }
 
+    /** Root-admin source bootstrap and catalog-config qualification on the same selected channel. */
+    public SourceBootstrapAuthorityClient sourceBootstrapAuthority(MetaRoute rootRoute,
+            long administratorEnrollmentRevision) {
+        requireRoute(rootRoute);
+        return new SourceBootstrapAuthorityClient(channel, rootRoute, actualLocalLeafSha256,
+                administratorEnrollmentRevision);
+    }
+
     private void requireRoute(MetaRoute route) {
         if (closed.get() || !config.matches(route)) {
             throw new IllegalStateException("Meta endpoint is closed or not the exact directory group");

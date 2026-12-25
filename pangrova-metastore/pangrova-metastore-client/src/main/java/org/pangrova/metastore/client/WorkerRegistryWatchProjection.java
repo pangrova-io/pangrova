@@ -150,6 +150,19 @@ public final class WorkerRegistryWatchProjection {
         public Instant registeredAt() { return registeredAt; }
         public int canonicalSize() { return canonicalSize; }
         public ByteString digest() { return digest; }
+
+        @Override public boolean equals(Object other) {
+            return this == other || other instanceof StaticRecord record
+                    && revision == record.revision && canonicalSize == record.canonicalSize
+                    && fence.equals(record.fence) && registration.equals(record.registration)
+                    && qualifiedWorkerPoolId.equals(record.qualifiedWorkerPoolId)
+                    && registeredAt.equals(record.registeredAt) && digest.equals(record.digest);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(fence, revision, registration, qualifiedWorkerPoolId, registeredAt,
+                    canonicalSize, digest);
+        }
     }
 
     public record Member(StaticRecord registration, Lease lease, boolean transportFenced) {

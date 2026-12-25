@@ -188,10 +188,12 @@ public final class RegistryDiscovery implements AutoCloseable {
         synchronized (this) {
             if (closed) throw new IllegalStateException("Registry discovery closed");
         }
-        return client.getWorker(route, GetWorkerRequest.newBuilder()
+        var request = GetWorkerRequest.newBuilder()
                 .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
-                .setWorkerId(id).setExpected(expected).setMinimumApplied(wireLog(minimumApplied))
-                .setAbsoluteDeadline(at(deadline)).build());
+                .setWorkerId(id).setExpected(expected)
+                .setAbsoluteDeadline(at(deadline));
+        if (minimumApplied != null) request.setMinimumApplied(wireLog(minimumApplied));
+        return client.getWorker(route, request.build());
     }
 
     /** Fresh selected hard identity lookup. The caller must distinguish known absence from unavailable. */

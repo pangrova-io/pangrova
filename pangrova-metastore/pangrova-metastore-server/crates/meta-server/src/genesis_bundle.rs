@@ -34,6 +34,8 @@ struct GenesisSpec {
     admin: AdminSpec,
     max_actors: u64,
     max_directory_bytes: u64,
+    #[serde(default)]
+    max_scopes: Option<u64>,
     max_receipt_count: u64,
     max_receipt_bytes: u64,
     max_group_records: u64,
@@ -102,6 +104,10 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
     let group_id = hex(&spec.group_id_hex)?;
     let operator_signer_sha256 = sha32(&spec.operator_signer_sha256_hex, "exact operator signer SHA-256")?;
     let admin_cert = sha32(&spec.admin.certificate_sha256_hex, "exact admin certificate SHA-256")?;
+    let max_scopes = spec.max_scopes.unwrap_or(1);
+    if max_scopes == 0 {
+        return Err(invalid("genesis max_scopes must be nonzero"));
+    }
     let archive_scope = sha32(&spec.archive_scope_sha256_hex, "exact archive scope SHA-256")?;
     let provider = match spec.archive_provider.as_str() {
         "s3" => ObjectProvider::S3,
@@ -157,7 +163,7 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
         },
         directory_budget: DirectoryBudget {
             max_groups: 1,
-            max_scopes: 1,
+            max_scopes,
             max_transfers: 1,
             max_actors: spec.max_actors,
             max_bytes: spec.max_directory_bytes,
@@ -247,6 +253,7 @@ mod tests {
             },
             "max_actors": 16,
             "max_directory_bytes": 262144,
+            "max_scopes": 8,
             "max_receipt_count": 16,
             "max_receipt_bytes": 131072,
             "max_group_records": 512,
@@ -267,7 +274,15 @@ mod tests {
         let (genesis, manifest, digest) = build_bundle(&serde_json::to_vec(&spec).unwrap()).unwrap();
         assert!(!genesis.is_empty() && !manifest.is_empty() && digest != [0; 32]);
         let decoded = RootGenesisBody::decode(&genesis).unwrap();
+        assert_eq!(decoded.directory_budget.max_scopes, 8);
         assert_eq!(RootGenesisCommand::from_body(&decoded).unwrap().digest().unwrap(), digest);
+        let mut legacy = spec.clone();
+        legacy.as_object_mut().unwrap().remove("max_scopes");
+        let (legacy_genesis, _, _) = build_bundle(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(RootGenesisBody::decode(&legacy_genesis).unwrap().directory_budget.max_scopes, 1);
+        let mut zero = spec.clone();
+        zero["max_scopes"] = serde_json::json!(0);
+        assert!(build_bundle(&serde_json::to_vec(&zero).unwrap()).is_err());
 
         let mut bad = spec.clone();
         bad["private_key"] = serde_json::json!("forbidden");
