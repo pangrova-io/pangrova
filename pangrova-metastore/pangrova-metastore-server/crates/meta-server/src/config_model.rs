@@ -164,7 +164,7 @@ pub(crate) mod tests {
             "certificate_pem":"/owned/user-cert.pem","private_key_pem":"/owned/user-key.pem"},"requests":4,"per_connection":2,"admin_requests":2,"provider_control_requests":2,
             "admission":{"max_connections":4,"worker_list_sessions":4,"worker_scan_bytes":8388608,"catalog_sessions":2,
               "catalog_capture_records":512,"catalog_capture_bytes":8388608,"catalog_total_bytes":100663296,"catalog_workflow_millis":60000,
-              "source_requests":2,"source_bootstrap_requests":1,"group_provision_requests":1,"query_journal_requests":2}});
+              "source_requests":2,"source_bootstrap_requests":1,"group_provision_requests":1,"query_journal_requests":2,"task_window_requests":2}});
         fixture["authority"]["backup_provider"]=serde_json::json!({"https_uri":"https://localhost:9404","dns_name":"localhost","certificate_sha256_hex":"11".repeat(32),"ca_pem":"/owned/provider-ca.pem","admin_certificate_pem":"/owned/admin-cert.pem","admin_private_key_pem":"/owned/admin-key.pem","max_captured_witness_bytes":269485865,"captured_witness_spool_bytes":1094851748,"captured_witness_scope_bytes":1094851748});
         fixture
     }

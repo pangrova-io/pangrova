@@ -40,21 +40,21 @@ fn valid_limits(limits:ArchiveLimits)->Result<(),CodecError>{
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 #[repr(u8)]
-pub enum ReceiptKind{QueryJournal=13,SourceAuthority=4,RootEmergency=9,RootGroup=11,Worker=2,RootActor=3,RootScope=6,CoordinatorMembership=7,RootRecoveryAnchor=8,ExecutionOwner=10}
+pub enum ReceiptKind{QueryJournal=13,SourceAuthority=4,RootEmergency=9,RootGroup=11,Worker=2,RootActor=3,RootScope=6,CoordinatorMembership=7,RootRecoveryAnchor=8,ExecutionOwner=10,TaskWindow=14}
 impl ReceiptKind{
     pub(crate) fn of(receipt:&OperationReceipt)->Self{
-        match receipt{OperationReceipt::QueryJournal(_)=>Self::QueryJournal,OperationReceipt::SourceAuthority(_)=>Self::SourceAuthority,OperationReceipt::RootEmergency(_)=>Self::RootEmergency,OperationReceipt::RootGroup(_)=>Self::RootGroup,OperationReceipt::Worker(_)=>Self::Worker,OperationReceipt::RootActor(_)=>Self::RootActor,OperationReceipt::RootScope(_)=>Self::RootScope,OperationReceipt::CoordinatorMembership(_)=>Self::CoordinatorMembership,OperationReceipt::RootRecoveryAnchor(_)=>Self::RootRecoveryAnchor,OperationReceipt::ExecutionOwner(_)=>Self::ExecutionOwner}
+        match receipt{OperationReceipt::QueryJournal(_)=>Self::QueryJournal,OperationReceipt::SourceAuthority(_)=>Self::SourceAuthority,OperationReceipt::RootEmergency(_)=>Self::RootEmergency,OperationReceipt::RootGroup(_)=>Self::RootGroup,OperationReceipt::Worker(_)=>Self::Worker,OperationReceipt::RootActor(_)=>Self::RootActor,OperationReceipt::RootScope(_)=>Self::RootScope,OperationReceipt::CoordinatorMembership(_)=>Self::CoordinatorMembership,OperationReceipt::RootRecoveryAnchor(_)=>Self::RootRecoveryAnchor,OperationReceipt::ExecutionOwner(_)=>Self::ExecutionOwner,OperationReceipt::TaskWindow(_)=>Self::TaskWindow}
     }
     pub(crate) fn require_scope(self,scope:&[u8])->Result<(),CodecError>{
         match self{
             Self::QueryJournal=>crate::execution_owner_model::require_scope(scope),Self::SourceAuthority=>if scope==crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::RootEmergency|Self::RootGroup=>if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::Worker=>crate::worker_model::require_worker_registry_scope(scope),Self::ExecutionOwner=>crate::execution_owner_model::require_scope(scope),
             Self::CoordinatorMembership if scope==crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE=>Ok(()),
-            Self::RootActor|Self::RootScope|Self::RootRecoveryAnchor if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>Ok(()),
+            Self::RootActor|Self::RootScope|Self::RootRecoveryAnchor if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>Ok(()),Self::TaskWindow=>crate::execution_owner_model::require_scope(scope),
             _=>Err(CodecError::Inconsistent),
         }
     }
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        match r.u8()?{13=>Ok(Self::QueryJournal),4=>Ok(Self::SourceAuthority),9=>Ok(Self::RootEmergency),11=>Ok(Self::RootGroup),2=>Ok(Self::Worker),3=>Ok(Self::RootActor),6=>Ok(Self::RootScope),7=>Ok(Self::CoordinatorMembership),8=>Ok(Self::RootRecoveryAnchor),10=>Ok(Self::ExecutionOwner),_=>Err(CodecError::Kind)}
+        match r.u8()?{13=>Ok(Self::QueryJournal),4=>Ok(Self::SourceAuthority),9=>Ok(Self::RootEmergency),11=>Ok(Self::RootGroup),2=>Ok(Self::Worker),3=>Ok(Self::RootActor),6=>Ok(Self::RootScope),7=>Ok(Self::CoordinatorMembership),8=>Ok(Self::RootRecoveryAnchor),10=>Ok(Self::ExecutionOwner),14=>Ok(Self::TaskWindow),_=>Err(CodecError::Kind)}
     }
 }
 

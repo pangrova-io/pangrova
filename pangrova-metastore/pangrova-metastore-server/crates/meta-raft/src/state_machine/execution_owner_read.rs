@@ -24,7 +24,7 @@ pub(super) fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,
 pub(super) async fn cold_execution_authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
  require_route(route)?;
  let current=if mutation{authority_read::authorize_live(root,root,route.clone(),certificate,deadline,clock).await?}else{authorization(root,route,certificate,deadline,clock).await?};
- if let Some(intent)=intent{if !matches!(intent,meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::Execution{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence){return Err(ReadFailure::PermissionDenied)}}
+ if let Some(intent)=intent{match intent{meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::Execution{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::TaskWindow{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},_=>return Err(ReadFailure::PermissionDenied)}}
  Ok(current)
 }
 pub(super) fn cold_execution_facts(v:&VerifiedActorContext)->io::Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut>{

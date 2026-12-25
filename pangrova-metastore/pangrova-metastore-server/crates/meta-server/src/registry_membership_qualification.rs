@@ -23,8 +23,17 @@ use meta_protocol::{
         SECURITY_SOURCE_PUBLICATION_SCOPE, ROOT_DIRECTORY_SCOPE,
     },
     root_genesis::{RootGenesisBody, RootGenesisCommand},
-    root_scope_model::ScopeRecoveryPending,
+    root_scope_model::{RegistryProvisionPolicy, RootScopeSpec, ScopeRecoveryPending},
     rpc as wire,
+    execution_owner_model::{ExecutionAction, ExecutionOwnerIntent},
+    query_journal_command::{QueryJournalCommand, QueryJournalIntent},
+    query_journal_provider::QueryJournalProviderPolicy,
+    task_window_model::{
+        completion_report_digest, manifest_ref_canonical_bytes, TaskWindowAction,
+        TaskWindowAttemptTerminal, TaskWindowCoverage, TaskWindowDrainState, TaskWindowIdentity,
+        TaskWindowIntent, TaskWindowOutcome, TaskWindowOwnerFence, TaskWindowScopeFence,
+        TaskWindowSinkContract,
+    },
     source_acl_model::{AclCell, TenantAuthority},
     source_bootstrap_import::{
         SourceBootstrapAction, SourceBootstrapCell, SourceBootstrapImportPage,
@@ -75,7 +84,7 @@ use tonic::{
 
 const CLUSTER: &[u8] = b"registry-membership-qualification";
 const GROUP: &[u8] = b"root";
-const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 2048;
+const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048;
 const DOMAIN: &str = "00000000-0000-0000-0000-000000000001";
 static SIGN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -356,7 +365,8 @@ fn config(
         "source_requests": 8,
         "source_bootstrap_requests": 2,
         "group_provision_requests": 2,
-        "query_journal_requests": 4
+        "query_journal_requests": 4,
+        "task_window_requests": 4
     });
     j["authority"]["backup_provider"] = serde_json::json!({
         "https_uri": format!("https://{provider}"),
@@ -926,6 +936,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     let operator_key_sha: [u8; 32] = Sha256::digest(operator_pub).into();
     let source_pub = ed25519_public(dir, "source-signer");
     let catalog_pub = ed25519_public(dir, "catalog-signer");
+    let journal_pub = ed25519_public(dir, "journal-signer");
     let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let advancing = Arc::new(AdvancingClock::new(SystemReadClock::default().now().unwrap()));
     let clock: Arc<dyn TrustedReadClock> = advancing.clone();
@@ -1379,6 +1390,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     let w_c = worker("worker-c", "00000000-0000-0000-0000-000000000014");
     let coord_scopes = vec![
         COORDINATOR_REGISTRY_SCOPE.to_vec(),
+        meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
         SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
         WORKER_REGISTRY_SCOPE.to_vec(),
     ];
@@ -1680,6 +1692,186 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     recover_once(&serving, clock.clone()).await;
     active_nonroot.push(coord_route.clone());
     assert_eq!(active_nonroot.len(), 3);
+
+    // Provision and qualify the execution-owner scope, including the signed
+    // original journal provider role, before any Coordinator may own work.
+    let execution_budget = meta_protocol::execution_owner_model::ExecutionOwnerBudget {
+        max_anchors: 8,
+        max_protections: 16,
+        max_windows: 16,
+        max_windows_per_execution: 4,
+        max_bytes: 4 * 1024 * 1024,
+        max_lease_millis: 60_000,
+        anchors: 0,
+        protections: 0,
+        windows: 0,
+        bytes: 0,
+        max_journal_records: 16,
+        max_journal_bytes: 512 * 1024,
+        max_journal_event_bytes: 65536,
+        journal_records: 0,
+        journal_bytes: 0,
+        journal_reserved_bytes: 0,
+        max_task_windows: 4,
+        max_task_window_slots: 16,
+        max_task_window_credits: 64,
+        task_windows: 0,
+        task_window_slots: 0,
+        task_window_credits: 0,
+    };
+    let journal_policy = QueryJournalProviderPolicy {
+        provider: ObjectProvider::S3,
+        scope_sha256: [41; 32],
+        key_prefix: "fixture/query-journal".into(),
+        signer_sha256: Sha256::digest(journal_pub).into(),
+        maximum_event_bytes: 65536,
+    };
+    let execution_spec = RootScopeSpec {
+        policy: RegistryProvisionPolicy::ExecutionOwner {
+            budget: execution_budget,
+            journal_provider: journal_policy.clone(),
+        },
+        receipt_budget: ReceiptBudget {
+            max_roster_anchors: 8,
+            max_receipt_payload: 32768,
+            max_count: 64,
+            max_bytes: 4 * 1024 * 1024,
+            used_count: 0,
+            used_bytes: 0,
+            reserved_count: 0,
+            reserved_bytes: 0,
+        },
+        archive_namespace: ArchiveNamespace {
+            provider: ObjectProvider::S3,
+            scope_sha256: [24; 32],
+            key_prefix: "archive/execution".into(),
+        },
+        min_hot_replay_millis: 1000,
+        min_archive_protection_millis: 60_000,
+        max_object_bytes: 8 * 1024 * 1024,
+        max_leaf_bytes: 8192,
+    };
+    let execution_policy_sha = execution_spec.commitment().unwrap();
+    let (execution_route, execution_pending) = provision_scope(
+        &mut admin,
+        &root_route,
+        admin_leaf,
+        admin_rev,
+        wire::provision_root_scope::Policy::ExecutionOwner(wire::RootExecutionOwnerScopePolicy {
+            max_anchors: Some(8),
+            max_protections: Some(16),
+            max_windows: Some(16),
+            max_windows_per_execution: Some(4),
+            max_bytes: Some(4 * 1024 * 1024),
+            max_lease_millis: Some(60_000),
+            max_journal_records: Some(16),
+            max_journal_bytes: Some(512 * 1024),
+            journal_provider: Some(wire::RootQueryJournalProviderPolicy {
+                provider: 1,
+                provider_scope_sha256: vec![41; 32],
+                exact_key_prefix: "fixture/query-journal".into(),
+                signer_sha256: Sha256::digest(journal_pub).to_vec(),
+                maximum_event_bytes: Some(65536),
+            }),
+            max_task_windows: Some(4),
+            max_task_window_slots: Some(16),
+            max_task_window_credits: Some(64),
+        }),
+        "archive/execution",
+        [24; 32],
+        b"provision-execution",
+        clock.now().unwrap(),
+    )
+    .await;
+    let journal_commitment = hex(&journal_policy.commitment().unwrap());
+    let role_body = {
+        let source_commit = "e".repeat(40);
+        let coordinator = "01".repeat(32);
+        let worker = "02".repeat(32);
+        let native = "03".repeat(32);
+        let inventory = "04".repeat(32);
+        let acceptance = "09".repeat(32);
+        let cohort = format!("META_QUERY_JOURNAL_V17:{journal_commitment}");
+        let mut body = Vec::new();
+        for value in [
+            "pangrova-independent-role-acceptance-v1",
+            "META_QUERY_JOURNAL_PROVIDER",
+            &source_commit,
+            "fixture",
+            "linux-x86_64",
+            "49",
+            "1",
+            &coordinator,
+            &worker,
+            &native,
+            &inventory,
+            "fixture-role",
+            &acceptance,
+        ] {
+            frame_u16(&mut body, value.as_bytes());
+        }
+        body.extend(1u32.to_be_bytes());
+        frame_u16(&mut body, cohort.as_bytes());
+        body
+    };
+    let journal_evidence = SignedOriginalReleaseRole {
+        signer_key: journal_pub,
+        signature: sign_ed25519(dir, "journal-signer", &role_body),
+        body: role_body,
+    };
+    let qualify_deadline = shift(clock.now().unwrap(), 30);
+    let qualify_intent = QueryJournalIntent::QualifyProvider {
+        scope_policy_sha256: execution_policy_sha,
+        created: execution_pending.created,
+        administrator_certificate: admin_leaf,
+        administrator_revision: admin_rev,
+        evidence: journal_evidence,
+    };
+    let qualify_digest =
+        QueryJournalCommand::intent_digest(&qualify_intent, qualify_deadline).unwrap();
+    let qualify_body = qualify_intent.encode_body().unwrap();
+    let mut journal_admin =
+        wire::query_journal_service_client::QueryJournalServiceClient::new(admin_channel.clone());
+    let qualify_reply = journal_admin
+        .mutate_query_journal(wire::QueryJournalMutationRequest {
+            route: Some(wire_route(&execution_pending.route)),
+            operation_id: qualify_intent.operation_id().unwrap(),
+            absolute_deadline: Some(wire_time(qualify_deadline)),
+            intent_sha256: qualify_digest.to_vec(),
+            action: Some(wire::query_journal_mutation_request::Action::QualifyProvider(
+                wire::JournalQualifyProviderIntent {
+                    canonical_original_body: qualify_body,
+                },
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match qualify_reply.result {
+        Some(wire::query_journal_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
+            Some(wire::query_journal_mutation_receipt::Outcome::Qualified(outcome)) => {
+                assert_eq!(outcome.scope_policy_sha256, execution_policy_sha.to_vec());
+            }
+            other => panic!("journal provider qualification outcome differs: {other:?}"),
+        },
+        other => panic!("journal provider qualification failed: {other:?}"),
+    }
+    let mut staging_routes = active_nonroot.clone();
+    staging_routes.push(execution_pending.route.clone());
+    stage_scope_recovery(
+        &mut admin,
+        &root_route,
+        &anchor,
+        &staging_routes,
+        &execution_pending,
+        authority_expiry,
+        max_target,
+        clock.now().unwrap(),
+    )
+    .await;
+    recover_once(&serving, clock.clone()).await;
+    active_nonroot.push(execution_route.clone());
+    assert_eq!(active_nonroot.len(), 4);
 
     let actor_plans = [
         (
@@ -2693,7 +2885,527 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         wire::worker_mutation_rejected::Reason::Fenced as i32
     );
 
+    // Live production mTLS TaskWindow qualification: bounded roster,
+    // multi-participant out-of-order coverage, hole blocking, duplicate and
+    // conflict rejection, coordinator replacement with unchanged scope fence,
+    // proven-drain cancellation, never-dispatched replacement, and durable
+    // restart/readback through the same production runtime.
+    let mut task_client = TaskWindowClient::new(coord2_channel.clone());
+    let mut execution_client = ExecutionClient::new(coord2_channel.clone());
+    let execution_route_live = execution_route.clone();
+    let execution_id = "live-task-window-execution";
+    let tw_deadline = || shift(clock.now().unwrap(), 20);
+    let acquire_anchor = |operation: &[u8], deadline: InstantValue| {
+        ExecutionOwnerIntent {
+            operation_id: operation.to_vec(),
+            execution_id: execution_id.into(),
+            owner: fence2.clone(),
+            absolute_deadline: deadline,
+            action: ExecutionAction::AcquireFresh { lease_millis: 60_000 },
+        }
+    };
+    let anchor_intent = acquire_anchor(b"tw-anchor-acquire", tw_deadline());
+    let anchor_reply = execution_client
+        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &anchor_intent))
+        .await
+        .unwrap()
+        .into_inner();
+    let anchor = match anchor_reply.result {
+        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
+            Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
+                ownership.anchor.expect("live execution anchor")
+            }
+            other => panic!("live execution anchor outcome differs: {other:?}"),
+        },
+        other => panic!("live execution anchor failed: {other:?}"),
+    };
+    let owner_fence = live_owner_fence(&anchor);
+    assert_eq!(owner_fence.owner_id, "coordinator-a");
+    assert_eq!(owner_fence.execution_id, execution_id);
+    let live_window = TaskWindowIdentity {
+        execution_id: execution_id.into(),
+        window_id: b"live-window".to_vec(),
+        attempt_number: 1,
+    };
+    let open_intent = TaskWindowIntent {
+        operation_id: b"live-open".to_vec(),
+        identity: live_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_open_action(&execution_route_live, &owner_fence, 4, 4, 8, shift(clock.now().unwrap(), 60)),
+    };
+    let opened = live_window_mutate(&mut task_client, &execution_route_live, &open_intent)
+        .await
+        .expect("live TaskWindow open");
+    assert_eq!(opened.state, 1);
+    assert_eq!(opened.confirmed_frontier, Some(0));
+    // Reserve and dispatch four distinct participant slots out of order.
+    for slot in [2u32, 0, 3, 1] {
+        let reserve = TaskWindowIntent {
+            operation_id: format!("live-reserve-{slot}").into_bytes(),
+            identity: live_window.clone(),
+            owner: fence2.clone(),
+            absolute_deadline: tw_deadline(),
+            action: live_reserve_action(
+                &owner_fence, slot, TaskWindowSinkContract::ExternalWrites,
+                live_attempt_id(slot), 1,
+            ),
+        };
+        let receipt = live_window_mutate(&mut task_client, &execution_route_live, &reserve)
+            .await
+            .expect("live TaskWindow reserve");
+        assert!(matches!(receipt.outcome, Some(wire::task_window_mutation_receipt::Outcome::Reserved(_))));
+    }
+    for slot in [2u32, 0, 3, 1] {
+        let dispatch = TaskWindowIntent {
+            operation_id: format!("live-dispatch-{slot}").into_bytes(),
+            identity: live_window.clone(),
+            owner: fence2.clone(),
+            absolute_deadline: tw_deadline(),
+            action: live_dispatch_action(&owner_fence, slot, 1, live_attempt_id(slot)),
+        };
+        let receipt = live_window_mutate(&mut task_client, &execution_route_live, &dispatch)
+            .await
+            .expect("live TaskWindow dispatch");
+        assert!(matches!(receipt.outcome, Some(wire::task_window_mutation_receipt::Outcome::Dispatched(_))));
+    }
+    // Out-of-order completion of slot 2: max index 2 cannot advance frontier.
+    let complete_slot2 = TaskWindowIntent {
+        operation_id: b"live-complete-2".to_vec(),
+        identity: live_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_complete_action(
+            &live_window, &owner_fence, 2, 1, live_attempt_id(2),
+            TaskWindowOutcome::Finished, vec![wire_interval(2, 2)],
+            TaskWindowDrainState::Drained, Some(1),
+            Some(live_window_manifest("task-window/live-output-2")),
+        ),
+    };
+    let first_complete = live_window_mutate(&mut task_client, &execution_route_live, &complete_slot2)
+        .await
+        .expect("live TaskWindow complete slot 2");
+    assert_eq!(first_complete.state, 1);
+    assert_eq!(first_complete.confirmed_frontier, Some(0));
+    assert_eq!(first_complete.released, Some(false));
+    // Duplicate completion and overlapping coverage conflict are rejected.
+    let duplicate = TaskWindowIntent {
+        operation_id: b"live-complete-2-duplicate".to_vec(),
+        ..complete_slot2.clone()
+    };
+    assert_eq!(
+        live_window_mutate(&mut task_client, &execution_route_live, &duplicate).await.unwrap_err(),
+        3
+    );
+    let overlap = TaskWindowIntent {
+        operation_id: b"live-complete-0-overlap".to_vec(),
+        identity: live_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_complete_action(
+            &live_window, &owner_fence, 0, 1, live_attempt_id(0),
+            TaskWindowOutcome::Finished, vec![wire_interval(0, 2)],
+            TaskWindowDrainState::Drained, Some(1),
+            Some(live_window_manifest("task-window/live-output-0")),
+        ),
+    };
+    assert_eq!(
+        live_window_mutate(&mut task_client, &execution_route_live, &overlap).await.unwrap_err(),
+        3
+    );
+    // Slot 0 advances the strict prefix to 1; slot 3 blocks on the hole at 1.
+    for (slot, expected_frontier, expected_state) in [(0u32, 1u32, 1i32), (3u32, 1u32, 1i32)] {
+        let complete = TaskWindowIntent {
+            operation_id: format!("live-complete-{slot}").into_bytes(),
+            identity: live_window.clone(),
+            owner: fence2.clone(),
+            absolute_deadline: tw_deadline(),
+            action: live_complete_action(
+                &live_window, &owner_fence, slot, 1, live_attempt_id(slot),
+                TaskWindowOutcome::Finished, vec![wire_interval(slot, slot)],
+                TaskWindowDrainState::Drained, Some(1),
+                Some(live_window_manifest(&format!("task-window/live-output-{slot}"))),
+            ),
+        };
+        let receipt = live_window_mutate(&mut task_client, &execution_route_live, &complete)
+            .await
+            .expect("live TaskWindow middle completion");
+        assert_eq!(receipt.confirmed_frontier, Some(expected_frontier));
+        assert_eq!(receipt.state, expected_state);
+    }
+    let hole = live_window_read(&mut task_client, &execution_route_live, &live_window)
+        .await
+        .expect("live TaskWindow read hole");
+    assert_eq!(hole.confirmed_frontier, Some(1));
+    assert_eq!(hole.state, 1);
+    let hole_bits: u64 = u64::from_be_bytes(hole.coverage_bitmap.clone().try_into().unwrap());
+    assert_eq!(hole_bits, 0b1101);
+    // Final contiguous slot 1 closes the whole roster with proven drain.
+    let complete_slot1 = TaskWindowIntent {
+        operation_id: b"live-complete-1".to_vec(),
+        identity: live_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_complete_action(
+            &live_window, &owner_fence, 1, 1, live_attempt_id(1),
+            TaskWindowOutcome::Finished, vec![wire_interval(1, 1)],
+            TaskWindowDrainState::Drained, Some(1),
+            Some(live_window_manifest("task-window/live-output-1")),
+        ),
+    };
+    let complete_all = live_window_mutate(&mut task_client, &execution_route_live, &complete_slot1)
+        .await
+        .expect("live TaskWindow final completion");
+    assert_eq!(complete_all.state, 2);
+    assert_eq!(complete_all.confirmed_frontier, Some(4));
+    assert_eq!(complete_all.released, Some(true));
+    assert_eq!(complete_all.credits_used, Some(0));
+    // Never-dispatched replacement, unproven drain rejection, and exact cancel.
+    let cancel_window = TaskWindowIdentity {
+        execution_id: execution_id.into(),
+        window_id: b"live-cancel".to_vec(),
+        attempt_number: 1,
+    };
+    let cancel_open = TaskWindowIntent {
+        operation_id: b"live-cancel-open".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_open_action(&execution_route_live, &owner_fence, 2, 2, 4, shift(clock.now().unwrap(), 60)),
+    };
+    live_window_mutate(&mut task_client, &execution_route_live, &cancel_open).await.unwrap();
+    let reserve_c = TaskWindowIntent {
+        operation_id: b"live-cancel-reserve".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_reserve_action(&owner_fence, 0, TaskWindowSinkContract::ExternalWrites, [0x51; 16], 1),
+    };
+    live_window_mutate(&mut task_client, &execution_route_live, &reserve_c).await.unwrap();
+    let replace_c = TaskWindowIntent {
+        operation_id: b"live-cancel-replace".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: TaskWindowAction::Replace {
+            owner_fence: owner_fence.clone(),
+            slot_index: 0,
+            superseded_attempt_number: 1,
+            superseded_attempt_id: [0x51; 16],
+            new_attempt_number: 2,
+            new_attempt_id: [0x52; 16],
+            credit_cost: 1,
+        },
+    };
+    let replaced = live_window_mutate(&mut task_client, &execution_route_live, &replace_c)
+        .await
+        .expect("live never-dispatched replacement");
+    assert!(matches!(replaced.outcome, Some(wire::task_window_mutation_receipt::Outcome::Replaced(_))));
+    let dispatch_c = TaskWindowIntent {
+        operation_id: b"live-cancel-dispatch".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_dispatch_action(&owner_fence, 0, 2, [0x52; 16]),
+    };
+    live_window_mutate(&mut task_client, &execution_route_live, &dispatch_c).await.unwrap();
+    let cancel_unproven = TaskWindowIntent {
+        operation_id: b"live-cancel-unproven".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: TaskWindowAction::Cancel {
+            owner_fence: owner_fence.clone(),
+            slot_index: 0,
+            attempt_number: 2,
+            attempt_id: [0x52; 16],
+            request_checksum: live_request(0),
+            cancel_window: true,
+            proven_drain: false,
+            drain_proof_sha256: None,
+        },
+    };
+    assert_eq!(
+        live_window_mutate(&mut task_client, &execution_route_live, &cancel_unproven).await.unwrap_err(),
+        8
+    );
+    let cancel_wrong_request = TaskWindowIntent {
+        operation_id: b"live-cancel-wrong-request".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: TaskWindowAction::Cancel {
+            owner_fence: owner_fence.clone(),
+            slot_index: 0,
+            attempt_number: 2,
+            attempt_id: [0x52; 16],
+            request_checksum: [0x7f; 32],
+            cancel_window: true,
+            proven_drain: true,
+            drain_proof_sha256: Some([0x77; 32]),
+        },
+    };
+    assert_eq!(
+        live_window_mutate(&mut task_client, &execution_route_live, &cancel_wrong_request).await.unwrap_err(),
+        3
+    );
+    let cancel_proven = TaskWindowIntent {
+        operation_id: b"live-cancel-proven".to_vec(),
+        identity: cancel_window.clone(),
+        owner: fence2.clone(),
+        absolute_deadline: tw_deadline(),
+        action: TaskWindowAction::Cancel {
+            owner_fence: owner_fence.clone(),
+            slot_index: 0,
+            attempt_number: 2,
+            attempt_id: [0x52; 16],
+            request_checksum: live_request(0),
+            cancel_window: true,
+            proven_drain: true,
+            drain_proof_sha256: Some([0x77; 32]),
+        },
+    };
+    let cancelled = live_window_mutate(&mut task_client, &execution_route_live, &cancel_proven)
+        .await
+        .expect("live proven-drain cancellation");
+    assert_eq!(cancelled.state, 3);
+    assert_eq!(cancelled.released, Some(true));
+
+    // Coordinator change with unchanged execution scope fence. Enroll and
+    // qualify a second coordinator, yield the old anchor, then replace it.
+    let coord3_leaf = cert(dir, "coord-3");
+    let coord3_channel = channel(dir, user_addr, "coord-3").await;
+    let mut coord3_client = CoordClient::new(coord3_channel.clone());
+    match mutate_root(
+        &mut admin,
+        enroll(
+            coord3_leaf, 1, "coordinator-b", "inc-three", None,
+            coord_scopes.clone(),
+            b"enroll-coord-3",
+            admin_rev,
+        ),
+    )
+    .await
+    {
+        wire::root_recovery_mutation_response::Result::Actor(receipt) => {
+            assert_eq!(receipt.certificate_sha256, coord3_leaf.to_vec())
+        }
+        other => panic!("coord-3 enrollment failed: {other:?}"),
+    }
+    let coord3_rev = read_enrollment(&mut coord3_client, &coord_route, w_deadline())
+        .await
+        .enrollment_revision.unwrap();
+    let coord3_registration = CoordinatorRegistration {
+        identity: CoordinatorIdentity {
+            coordinator_id: "coordinator-b".into(),
+            incarnation: "inc-three".into(),
+        },
+        host: "coordinator.example".into(),
+        http_port: 8080,
+        capabilities: None,
+    };
+    let (action, wire_action) = coord_register(coord3_registration, None, 60_000);
+    let register3 = coord_receipt(
+        coord_mutate(
+            &mut coord3_client, &coord_route, coord3_leaf, coord3_rev,
+            b"coord3-register", w_deadline(), action, wire_action,
+        ).await,
+    );
+    let fence3 = fence_from_wire(register3.fence.as_ref().unwrap());
+    let baseline_reply3 = coord3_client
+        .read_coordinator_catalog_baseline(wire::ReadCoordinatorCatalogBaselineRequest {
+            registry_route: Some(wire_route(&coord_route)),
+            expected: Some(wire_fence(&fence3)),
+            absolute_deadline: Some(wire_time(w_deadline())),
+            max_page_records: Some(16),
+            max_response_bytes: Some(1024 * 1024),
+            start: Some(wire::read_coordinator_catalog_baseline_request::Start::Fresh(
+                wire::StartWorkerList {},
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let complete3 = match baseline_reply3.result {
+        Some(wire::read_coordinator_catalog_baseline_response::Result::Page(page)) => match page.continuation {
+            Some(wire::coordinator_catalog_baseline_page::Continuation::Complete(c)) => c,
+            other => panic!("coord3 baseline did not complete: {other:?}"),
+        },
+        other => panic!("coord3 baseline failed: {other:?}"),
+    };
+    let baseline3_wire = complete3.baseline.clone().expect("baseline");
+    let baseline3 = baseline_from_wire(&baseline3_wire);
+    let (action, wire_action) = coord_mark_ready(
+        fence3.clone(), baseline3, baseline3_wire, complete3.completed_seal.clone(),
+    );
+    let ready3 = coord_receipt(
+        coord_mutate(
+            &mut coord3_client, &coord_route, coord3_leaf, coord3_rev,
+            b"coord3-ready", w_deadline(), action, wire_action,
+        ).await,
+    );
+    assert_eq!(ready3.lifecycle, 2);
+    advancing.offset.store(6, Ordering::Release);
+    let yield_deadline = tw_deadline();
+    let yield_intent = ExecutionOwnerIntent {
+        operation_id: b"live-anchor-yield".to_vec(),
+        execution_id: String::new(),
+        owner: fence2.clone(),
+        absolute_deadline: yield_deadline,
+        action: ExecutionAction::YieldOwned,
+    };
+    let yield_reply = execution_client
+        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &yield_intent))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(yield_reply.result, Some(wire::execution_owner_mutation_response::Result::Receipt(_))));
+    let ownership_reply = execution_client
+        .read_execution_ownership(wire::ReadExecutionOwnershipRequest {
+            route: Some(wire_route(&execution_route_live)),
+            execution_id: execution_id.into(),
+            absolute_deadline: Some(wire_time(tw_deadline())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let (old_anchor, old_version) = match ownership_reply.result {
+        Some(wire::read_execution_ownership_response::Result::Observation(observation)) => match observation.value {
+            Some(wire::execution_ownership_observation::Value::Owner(owner)) => (
+                owner.anchor.expect("old live anchor"),
+                owner.version.expect("old live anchor version"),
+            ),
+            other => panic!("old execution ownership differs: {other:?}"),
+        },
+        other => panic!("old execution ownership read failed: {other:?}"),
+    };
+    let replace_deadline = tw_deadline();
+    let replace_intent = ExecutionOwnerIntent {
+        operation_id: b"live-anchor-replace".to_vec(),
+        execution_id: execution_id.into(),
+        owner: fence3.clone(),
+        absolute_deadline: replace_deadline,
+        action: ExecutionAction::ReplaceExpired {
+            old: meta_protocol::execution_owner_model::ExpectedExecution {
+                owner_id: old_anchor.owner_id.clone(),
+                owner_incarnation: old_anchor.owner_incarnation.clone(),
+                token: old_anchor.fencing_token.unwrap(),
+                version: old_version,
+            },
+            lease_millis: 60_000,
+        },
+    };
+    let mut execution3_client = ExecutionClient::new(coord3_channel.clone());
+    let replaced_anchor_reply = execution3_client
+        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &replace_intent))
+        .await
+        .unwrap()
+        .into_inner();
+    let new_anchor = match replaced_anchor_reply.result {
+        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
+            Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
+                ownership.anchor.expect("new live execution anchor")
+            }
+            other => panic!("new anchor outcome differs: {other:?}"),
+        },
+        other => panic!("new anchor replace failed: {other:?}"),
+    };
+    let new_owner_fence = live_owner_fence(&new_anchor);
+    assert_eq!(new_owner_fence.owner_id, "coordinator-b");
+    assert_eq!(new_owner_fence.execution_id, execution_id);
+    assert_eq!(
+        TaskWindowScopeFence::from_route(&execution_route_live).unwrap(),
+        TaskWindowScopeFence {
+            cluster_incarnation: CLUSTER.to_vec(),
+            group_id: GROUP.to_vec(),
+            scope_id: meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+            owner_epoch: 1,
+            authority_epoch: 1,
+        }
+    );
+    let mut task_client3 = TaskWindowClient::new(coord3_channel.clone());
+    let stale_old_owner = TaskWindowIntent {
+        operation_id: b"live-stale-old-owner".to_vec(),
+        identity: TaskWindowIdentity {
+            execution_id: execution_id.into(),
+            window_id: b"live-stale".to_vec(),
+            attempt_number: 1,
+        },
+        owner: fence3.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_open_action(&execution_route_live, &owner_fence, 1, 1, 2, shift(clock.now().unwrap(), 60)),
+    };
+    assert_eq!(
+        live_window_mutate(&mut task_client3, &execution_route_live, &stale_old_owner).await.unwrap_err(),
+        5
+    );
+    let after_change = TaskWindowIdentity {
+        execution_id: execution_id.into(),
+        window_id: b"live-after-coordinator".to_vec(),
+        attempt_number: 1,
+    };
+    let open_after = TaskWindowIntent {
+        operation_id: b"live-open-after-coordinator".to_vec(),
+        identity: after_change.clone(),
+        owner: fence3.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_open_action(&execution_route_live, &new_owner_fence, 2, 2, 4, shift(clock.now().unwrap(), 60)),
+    };
+    live_window_mutate(&mut task_client3, &execution_route_live, &open_after)
+        .await
+        .expect("open after coordinator change");
+    let reserve_after = TaskWindowIntent {
+        operation_id: b"live-reserve-after-coordinator".to_vec(),
+        identity: after_change.clone(),
+        owner: fence3.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_reserve_action(&new_owner_fence, 0, TaskWindowSinkContract::PureIdempotent, live_attempt_id(0), 1),
+    };
+    live_window_mutate(&mut task_client3, &execution_route_live, &reserve_after).await.unwrap();
+    let dispatch_after = TaskWindowIntent {
+        operation_id: b"live-dispatch-after-coordinator".to_vec(),
+        identity: after_change.clone(),
+        owner: fence3.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_dispatch_action(&new_owner_fence, 0, 1, live_attempt_id(0)),
+    };
+    live_window_mutate(&mut task_client3, &execution_route_live, &dispatch_after).await.unwrap();
+    let complete_after = TaskWindowIntent {
+        operation_id: b"live-complete-after-coordinator".to_vec(),
+        identity: after_change.clone(),
+        owner: fence3.clone(),
+        absolute_deadline: tw_deadline(),
+        action: live_complete_action(
+            &after_change, &new_owner_fence, 0, 1, live_attempt_id(0),
+            TaskWindowOutcome::Finished, vec![wire_interval(0, 0)],
+            TaskWindowDrainState::Drained, Some(1),
+            Some(live_window_manifest("task-window/live-after-output")),
+        ),
+    };
+    let after_receipt = live_window_mutate(&mut task_client3, &execution_route_live, &complete_after)
+        .await
+        .expect("complete after coordinator change");
+    assert_eq!(after_receipt.state, 1);
+    assert_eq!(after_receipt.confirmed_frontier, Some(1));
+    let before_restart = live_window_read(&mut task_client3, &execution_route_live, &after_change)
+        .await
+        .expect("read before restart");
+    assert_eq!(before_restart.confirmed_frontier, Some(1));
+    assert_eq!(before_restart.state, 1);
+
+    // Close all client handles and restart the same production host from its
+    // durable directory; exact committed receipt and coverage survive.
+    drop(task_client);
+    drop(task_client3);
+    drop(execution_client);
+    drop(execution3_client);
+    drop(coord3_client);
+    drop(coord3_channel);
+    drop(journal_admin);
+    drop(registry_client);
+    drop(denied_coord);
     drop(admin);
+    drop(admin_channel);
     drop(source_client);
     drop(worker_a1_client);
     drop(worker_a2_client);
@@ -2701,9 +3413,62 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     drop(worker_c_client);
     drop(coord1_client);
     drop(coord2_client);
+    drop(worker_a1_channel);
+    drop(worker_a2_channel);
+    drop(worker_b_channel);
+    drop(worker_c_channel);
+    drop(coord1_channel);
+    drop(coord2_channel);
+    serving.shutdown().await.unwrap();
+    let restarted_config = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
+        .validate()
+        .unwrap();
+    let restarted_current = Arc::new(CurrentRootAuthority::new(clock.clone()));
+    let restarted_host = runtime::start_existing_root(
+        restarted_config, GROUP, b"proc-0", restarted_current,
+        crypto.clone(), clock.clone(),
+    )
+    .await
+    .expect("restart existing production root host");
+    let restarted_user = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
+        .validate()
+        .unwrap()
+        .take_user_listener()
+        .unwrap();
+    let serving2 = restarted_host
+        .start_user_listener(GROUP, restarted_user, clock.clone(), crypto.clone())
+        .await
+        .expect("restart production user listener");
+    let restarted_channel = channel(dir, user_addr, "coord-3").await;
+    let mut task_client_restarted = TaskWindowClient::new(restarted_channel.clone());
+    let after_restart = live_window_read(&mut task_client_restarted, &execution_route_live, &after_change)
+        .await
+        .expect("read after restart");
+    assert_eq!(after_restart.confirmed_frontier, Some(1));
+    assert_eq!(after_restart.state, before_restart.state);
+    assert_eq!(after_restart.coverage_bitmap, before_restart.coverage_bitmap);
+    assert_eq!(after_restart.credits_used, before_restart.credits_used);
+    let resolve_restarted = task_client_restarted
+        .resolve_task_window(wire::ResolveTaskWindowRequest {
+            original: Some(live_window_request(&execution_route_live, &complete_after)),
+            status_deadline: Some(wire_time(tw_deadline())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    match resolve_restarted.result {
+        Some(wire::resolve_task_window_response::Result::Receipt(receipt)) => {
+            assert_eq!(receipt.operation_id, after_receipt.operation_id);
+            assert_eq!(receipt.intent_sha256, after_receipt.intent_sha256);
+            assert_eq!(receipt.confirmed_frontier, Some(1));
+        }
+        other => panic!("restarted TaskWindow resolve failed: {other:?}"),
+    }
+    drop(task_client_restarted);
+    drop(restarted_channel);
     let _ = provider_stop.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), provider_task).await;
-    serving.shutdown().await.unwrap();
+    serving2.shutdown().await.unwrap();
 }
 
 type RootClient = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>;
@@ -3355,5 +4120,305 @@ fn baseline_from_wire(baseline: &wire::CoordinatorCatalogBaseline) -> Coordinato
             .clone()
             .try_into()
             .expect("catalog roster sha"),
+    }
+}
+
+type TaskWindowClient = wire::task_window_service_client::TaskWindowServiceClient<Channel>;
+type ExecutionClient = wire::execution_owner_service_client::ExecutionOwnerServiceClient<Channel>;
+
+fn live_window_manifest(key: &str) -> ImmutableObjectRef {
+    ImmutableObjectRef {
+        provider: ObjectProvider::S3,
+        scope_sha256: [0x41; 32],
+        object_key: key.into(),
+        version_id: "live-v1".into(),
+        size_bytes: 64,
+        content_sha256: [0x42; 32],
+    }
+}
+fn live_owner_fence(anchor: &wire::CurrentExecutionAnchor) -> TaskWindowOwnerFence {
+    TaskWindowOwnerFence {
+        execution_id: anchor.execution_id.clone(),
+        owner_id: anchor.owner_id.clone(),
+        owner_incarnation: anchor.owner_incarnation.clone(),
+        fencing_token: anchor.fencing_token.expect("live anchor fencing token"),
+    }
+}
+fn wire_window_owner_fence(value: &TaskWindowOwnerFence) -> wire::TaskWindowOwnerFence {
+    wire::TaskWindowOwnerFence {
+        execution_id: value.execution_id.clone(),
+        owner_id: value.owner_id.clone(),
+        owner_incarnation: value.owner_incarnation.clone(),
+        fencing_token: Some(value.fencing_token),
+    }
+}
+fn wire_window_scope_fence(value: &TaskWindowScopeFence) -> wire::TaskWindowScopeFence {
+    wire::TaskWindowScopeFence {
+        cluster_incarnation: value.cluster_incarnation.clone(),
+        group_id: value.group_id.clone(),
+        scope_id: value.scope_id.clone(),
+        owner_epoch: Some(value.owner_epoch),
+        authority_epoch: Some(value.authority_epoch),
+    }
+}
+fn wire_interval(start: u32, end: u32) -> wire::TaskWindowInterval {
+    wire::TaskWindowInterval { start: Some(start), end: Some(end) }
+}
+fn live_request(slot: u32) -> [u8; 32] { [0x20 + slot as u8; 32] }
+fn live_attempt_id(slot: u32) -> [u8; 16] { [0x40 + slot as u8; 16] }
+fn live_open_action(
+    route: &meta_protocol::command_model::MetaScopeRoute, owner_fence: &TaskWindowOwnerFence,
+    expected_slots: u32, slot_count: u32, reserved_credits: u64, expires_at: InstantValue,
+) -> TaskWindowAction {
+    TaskWindowAction::Open {
+        owner_fence: owner_fence.clone(),
+        scope_fence: TaskWindowScopeFence::from_route(route).unwrap(),
+        reserved_credits,
+        slot_count,
+        plan_roster_sha256: [1; 32],
+        participant_set_sha256: [2; 32],
+        roster_manifest: live_window_manifest("task-window/live-roster"),
+        expected_slots,
+        expires_at,
+    }
+}
+fn live_reserve_action(
+    owner_fence: &TaskWindowOwnerFence, slot: u32, sink: TaskWindowSinkContract,
+    attempt_id: [u8; 16], credit_cost: u64,
+) -> TaskWindowAction {
+    TaskWindowAction::Reserve {
+        owner_fence: owner_fence.clone(),
+        slot_index: slot,
+        task_id: format!("task-{slot}"),
+        sink,
+        roster_entry_sha256: [3 + slot as u8; 32],
+        credit_cost,
+        attempt_id,
+    }
+}
+fn live_dispatch_action(
+    owner_fence: &TaskWindowOwnerFence, slot: u32, attempt_number: u32, attempt_id: [u8; 16],
+) -> TaskWindowAction {
+    TaskWindowAction::Dispatch {
+        owner_fence: owner_fence.clone(),
+        slot_index: slot,
+        attempt_number,
+        attempt_id,
+        worker_incarnation_sha256: [0x30 + slot as u8; 32],
+        task_id: format!("task-{slot}"),
+        plan_roster_sha256: [1; 32],
+        request_checksum: live_request(slot),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn live_complete_action(
+    identity: &TaskWindowIdentity, owner_fence: &TaskWindowOwnerFence, slot: u32,
+    attempt_number: u32, attempt_id: [u8; 16], outcome: TaskWindowOutcome,
+    coverage: Vec<wire::TaskWindowInterval>, drain: TaskWindowDrainState,
+    winning: Option<u32>, output: Option<ImmutableObjectRef>,
+) -> TaskWindowAction {
+    let intervals: Vec<::meta_protocol::task_window_model::TaskWindowInterval> = coverage
+        .iter()
+        .map(|value| ::meta_protocol::task_window_model::TaskWindowInterval {
+            start: value.start.unwrap(), end: value.end.unwrap(),
+        })
+        .collect();
+    let bits = TaskWindowCoverage::from_intervals(&intervals).unwrap();
+    let terminal = TaskWindowAttemptTerminal {
+        outcome,
+        drain_state: drain,
+        winning_attempt_number: winning,
+        coverage: bits,
+        output_manifest: output.clone(),
+        report_sha256: [0x55; 32],
+    };
+    let report = completion_report_digest(
+        identity, slot, attempt_number, attempt_id, live_request(slot), &format!("task-{slot}"), &terminal,
+    ).unwrap();
+    TaskWindowAction::Complete {
+        owner_fence: owner_fence.clone(),
+        slot_index: slot,
+        attempt_number,
+        attempt_id,
+        request_checksum: live_request(slot),
+        outcome,
+        coverage: intervals,
+        drain_state: drain,
+        winning_attempt_number: winning,
+        output_manifest: output,
+        report_sha256: report,
+    }
+}
+fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_request::Action {
+    use wire::task_window_mutation_request::Action as A;
+    match action {
+        TaskWindowAction::Open {
+            owner_fence, scope_fence, reserved_credits, slot_count, plan_roster_sha256,
+            participant_set_sha256, roster_manifest, expected_slots, expires_at,
+        } => A::Open(wire::TaskWindowOpenAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            scope_fence: Some(wire_window_scope_fence(scope_fence)),
+            reserved_credits: Some(*reserved_credits),
+            slot_count: Some(*slot_count),
+            plan_roster_sha256: plan_roster_sha256.to_vec(),
+            participant_set_sha256: participant_set_sha256.to_vec(),
+            canonical_roster_manifest_ref: manifest_ref_canonical_bytes(roster_manifest).unwrap(),
+            expected_slots: Some(*expected_slots),
+            expires_at: Some(wire_time(*expires_at)),
+        }),
+        TaskWindowAction::Reserve {
+            owner_fence, slot_index, task_id, sink, roster_entry_sha256, credit_cost, attempt_id,
+        } => A::Reserve(wire::TaskWindowReserveAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            slot_index: Some(*slot_index),
+            task_id: task_id.clone(),
+            sink: *sink as i32,
+            roster_entry_sha256: roster_entry_sha256.to_vec(),
+            credit_cost: Some(*credit_cost),
+            attempt_id: attempt_id.to_vec(),
+        }),
+        TaskWindowAction::Dispatch {
+            owner_fence, slot_index, attempt_number, attempt_id, worker_incarnation_sha256,
+            task_id, plan_roster_sha256, request_checksum,
+        } => A::Dispatch(wire::TaskWindowDispatchAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            slot_index: Some(*slot_index),
+            attempt_number: Some(*attempt_number),
+            attempt_id: attempt_id.to_vec(),
+            worker_incarnation_sha256: worker_incarnation_sha256.to_vec(),
+            task_id: task_id.clone(),
+            plan_roster_sha256: plan_roster_sha256.to_vec(),
+            request_checksum: request_checksum.to_vec(),
+        }),
+        TaskWindowAction::Complete {
+            owner_fence, slot_index, attempt_number, attempt_id, request_checksum, outcome,
+            coverage, drain_state, winning_attempt_number, output_manifest, report_sha256,
+        } => A::Complete(wire::TaskWindowCompleteAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            slot_index: Some(*slot_index),
+            attempt_number: Some(*attempt_number),
+            attempt_id: attempt_id.to_vec(),
+            request_checksum: request_checksum.to_vec(),
+            outcome: *outcome as i32,
+            coverage: coverage.iter().map(|interval| wire_interval(interval.start, interval.end)).collect(),
+            drain_state: *drain_state as i32,
+            winning_attempt_number: *winning_attempt_number,
+            canonical_output_manifest_ref: output_manifest
+                .as_ref()
+                .map(|manifest| manifest_ref_canonical_bytes(manifest).unwrap())
+                .unwrap_or_default(),
+            report_sha256: report_sha256.to_vec(),
+        }),
+        TaskWindowAction::Cancel {
+            owner_fence, slot_index, attempt_number, attempt_id, request_checksum,
+            cancel_window, proven_drain, drain_proof_sha256,
+        } => A::Cancel(wire::TaskWindowCancelAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            slot_index: Some(*slot_index),
+            attempt_number: Some(*attempt_number),
+            attempt_id: attempt_id.to_vec(),
+            request_checksum: request_checksum.to_vec(),
+            cancel_window: Some(*cancel_window),
+            proven_drain: Some(*proven_drain),
+            drain_proof_sha256: drain_proof_sha256.map(|value| value.to_vec()).unwrap_or_default(),
+        }),
+        TaskWindowAction::Replace {
+            owner_fence, slot_index, superseded_attempt_number, superseded_attempt_id,
+            new_attempt_number, new_attempt_id, credit_cost,
+        } => A::Replace(wire::TaskWindowReplaceAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            slot_index: Some(*slot_index),
+            superseded_attempt_number: Some(*superseded_attempt_number),
+            superseded_attempt_id: superseded_attempt_id.to_vec(),
+            new_attempt_number: Some(*new_attempt_number),
+            new_attempt_id: new_attempt_id.to_vec(),
+            credit_cost: Some(*credit_cost),
+        }),
+    }
+}
+fn live_window_request(
+    route: &meta_protocol::command_model::MetaScopeRoute, intent: &TaskWindowIntent,
+) -> wire::TaskWindowMutationRequest {
+    wire::TaskWindowMutationRequest {
+        route: Some(wire_route(route)),
+        operation_id: intent.operation_id.clone(),
+        execution_id: intent.identity.execution_id.clone(),
+        window_id: intent.identity.window_id.clone(),
+        window_attempt_number: Some(intent.identity.attempt_number),
+        owner: Some(wire_fence(&intent.owner)),
+        absolute_deadline: Some(wire_time(intent.absolute_deadline)),
+        intent_sha256: intent.digest().unwrap().to_vec(),
+        action: Some(live_window_action(&intent.action)),
+    }
+}
+async fn live_window_mutate(
+    client: &mut TaskWindowClient, route: &meta_protocol::command_model::MetaScopeRoute,
+    intent: &TaskWindowIntent,
+) -> Result<wire::TaskWindowMutationReceipt, i32> {
+    let reply = client
+        .mutate_task_window(live_window_request(route, intent))
+        .await
+        .expect("live TaskWindow RPC")
+        .into_inner();
+    match reply.result {
+        Some(wire::task_window_mutation_response::Result::Receipt(receipt)) => Ok(receipt),
+        Some(wire::task_window_mutation_response::Result::Unavailable(unavailable)) => Err(unavailable.reason),
+        other => panic!("live TaskWindow mutation result differs: {other:?}"),
+    }
+}
+async fn live_window_read(
+    client: &mut TaskWindowClient, route: &meta_protocol::command_model::MetaScopeRoute,
+    identity: &TaskWindowIdentity,
+) -> Result<wire::TaskWindowObservation, i32> {
+    let reply = client
+        .read_task_window(wire::ReadTaskWindowRequest {
+            route: Some(wire_route(route)),
+            execution_id: identity.execution_id.clone(),
+            window_id: identity.window_id.clone(),
+            window_attempt_number: Some(identity.attempt_number),
+            absolute_deadline: Some(wire_time(InstantValue {
+                epoch_second: SystemReadClock::default().now().unwrap().epoch_second + 30,
+                nano: SystemReadClock::default().now().unwrap().nano,
+            })),
+        })
+        .await
+        .expect("live TaskWindow read RPC")
+        .into_inner();
+    match reply.result {
+        Some(wire::read_task_window_response::Result::Observation(observation)) => Ok(observation),
+        Some(wire::read_task_window_response::Result::Unavailable(unavailable)) => Err(unavailable.reason),
+        other => panic!("live TaskWindow read result differs: {other:?}"),
+    }
+}
+fn live_execution_owner_request(
+    route: &meta_protocol::command_model::MetaScopeRoute, intent: &ExecutionOwnerIntent,
+) -> wire::ExecutionOwnerMutationRequest {
+    use wire::execution_owner_mutation_request::Action as A;
+    let action = match &intent.action {
+        ExecutionAction::AcquireFresh { lease_millis } => {
+            A::AcquireFresh(wire::ExecutionAcquireFresh { lease_millis: Some(*lease_millis) })
+        }
+        ExecutionAction::YieldOwned => A::YieldOwned(wire::ExecutionYieldOwned {}),
+        ExecutionAction::ReplaceExpired { old, lease_millis } => {
+            A::ReplaceExpired(wire::ExecutionReplaceExpired {
+                expected: Some(wire::ExecutionExpectedOwner {
+                    owner_id: old.owner_id.clone(),
+                    owner_incarnation: old.owner_incarnation.clone(),
+                    fencing_token: Some(old.token),
+                    version: Some(old.version),
+                }),
+                lease_millis: Some(*lease_millis),
+            })
+        }
+        _ => panic!("live unsupported execution owner action"),
+    };
+    wire::ExecutionOwnerMutationRequest {
+        route: Some(wire_route(route)),
+        operation_id: intent.operation_id.clone(),
+        execution_id: intent.execution_id.clone(),
+        owner: Some(wire_fence(&intent.owner)),
+        absolute_deadline: Some(wire_time(intent.absolute_deadline)),
+        intent_sha256: intent.digest().unwrap().to_vec(),
+        action: Some(action),
     }
 }

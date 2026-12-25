@@ -517,6 +517,8 @@ impl RunningHost{
                 cfg.admission.catalog_workflow_millis)?;
             let journal=meta_service::query_journal_service::QueryJournalService::new(root.clone(),clock.clone(),seal,
                 Arc::new(Semaphore::new(cfg.admission.query_journal_requests)));
+            let task_windows=meta_service::task_window_service::TaskWindowService::new(root.clone(),self.groups.values().cloned().collect(),
+                cfg.max_groups,clock.clone(),cfg.admission.task_window_requests)?;
             let admin=meta_service::root_recovery_service::RootRecoveryService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.admin_requests)));
             let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.provider_control_requests)),self.witness_spool.as_ref().ok_or_else(||fail("actual captured witness spool absent"))?.clone(),self.recovery_operation)?;
             let source=meta_service::source_authority_service::SourceAuthorityService::new(root.clone(),clock.clone(),cfg.admission.source_requests)?;
@@ -537,6 +539,7 @@ impl RunningHost{
                     .add_service(meta_service::worker_registry_transport::WorkerRegistryTransport::new(workers))
                     .add_service(CoordinatorMembershipServiceServer::new(coordinators).max_decoding_message_size(ORDINARY_WIRE_BYTES).max_encoding_message_size(LARGE_WIRE_BYTES))
                     .add_service(journal.into_server())
+                    .add_service(task_windows.into_server())
                     .add_service(source.into_server()).add_service(bootstrap.into_server()).add_service(groups.into_server());
                 ready.send(()).map_err(|_|fail("user startup no longer waiting"))?;
                 router.serve_with_incoming_shutdown(incoming,async move{let _=recv.await;}).await

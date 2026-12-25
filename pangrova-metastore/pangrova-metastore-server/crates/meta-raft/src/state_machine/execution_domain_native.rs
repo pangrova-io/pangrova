@@ -198,8 +198,10 @@ fn qualify_execution_domain_fixture<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMac
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,spec(RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60_000,max_members:4,max_retired:8,max_credentials:12,max_bytes:256*1024,members:0,retired:0,credentials:0,bytes:0}),"fixture/coord-archive",31),b"create-coordinator".to_vec()).await;
  let registry=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let(journal_provider,journal_evidence)=journal_provider_fixture(provider);
+ let task_window=snapshot.supported_features&meta_protocol::task_window_model::FEATURE_TASK_WINDOW!=0;
  let budget=ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:16,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:60_000,anchors:0,protections:0,windows:0,bytes:0,
-  max_journal_records:16,max_journal_bytes:512*1024,max_journal_event_bytes:journal_provider.maximum_event_bytes,journal_records:0,journal_bytes:0,journal_reserved_bytes:0};
+  max_journal_records:16,max_journal_bytes:512*1024,max_journal_event_bytes:journal_provider.maximum_event_bytes,journal_records:0,journal_bytes:0,journal_reserved_bytes:0,
+  max_task_windows:if task_window{4}else{0},max_task_window_slots:if task_window{16}else{0},max_task_window_credits:if task_window{256}else{0},task_windows:0,task_window_slots:0,task_window_credits:0};
  let mut execution_spec=spec(RegistryProvisionPolicy::ExecutionOwner{budget,journal_provider},"fixture/execution-archive",32);
  execution_spec.receipt_budget.max_count=receipt_count.max(13);
  let policy_sha256=execution_spec.commitment().unwrap();

@@ -705,7 +705,7 @@ mod tests{
   let first=JournalPairOccupancy::accepted(1,&a,12,&index,12,1024).unwrap();
   let capacity=maximum_journal_pair_bytes().unwrap();
   assert_eq!(first.bytes()+first.reserved(),capacity);
-  let b=ExecutionOwnerBudget{max_anchors:2,max_protections:2,max_windows:2,max_windows_per_execution:1,
+  let b=ExecutionOwnerBudget{max_task_windows:0,max_task_window_slots:0,max_task_window_credits:0,task_windows:0,task_window_slots:0,task_window_credits:0,max_anchors:2,max_protections:2,max_windows:2,max_windows_per_execution:1,
    max_bytes:1000,max_lease_millis:1000,anchors:0,protections:0,windows:0,bytes:0,
    max_journal_records:2,max_journal_bytes:capacity,max_journal_event_bytes:1024,journal_records:0,journal_bytes:0,journal_reserved_bytes:0};
   let admitted=b.replace_journal_pair(None,Some(first)).unwrap().unwrap();

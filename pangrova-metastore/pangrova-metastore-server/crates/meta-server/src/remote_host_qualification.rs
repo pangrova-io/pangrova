@@ -260,7 +260,8 @@ fn root_config(
         "source_requests": 8,
         "source_bootstrap_requests": 2,
         "group_provision_requests": 2,
-        "query_journal_requests": 4
+        "query_journal_requests": 4,
+                    "task_window_requests": 4
     });
     j["authority"]["backup_provider"] = serde_json::json!({
         "https_uri": format!("https://{provider}"),

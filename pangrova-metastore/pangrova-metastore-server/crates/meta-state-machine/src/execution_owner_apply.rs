@@ -18,7 +18,7 @@ pub struct ExecutionAuthority{pub clock_key:Vec<u8>,pub clock_raw:Vec<u8>,pub in
 /// Every accepted mutation or exact replay requires a current enrolled and
 /// qualified Coordinator in this same actual root/registry/target group.
 #[allow(clippy::too_many_arguments)]
-pub fn authorize(view:&ReadView<'_>,g:u64,before:PersistedLogId,route:&MetaScopeRoute,activation:u64,owner:&CoordinatorFence,certificate:[u8;32],enrollment_revision:u64,now:InstantValue,allow_draining:bool,batch:&mut AtomicBatch,membership_limits:MembershipLimits)->SelectedResult<ExecutionAuthority>{
+pub fn authorize(view:&ReadView<'_>,g:u64,before:PersistedLogId,route:&MetaScopeRoute,activation:u64,owner:&CoordinatorFence,certificate:[u8;32],enrollment_revision:u64,now:InstantValue,allow_draining:bool,batch:&mut AtomicBatch,membership_limits:MembershipLimits,required_features:u64)->SelectedResult<ExecutionAuthority>{
  if route.scope_id!=EXECUTION_OWNER_SCOPE{return Ok(Err(Reject::StaleRoute))}
  let prev=before.index;
  let marker_raw=need(view,Family::HardState,ROOT_GENESIS_KEY)?;let marker=RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
@@ -29,7 +29,7 @@ pub fn authorize(view:&ReadView<'_>,g:u64,before:PersistedLogId,route:&MetaScope
  batch.compare(Family::State,&root_key,Some(&root_raw)).map_err(err)?;
  let group_key=root_directory_model::group_key(g,&root.home_group_id).map_err(err)?;let group_raw=need(view,Family::State,&group_key)?;let(gr,group)=root_directory_model::GroupDescriptor::decode(&group_raw).map_err(err)?;prior(gr,prev)?;
  let member_raw=need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?;let member=PersistedStoredMembership::decode(&member_raw,membership_limits).map_err(err)?;
- if group.group_id!=route.group_id||group.cluster_incarnation!=route.cluster_incarnation||group.capability_set&ExecutionOwnerCommand::REQUIRED_FEATURES!=ExecutionOwnerCommand::REQUIRED_FEATURES||group.require_current_membership(&member,before).is_err(){return Ok(Err(Reject::StaleRoute))}
+ if group.group_id!=route.group_id||group.cluster_incarnation!=route.cluster_incarnation||group.capability_set&required_features!=required_features||group.require_current_membership(&member,before).is_err(){return Ok(Err(Reject::StaleRoute))}
  batch.compare(Family::State,&group_key,Some(&group_raw)).map_err(err)?;
  let target_dir_key=root_directory_model::scope_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let Some(target_dir_raw)=view.read(Family::State,&target_dir_key).map_err(err)?else{return Ok(Err(Reject::StaleRoute))};
  let target_dir=ScopeRoute::decode(&target_dir_raw).map_err(err)?;prior(target_dir.directory_revision,prev)?;
@@ -99,7 +99,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  let intent=cmd.intent().map_err(err)?;let revision=applied.index;let op=&intent.operation_id;let digest=cmd.intent_sha256;
  let reject=|reason|TypedResponse::ExecutionOwnerRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
  let Some(before)=previous else{return Ok(reject(Reject::StaleRoute))};let prev=before.index;
- let authority=match authorize(view,g,before,&cmd.route,cmd.activation_version,&intent.owner,cmd.certificate_sha256,cmd.enrollment_revision,cmd.observed_at,matches!(&intent.action,ExecutionAction::Yield{..}|ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned),batch,snapshot.membership)?{Ok(v)=>v,Err(r)=>return Ok(reject(r))};
+ let authority=match authorize(view,g,before,&cmd.route,cmd.activation_version,&intent.owner,cmd.certificate_sha256,cmd.enrollment_revision,cmd.observed_at,matches!(&intent.action,ExecutionAction::Yield{..}|ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned),batch,snapshot.membership,ExecutionOwnerCommand::REQUIRED_FEATURES)?{Ok(v)=>v,Err(r)=>return Ok(reject(r))};
  let token_key=model::token_key(g).map_err(err)?;let token_raw=need(view,Family::State,&token_key)?;let(tr,highwater)=ExecutionTokenHighwater::decode(&token_raw).map_err(err)?;prior(tr,prev)?;batch.compare(Family::State,&token_key,Some(&token_raw)).map_err(err)?;
  let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope:EXECUTION_OWNER_SCOPE,operation:op,kind:ReceiptKind::ExecutionOwner,intent_sha256:digest},cmd.archive_evidence.as_ref(),Some(batch))?;
  match decision{

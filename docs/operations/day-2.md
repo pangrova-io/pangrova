@@ -87,6 +87,19 @@ The role launchers accept `--config <path>` and `--daemon`. The shipped health h
 
 Follow the appropriate [recovery runbook](game-day/index.md). Establish the affected scope, preserve exact owner/epoch and query or operation evidence, and coordinate recovery with the deployment owner. A new operation requiring live authorization or metadata authority must fail closed when that authority is unavailable. Do not blindly retry uncertain commits or delete objects based on age or names. Treat unproven drain and ownership as recovery blockers.
 
+For MetaServer TaskWindow state, use `ReadTaskWindow` and
+`ResolveTaskWindow` with the original operation identity to inspect committed
+coverage, confirmed frontier, drain custody and receipts. Out-of-order partial
+completion is expected, but holes in the roster block window completion and the
+confirmed frontier never skips them. Unknown external writes and unproven drain
+remain open recovery blockers; expiry, TTL, maximum-slot limits and a process
+restart never authorize resource release. Replacement requires a never-dispatched
+attempt or a declared pure/idempotent sink contract plus a new attempt id and
+explicit supersession; never retry DML or unknown external writes. Coordinator or
+leader changes preserve the execution scope fence and require the exact current
+ExecutionAnchor owner fence; stale owner/scope fences and conflicting receipts
+are rejected.
+
 For a managed Lance Blob write, the Coordinator logs
 `event=blob_stage_unconfirmed` with the original query ID, commit fingerprint,
 RPC failure and phase. The phase identifies preparation (`prepare`),

@@ -77,7 +77,7 @@ pub(crate) fn permits_root_current_rotation(view:&ReadView<'_>,g:u64,prior:Persi
 pub fn requires_live_ordinary_floor(command:&meta_protocol::command_model::TypedCommand,max_command_bytes:usize)->Result<bool,meta_protocol::storage_model::CodecError>{
  use meta_protocol::{command_model::TypedCommand,root_actor_command::RootActorChange,root_directory_model::RootActorRole,group_provision_model::{RootGroupCommand,RootGroupAction},source_publication_model::SourceIntent};
  Ok(match command{
-  TypedCommand::Worker(_)|TypedCommand::CoordinatorMembership(_)|TypedCommand::ExecutionOwner(_)|TypedCommand::RootScope(_)=>true,
+  TypedCommand::Worker(_)|TypedCommand::CoordinatorMembership(_)|TypedCommand::ExecutionOwner(_)|TypedCommand::TaskWindow(_)|TypedCommand::RootScope(_)=>true,
   TypedCommand::RootActor(c)=>matches!(&c.intent.change,RootActorChange::Enroll(a) if a.role!=RootActorRole::BackupProvider),
   TypedCommand::RootGroup(RootGroupCommand::Root(c))=>matches!(c.intent()?.action,RootGroupAction::Provision(_)),
   TypedCommand::QueryJournal(c)=>!matches!(&c.intent,meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{..})&&!c.intent.custody_only(),

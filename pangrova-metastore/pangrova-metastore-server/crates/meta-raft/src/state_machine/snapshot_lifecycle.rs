@@ -540,7 +540,7 @@ impl SnapshotOwner {
                         source.as_mut().ok_or_else(||err("source authority row without selected original scope"))?.observe(record,&key,&row.value,catalog_watch.as_mut().ok_or_else(||err("source watch absent"))?)?;
                     }
                     if let RelativeValue::SourceScope(_)=&rec.value{if source.is_none(){return Err(err("source scope row without selected policy"))}}
-                    let execution_owned=rec.scope_id==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE&&(matches!(&rec.value,RelativeValue::Anchor(_)|RelativeValue::OwnerIndex{..})||matches!(&rec.value,RelativeValue::ExecutionOwner(r) if !matches!(r.value,meta_protocol::execution_owner_model::ExecutionRelativeValue::Budget(_))));
+                    let execution_owned=rec.scope_id==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE&&(matches!(&rec.value,RelativeValue::Anchor(_)|RelativeValue::OwnerIndex{..}|RelativeValue::TaskWindow(_))||matches!(&rec.value,RelativeValue::ExecutionOwner(r) if !matches!(r.value,meta_protocol::execution_owner_model::ExecutionRelativeValue::Budget(_))));
 
                     if !authority_owned && !execution_owned && !super::source_generation_snapshot::owns(&rec) && !matches!(&rec.value,RelativeValue::Receipt(_)|RelativeValue::QueryJournal(meta_protocol::query_journal_acceptance::JournalRelativeRecord{value:meta_protocol::query_journal_acceptance::JournalRelativeValue::Primary(_)|meta_protocol::query_journal_acceptance::JournalRelativeValue::Idempotency(_),..}))
                         && !matches!(&rec.value,RelativeValue::SnapshotInstallGrant(_)|RelativeValue::SnapshotArchiveAdminRole(_))
@@ -1479,6 +1479,7 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
         if root_enabled{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?).max(max_encoded_envelope_bytes(meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES).map_err(ioerr)?);}
         if source_enabled{min_value=min_value.max(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(ioerr)?);}
+        if entry.supported_features&meta_protocol::task_window_model::FEATURE_TASK_WINDOW!=0{min_value=min_value.max(meta_protocol::task_window_model::TaskWindowRoot::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::task_window_model::TaskWindowSlot::max_encoded_bytes().map_err(ioerr)?);}
         let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0}).max(if source_enabled{meta_protocol::source_scope_policy::max_source_key_bytes()}else{0}).max(meta_protocol::execution_owner_model::max_window_key_bytes());
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;
         let min_mutation=min_key.checked_mul(2).and_then(|n|n.checked_add(min_value))

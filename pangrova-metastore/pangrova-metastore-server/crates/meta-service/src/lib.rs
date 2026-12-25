@@ -21,6 +21,7 @@ pub mod root_group_service;
 pub mod source_bootstrap_service;
 pub mod source_authority_service;
 pub mod query_journal_service;
+pub mod task_window_service;
 
 pub mod bounded_transport;
 

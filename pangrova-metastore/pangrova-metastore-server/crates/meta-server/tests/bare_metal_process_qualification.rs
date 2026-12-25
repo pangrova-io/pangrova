@@ -200,7 +200,8 @@ fn write_node_config(
                     "source_requests": 4,
                     "source_bootstrap_requests": 1,
                     "group_provision_requests": 1,
-                    "query_journal_requests": 4
+                    "query_journal_requests": 4,
+                    "task_window_requests": 4
                 }
             },
             "backup_provider": {
@@ -1223,6 +1224,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("QueryJournalService/ReadQueryJournalAcceptedFrame", journal.read_query_journal_accepted_frame(wire::ReadQueryJournalAcceptedFrameRequest::default()).await);
     expect_mounted("QueryJournalService/ReadCurrentJournalProviderActor", journal.read_current_journal_provider_actor(wire::ReadCurrentJournalProviderActorRequest::default()).await);
 
+    // TaskWindowService (3)
+    let mut task_windows = wire::task_window_service_client::TaskWindowServiceClient::new(channel.clone());
+    expect_mounted("TaskWindowService/MutateTaskWindow", task_windows.mutate_task_window(wire::TaskWindowMutationRequest::default()).await);
+    expect_mounted("TaskWindowService/ResolveTaskWindow", task_windows.resolve_task_window(wire::ResolveTaskWindowRequest::default()).await);
+    expect_mounted("TaskWindowService/ReadTaskWindow", task_windows.read_task_window(wire::ReadTaskWindowRequest::default()).await);
+
     // Real positive read path on a non-provider family, then a real root actor read.
     let resolve = directory
         .resolve_scope_route(wire::ResolveScopeRouteRequest {
@@ -1257,7 +1264,7 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
         matches!(not_on_meta.code(), tonic::Code::Unimplemented | tonic::Code::NotFound),
         "MetaBackupProviderService unexpectedly exposed on MetaServer: {not_on_meta:?}"
     );
-    drop((execution, workers, recovery, backup, coordinators, directory, bootstrap, groups, source, journal, provider));
+    drop((execution, workers, recovery, backup, coordinators, directory, bootstrap, groups, source, journal, task_windows, provider));
 
     // MetaPeerService (11) is mounted on the dedicated mTLS peer listener.
     let peer_channel = connect_channel(dir, peers[0], "admin").await;

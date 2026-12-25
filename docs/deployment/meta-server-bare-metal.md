@@ -74,6 +74,17 @@ one-voter cluster's fault-tolerance rating by simply starting more copies.
    scope route to be provisioned and recovery-qualified first. Keep the original
    operation ID and deadline when retrying an operator mutation so MetaServer
    returns the exact committed receipt.
+
+   The production user listener also mounts the typed `TaskWindowService`
+   (`MutateTaskWindow`, `ResolveTaskWindow`, `ReadTaskWindow`) with the same
+   pinned mTLS authentication, per-method pre-decode message limits and
+   configured `task_window_requests` admission limit. Task windows require an
+   active execution-owner scope and a live Coordinator-owned ExecutionAnchor;
+   provisioning that scope requires the qualified journal provider role. Do not
+   expose `TaskWindowService` or the backup provider service on peer or
+   provider-only listeners. After a clean restart, verify an authorized
+   `ReadTaskWindow`/`ResolveTaskWindow` returns the same committed coverage,
+   frontier and receipt rather than repeating a mutation.
 6. **Non-root group placement hosts.** A non-root group voter uses
    `authority.kind=remote` with pinned `root_seeds` and the original
    `operator_signer_sha256_hex`. That host owns no root directory group, user

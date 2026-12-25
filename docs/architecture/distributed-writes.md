@@ -137,6 +137,27 @@ Routing rule: relational writes, including DELETE ALL and VALUES, use Native tas
 
 ---
 
+
+### TaskWindow recovery and UNKNOWN external writes
+
+The Rust MetaServer TaskWindow runtime records bounded execution-window roots,
+slot states, a 64-bit roster coverage bitmap and the contiguous confirmed
+frontier rather than per-task or per-receipt payloads. A completion may arrive
+out of order or cover only part of the expected roster; overlapping or repeated
+coverage from a new operation is rejected as a conflict. The window closes only
+when the whole expected roster is confirmed, and a gap blocks convergence.
+
+Any dispatched external write or DML attempt whose outcome is unknown remains
+UNKNOWN. It is never replayed, completed, cancelled or counted as coverage, and
+it blocks resource release until resolved by the owning authority. Replacement
+with a new attempt id and explicit supersession is allowed only for a
+never-dispatched attempt or for a task whose declared sink contract proves it
+pure/idempotent. Never blindly retry a DML or unknown external write on
+coordinator or leader change. Execution budget credits and slots are released
+only on proven worker drain or terminal custody, never by expiry, TTL,
+maximum-slot limits or process restart; a durable restart preserves the exact
+window root, coverage and operation receipts.
+
 ## 2. Write Transaction Atomicity
 
 Ordinary SQL writes use the execution owner's catalog and journal fences. The Coordinator

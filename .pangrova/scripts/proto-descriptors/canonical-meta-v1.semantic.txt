@@ -1664,6 +1664,9 @@ file {
     field { name: "max_journal_records" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 6 json_name: "maxJournalRecords" proto3_optional: true }
     field { name: "max_journal_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 7 json_name: "maxJournalBytes" proto3_optional: true }
     field { name: "journal_provider" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy" json_name: "journalProvider" }
+    field { name: "max_task_windows" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 8 json_name: "maxTaskWindows" proto3_optional: true }
+    field { name: "max_task_window_slots" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 9 json_name: "maxTaskWindowSlots" proto3_optional: true }
+    field { name: "max_task_window_credits" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 10 json_name: "maxTaskWindowCredits" proto3_optional: true }
     oneof_decl { name: "_max_anchors" }
     oneof_decl { name: "_max_protections" }
     oneof_decl { name: "_max_windows" }
@@ -1672,6 +1675,9 @@ file {
     oneof_decl { name: "_max_lease_millis" }
     oneof_decl { name: "_max_journal_records" }
     oneof_decl { name: "_max_journal_bytes" }
+    oneof_decl { name: "_max_task_windows" }
+    oneof_decl { name: "_max_task_window_slots" }
+    oneof_decl { name: "_max_task_window_credits" }
   }
   message_type {
     name: "RootQueryJournalProviderPolicy"
@@ -3042,6 +3048,373 @@ file {
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type {
+    name: "TaskWindowOwnerFence"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "owner_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
+    field { name: "owner_incarnation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
+    field { name: "fencing_token" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "fencingToken" proto3_optional: true }
+    oneof_decl { name: "_fencing_token" }
+  }
+  message_type {
+    name: "TaskWindowScopeFence"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "scope_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeId" }
+    field { name: "owner_epoch" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "ownerEpoch" proto3_optional: true }
+    field { name: "authority_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "authorityEpoch" proto3_optional: true }
+    oneof_decl { name: "_owner_epoch" }
+    oneof_decl { name: "_authority_epoch" }
+  }
+  message_type {
+    name: "TaskWindowInterval"
+    field { name: "start" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "start" proto3_optional: true }
+    field { name: "end" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "end" proto3_optional: true }
+    oneof_decl { name: "_start" }
+    oneof_decl { name: "_end" }
+  }
+  message_type {
+    name: "TaskWindowOpenAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "scope_fence" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowScopeFence" json_name: "scopeFence" }
+    field { name: "reserved_credits" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "reservedCredits" proto3_optional: true }
+    field { name: "slot_count" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "slotCount" proto3_optional: true }
+    field { name: "plan_roster_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "participant_set_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "participantSetSha256" }
+    field { name: "canonical_roster_manifest_ref" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRosterManifestRef" }
+    field { name: "expected_slots" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "expectedSlots" proto3_optional: true }
+    field { name: "expires_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    oneof_decl { name: "_reserved_credits" }
+    oneof_decl { name: "_slot_count" }
+    oneof_decl { name: "_expected_slots" }
+  }
+  message_type {
+    name: "TaskWindowReserveAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "task_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "sink" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowSinkContract" json_name: "sink" }
+    field { name: "roster_entry_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rosterEntrySha256" }
+    field { name: "credit_cost" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "creditCost" proto3_optional: true }
+    field { name: "attempt_id" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_credit_cost" }
+  }
+  message_type {
+    name: "TaskWindowDispatchAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "worker_incarnation_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "workerIncarnationSha256" }
+    field { name: "task_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "plan_roster_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "request_checksum" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowCompleteAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "request_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "outcome" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowOutcome" json_name: "outcome" }
+    field { name: "coverage" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowInterval" json_name: "coverage" }
+    field { name: "drain_state" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowDrainState" json_name: "drainState" }
+    field { name: "winning_attempt_number" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "winningAttemptNumber" proto3_optional: true }
+    field { name: "canonical_output_manifest_ref" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
+    field { name: "report_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reportSha256" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_winning_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowCancelAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "request_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "cancel_window" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "cancelWindow" proto3_optional: true }
+    field { name: "proven_drain" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 3 json_name: "provenDrain" proto3_optional: true }
+    field { name: "drain_proof_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "drainProofSha256" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_cancel_window" }
+    oneof_decl { name: "_proven_drain" }
+  }
+  message_type {
+    name: "TaskWindowReplaceAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "superseded_attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "supersededAttemptNumber" proto3_optional: true }
+    field { name: "superseded_attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "supersededAttemptId" }
+    field { name: "new_attempt_number" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "newAttemptNumber" proto3_optional: true }
+    field { name: "new_attempt_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "newAttemptId" }
+    field { name: "credit_cost" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "creditCost" proto3_optional: true }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_superseded_attempt_number" }
+    oneof_decl { name: "_new_attempt_number" }
+    oneof_decl { name: "_credit_cost" }
+  }
+  message_type {
+    name: "TaskWindowMutationRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "window_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "windowId" }
+    field { name: "window_attempt_number" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "windowAttemptNumber" proto3_optional: true }
+    field { name: "owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "owner" }
+    field { name: "absolute_deadline" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "intent_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "open" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOpenAction" oneof_index: 0 json_name: "open" }
+    field { name: "reserve" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReserveAction" oneof_index: 0 json_name: "reserve" }
+    field { name: "dispatch" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowDispatchAction" oneof_index: 0 json_name: "dispatch" }
+    field { name: "complete" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCompleteAction" oneof_index: 0 json_name: "complete" }
+    field { name: "cancel" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCancelAction" oneof_index: 0 json_name: "cancel" }
+    field { name: "replace" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReplaceAction" oneof_index: 0 json_name: "replace" }
+    oneof_decl { name: "action" }
+    oneof_decl { name: "_window_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowOpenedOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "scope_fence" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowScopeFence" json_name: "scopeFence" }
+    field { name: "reserved_credits" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "reservedCredits" proto3_optional: true }
+    field { name: "slot_count" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "slotCount" proto3_optional: true }
+    field { name: "plan_roster_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "participant_set_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "participantSetSha256" }
+    field { name: "canonical_roster_manifest_ref" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRosterManifestRef" }
+    field { name: "expected_slots" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "expectedSlots" proto3_optional: true }
+    field { name: "expires_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    oneof_decl { name: "_reserved_credits" }
+    oneof_decl { name: "_slot_count" }
+    oneof_decl { name: "_expected_slots" }
+  }
+  message_type {
+    name: "TaskWindowReservedOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "task_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "sink" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowSinkContract" json_name: "sink" }
+    field { name: "attempt_number" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "roster_entry_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rosterEntrySha256" }
+    field { name: "credit_cost" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "creditCost" proto3_optional: true }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_credit_cost" }
+  }
+  message_type {
+    name: "TaskWindowDispatchedOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "worker_incarnation_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "workerIncarnationSha256" }
+    field { name: "task_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "plan_roster_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "request_checksum" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowCompletedOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "request_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "outcome" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowOutcome" json_name: "outcome" }
+    field { name: "coverage" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowInterval" json_name: "coverage" }
+    field { name: "drain_state" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowDrainState" json_name: "drainState" }
+    field { name: "winning_attempt_number" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "winningAttemptNumber" proto3_optional: true }
+    field { name: "canonical_output_manifest_ref" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
+    field { name: "report_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reportSha256" }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_winning_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowCancelledOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "request_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "cancel_window" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "cancelWindow" proto3_optional: true }
+    field { name: "proven_drain" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 3 json_name: "provenDrain" proto3_optional: true }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_cancel_window" }
+    oneof_decl { name: "_proven_drain" }
+  }
+  message_type {
+    name: "TaskWindowReplacedOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "superseded_attempt_number" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "supersededAttemptNumber" proto3_optional: true }
+    field { name: "superseded_attempt_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "supersededAttemptId" }
+    field { name: "new_attempt_number" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "newAttemptNumber" proto3_optional: true }
+    field { name: "new_attempt_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "newAttemptId" }
+    field { name: "credit_cost" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "creditCost" proto3_optional: true }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_superseded_attempt_number" }
+    oneof_decl { name: "_new_attempt_number" }
+    oneof_decl { name: "_credit_cost" }
+  }
+  message_type {
+    name: "TaskWindowMutationReceipt"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "original_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalDeadline" }
+    field { name: "applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "owner" }
+    field { name: "execution_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "window_id" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "windowId" }
+    field { name: "window_attempt_number" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "windowAttemptNumber" proto3_optional: true }
+    field { name: "state" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowState" json_name: "state" }
+    field { name: "coverage_bitmap" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coverageBitmap" }
+    field { name: "confirmed_frontier" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 3 json_name: "confirmedFrontier" proto3_optional: true }
+    field { name: "released" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 4 json_name: "released" proto3_optional: true }
+    field { name: "credits_used" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 5 json_name: "creditsUsed" proto3_optional: true }
+    field { name: "slots_reserved" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 6 json_name: "slotsReserved" proto3_optional: true }
+    field { name: "opened" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOpenedOutcome" oneof_index: 0 json_name: "opened" }
+    field { name: "reserved" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReservedOutcome" oneof_index: 0 json_name: "reserved" }
+    field { name: "dispatched" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowDispatchedOutcome" oneof_index: 0 json_name: "dispatched" }
+    field { name: "completed" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCompletedOutcome" oneof_index: 0 json_name: "completed" }
+    field { name: "cancelled" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCancelledOutcome" oneof_index: 0 json_name: "cancelled" }
+    field { name: "replaced" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReplacedOutcome" oneof_index: 0 json_name: "replaced" }
+    oneof_decl { name: "outcome" }
+    oneof_decl { name: "_applied_revision" }
+    oneof_decl { name: "_window_attempt_number" }
+    oneof_decl { name: "_confirmed_frontier" }
+    oneof_decl { name: "_released" }
+    oneof_decl { name: "_credits_used" }
+    oneof_decl { name: "_slots_reserved" }
+  }
+  message_type {
+    name: "TaskWindowUnavailable"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowUnavailable.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "STALE_ROUTE" number: 1 }
+      value { name: "PERMISSION_DENIED" number: 2 }
+      value { name: "CONFLICT" number: 3 }
+      value { name: "CAPACITY" number: 4 }
+      value { name: "STALE_OWNER_FENCE" number: 5 }
+      value { name: "STALE_SCOPE_FENCE" number: 6 }
+      value { name: "CLOCK_REGRESSION" number: 7 }
+      value { name: "DRAIN_UNPROVEN" number: 8 }
+      value { name: "UNKNOWN_OUTCOME" number: 9 }
+      value { name: "WINDOW_CLOSED" number: 10 }
+      value { name: "EXPIRED" number: 11 }
+      value { name: "NO_QUORUM" number: 12 }
+      value { name: "DEADLINE" number: 13 }
+      value { name: "UNAVAILABLE" number: 14 }
+      value { name: "STALE_ATTEMPT" number: 15 }
+    }
+  }
+  message_type {
+    name: "TaskWindowMutationResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ResolveTaskWindowRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowMutationRequest" json_name: "original" }
+    field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+  }
+  message_type {
+    name: "TaskWindowMissing"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
+  message_type {
+    name: "ResolveTaskWindowResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowMutationReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "missing" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowMissing" oneof_index: 0 json_name: "missing" }
+    field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadTaskWindowRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "window_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "windowId" }
+    field { name: "window_attempt_number" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "windowAttemptNumber" proto3_optional: true }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    oneof_decl { name: "_window_attempt_number" }
+  }
+  message_type {
+    name: "TaskWindowSlotObservation"
+    field { name: "slot_index" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
+    field { name: "task_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "sink" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowSinkContract" json_name: "sink" }
+    field { name: "attempt_number" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "attemptNumber" proto3_optional: true }
+    field { name: "attempt_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "attemptId" }
+    field { name: "state" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowAttemptState" json_name: "state" }
+    field { name: "outcome" number: 7 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowOutcome" json_name: "outcome" }
+    field { name: "drain_state" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowDrainState" json_name: "drainState" }
+    field { name: "winning_attempt_number" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "winningAttemptNumber" proto3_optional: true }
+    field { name: "coverage_bitmap" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coverageBitmap" }
+    field { name: "worker_incarnation_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "workerIncarnationSha256" }
+    field { name: "plan_roster_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "request_checksum" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "canonical_output_manifest_ref" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
+    field { name: "credit_released" number: 15 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 3 json_name: "creditReleased" proto3_optional: true }
+    oneof_decl { name: "_slot_index" }
+    oneof_decl { name: "_attempt_number" }
+    oneof_decl { name: "_winning_attempt_number" }
+    oneof_decl { name: "_credit_released" }
+  }
+  message_type {
+    name: "TaskWindowObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "execution_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "window_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "windowId" }
+    field { name: "window_attempt_number" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "windowAttemptNumber" proto3_optional: true }
+    field { name: "owner_fence" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "state" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.TaskWindowState" json_name: "state" }
+    field { name: "coverage_bitmap" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coverageBitmap" }
+    field { name: "confirmed_frontier" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "confirmedFrontier" proto3_optional: true }
+    field { name: "released" number: 11 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "released" proto3_optional: true }
+    field { name: "credits_used" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "creditsUsed" proto3_optional: true }
+    field { name: "slots_reserved" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 4 json_name: "slotsReserved" proto3_optional: true }
+    field { name: "scope_fence" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowScopeFence" json_name: "scopeFence" }
+    field { name: "reserved_credits" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 5 json_name: "reservedCredits" proto3_optional: true }
+    field { name: "slot_count" number: 16 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 6 json_name: "slotCount" proto3_optional: true }
+    field { name: "plan_roster_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
+    field { name: "participant_set_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "participantSetSha256" }
+    field { name: "canonical_roster_manifest_ref" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRosterManifestRef" }
+    field { name: "expected_slots" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 7 json_name: "expectedSlots" proto3_optional: true }
+    field { name: "expires_at" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "slots" number: 22 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowSlotObservation" json_name: "slots" }
+    oneof_decl { name: "_window_attempt_number" }
+    oneof_decl { name: "_confirmed_frontier" }
+    oneof_decl { name: "_released" }
+    oneof_decl { name: "_credits_used" }
+    oneof_decl { name: "_slots_reserved" }
+    oneof_decl { name: "_reserved_credits" }
+    oneof_decl { name: "_slot_count" }
+    oneof_decl { name: "_expected_slots" }
+  }
+  message_type { name: "TaskWindowKnownAbsent" }
+  message_type {
+    name: "ReadTaskWindowResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "absent" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowKnownAbsent" oneof_index: 0 json_name: "absent" }
+    oneof_decl { name: "result" }
+  }
   enum_type {
     name: "WorkerLifecycle"
     value { name: "WORKER_LIFECYCLE_UNSPECIFIED" number: 0 }
@@ -3109,6 +3482,8 @@ file {
     value { name: "META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE" number: 4 }
     value { name: "META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION" number: 5 }
     value { name: "META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE" number: 6 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_MUTATION" number: 7 }
+    value { name: "META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_RESOLVE" number: 8 }
   }
   enum_type {
     name: "MetaReceiptAdmissionKind"
@@ -3116,6 +3491,7 @@ file {
     value { name: "META_RECEIPT_ADMISSION_KIND_WORKER" number: 2 }
     value { name: "META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER" number: 10 }
     value { name: "META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL" number: 13 }
+    value { name: "META_RECEIPT_ADMISSION_KIND_TASK_WINDOW" number: 14 }
   }
   enum_type {
     name: "MetaCoverageExtensionSlot"
@@ -3195,6 +3571,44 @@ file {
     value { name: "QUERY_JOURNAL_TRANSFER_STARTED" number: 2 }
     value { name: "QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED" number: 3 }
     value { name: "QUERY_JOURNAL_TRANSFER_VERIFIED" number: 4 }
+  }
+  enum_type {
+    name: "TaskWindowState"
+    value { name: "TASK_WINDOW_STATE_UNSPECIFIED" number: 0 }
+    value { name: "TASK_WINDOW_STATE_OPEN" number: 1 }
+    value { name: "TASK_WINDOW_STATE_COMPLETE" number: 2 }
+    value { name: "TASK_WINDOW_STATE_CANCELLED" number: 3 }
+  }
+  enum_type {
+    name: "TaskWindowSinkContract"
+    value { name: "TASK_WINDOW_SINK_CONTRACT_UNSPECIFIED" number: 0 }
+    value { name: "TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES" number: 1 }
+    value { name: "TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT" number: 2 }
+  }
+  enum_type {
+    name: "TaskWindowAttemptState"
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_UNSPECIFIED" number: 0 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_RESERVED" number: 1 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_DISPATCHED" number: 2 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_COMPLETED" number: 3 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_CANCELLED" number: 4 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_SUPERSEDED" number: 5 }
+    value { name: "TASK_WINDOW_ATTEMPT_STATE_UNKNOWN" number: 6 }
+  }
+  enum_type {
+    name: "TaskWindowOutcome"
+    value { name: "TASK_WINDOW_OUTCOME_UNSPECIFIED" number: 0 }
+    value { name: "TASK_WINDOW_OUTCOME_FINISHED" number: 1 }
+    value { name: "TASK_WINDOW_OUTCOME_FAILED" number: 2 }
+    value { name: "TASK_WINDOW_OUTCOME_CANCELLED" number: 3 }
+    value { name: "TASK_WINDOW_OUTCOME_UNKNOWN" number: 4 }
+  }
+  enum_type {
+    name: "TaskWindowDrainState"
+    value { name: "TASK_WINDOW_DRAIN_STATE_UNSPECIFIED" number: 0 }
+    value { name: "TASK_WINDOW_DRAIN_STATE_ACTIVE" number: 1 }
+    value { name: "TASK_WINDOW_DRAIN_STATE_DRAINING" number: 2 }
+    value { name: "TASK_WINDOW_DRAIN_STATE_DRAINED" number: 3 }
   }
   service {
     name: "ExecutionOwnerService"
@@ -3286,6 +3700,12 @@ file {
     method { name: "ReadQueryJournalTransfer" input_type: ".pangrova.protocol.meta.v1.ReadQueryJournalTransferRequest" output_type: ".pangrova.protocol.meta.v1.ReadQueryJournalTransferResponse" }
     method { name: "ReadQueryJournalAcceptedFrame" input_type: ".pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameRequest" output_type: ".pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameResponse" }
     method { name: "ReadCurrentJournalProviderActor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse" }
+  }
+  service {
+    name: "TaskWindowService"
+    method { name: "MutateTaskWindow" input_type: ".pangrova.protocol.meta.v1.TaskWindowMutationRequest" output_type: ".pangrova.protocol.meta.v1.TaskWindowMutationResponse" }
+    method { name: "ResolveTaskWindow" input_type: ".pangrova.protocol.meta.v1.ResolveTaskWindowRequest" output_type: ".pangrova.protocol.meta.v1.ResolveTaskWindowResponse" }
+    method { name: "ReadTaskWindow" input_type: ".pangrova.protocol.meta.v1.ReadTaskWindowRequest" output_type: ".pangrova.protocol.meta.v1.ReadTaskWindowResponse" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"

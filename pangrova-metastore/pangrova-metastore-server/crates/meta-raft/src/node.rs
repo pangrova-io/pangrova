@@ -802,6 +802,7 @@ mod root_group;
 mod source_bootstrap;
 mod source_authority;
 mod query_journal_node;
+mod task_window;
 
 mod directory_route;
 

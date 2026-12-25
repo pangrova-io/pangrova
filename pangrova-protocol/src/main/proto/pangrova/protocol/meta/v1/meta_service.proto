@@ -807,12 +807,15 @@ enum MetaReceiptAdmissionPurpose {
   META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE = 4;
   META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION = 5;
   META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE = 6;
+  META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_MUTATION = 7;
+  META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_RESOLVE = 8;
 }
 enum MetaReceiptAdmissionKind {
   META_RECEIPT_ADMISSION_KIND_UNSPECIFIED = 0;
   META_RECEIPT_ADMISSION_KIND_WORKER = 2;
   META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER = 10;
   META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL = 13;
+  META_RECEIPT_ADMISSION_KIND_TASK_WINDOW = 14;
 }
 message MetaReceiptAdmissionWitness {
   ReadRoute scope_route = 1;
@@ -1348,6 +1351,9 @@ message RootExecutionOwnerScopePolicy {
   optional uint64 max_journal_records = 7;
   optional uint64 max_journal_bytes = 8;
   RootQueryJournalProviderPolicy journal_provider = 9;
+  optional uint64 max_task_windows = 10;
+  optional uint64 max_task_window_slots = 11;
+  optional uint64 max_task_window_credits = 12;
 }
 message RootQueryJournalProviderPolicy {
   RootScopeArchivePolicy.Provider provider = 1;
@@ -2559,5 +2565,365 @@ message ReadQueryJournalAcceptedFrameResponse {
   oneof result {
     QueryJournalAcceptedFrameObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// V17 S28 bounded TaskWindow/scope recovery runtime. Window identity binds an
+// exact execution, window attempt, current ExecutionAnchor owner fence and
+// execution-scope fence. Only bounded roots, slot outcomes, coverage and
+// immutable manifest references are stored in Raft; full plans/results stay in
+// immutable data frames/manifests.
+service TaskWindowService {
+  rpc MutateTaskWindow(TaskWindowMutationRequest) returns (TaskWindowMutationResponse);
+  rpc ResolveTaskWindow(ResolveTaskWindowRequest) returns (ResolveTaskWindowResponse);
+  rpc ReadTaskWindow(ReadTaskWindowRequest) returns (ReadTaskWindowResponse);
+}
+
+enum TaskWindowState {
+  TASK_WINDOW_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_STATE_OPEN = 1;
+  TASK_WINDOW_STATE_COMPLETE = 2;
+  TASK_WINDOW_STATE_CANCELLED = 3;
+}
+
+enum TaskWindowSinkContract {
+  TASK_WINDOW_SINK_CONTRACT_UNSPECIFIED = 0;
+  TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES = 1;
+  TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT = 2;
+}
+
+enum TaskWindowAttemptState {
+  TASK_WINDOW_ATTEMPT_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_ATTEMPT_STATE_RESERVED = 1;
+  TASK_WINDOW_ATTEMPT_STATE_DISPATCHED = 2;
+  TASK_WINDOW_ATTEMPT_STATE_COMPLETED = 3;
+  TASK_WINDOW_ATTEMPT_STATE_CANCELLED = 4;
+  TASK_WINDOW_ATTEMPT_STATE_SUPERSEDED = 5;
+  TASK_WINDOW_ATTEMPT_STATE_UNKNOWN = 6;
+}
+
+enum TaskWindowOutcome {
+  TASK_WINDOW_OUTCOME_UNSPECIFIED = 0;
+  TASK_WINDOW_OUTCOME_FINISHED = 1;
+  TASK_WINDOW_OUTCOME_FAILED = 2;
+  TASK_WINDOW_OUTCOME_CANCELLED = 3;
+  TASK_WINDOW_OUTCOME_UNKNOWN = 4;
+}
+
+enum TaskWindowDrainState {
+  TASK_WINDOW_DRAIN_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_DRAIN_STATE_ACTIVE = 1;
+  TASK_WINDOW_DRAIN_STATE_DRAINING = 2;
+  TASK_WINDOW_DRAIN_STATE_DRAINED = 3;
+}
+
+message TaskWindowOwnerFence {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+}
+
+message TaskWindowScopeFence {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  bytes scope_id = 3;
+  optional uint64 owner_epoch = 4;
+  optional uint64 authority_epoch = 5;
+}
+
+// Inclusive bounded roster interval; the stored window keeps a fixed 64-bit
+// bitmap and only a deterministic contiguous-prefix frontier.
+message TaskWindowInterval {
+  optional uint32 start = 1;
+  optional uint32 end = 2;
+}
+
+message TaskWindowOpenAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  TaskWindowScopeFence scope_fence = 2;
+  optional uint64 reserved_credits = 3;
+  optional uint32 slot_count = 4;
+  bytes plan_roster_sha256 = 5;
+  bytes participant_set_sha256 = 6;
+  bytes canonical_roster_manifest_ref = 7;
+  optional uint32 expected_slots = 8;
+  AnchorInstant expires_at = 9;
+}
+
+message TaskWindowReserveAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  string task_id = 3;
+  TaskWindowSinkContract sink = 4;
+  bytes roster_entry_sha256 = 5;
+  optional uint64 credit_cost = 6;
+  bytes attempt_id = 7;
+}
+
+message TaskWindowDispatchAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes worker_incarnation_sha256 = 5;
+  string task_id = 6;
+  bytes plan_roster_sha256 = 7;
+  bytes request_checksum = 8;
+}
+
+message TaskWindowCompleteAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  TaskWindowOutcome outcome = 6;
+  repeated TaskWindowInterval coverage = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes canonical_output_manifest_ref = 10;
+  bytes report_sha256 = 11;
+}
+
+message TaskWindowCancelAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  optional bool cancel_window = 6;
+  optional bool proven_drain = 7;
+  bytes drain_proof_sha256 = 8;
+}
+
+message TaskWindowReplaceAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 superseded_attempt_number = 3;
+  bytes superseded_attempt_id = 4;
+  optional uint32 new_attempt_number = 5;
+  bytes new_attempt_id = 6;
+  optional uint64 credit_cost = 7;
+}
+
+message TaskWindowMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  bytes window_id = 4;
+  optional uint32 window_attempt_number = 5;
+  CoordinatorProcessFence owner = 6;
+  AnchorInstant absolute_deadline = 7;
+  bytes intent_sha256 = 8;
+  oneof action {
+    TaskWindowOpenAction open = 10;
+    TaskWindowReserveAction reserve = 11;
+    TaskWindowDispatchAction dispatch = 12;
+    TaskWindowCompleteAction complete = 13;
+    TaskWindowCancelAction cancel = 14;
+    TaskWindowReplaceAction replace = 15;
+  }
+}
+
+message TaskWindowOpenedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  TaskWindowScopeFence scope_fence = 2;
+  optional uint64 reserved_credits = 3;
+  optional uint32 slot_count = 4;
+  bytes plan_roster_sha256 = 5;
+  bytes participant_set_sha256 = 6;
+  bytes canonical_roster_manifest_ref = 7;
+  optional uint32 expected_slots = 8;
+  AnchorInstant expires_at = 9;
+}
+
+message TaskWindowReservedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  string task_id = 3;
+  TaskWindowSinkContract sink = 4;
+  optional uint32 attempt_number = 5;
+  bytes attempt_id = 6;
+  bytes roster_entry_sha256 = 7;
+  optional uint64 credit_cost = 8;
+}
+
+message TaskWindowDispatchedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes worker_incarnation_sha256 = 5;
+  string task_id = 6;
+  bytes plan_roster_sha256 = 7;
+  bytes request_checksum = 8;
+}
+
+message TaskWindowCompletedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  TaskWindowOutcome outcome = 6;
+  repeated TaskWindowInterval coverage = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes canonical_output_manifest_ref = 10;
+  bytes report_sha256 = 11;
+}
+
+message TaskWindowCancelledOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  optional bool cancel_window = 6;
+  optional bool proven_drain = 7;
+}
+
+message TaskWindowReplacedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 superseded_attempt_number = 3;
+  bytes superseded_attempt_id = 4;
+  optional uint32 new_attempt_number = 5;
+  bytes new_attempt_id = 6;
+  optional uint64 credit_cost = 7;
+}
+
+message TaskWindowMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  string execution_id = 6;
+  bytes window_id = 7;
+  optional uint32 window_attempt_number = 8;
+  TaskWindowState state = 9;
+  bytes coverage_bitmap = 10;
+  optional uint32 confirmed_frontier = 11;
+  optional bool released = 12;
+  optional uint64 credits_used = 13;
+  optional uint32 slots_reserved = 14;
+  oneof outcome {
+    TaskWindowOpenedOutcome opened = 20;
+    TaskWindowReservedOutcome reserved = 21;
+    TaskWindowDispatchedOutcome dispatched = 22;
+    TaskWindowCompletedOutcome completed = 23;
+    TaskWindowCancelledOutcome cancelled = 24;
+    TaskWindowReplacedOutcome replaced = 25;
+  }
+}
+
+message TaskWindowUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    STALE_OWNER_FENCE = 5;
+    STALE_SCOPE_FENCE = 6;
+    CLOCK_REGRESSION = 7;
+    DRAIN_UNPROVEN = 8;
+    UNKNOWN_OUTCOME = 9;
+    WINDOW_CLOSED = 10;
+    EXPIRED = 11;
+    NO_QUORUM = 12;
+    DEADLINE = 13;
+    UNAVAILABLE = 14;
+    STALE_ATTEMPT = 15;
+  }
+  Reason reason = 1;
+}
+
+message TaskWindowMutationResponse {
+  oneof result {
+    TaskWindowMutationReceipt receipt = 1;
+    TaskWindowUnavailable unavailable = 2;
+  }
+}
+
+message ResolveTaskWindowRequest {
+  TaskWindowMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message TaskWindowMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveTaskWindowResponse {
+  oneof result {
+    TaskWindowMutationReceipt receipt = 1;
+    TaskWindowMissing missing = 2;
+    TaskWindowUnavailable unavailable = 3;
+  }
+}
+
+message ReadTaskWindowRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  bytes window_id = 3;
+  optional uint32 window_attempt_number = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+
+message TaskWindowSlotObservation {
+  optional uint32 slot_index = 1;
+  string task_id = 2;
+  TaskWindowSinkContract sink = 3;
+  optional uint32 attempt_number = 4;
+  bytes attempt_id = 5;
+  TaskWindowAttemptState state = 6;
+  TaskWindowOutcome outcome = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes coverage_bitmap = 10;
+  bytes worker_incarnation_sha256 = 11;
+  bytes plan_roster_sha256 = 12;
+  bytes request_checksum = 13;
+  bytes canonical_output_manifest_ref = 14;
+  optional bool credit_released = 15;
+}
+
+message TaskWindowObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  string execution_id = 4;
+  bytes window_id = 5;
+  optional uint32 window_attempt_number = 6;
+  TaskWindowOwnerFence owner_fence = 7;
+  TaskWindowState state = 8;
+  bytes coverage_bitmap = 9;
+  optional uint32 confirmed_frontier = 10;
+  optional bool released = 11;
+  optional uint64 credits_used = 12;
+  optional uint32 slots_reserved = 13;
+  TaskWindowScopeFence scope_fence = 14;
+  optional uint64 reserved_credits = 15;
+  optional uint32 slot_count = 16;
+  bytes plan_roster_sha256 = 17;
+  bytes participant_set_sha256 = 18;
+  bytes canonical_roster_manifest_ref = 19;
+  optional uint32 expected_slots = 20;
+  AnchorInstant expires_at = 21;
+  repeated TaskWindowSlotObservation slots = 22;
+}
+
+message TaskWindowKnownAbsent {}
+message ReadTaskWindowResponse {
+  oneof result {
+    TaskWindowObservation observation = 1;
+    TaskWindowUnavailable unavailable = 2;
+    TaskWindowKnownAbsent absent = 3;
   }
 }

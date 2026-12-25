@@ -69,6 +69,7 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
       return super::source_authority_apply::query_journal_apply::stage_query_journal(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);
     }
     if let TypedCommand::ExecutionOwner(c)=command{return super::execution_owner_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
+    if let TypedCommand::TaskWindow(c)=command{return super::task_window_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
     if let TypedCommand::RootRecoveryAnchor(c)=command{return super::root_recovery_anchor_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::CoordinatorMembership(c)=command{return super::coordinator_membership_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership,limits.scan_bytes);}
     if let TypedCommand::RootScope(c)=command{return super::root_scope_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,entry_limits);}

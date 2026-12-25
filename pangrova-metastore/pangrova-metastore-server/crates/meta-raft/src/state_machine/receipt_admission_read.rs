@@ -71,6 +71,7 @@ impl ReceiptAdmissionSelection{
    (ReceiptAdmissionIntent::WorkerMutation(v),OperationReceipt::Worker(r))=>self.worker.as_ref().is_some_and(|(identity,pool)|identity==&v.identity&&identity==&r.identity&&r.absolute_deadline==v.absolute_deadline&&r.require_qualified_pool(pool.as_deref()).is_ok()&&r.outcome!=meta_protocol::worker_model::WorkerOutcome::NotAdmitted),
    (ReceiptAdmissionIntent::WorkerResolve{..},OperationReceipt::Worker(r))=>self.worker.as_ref().is_some_and(|(identity,pool)|identity==&r.identity&&r.require_qualified_pool(pool.as_deref()).is_ok()&&r.outcome!=meta_protocol::worker_model::WorkerOutcome::NotAdmitted),
    (ReceiptAdmissionIntent::Execution{intent,..},OperationReceipt::ExecutionOwner(r))=>r.require_replay(intent).is_ok(),
+   (ReceiptAdmissionIntent::TaskWindow{intent,..},OperationReceipt::TaskWindow(r))=>r.require_replay(intent).is_ok(),
    (ReceiptAdmissionIntent::QueryJournal{intent,absolute_deadline,..},OperationReceipt::QueryJournal(r))=>r.absolute_deadline==*absolute_deadline&&intent.require_outcome(&r.outcome).is_ok()&&match intent{
     meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{scope_policy_sha256,..}=>matches!(&r.outcome,meta_protocol::query_journal_command::QueryJournalOutcome::Qualified{policy_sha256,..} if scope_policy_sha256==policy_sha256),
     _=>true,
@@ -112,7 +113,7 @@ fn select_provider_peer(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clust
 }
 async fn coordinator_context(root:&ActualRaft,request:&ReceiptAdmissionRequest,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<VerifiedActorContext>,ReadFailure>{
  match &*request.intent{
-  ReceiptAdmissionIntent::Execution{..}=>Ok(Some(super::execution_owner_read::cold_execution_authorization(root,&request.route,request.user_certificate,Some(request.intent.as_ref()),request.intent.purpose().is_mutation(),deadline,clock).await?)),
+  ReceiptAdmissionIntent::Execution{..}|ReceiptAdmissionIntent::TaskWindow{..}=>Ok(Some(super::execution_owner_read::cold_execution_authorization(root,&request.route,request.user_certificate,Some(request.intent.as_ref()),request.intent.purpose().is_mutation(),deadline,clock).await?)),
   ReceiptAdmissionIntent::QueryJournal{intent,resolve,..} if intent.transport_subject().0==meta_protocol::query_journal_command::JournalTransportRole::Coordinator=>{
    let current=if !*resolve&&!intent.custody_only(){authority_read::authorize_live(root,root,request.route.clone(),request.user_certificate,deadline,clock).await?}else{authority_read::authorize(root,root,request.route.clone(),request.user_certificate,deadline,clock).await?};
    Ok(Some(current))
@@ -132,7 +133,7 @@ pub(crate) async fn select_receipt_admission(root:&ActualRaft,request:ReceiptAdm
     let a=match super::worker_mutation_read::select_cold_worker_actor(inner,view,selected,cluster,group,applied,now,&original.route,original.user_certificate,Some(original.intent.as_ref()),mutation,deadline)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
     worker=Some((a.identity,a.pool));expires=expires.min(a.expires);a.facts
    },
-   ReceiptAdmissionIntent::Execution{..}=>{
+   ReceiptAdmissionIntent::Execution{..}|ReceiptAdmissionIntent::TaskWindow{..}=>{
     let Some(ctx)=selected_ctx.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};
     if let Err(e)=super::execution_owner_read::check_selected(inner,view,selected,cluster,group,applied,now,&original.route,ctx)?{return Ok(Err(e))}
     expires=expires.min(ctx.authority_expires_at());super::execution_owner_read::cold_execution_facts(ctx)?
@@ -195,7 +196,7 @@ pub(crate) async fn preflight_receipt_admission(raft:&ActualRaft,claim:ReceiptAd
   let (p,_,_)=match select_provider_peer(inner,view,selected,cluster,group,applied,now,&claim.root_route,provider,peer)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let Some(raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,claim.user_certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
   let(rev,a)=RootActorEnrollment::decode(&raw).map_err(err)?;
-  let role=match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve=>a.role==RootActorRole::Coordinator,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)};
+  let role=match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::Coordinator,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)};
   if !role||!a.active||a.certificate_sha256!=claim.user_certificate||a.cluster_incarnation!=cluster||a.root_authority_epoch!=claim.root_route.authority_epoch||rev>applied.index||
    (a.role!=RootActorRole::Administrator&&a.allowed_scopes.binary_search(&claim.scope_route.scope_id).is_err()){return Ok(Err(ReadFailure::PermissionDenied))}
   let process=root_directory_model::RootActorProcess::for_actor(&a).map_err(err)?;
@@ -213,7 +214,7 @@ pub(crate) async fn preflight_receipt_admission(raft:&ActualRaft,claim:ReceiptAd
    RootActorRole::Coordinator|RootActorRole::QueryJournalProvider=>{
     let(_,_,transport)=match super::source_authority_read::select_actor(inner,view,selected,cluster,group,applied,now,&claim.scope_route,&a.role,claim.user_certificate,Some(rev))?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
     if a.role==RootActorRole::Coordinator{
-     if claim.purpose==ReceiptAdmissionPurpose::ExecutionMutation{if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,now)?{return Ok(Err(e))}}
+     if matches!(claim.purpose,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::TaskWindowMutation){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,now)?{return Ok(Err(e))}}
      // Original typed body and current exact Coordinator lease/fence remain
      // mandatory after the complete bounded spool, before any SDK read.
     }else{

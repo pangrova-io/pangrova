@@ -16,6 +16,37 @@ Federation factory providers implement `org.pangrova.metadata.api.catalog.Federa
 
 > **Summary.** Unified metadata ownership, catalog federation, tiered metadata caching, and schema evolution.
 
+The Rust MetaServer also owns the V17 S28 bounded TaskWindow runtime for
+execution-scoped task issuance and recovery. A TaskWindow binds one exact
+execution/window identity, the current per-scope ExecutionAnchor owner fence,
+the execution scope fence (`owner_epoch` and `authority_epoch`), an immutable
+roster root covering the plan/split/task roster and expected participants, a
+finite quota envelope (reserved credits, slot count and scope fence) charged to
+the existing execution budget, and an expiry. Only the bounded window root,
+slot outcomes, coverage bitmap/frontier and immutable manifest references are
+stored in Raft; complete plans, canonical task reports, output fragments and
+evidence remain in immutable data frames or manifests. The registered
+typed TaskWindow RPC service exposes Open, Reserve, Dispatch, Complete, Cancel and
+Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
+try-acquire admission, idempotent receipt replay/resolve and no generic KV
+surface.
+
+Confirmed coverage is the strict contiguous prefix from roster index 0;
+out-of-order and partial completions are accepted, duplicates and overlapping
+conflicts are rejected, and the root is complete only when the whole expected
+roster is confirmed. A maximum window ID, completion count or latest receipt
+never proves a missing prior completion. Unknown external writes remain
+UNKNOWN and are never treated as complete or blindly retried. Replacement is
+limited to a never-dispatched attempt or a task whose declared sink contract is
+explicitly pure/idempotent, with a new attempt id and explicit supersession.
+Quota and slot capacity are released from the execution budget only after
+proven worker drain or terminal custody; expiry, TTL, maximum counts and
+restart never release custody. The runtime is qualified by protocol, state
+machine, snapshot/restart and live production-listener tests, including
+coordinator replacement with an unchanged scope fence and a real mounted
+TaskWindow RPC service.
+
+
 The historical generic object-dependency graph (metadata relation service,
 catalog dependency store, and optional maintenance lineage adapter) has been
 retired: it had no production entry point or bootstrap registration, and its V9

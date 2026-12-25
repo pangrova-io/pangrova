@@ -196,7 +196,7 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
     prior(existing.applied_revision().map_err(ioerr)?,previous)?;
     match existing{
       OperationReceipt::Worker(receipt)=>Some(receipt),
-      OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)|OperationReceipt::ExecutionOwner(_)|OperationReceipt::RootEmergency(_)|OperationReceipt::RootGroup(_)|OperationReceipt::SourceAuthority(_)|OperationReceipt::QueryJournal(_)=>return Err(err("foreign singleton receipt in worker registry scope")),
+      OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)|OperationReceipt::ExecutionOwner(_)|OperationReceipt::RootEmergency(_)|OperationReceipt::RootGroup(_)|OperationReceipt::SourceAuthority(_)|OperationReceipt::QueryJournal(_)|OperationReceipt::TaskWindow(_)=>return Err(err("foreign singleton receipt in worker registry scope")),
     }
  }else{None};
  let worker_budget_key=worker_model::worker_budget_key(generation,scope).map_err(ioerr)?;

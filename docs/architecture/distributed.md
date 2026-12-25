@@ -45,6 +45,18 @@ write journal; Core cannot create an implicit Memory fallback. PostgreSQL write 
 construction checks the canonical schema and performs no DDL. Memory provides no restart
 or multi-process durability.
 
+The V17 Rust MetaServer adds an execution-scoped TaskWindow runtime through the
+typed TaskWindow RPC service on the production mTLS user listener. Window ownership
+is fenced by the current ExecutionAnchor token domain and the execution route
+scope fence; coordinator replacement or Raft leadership change does not alter
+the scope fence, and stale owner/incarnation or scope fences are rejected rather
+than overwritten. Dispatch binds the exact worker incarnation hash, task
+identity, attempt, plan-roster digest and canonical request checksum. Completion
+accepts the canonical report outcome, bounded roster coverage, actual drain
+state, winning attempt and immutable output manifest reference; cancellation is
+bound to the exact attempt/request and becomes terminal only with proven worker
+drain. Absent heartbeats never imply drain or cancellation.
+
 > **Accuracy scope.** This is a living architecture document. Content explicitly marked
 > draft, proposed, planned, phase, target, or remaining work is design intent rather
 > than implemented support. For current behavior, code wiring and end-to-end tests

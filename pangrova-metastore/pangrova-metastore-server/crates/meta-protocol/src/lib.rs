@@ -70,6 +70,8 @@ pub mod source_subject_model;
 
 pub mod source_task_model;
 
+pub mod task_window_model;
+
 pub mod coordinator_cache_baseline;
 
 pub mod scope_recovery_slots;

@@ -12,6 +12,9 @@ pub(crate) use snapshot_lifecycle::{physical_identity,StartupStateReader,Snapsho
 mod native_qualification;
 
 #[cfg(test)]
+mod task_window_native;
+
+#[cfg(test)]
 mod read_index_qualification;
 pub mod read_deadline;
 mod current_anchor_read;
@@ -79,7 +82,9 @@ pub use coordinator_membership_read::{CurrentCoordinatorEnrollment,CoordinatorOp
 pub(crate) mod coordinator_catalog_read;
 pub use coordinator_catalog_read::{CatalogCacheActor,CatalogBaselineCapture,CatalogBaselineRecord,CatalogInvalidationCapture,CatalogConfigPolicyObservation};
 pub(crate) mod execution_owner_read;
+pub(crate) mod task_window_read;
 pub use execution_owner_read::{ExecutionOperationStatus,ExecutionOwnership};
+pub use task_window_read::TaskWindowOperationStatus;
 pub(crate) mod root_scope_read;
 pub(crate) mod root_snapshot_slot_read;
 pub(crate) mod root_group_read;
