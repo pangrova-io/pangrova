@@ -2332,6 +2332,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.ai.postgresql.controlplane
       - org.pangrova.persistence.ai.postgresql.embedding
+      - org.pangrova.persistence.ai.postgresql.evaluation
       - org.pangrova.persistence.ai.postgresql.feature
     providers:
       {}

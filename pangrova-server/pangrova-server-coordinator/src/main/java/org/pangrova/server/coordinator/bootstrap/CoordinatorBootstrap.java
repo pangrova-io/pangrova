@@ -37,7 +37,6 @@ import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
 import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
@@ -707,7 +706,7 @@ public final class CoordinatorBootstrap {
             SchemaMigrationRunner.migrate(metadataDataSource);
             coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
                     "coordinator registry");
-            dataCatalog.publish(metadataDataSource, DataCatalogStores.jdbc(
+            dataCatalog.publish(DataCatalogStores.jdbc(
                     metadataDataSource, artifactStores.builds(metadataDataSource)));
             var deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
@@ -1101,16 +1100,6 @@ public final class CoordinatorBootstrap {
         return observability != null ? observability.tracingProvider() : null;
     }
     public MetadataBootstrap getMetadataBootstrap() { return metadataBootstrap; }
-    /**
-     * Explicit backward-compatible Java access; not assembled or exposed by the storage server runtime.
-     *
-     * @deprecated Retained for existing Java integrations only. New integrations use the public storage catalog
-     *     and SQL APIs rather than the legacy AI infrastructure.
-     */
-    @Deprecated(forRemoval = false)
-    public AiInfrastructureStores getAiInfrastructureStores() {
-        return dataCatalog.legacyView();
-    }
     /** Internal embedding seam for explicit original-input qualification, not an HTTP endpoint. */
     org.pangrova.coordinator.query.execution.QueryDispatcher originalInputQualificationDispatcher() {
         if (!lifecycle.isRunning() || query == null) {
