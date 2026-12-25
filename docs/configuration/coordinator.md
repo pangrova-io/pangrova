@@ -119,17 +119,22 @@ the endpoint is never silently disabled or backed by PostgreSQL.
 For an explicitly admitted SQL session query, query acceptance first commits an
 `OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
 then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
-chronology using the dedicated QueryJournalProvider channel and that configured
-object route. `SET` through `MetaSqlSessionStore` requires the same original
-query execution anchor, Coordinator enrollment/Ready lease, `FreezeQuery`
-admission, accepted query journal record bound to its idempotency index and the
-qualified journal provider policy; any missing or unavailable prerequisite fails
-closed. An explicit idempotency-key retry replays the retained Meta acceptance
-identity even after the session head advanced or the local projection was lost
-across restart; changed SQL, key or session revision is rejected as a conflict
-without executing again. Tenant-limited and quality-read execution-anchor
-admission remains unavailable in Meta mode and fails closed because the Meta
-execution-owner protocol does not model PostgreSQL tenant slots or parent links.
+chronology: `reserve`, `commit` and retained acceptance reads use the
+Coordinator channel, `START`/`ACK`/`VERIFY` use the dedicated
+QueryJournalProvider channel, and immutable event upload/readback uses the
+configured versioned object route in the Coordinator process. `SET` through
+`MetaSqlSessionStore` requires the same original query execution anchor,
+Coordinator enrollment/Ready lease, `FreezeQuery` admission, accepted query
+journal record bound to its idempotency index and the qualified journal provider
+policy; any missing or unavailable prerequisite fails closed. An explicit
+idempotency-key retry replays the retained Meta acceptance identity even after
+the session head advanced or the local projection was lost across restart;
+changed SQL or session scope is rejected as a conflict without executing again,
+while a different idempotency key is a new request. A replayed receipt carries
+a route ticket bound to the retained original query id. Tenant-limited and
+quality-read execution-anchor admission remains unavailable in Meta mode and
+fails closed because the Meta execution-owner protocol does not model
+PostgreSQL tenant slots or parent links.
 
 Meta Worker task dispatch uses the production original SourceAuthority task
 selection registrar on the same selected mTLS channel. Before any HTTP task
@@ -174,7 +179,7 @@ synthetic record or fallback provider is used.
 | `meta.client.authentication-issuer.private-key` | path | — | Enrolled AuthenticationIssuer PEM private key; required in Meta mode for SQL session admission |
 | `meta.client.query-journal-provider.certificate-chain` | path | — | Enrolled QueryJournalProvider service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for accepted query assignments |
 | `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
-| `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used by the QueryJournalProvider channel to store and verify immutable accepted query journal events; required in Meta mode |
+| `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used with the dedicated QueryJournalProvider channel and configured accessor to store and verify immutable accepted query journal events; required in Meta mode |
 | `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
 | `meta.source-frame-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to upload immutable original SourceAuthority logical/request task frames; required before original task dispatch |
 

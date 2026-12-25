@@ -428,7 +428,7 @@ public final class QueryJournalAuthorityClient {
         return switch (response.getResultCase()) {
             case CONDITION -> {
                 var condition = response.getCondition();
-                if (response.getConditionValue() < 1 || response.getConditionValue() > 3) throw invalid();
+                if (response.getConditionValue() < 1 || response.getConditionValue() > 4) throw invalid();
                 yield new RetainedCondition(condition);
             }
             case UNAVAILABLE -> unavailable(response.getUnavailable());

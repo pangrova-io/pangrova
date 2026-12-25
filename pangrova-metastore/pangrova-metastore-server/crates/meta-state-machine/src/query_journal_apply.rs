@@ -300,7 +300,7 @@ pub struct QueryJournalAcceptanceObservation{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum SelectedQueryJournalAcceptance{
- Accepted(QueryJournalAcceptanceObservation),PendingHeld,Conflict,ReceiptExpired,Unavailable,
+ Accepted(QueryJournalAcceptanceObservation),PendingHeld,Conflict,ReceiptExpired,Unavailable,Absent,
 }
 fn selected_for_read<'a,'b>(view:&'a ReadView<'b>,g:u64,applied:PersistedLogId,membership:PersistedStoredMembership,
  limits:super::super::typed_apply::ApplyLimits)->Selected<'a,'b>{
@@ -361,7 +361,7 @@ pub fn read_query_journal_acceptance(view:&ReadView<'_>,g:u64,applied:PersistedL
  let Some(floor)=selected_floor_deadline(&mut selected,&execution,now,applied)?else{return Ok(Unavailable)};
  let Some(authority)=selected_journal_policy(&mut selected,provider)?else{return Ok(Unavailable)};
  let max=authority.policy.maximum_event_bytes;
- let Some((ir,index))=selected_index(&mut selected,&intent.owner.principal,intent.original_idempotency_key_sha256)?else{return Ok(Unavailable)};
+ let Some((ir,index))=selected_index(&mut selected,&intent.owner.principal,intent.original_idempotency_key_sha256)?else{return Ok(if selected.exhausted{Unavailable}else{Absent})};
  let Some((pr,record))=selected_record(&mut selected,&index.query_id,max)?else{
   if selected.exhausted{return Ok(Unavailable)}return Err(err("query journal idempotency without primary"))
  };

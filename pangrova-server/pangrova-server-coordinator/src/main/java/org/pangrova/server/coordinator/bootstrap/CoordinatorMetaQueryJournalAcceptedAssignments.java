@@ -288,10 +288,15 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition) {
                 var value = condition.condition();
-                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT
-                        || value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED
-                        || value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD) {
+                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT) {
+                    return Optional.empty();
+                }
+                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT) {
                     throw new IdempotencyConflictException();
+                }
+                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD
+                        || value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED) {
+                    throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
                 }
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
@@ -299,9 +304,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             if (unavailable.reason() == SourceAuthorityUnavailable.Reason.CAPACITY) {
                 throw new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
             }
-            // Absent and unavailable are not distinguished by the retained read;
-            // a new reservation below fails closed if the authority is unavailable.
-            return Optional.empty();
+            throw unavailable("read_acceptance", unavailable.reason());
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();
             if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
@@ -311,9 +314,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             if (code == Status.Code.DATA_LOSS || code == Status.Code.INVALID_ARGUMENT) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
-            // A missing retained row is reported as unavailable by the selected
-            // read; reserve below still requires the live authority.
-            return Optional.empty();
+            throw unavailable("read_acceptance_transport", SourceAuthorityUnavailable.Reason.UNAVAILABLE);
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal retained read failed", failure);
         }

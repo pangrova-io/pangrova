@@ -37,6 +37,7 @@ import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
@@ -117,11 +118,23 @@ public final class QueryResource {
                 ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance)
                 : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession,
                         foregroundProof(requestContext, queryId, acceptance, sqlSession));
-        submission.thenApply(QueryResponseMapper::submission)
+        submission.thenApply(result -> QueryResponseMapper.submission(
+                        bindReceiptEndpoint(result, identity.principal())))
                 .whenComplete((result, failure) -> {
                     if (failure == null) response.resume(Response.ok(result).build());
                     else response.resume(unwrap(failure));
                 });
+    }
+
+    /** A replay receipt keeps the original query id, so its peer ticket must bind that id too. */
+    QuerySubmissionResult bindReceiptEndpoint(QuerySubmissionResult result, String principal) {
+        if (queryPeers == null) return result;
+        var endpoint = result.ownerEndpoint() == null ? ownerEndpoint.get() : result.ownerEndpoint();
+        var unbound = new QueryOwnerEndpoint(endpoint.coordinatorId(), endpoint.incarnation(),
+                endpoint.host(), endpoint.port());
+        return new QuerySubmissionResult(result.queryId(), result.state(), result.resultDisposition(),
+                result.resultEndpoint(), result.columnNames(), result.branchSelection(),
+                queryPeers.issue(unbound, result.queryId(), principal));
     }
 
     private static Optional<ForegroundAuthenticationProof> foregroundProof(ContainerRequestContext context,

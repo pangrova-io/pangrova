@@ -23,7 +23,7 @@ pub struct SelectedJournalClaim{
  pub terminal_frame:Option<QueryJournalAcceptedFrameObservation>,
 }
 #[derive(Clone,Debug)]
-pub enum JournalAcceptanceRead{Selected(JournalReadCut<SelectedJournalClaim>),PendingHeld,Conflict,ReceiptExpired}
+pub enum JournalAcceptanceRead{Selected(JournalReadCut<SelectedJournalClaim>),PendingHeld,Conflict,ReceiptExpired,Absent}
 #[derive(Clone,Debug)]
 pub struct JournalClaimIdentity{
  pub intent:QueryJournalAcceptanceReadIntent,pub issuer:SourceTransportActor,pub provider:SourceTransportActor,
@@ -41,6 +41,7 @@ pub(crate) async fn read_acceptance(root:&ActualRaft,intent:QueryJournalAcceptan
    SelectedQueryJournalAcceptance::PendingHeld=>return Ok(Ok(JournalAcceptanceRead::PendingHeld)),
    SelectedQueryJournalAcceptance::Conflict=>return Ok(Ok(JournalAcceptanceRead::Conflict)),
    SelectedQueryJournalAcceptance::ReceiptExpired=>return Ok(Ok(JournalAcceptanceRead::ReceiptExpired)),
+   SelectedQueryJournalAcceptance::Absent=>return Ok(Ok(JournalAcceptanceRead::Absent)),
    SelectedQueryJournalAcceptance::Unavailable=>return Ok(Err(ReadFailure::PermissionDenied)),
   };
   let Some(accepted_frame)=meta_state_machine::read_query_journal_accepted_frame(view,g,applied,&intent,&issuer,provider_cert,false,None,observed,membership.clone(),inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};

@@ -15,7 +15,8 @@ impl RunningGroup{
    source_bootstrap_read::SourceBootstrapPrepared::Known(r)=>return Ok(TypedResponse::SourceAuthority(r)),
    source_bootstrap_read::SourceBootstrapPrepared::New{activation,observed,proof}=>(activation,observed,proof),
    source_bootstrap_read::SourceBootstrapPrepared::Cold(cold)=>{
-    let(bounded,accumulated,evidence)=self.cold_source_bootstrap(root_route.clone(),cold,false,certificate,deadline,clock).await?;
+    let target_route=cold.target_route.clone();
+    let(bounded,accumulated,evidence)=self.cold_source_bootstrap(target_route,cold,false,certificate,deadline,clock).await?;
     deadline=bounded;clock=accumulated;
     match source_bootstrap_read::prepare(&self.raft,root_route.clone(),intent.clone(),evidence,certificate,deadline,clock.clone()).await?{
      source_bootstrap_read::SourceBootstrapPrepared::Known(r)=>return Ok(TypedResponse::SourceAuthority(r)),
@@ -31,7 +32,8 @@ impl RunningGroup{
   match source_bootstrap_read::resolve(&self.raft,root_route.clone(),intent.clone(),archive_evidence,certificate,deadline,clock.clone()).await?{
    source_bootstrap_read::SourceBootstrapResolved::Status(status)=>Ok(status),
    source_bootstrap_read::SourceBootstrapResolved::Cold(cold)=>{
-    let(bounded,accumulated,evidence)=match self.cold_source_bootstrap(root_route.clone(),cold,true,certificate,deadline,clock).await{
+    let target_route=cold.target_route.clone();
+    let(bounded,accumulated,evidence)=match self.cold_source_bootstrap(target_route,cold,true,certificate,deadline,clock).await{
      Ok(v)=>v,Err(ReadFailure::Unavailable|ReadFailure::NoQuorum)=>return Ok(source_bootstrap_read::SourceBootstrapStatus::Unavailable),Err(e)=>return Err(e),
     };
     match source_bootstrap_read::resolve(&self.raft,root_route,intent,evidence,certificate,bounded,accumulated).await?{

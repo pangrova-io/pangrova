@@ -555,6 +555,9 @@ mod tests{
      assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,b"foreign",leaf.kind,leaf.intent_sha256,&edge.object,usage,limits(),bounds).is_err());
      assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,[99;32],&edge.object,usage,limits(),bounds).is_err());
      assert!(OriginalReadWitness::require_receipt_admission_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,leaf.intent_sha256,&edge.object,OriginalReadUse::FixedRetention,limits(),bounds).is_err());
+     OriginalReadWitness::require_historical_receipt_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,&edge.object,usage,limits(),bounds).unwrap();
+     assert!(OriginalReadWitness::require_historical_receipt_source(&source,&root,&transfer,b"foreign",leaf.kind,&edge.object,usage,limits(),bounds).is_err());
+     assert!(OriginalReadWitness::require_historical_receipt_source(&source,&root,&transfer,&leaf.operation_id,leaf.kind,&edge.object,OriginalReadUse::FixedRetention,limits(),bounds).is_err());
     },
     ResolvedArchiveRead::Page(child,prefix)=>{
      let bits=DEPTH-usize::from(child.height);let matches=|op:&[u8]|{let key=operation_key(&root.scope_id,op).unwrap().path();(0..bits).all(|i|prefix[i/8]&(0x80>>(i%8))==key[i/8]&(0x80>>(i%8)))};

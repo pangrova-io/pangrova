@@ -3649,6 +3649,7 @@ file {
     value { name: "QUERY_JOURNAL_RETAINED_PENDING_HELD" number: 1 }
     value { name: "QUERY_JOURNAL_RETAINED_CONFLICT" number: 2 }
     value { name: "QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED" number: 3 }
+    value { name: "QUERY_JOURNAL_RETAINED_ABSENT" number: 4 }
   }
   enum_type {
     name: "QueryJournalTerminalState"

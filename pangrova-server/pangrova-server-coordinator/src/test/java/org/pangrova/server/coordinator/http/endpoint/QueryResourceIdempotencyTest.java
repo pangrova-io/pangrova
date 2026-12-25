@@ -5,6 +5,7 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Response;
 import java.lang.reflect.Proxy;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -12,12 +13,16 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
+import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -56,6 +61,35 @@ class QueryResourceIdempotencyTest {
                     .isInstanceOf(AuthenticationRequiredException.class);
             assertThatThrownBy(() -> submit(resource, null, null, request))
                     .isInstanceOf(AuthenticationRequiredException.class);
+        } finally {
+            journal.close();
+        }
+    }
+
+    @Test
+    void replayReceiptPeerTicketBindsTheReturnedOriginalQueryId() {
+        var journal = new InMemoryQueryStateJournal();
+        var queries = StatusOnlyQueryManagerFixture.create(
+                new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry()),
+                new CoordinatorTaskTracker(), journal);
+        var local = new QueryOwnerEndpoint("coordinator-a", "incarnation-a", "127.0.0.1", 8080);
+        try (var peers = new QueryPeerRouting("test-query-peer-routing-key")) {
+            var resource = new QueryResource(queries, null, null,
+                    new OtelExecutionTraceContextFactory(), new QueryStatusWaits(Runnable::run, null),
+                    () -> local, peers);
+            var mismatched = peers.issue(new QueryOwnerEndpoint(local.coordinatorId(),
+                    local.incarnation(), local.host(), local.port()), "replayed-request-id", "alice");
+            var receipt = new QuerySubmissionResult("original-query-id", QueryState.QUEUED,
+                    ResultDisposition.PENDING, null, List.of(), null, mismatched);
+            var bound = resource.bindReceiptEndpoint(receipt, "alice");
+            assertThat(bound.queryId()).isEqualTo("original-query-id");
+            assertThat(bound.ownerEndpoint().coordinatorId()).isEqualTo(local.coordinatorId());
+            assertThat(bound.ownerEndpoint().host()).isEqualTo(local.host());
+            assertThat(bound.ownerEndpoint().port()).isEqualTo(local.port());
+            assertThat(peers.authenticatesReceipt(bound.ownerEndpoint().routeTicket(),
+                    "original-query-id", "alice")).isTrue();
+            assertThat(peers.authenticatesReceipt(bound.ownerEndpoint().routeTicket(),
+                    "replayed-request-id", "alice")).isFalse();
         } finally {
             journal.close();
         }

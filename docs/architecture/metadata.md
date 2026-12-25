@@ -64,7 +64,9 @@ absence, permission to reissue or a new operation. The existing backup
 provider cold-admission wire also admits SourceAuthority receipts through
 typed SourceAuthority/SourceBootstrap mutation and resolve purposes, exact
 historical SQL session receipt reads, and exact provider generation/root
-proof lookup. A production Source read or preflight with a nonempty archive
+proof lookup; the target source route, not the root route, binds bootstrap
+cold admission and historical reads verify the original receipt source proof
+rather than the read-intent digest. A production Source read or preflight with a nonempty archive
 root obtains the exact current provider proof without caller-supplied
 internal evidence; a missing or unhealthy provider remains unavailable.
 

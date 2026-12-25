@@ -2506,6 +2506,7 @@ enum QueryJournalRetainedCondition {
   QUERY_JOURNAL_RETAINED_PENDING_HELD = 1;
   QUERY_JOURNAL_RETAINED_CONFLICT = 2;
   QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED = 3;
+  QUERY_JOURNAL_RETAINED_ABSENT = 4;
 }
 message QueryJournalAcceptedEvent {
   bytes event_id = 1;

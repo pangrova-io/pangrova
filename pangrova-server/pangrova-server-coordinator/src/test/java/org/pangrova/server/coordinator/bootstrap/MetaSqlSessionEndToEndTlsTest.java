@@ -1378,9 +1378,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                         + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));
                 var journal = queryId == null ? null : state.journals.get(queryId);
                 if (journal == null) {
-                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(
-                            SourceAuthorityUnavailable.newBuilder()
-                                    .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
+                            QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT).build());
                     out.onCompleted();
                     return;
                 }
