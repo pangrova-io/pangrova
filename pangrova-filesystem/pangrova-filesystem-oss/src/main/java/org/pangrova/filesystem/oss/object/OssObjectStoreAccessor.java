@@ -169,6 +169,34 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public DefaultComplianceRetention requireDefaultComplianceRetention(ObjectLocation location,
+            Instant requiredThrough, Duration maxIo) {
+        if (!profile.equals(location.profile())) throw precondition("OSS bucket differs from exact provider profile");
+        Objects.requireNonNull(requiredThrough, "Original required retention");
+        return OssSdkClients.withBucketRetentionDeadline(maxIo, () -> {
+            Instant observed = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            requireVersionedBucket();
+            try {
+                var result = client.getBucketObjectWormConfiguration(
+                        com.aliyun.sdk.service.oss2.models.GetBucketObjectWormConfigurationRequest.newBuilder()
+                                .bucket(profile.bucket()).build(), ONCE);
+                var lock = result.objectWormConfiguration();
+                var rule = lock == null ? null : lock.rule();
+                var retained = rule == null ? null : rule.defaultRetention();
+                if (result.statusCode() != SUCCESS || lock == null || !"Enabled".equals(lock.objectWormEnabled())
+                        || retained == null || !"COMPLIANCE".equals(retained.mode())) {
+                    throw precondition("Original OSS bucket has no fixed COMPLIANCE default");
+                }
+                return DefaultComplianceRetention.fixed(observed, retained.days(), retained.years(), requiredThrough);
+            } catch (PangrovaException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                throw translate("Original OSS default COMPLIANCE retention unavailable", failure);
+            }
+        });
+    }
+
+    @Override
     public Instant extendImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant priorRequiredThrough, Instant requiredThrough, Duration maxIo) {
         Objects.requireNonNull(priorRequiredThrough, "Original fixed retention commitment");
@@ -354,6 +382,26 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public ExactObjectRevision putReservedComplianceRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Instant retainThrough, Duration maxIo) throws IOException {
+        Objects.requireNonNull(retainThrough, "Original fixed retention");
+        if (!retainThrough.isAfter(Instant.now())) throw new IllegalArgumentException("Expired retained PUT horizon");
+        var target = requireReservedPutTarget(location, path, size);
+        try {
+            return OssSdkClients.withReservedPutDeadline(maxIo, () -> {
+                try {
+                    var result = putOnce(target.objectKey(), data, target.sizeBytes(), contentType, retainThrough);
+                    return target.acknowledged(requireVersion(result.versionId()));
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    @Override
     public FileStat put(ObjectLocation location, String path, InputStream data, long size, String contentType)
             throws IOException {
         requireSize(size);
@@ -363,6 +411,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
 
     private com.aliyun.sdk.service.oss2.models.PutObjectResult putOnce(String key,
             InputStream data, long size, String contentType) throws IOException {
+        return putOnce(key, data, size, contentType, null);
+    }
+
+    private com.aliyun.sdk.service.oss2.models.PutObjectResult putOnce(String key,
+            InputStream data, long size, String contentType, Instant retainThrough) throws IOException {
         var input = new ExactUploadStream(data, size);
         requireVersionedBucket();
         try {
@@ -370,6 +423,16 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                     .serverSideEncryption(encryption.algorithm()).body(BinaryData.fromStream(input, size));
             if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
             if (!encryption.kmsKeyId().isEmpty()) request.serverSideEncryptionKeyId(encryption.kmsKeyId());
+            if (retainThrough != null) {
+                if (retainThrough.getNano() != 0) {
+                    throw new IllegalArgumentException(
+                            "Exact OSS retained PUT requires a whole-second non-rounded-down horizon");
+                }
+                request.header("x-oss-object-worm-mode", "COMPLIANCE")
+                        .header("x-oss-object-worm-retain-until-date",
+                                new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter()
+                                        .format(retainThrough));
+            }
             var result = client.putObject(request.build(), ONCE);
             input.requireConsumed();
             if (result.statusCode() != SUCCESS

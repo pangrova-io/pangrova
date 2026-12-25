@@ -18,6 +18,7 @@ import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader;
 import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation;
 import org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk;
 import org.pangrova.protocol.meta.v1.MetaBackupOperationAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.MetaBackupSlotClaim;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitResponse;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
@@ -171,11 +172,16 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         var absolute = switch (request.getOperationCase()) {
             case PREFLIGHT -> {
-                requireRoute(request.getPreflight().getClaim().getRoute());
+                requireBackupClaim(request.getPreflight().getClaim());
                 yield instant(request.getPreflight().getClaim().getAbsoluteDeadline());
             }
             case VERIFY -> {
-                requireRoute(request.getVerify().getStarted().getClaim().getRoute());
+                requireBackupClaim(request.getVerify().getStarted().getClaim());
+                if (!request.getVerify().hasRequiredThrough()
+                        || !request.getVerify().getRequiredThrough().equals(
+                                request.getVerify().getStarted().getClaim().getRequiredThrough())) {
+                    throw new IllegalArgumentException("Verification differs from frozen original required retention");
+                }
                 if (!request.getVerify().hasAbsoluteDeadline()) {
                     throw new IllegalArgumentException("Missing current immutable-ACK verification deadline");
                 }
@@ -188,7 +194,7 @@ public final class MetaBackupAuthorityClient {
                 yield instant(request.getRead().getAbsoluteDeadline());
             }
             case PREVIEW_PUT -> {
-                requireRoute(request.getPreviewPut().getClaim().getRoute());
+                requireBackupClaim(request.getPreviewPut().getClaim());
                 if (!request.getPreviewPut().hasStartedAt()) {
                     throw new IllegalArgumentException("Missing original START");
                 }
@@ -199,6 +205,14 @@ public final class MetaBackupAuthorityClient {
         };
         deadline.limit(absolute);
         return requireObservation(request, unary(READ, request, deadline, MAX_FRAME), absolute, deadline);
+    }
+
+    private void requireBackupClaim(MetaBackupSlotClaim claim) {
+        requireRoute(claim.getRoute());
+        if (!claim.hasAbsoluteDeadline() || !claim.hasRequiredThrough()
+                || !instant(claim.getRequiredThrough()).isAfter(instant(claim.getAbsoluteDeadline()))) {
+            throw new IllegalArgumentException("Missing exact frozen original retention horizon");
+        }
     }
 
     private MetaBackupAuthorityObservation requireObservation(MetaBackupAuthorityRequest request,
@@ -247,7 +261,7 @@ public final class MetaBackupAuthorityClient {
         }
         requireProcess(observation.getProviderLogicalId(), observation.getProviderProcessIncarnation());
         var preview = observation.getPreview();
-        requireRoute(request.getStarted().getClaim().getRoute());
+        requireBackupClaim(request.getStarted().getClaim());
         requireDigest(request.getOriginalPeerCertificateSha256());
         requireDigest(request.getClaimId());
         requireDigest(providerLeaf);

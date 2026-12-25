@@ -99,6 +99,11 @@ MANDATORY=(
     "store_adapter::retention::tests::coverage_complete_window_and_exact_intermediate_gate",
     "receipt_archive_model::index_pages::tests::durable_coverage_one_page_cas_resume_and_exact_retention_renewal",
     "receipt_archive_model::index_pages::tests::exact_version_retention_extension_never_reissues_unknown_and_reconciles_observed_state",
+    "state_machine::floor_maintenance_read::renewal_tests::original_root_renewal_refuses_nonempty_local_shortcut",
+    "state_machine::read_deadline::tests::configured_recovery_maintenance_window_preserves_full_next_operation",
+    "state_machine::root_recovery_local::tests::actual_new_floor_reservation_rejects_short_current_owner_with_long_pending_grants",
+    "backup_provider_client::floor_preflight::floor_preflight_tests::original_bucket_default_protection_must_cover_exact_new_backup_horizon",
+    "root_backup_supervisor::continuity_admission::continuity_tests::actual_local_recovery_workflow_overlap_and_cancellation_release_admission",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

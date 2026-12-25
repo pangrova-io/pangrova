@@ -654,6 +654,8 @@ message MetaBackupSlotClaim {
   MetaBackupObjectTarget target = 4;
   MetaBackupOwner owner = 5;
   AnchorInstant absolute_deadline = 6;
+  // Original exact requested fixed protection horizon; frozen at START.
+  AnchorInstant required_through = 7;
 }
 message MetaBackupPreflightRequest {
   // Before reservation: root checks the exact current next sequence and
@@ -664,6 +666,9 @@ message MetaBackupPreflightRequest {
 message MetaBackupPreflightResponse {
   MetaBackupSlotClaim claim = 1;
   RaftLogId observed_applied = 2;
+  // Actual same configured original provider bucket default COMPLIANCE proof.
+  AnchorInstant observed_at = 3;
+  AnchorInstant default_compliance_through = 4;
 }
 message MetaBackupStartedClaim {
   MetaBackupSlotClaim claim = 1;

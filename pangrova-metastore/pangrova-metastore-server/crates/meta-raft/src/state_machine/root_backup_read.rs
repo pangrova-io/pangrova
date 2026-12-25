@@ -17,7 +17,7 @@ fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct BackupSlotClaim{
  pub route:MetaScopeRoute,pub sequence:u64,pub kind:BackupSlotKind,pub target:ImmutableObjectTarget,
- pub owner:ArchiveAuthority,pub absolute_deadline:InstantValue,
+ pub owner:ArchiveAuthority,pub absolute_deadline:InstantValue,pub required_through:InstantValue,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct BackupStartedClaim{pub slot:BackupSlotClaim,pub started_at:PersistedLogId}
@@ -73,7 +73,7 @@ fn role_credential(view:&ReadView<'_>,selected:&Selected)->io::Result<[u8;32]>{
 }
 fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io::Result<&'a meta_protocol::receipt_archive_model::root_backup::RootBackupSlot>{
  let a=facts.backup.attempt.as_ref().ok_or_else(||err("original root backup attempt absent"))?;
- if a.sequence!=started.slot.sequence||facts.route!=started.slot.route{return Err(err("original root backup route/sequence changed"))}
+ if a.sequence!=started.slot.sequence||facts.route!=started.slot.route||a.capture.required_through!=started.slot.required_through{return Err(err("original root backup route/sequence changed"))}
  let slot=match started.slot.kind{BackupSlotKind::Manifest=>&a.manifest,BackupSlotKind::Content=>&a.content};
  if slot.target()!=&started.slot.target||match &slot.slot.phase{
   SlotPhase::Started(starter)|SlotPhase::Acknowledged(starter,_)|SlotPhase::Verified(starter,_,_)=>starter!=&started.slot.owner,
@@ -136,7 +136,9 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
   }else{false};
 
   let(target,seq,credential)=match &claim{
-    BackupAuthorityClaim::Preflight{expected_applied,..}=>(*expected_applied,None,original_peer_certificate),
+    BackupAuthorityClaim::Preflight{slot,expected_applied}=>{
+     if let Some(a)=backup.attempt.as_ref(){if a.capture.applied!=*expected_applied||a.sequence!=slot.sequence{return Ok(Err(ReadFailure::PermissionDenied))}(a.capture.applied,Some(a.sequence),original_peer_certificate)}else{(*expected_applied,None,original_peer_certificate)}
+    },
     BackupAuthorityClaim::Preview(v)=>{let Some(a)=backup.attempt.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};(a.capture.applied,Some(v.slot.sequence),original_peer_certificate)},
     BackupAuthorityClaim::Verify(v)=>{let Some(a)=backup.attempt.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};(a.capture.applied,Some(v.started.slot.sequence),original_peer_certificate)},
     BackupAuthorityClaim::Read(read)=>{
@@ -160,7 +162,21 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
     if slot.owner!=owner||!expected_applied.at_or_before(applied)||slot.target.content_sha256==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
     let maximum=match slot.kind{BackupSlotKind::Manifest=>snapshot.max_manifest_bytes as u64,BackupSlotKind::Content=>snapshot.max_stream_bytes};
     slot.target.validate(maximum).map_err(err)?;
-    facts.transfer.require_next_root_backup_target(slot.sequence,slot.kind,&slot.target,facts.archive_limits().max_object_bytes).map_err(err)?;
+    if slot.required_through.nano%1000!=0||slot.required_through<facts.required_horizon{return Ok(Err(ReadFailure::PermissionDenied))}
+    let runtime=inner.live_recovery.get().ok_or_else(||err("actual provider recovery runtime unavailable"))?;
+    let window=super::read_deadline::RecoveryMaintenanceWindow::new(runtime.recovery_timeout).map_err(|_|err("actual configured provider recovery window invalid"))?;
+    if window.require_current_authorization(facts.expires_at,slot.absolute_deadline).is_err()||window.require_next_authorization(facts.next_floor_authorization_until(),slot.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+    if let Some(a)=facts.backup.attempt.as_ref(){
+     let original=match slot.kind{BackupSlotKind::Manifest=>&a.manifest,BackupSlotKind::Content=>&a.content};
+     if a.holder!=owner||a.capture.required_through!=slot.required_through||original.target()!=&slot.target||!matches!(original.slot.phase,SlotPhase::Reserved)||!matches!(original.dispatch,BackupDispatch::Unstarted){return Ok(Err(ReadFailure::PermissionDenied))}
+    }else{
+     // Idle preflight never authorizes an arbitrary provider retention
+     // duration. Derive the same bounded signed target from the selected
+     // current policy, original deadline, and configured host window.
+     let maximum=window.protection_target(facts.required_horizon,observed,slot.absolute_deadline).map_err(|_|err("original provider requested protection horizon outside bound"))?;
+     if slot.required_through!=maximum{return Ok(Err(ReadFailure::PermissionDenied))}
+     facts.transfer.require_next_root_backup_target(slot.sequence,slot.kind,&slot.target,facts.archive_limits().max_object_bytes).map_err(err)?;
+    }
    },
    BackupAuthorityClaim::Preview(v)=>{
     if v.slot.owner!=owner{return Ok(Err(ReadFailure::PermissionDenied))}

@@ -96,10 +96,14 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let claim=required(input.claim.as_ref())?;
    if time(required(claim.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let expected=full_id(required(input.expected_applied.as_ref())?)?;
+   let horizon=time(required(claim.required_through)?).map_err(|_|invalid())?;
    let(p,mut c)=self.connect(deadline).await?;
    let mut req=Request::new(input.clone()); req.set_timeout(deadline.remaining_monotonic());
    let out=c.preflight_backup_target(req).await.map_err(|_|invalid())?.into_inner();
    let observed=full_id(required(out.observed_applied.as_ref())?)?;
+   let sampled=time(required(out.observed_at)?).map_err(|_|invalid())?;let available=time(required(out.default_compliance_through)?).map_err(|_|invalid())?;
+   let now=self.0.clock.now()?;check(self.0.clock.as_ref(),deadline)?;
+   require_default_protection(sampled,available,horizon,now).map_err(|_|invalid())?;
    if out.claim!=input.claim||expected.2>observed.2||(expected.0,expected.1)>(observed.0,observed.1)||(expected.2==observed.2&&expected!=observed){return Err(invalid())}
    self.require_current(&p,deadline).await?;Ok(out)
   }).await.map_err(|_|invalid())?
@@ -254,3 +258,6 @@ fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_prot
 }
 
 mod coverage_extension;
+
+mod floor_preflight;
+use floor_preflight::require_default_protection;

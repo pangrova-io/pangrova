@@ -3,7 +3,7 @@
 use super::RunningGroup;
 use std::{io,sync::Arc};
 use meta_protocol::{storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse},receipt_archive_model::{control::ArchiveControlOutcome,index_pages::coverage::extension::ExtensionAdmission}};
-use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,coverage_extension_read::{read_current_coverage_extension,read_after_known_coverage_admit}};
+use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},coverage_extension_read::{read_current_coverage_extension,read_after_known_coverage_admit}};
 pub use crate::state_machine::coverage_extension_read::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted};
 impl RunningGroup{
  pub async fn read_coverage_extension_authority(&self,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CoverageExtensionAuthorityObservation,ReadFailure>{
@@ -40,11 +40,11 @@ impl RunningGroup{
  /// Use precisely the original floor owner planner for live anchor/ordinary
  /// role renewal, without starting a new floor attempt before coverage can
  /// complete. Never rotate an ordinary role underneath current progress.
- pub async fn refresh_coverage_maintenance_authority(&self,credential:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<()>{
+ pub async fn refresh_coverage_maintenance_authority(&self,credential:[u8;32],window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<()>{
   use crate::state_machine::floor_maintenance_read::{self,NextFloorMaintenance};
   use meta_protocol::snapshot_admin_role::{RoleAction,AdminOutcome};
   loop{
-   let command=match floor_maintenance_read::next(&self.raft,credential,false,deadline,clock.clone()).await?{
+   let command=match floor_maintenance_read::next(&self.raft,credential,false,window,deadline,clock.clone()).await?{
     NextFloorMaintenance::Submit(TypedCommand::RootRecoveryAnchor(c))=>TypedCommand::RootRecoveryAnchor(c),
     NextFloorMaintenance::Submit(TypedCommand::SnapshotArchiveAdminRole(c)) if c.details().map_err(|e|io::Error::other(e.to_string()))?.0.route.scope_id==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE&&matches!(c.details().map_err(|e|io::Error::other(e.to_string()))?.0.action,RoleAction::Issue{..})=>{
      if self.log_read.coverage_progress_active().await?{return Ok(())}TypedCommand::SnapshotArchiveAdminRole(c)
@@ -57,8 +57,8 @@ impl RunningGroup{
   }
  }
  pub async fn needs_coverage_intermediate_floor(&self)->io::Result<bool>{self.log_read.coverage_intermediate_required().await}
- pub async fn coverage_maintenance_work(&self,credential:[u8;32],provider:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
-  crate::state_machine::coverage_extension_read::read_coverage_maintenance_work(&self.raft,credential,provider,self.limits.snapshot,deadline,clock).await
+ pub async fn coverage_maintenance_work(&self,credential:[u8;32],provider:[u8;32],window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
+  crate::state_machine::coverage_extension_read::read_coverage_maintenance_work(&self.raft,credential,provider,self.limits.snapshot,window,deadline,clock).await
  }
  pub async fn submit_coverage_maintenance(&self,work:&CoverageMaintenanceWork,action:meta_protocol::receipt_archive_model::control::ArchiveAction,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PersistedLogId,ReadFailure>{
   let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;deadline.check(now,None).map_err(|_|ReadFailure::DeadlineExceeded)?;

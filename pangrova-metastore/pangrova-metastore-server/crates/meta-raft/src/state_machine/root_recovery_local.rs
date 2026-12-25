@@ -45,6 +45,15 @@ pub(super) struct RootCaptureFacts{
  pub(super) transfer:meta_protocol::receipt_archive_model::transfer::ArchiveTransferState,pub(super) backup:meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer,
 }
 impl RootCaptureFacts{
+ /// Current ordinary holder may expire after this operation. The next
+ /// published floor is authorized by its actual independently selected
+ /// promoted all-voter roster, never a synthetic extension of the old
+ /// ordinary role. Initial root uses the original exact current grants.
+ pub(super) fn next_floor_authorization_until(&self)->InstantValue{
+  if let Some(r)=&self.advance_recovery{r.roster.minimum_expiry}
+  else if let Some(r)=&self.group_recovery{r.roster.minimum_expiry}
+  else{self.expires_at}
+ }
  pub(super) fn same_authority(&self,next:&Self)->bool{
   self.route==next.route&&self.actor==next.actor&&self.role_sha256==next.role_sha256&&self.credential==next.credential&&self.ready_at==next.ready_at&&self.history_sha==next.history_sha&&self.group==next.group&&self.root==next.root&&self.archive_root_sha256==next.archive_root_sha256&&self.policy_sha256==next.policy_sha256&&self.max_archive_object==next.max_archive_object&&self.max_leaf==next.max_leaf&&self.max_receipt==next.max_receipt&&self.max_anchors==next.max_anchors&&self.verify_max_receipt==next.verify_max_receipt&&self.verify_max_anchors==next.verify_max_anchors&&self.completed==next.completed&&self.transfer==next.transfer&&self.backup==next.backup&&self.floor==next.floor&&self.scope_grants==next.scope_grants&&self.purpose==next.purpose&&self.capture_log==next.capture_log&&match(&self.floor_roster,&next.floor_roster){(None,None)=>true,(Some(a),Some(b))=>a.routes==b.routes&&a.grants==b.grants,_=>false}&&match(&self.group_recovery,&next.group_recovery){(None,None)=>true,(Some(a),Some(b))=>a.roster==b.roster&&a.scopes==b.scopes&&a.grants==b.grants,_=>false}&&match(&self.advance_recovery,&next.advance_recovery){(None,None)=>true,(Some(a),Some(b))=>a.roster==b.roster&&a.scopes==b.scopes&&a.grants==b.grants,_=>false}&&self.applied.at_or_before(next.applied)&&self.observed_at<=next.observed_at
  }
@@ -651,6 +660,18 @@ pub(crate) mod tests{
   let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();
   let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
   let budget_key=state_model::receipt_budget_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let policy_key=state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let root_key=state_model::archive_root_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let backup_key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap();let transfer_key=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap();
+  // Actual qualified current original role/grants expire at t(200).
+  // A long configured new floor operation cannot reserve any target when
+  // its following complete authorization window would end after them.
+  let before_backup=db.read(Family::State,&backup_key).unwrap().unwrap();
+  let window=super::super::read_deadline::RecoveryMaintenanceWindow::new(std::time::Duration::from_secs(120)).unwrap();
+  let deadline=ReadDeadline::start_recovery(t(4),t(124),window.cap()).unwrap();
+  let bad=super::super::RootBackupPlan::new(initial.clone(),1,&manifest,sha(&content),snapshot,window,deadline).err().unwrap();
+  assert_eq!(bad.to_string(),"original new floor grant roster cannot cover next complete maintenance window");
+  let window=super::super::read_deadline::RecoveryMaintenanceWindow::new(std::time::Duration::from_secs(30)).unwrap();
+  let deadline=ReadDeadline::start_recovery(t(4),t(34),window.cap()).unwrap();
+  assert!(super::super::RootBackupPlan::new(initial.clone(),1,&manifest,sha(&content),snapshot,window,deadline).is_ok());
+  assert_eq!(db.read(Family::State,&backup_key).unwrap().unwrap(),before_backup);
   let control=|actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,action|{let(_,budget)=ReceiptBudget::decode(&db.read(Family::State,&budget_key).unwrap().unwrap()).unwrap();let p=db.read(Family::State,&policy_key).unwrap().unwrap();let(_,policy)=ArchiveRetentionPolicy::decode(&p).unwrap();let lim=policy.limits(&budget).unwrap();let(_,root)=ArchiveRoot::decode(&db.read(Family::State,&root_key).unwrap().unwrap(),lim).unwrap();TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(4),root.commitment(lim).unwrap(),sha(&p),actor,&ArchiveAction::RootBackup(action),lim).unwrap())};
   let updated=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"{r:?}");
   let rejected=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(_),..}),"{r:?}");
@@ -954,6 +975,56 @@ pub(crate) mod tests{
  }
 
  #[tokio::test]
+ async fn actual_new_floor_reservation_rejects_short_current_owner_with_long_pending_grants(){
+  let future=short_current_owner_proof();assert!(std::mem::size_of_val(&future)<=64);future.await
+ }
+ #[inline(never)]
+ fn short_current_owner_proof()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
+  use meta_protocol::{floor_advance::{FloorAdvanceAction,FloorAdvanceCommand,FloorAdvanceAttempt,GroupRecoveryPending,PriorRecoveryFloor},group_recovery_floor::group_recovery_floor_key,root_scope_model::scope_recovery_pending_key,snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,GrantIntent,GrantAction,GrantSnapshotInstallCommand,AdminOutcome}};
+  let temp=fresh();let dir=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
+  let place=GroupPlacementIdentity{cluster_incarnation:b"root-new-floor-owner-window".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
+  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
+  let features=1|4|8|FEATURE_ROOT_DIRECTORY|snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT;
+  let entry=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
+  let apply=super::super::ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
+  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+  // Same production selector bound for the exact two scopes signed by
+  // this small controlled root fixture. The old32MiB batch cannot even
+  // cover one original scoped grant; keep that lower bound explicit.
+  let required=super::super::qualification_grant_batch_bytes(snapshot,512,4096,3*1024*1024,2,128*1024*1024).unwrap();
+  let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
+  let runtime=super::super::SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
+  let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let permits=Arc::new(tokio::sync::Semaphore::new(2));
+  let(db,mut sm)=StateMachine::create_new(&dir,&place,batch,entry,apply,snapshot,runtime,permits.clone(),crypto.clone()).await.unwrap();
+  let(root,mut entries)=qualify_initial_root_replicated(&db,&mut sm,&place,&mut [],member,apply,snapshot).await;
+  let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
+  let prior=db.read(Family::State,&group_recovery_floor_key(g).unwrap()).unwrap().unwrap();
+  let mut next=root.next_index;let now=t(150);
+  let cmd=TypedCommand::FloorAdvance(FloorAdvanceCommand::new(root.route.clone(),now,&root.actor,&FloorAdvanceAction::Begin{expected_prior:PriorRecoveryFloor::from_selected(&root.floor,&prior).unwrap()}).unwrap());
+  assert!(matches!(apply_replicated(&[&sm],&mut entries,next,cmd).await,TypedResponse::ControlApplied{applied_revision} if applied_revision==next));next+=1;
+  let pending_raw=db.read(Family::State,&scope_recovery_pending_key(g).unwrap()).unwrap().unwrap();
+  let GroupRecoveryPending::FloorAdvance(pending)=GroupRecoveryPending::decode(&pending_raw).unwrap()else{panic!("actual maintenance pending missing")};
+  let attempt=FloorAdvanceAttempt::from_pending(&pending).unwrap();
+  let intent=RoleIntent{route:root.route.clone(),issuer_credential:root.actor.credential_sha256,expected_role:None,deadline:t(300),action:RoleAction::IssueFloorAdvance{attempt:attempt.clone(),actor:root.actor.actor.clone(),expires_at:t(300)}};
+  let response=apply_replicated(&[&sm],&mut entries,next,TypedCommand::SnapshotArchiveAdminRole(ScopedAdminRoleCommand::new(intent,now,1).unwrap())).await;
+  let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=response else{panic!("actual long pending role {response:?}")};next+=1;
+  let grant=GrantIntent{route:root.route.clone(),target:place.clone(),actor:root.actor.actor.clone(),credential:root.actor.credential_sha256,expected_role:record_sha256,expected_grant:None,deadline:t(300),action:GrantAction::IssueFloorAdvance{attempt,maximum_target:PersistedLogId{term:1,node_id:1,index:10000},expires_at:t(300)}};
+  assert!(matches!(apply_replicated(&[&sm],&mut entries,next,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(grant,now,1).unwrap())).await,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}));
+  let selected=facts(&sm,&place,now,member).await.unwrap();assert_eq!(selected.expires_at,t(200));assert_eq!(selected.next_floor_authorization_until(),t(300));
+  let backup_key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap();
+  let before=db.read(Family::State,&backup_key).unwrap().unwrap();
+  let transfer_key=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).unwrap();let transfer_before=db.read(Family::State,&transfer_key).unwrap().unwrap();
+  let records=sm.qualification_records().await.unwrap();let membership=sm.applied_state().await.unwrap().1;let mut portable=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(next)),membership,records).await.unwrap();
+  let manifest=portable.snapshot.manifest().to_vec();let mut content=Vec::new();portable.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();
+  let window=super::super::read_deadline::RecoveryMaintenanceWindow::new(std::time::Duration::from_secs(60)).unwrap();
+  let requested=ReadDeadline::start_recovery(now,t(210),window.cap()).unwrap();assert!(window.require_next_authorization(selected.next_floor_authorization_until(),requested.absolute_deadline()).is_ok());
+  assert_eq!(super::super::RootBackupPlan::new(selected.clone(),1,&manifest,sha(&content),snapshot,window,requested).err().unwrap().to_string(),"original current recovery owner cannot cover complete maintenance operation");
+  let shorter=super::super::read_deadline::RecoveryMaintenanceWindow::new(std::time::Duration::from_secs(30)).unwrap();
+  let deadline=ReadDeadline::start_recovery(now,t(180),shorter.cap()).unwrap();let plan=super::super::RootBackupPlan::new(selected,1,&manifest,sha(&content),snapshot,shorter,deadline).unwrap();
+  assert!(plan.require_new_dispatch_deadline(shorter,deadline).is_ok());assert!(plan.require_new_dispatch_deadline(window,requested).is_err());
+  assert_eq!(db.read(Family::State,&backup_key).unwrap().unwrap(),before);assert_eq!(db.read(Family::State,&transfer_key).unwrap().unwrap(),transfer_before);assert_eq!(db.read(Family::State,&group_recovery_floor_key(g).unwrap()).unwrap().unwrap(),prior);
+ })}
+ #[tokio::test]
  async fn actual_source_pending_one_renew_reserved_and_unknown_never_replayed(){
   use crate::{store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec,LogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
   use openraft::{storage::{RaftLogStorage,IOFlushed},type_config::{alias::EntryOf,TypeConfigExt}};
@@ -1038,6 +1109,13 @@ pub(crate) mod tests{
   let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
   let p=place.clone();let near=sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(170),member)}).await.unwrap();
   assert_eq!(near.required_horizon,root.floor.minimum_retained_through());assert_eq!(near.expires_at,root.floor.effective_deadline());
+  // Actual persisted qualified floor approaches its finite original
+  // WORM/authorization boundary. The complete configured future window
+  // is due without invalidating the still-readable historical cut.
+  let maintenance=super::super::read_deadline::RecoveryMaintenanceWindow::new(std::time::Duration::from_secs(120)).unwrap();
+  assert!(maintenance.requires_refresh(t(170),root.floor.retained_through,root.floor.authorization_valid_through,root.floor.invalidated_at.is_some()).unwrap());
+  let evidence=sm.current_read_core().run(|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;let applied=selected.applied.0.as_ref().map(log_from_library).ok_or_else(||err("actual selected root renewal applied absent"))?;super::super::floor_maintenance_read::selected_renewal_evidence(inner,&view,&selected,applied)}).await.unwrap();
+  assert_eq!(evidence,root.evidence);
   let p=place.clone();assert!(sm.current_read_core().run(move|inner|{let view=inner.db.read_view().map_err(err)?;let selected=inner.selected(&view)?;read_released_floor_authority(inner,&view,&selected,&p,[7;32],t(200),member)}).await.is_err());
   // Explicit test-only local artifact loss before any local selection,
   // using the original physical artifact owner. The genuine persisted

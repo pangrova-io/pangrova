@@ -501,8 +501,8 @@ impl RunningGroup{
     /// Actual leader capture under the same verified current root role,
     /// unselected physical SnapshotOwner artifact (no independent selector).
     pub async fn capture_root_backup(&self,credential:[u8;32],clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<crate::state_machine::RootRecoveryCapture>{
-        crate::state_machine::capture_ready_root(&self.raft,&self.placement,credential,clock,deadline,chunk).await
+        window:crate::state_machine::read_deadline::RecoveryMaintenanceWindow,deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<crate::state_machine::RootRecoveryCapture>{
+        crate::state_machine::capture_ready_root(&self.raft,&self.placement,credential,clock,window,deadline,chunk).await
     }
     pub async fn root_backup_recovery_status(&self,credential:[u8;32],clock:Arc<dyn crate::state_machine::TrustedReadClock>,
         deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupRecoveryStatus>{

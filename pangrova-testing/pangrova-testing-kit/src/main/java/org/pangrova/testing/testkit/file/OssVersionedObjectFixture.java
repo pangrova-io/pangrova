@@ -53,6 +53,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
     private volatile boolean omitPutVersion;
     private volatile boolean loseRetentionAcknowledgement;
+    private volatile String defaultRetentionXml;
+    private volatile boolean loseRetainedPutAcknowledgement;
+
+    public void defaultRetentionXml(String value) { defaultRetentionXml = value; }
+    public void loseRetainedPutAcknowledgement(boolean value) { loseRetainedPutAcknowledgement = value; }
+
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
         this(tls, checksum, false, false, Optional.empty());
@@ -154,6 +160,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             requests.add(new Request(method, path, scope.observedQuery(), scope.authorization(), scope.token(), count));
             if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
                 sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+            } else if ("GET".equals(method) && query != null && query.startsWith("objectWorm")) {
+                if (defaultRetentionXml == null || scope.authorization() == null) {
+                    sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+                } else {
+                    sendXml(exchange, 200, defaultRetentionXml);
+                }
             } else if ("GET".equals(method) && query != null
                     && Arrays.stream(query.split("&"))
                             .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
@@ -297,9 +309,19 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
                 || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted)) {
             throw new IOException("Unexpected fixture upload");
         }
+        var mode = request.getFirst("x-oss-object-worm-mode");
+        var until = request.getFirst("x-oss-object-worm-retain-until-date");
+        if ((mode != null || until != null) && (!"COMPLIANCE".equals(mode) || until == null
+                || request.getFirst("Authorization") == null)) {
+            throw new IOException("Invalid signed fixed-retention PUT");
+        }
         String version = "v" + sequence.incrementAndGet();
         historical.put(new Version(path, version), bytes);
         current.put(path, new CurrentObject(path, version, bytes.length));
+        if (until != null) {
+            complianceRetention.put(new Version(path, version), Instant.parse(until));
+            if (loseRetainedPutAcknowledgement) return;
+        }
         var response = exchange.getResponseHeaders();
         if (!omitPutVersion) response.set("x-oss-version-id", version);
         response.set("x-oss-server-side-encryption", "AES256");

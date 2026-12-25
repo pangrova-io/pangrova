@@ -28,23 +28,25 @@ final class MetaBackupObjectProvider implements AutoCloseable {
     private final ObjectLocation location;
     private final long maxObjectBytes;
     private final boolean writeScope;
+    private final Duration maximumInitialRetention;
     private final ScheduledExecutorService cancellation;
 
     static MetaBackupObjectProvider open(ObjectLocation location, long maxObjectBytes,
-            ScheduledExecutorService cancellation) {
-        return open(location, maxObjectBytes, cancellation, true);
+            Duration maximumInitialRetention, ScheduledExecutorService cancellation) {
+        return open(location, maxObjectBytes, maximumInitialRetention, cancellation, true);
     }
 
     static MetaBackupObjectProvider openReadOnly(ObjectLocation location, long maxObjectBytes,
             ScheduledExecutorService cancellation) {
-        return open(location, maxObjectBytes, cancellation, false);
+        return open(location, maxObjectBytes, Duration.ZERO, cancellation, false);
     }
 
     private static MetaBackupObjectProvider open(ObjectLocation location, long maxObjectBytes,
-            ScheduledExecutorService cancellation, boolean writeScope) {
+            Duration maximumInitialRetention, ScheduledExecutorService cancellation, boolean writeScope) {
         var provider = ObjectStoreProviders.openExplicit(location.profile());
         try {
-            return new MetaBackupObjectProvider(provider, location, maxObjectBytes, cancellation, writeScope);
+            return new MetaBackupObjectProvider(provider, location, maxObjectBytes, maximumInitialRetention,
+                    cancellation, writeScope);
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, provider);
             throw failure;
@@ -52,12 +54,8 @@ final class MetaBackupObjectProvider implements AutoCloseable {
     }
 
     MetaBackupObjectProvider(ObjectStoreAccessorProvider provider, ObjectLocation location,
-            long maxObjectBytes, ScheduledExecutorService cancellation) {
-        this(provider, location, maxObjectBytes, cancellation, true);
-    }
-
-    MetaBackupObjectProvider(ObjectStoreAccessorProvider provider, ObjectLocation location,
-            long maxObjectBytes, ScheduledExecutorService cancellation, boolean writeScope) {
+            long maxObjectBytes, Duration maximumInitialRetention, ScheduledExecutorService cancellation,
+            boolean writeScope) {
         this.provider = Objects.requireNonNull(provider);
         this.location = Objects.requireNonNull(location);
         this.cancellation = Objects.requireNonNull(cancellation);
@@ -67,6 +65,11 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         }
         this.maxObjectBytes = maxObjectBytes;
         this.writeScope = writeScope;
+        this.maximumInitialRetention = Objects.requireNonNull(maximumInitialRetention);
+        if (writeScope && (maximumInitialRetention.isNegative() || maximumInitialRetention.isZero())
+                || !writeScope && !maximumInitialRetention.isZero()) {
+            throw new IllegalArgumentException("Invalid original route retention qualification");
+        }
         accessor = provider.accessor(location.profile());
         if (!accessor.supportsExactVersionReads() || writeScope && !accessor.supportsReservedPut(location)) {
             throw new IllegalArgumentException("Provider does not implement exact reserved immutable object transfer");
@@ -94,13 +97,36 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         }
     }
 
+    record InitialRetention(ObjectStoreAccessor.DefaultComplianceRetention observation, Instant explicitThrough) {}
+
+    /** Current read-only default before START and again before durable exclusive admission. */
+    InitialRetention preflightRetention(ExactObjectRevision.Target target, Instant requiredThrough,
+            Instant latestCreation, MetaCallDeadline deadline) {
+        preflight(target);
+        deadline.requireLive();
+        var observed = accessor.requireDefaultComplianceRetention(location, requiredThrough, duration(deadline));
+        // Explicit fixed retention must not shorten the qualified bucket default,
+        // even at the latest possible creation within this bounded call.
+        var defaultEnd = latestCreation.plus(observed.maximumDefaultDuration());
+        var requested = defaultEnd.isAfter(requiredThrough) ? defaultEnd : requiredThrough;
+        var rounded = requested.getNano() == 0 ? requested
+                : requested.truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(1);
+        if (latestCreation.isBefore(observed.observedAt())
+                || rounded.isAfter(observed.observedAt().plus(maximumInitialRetention))) {
+            throw new IllegalArgumentException(
+                    "Original retention horizon exceeds explicit qualified provider maximum");
+        }
+        deadline.requireLive();
+        return new InitialRetention(observed, rounded);
+    }
+
     /** Exactly one SDK PUT and only its original acknowledged revision. No verification here. */
-    ExactObjectRevision putAdmitted(ExactObjectRevision.Target target, InputStream staged, MetaCallDeadline deadline)
-            throws IOException {
+    ExactObjectRevision putAdmitted(ExactObjectRevision.Target target, InputStream staged,
+            InitialRetention retention, MetaCallDeadline deadline) throws IOException {
         preflight(target);
         String relative = target.objectKey().substring(location.baseKey().length() + 1);
-        var receipt = accessor.putReservedRevision(location, relative, staged, target.sizeBytes(),
-                "application/octet-stream", duration(deadline));
+        var receipt = accessor.putReservedComplianceRevision(location, relative, staged, target.sizeBytes(),
+                "application/octet-stream", retention.explicitThrough(), duration(deadline));
         deadline.requireLive();
         if (!target.acknowledged(receipt.versionId()).equals(receipt)) {
             throw new IOException("Provider acknowledgement differs from the exact original target");

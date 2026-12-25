@@ -14,11 +14,21 @@ use meta_protocol::{
  snapshot_install_grant,state_model::{self,AnchorState},storage_model::PersistedLogId,
  receipt_archive_model::transfer::ArchiveAuthority,
 };
-use super::{StateMachine,TrustedReadClock,read_deadline::ReadDeadline,current_anchor_read::with_verified_view,root_control_read::load_root_actor,authority_read::decode_scope};
+use super::{StateMachine,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},current_anchor_read::with_verified_view,root_control_read::load_root_actor,authority_read::decode_scope};
 use crate::codec::MetaConfig;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-pub(crate) enum NextFloorMaintenance{NoFloor,NotDue,Ready,Submit(TypedCommand)}
-pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],force:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<NextFloorMaintenance>{
+/// Local construction is permitted only for the exact selected empty root.
+ /// This helper accepts no external proof or arbitrary provider address.
+ fn renewal_evidence(archive:&meta_protocol::receipt_archive_model::ArchiveRoot,limits:meta_protocol::receipt_archive_model::ArchiveLimits)->io::Result<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>{
+  if archive.scope_id!=ROOT_DIRECTORY_SCOPE||archive.count!=0{return Err(err("root maintenance renewal requires actual immutable archive nonmembership evidence"))}
+  archive.empty_admission_evidence(limits).map_err(err)
+ }
+ pub(super) fn selected_renewal_evidence(inner:&super::apply_core::Inner,view:&meta_storage::ReadView<'_>,selected:&super::apply_core::Selected,applied:PersistedLogId)->io::Result<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>{
+  let(archive,limits)=super::root_control_read::archive_cut(inner,view,selected,applied)?;
+  renewal_evidence(&archive,limits)
+ }
+ pub(crate) enum NextFloorMaintenance{NoFloor,NotDue,Ready,Submit(TypedCommand)}
+pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],force:bool,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<NextFloorMaintenance>{
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let g=selected.generation;
   let need=|family,key:&[u8]|view.read(family,key).map_err(err)?.ok_or_else(||err("exact maintenance state absent"));
@@ -41,19 +51,24 @@ pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credentia
   let (role,role_sha,facts)=meta_state_machine::require_current_admin(view,g,&route,&original.record.actor,&anchor,credential,INSTALL|RETENTION,applied,inner.entry_limits.membership,clock_floor,now,&mut meta_state_machine::AdminPreimages::default())?.ok_or_else(||err("current root maintenance role unavailable; explicit signed recovery required"))?;
   let owner=ArchiveAuthority{actor:role.actor,credential_sha256:credential,scoped_role_sha256:role_sha};
   let absolute=deadline.absolute_deadline();
-  let renew_before=absolute.min(state_model::plus_millis(now,150_000).map_err(err)?);
-  let due=force||floor.invalidated_at.is_some()||floor.effective_deadline()<=renew_before;
-  let renew_role=roles.ordinary.is_some()&&original.record.expires_at<=renew_before;
+  let renew_before=window.due_before(now).map_err(|_|err("root maintenance renewal horizon"))?;
+  // Physical immutable custody and current authorization are separate
+  // finite cutoffs; neither a long WORM nor a still-live credential
+  // permits delaying the next complete operation past the other.
+  let due=force||window.requires_refresh(now,floor.retained_through,floor.authorization_valid_through,floor.invalidated_at.is_some()).map_err(|_|err("root maintenance custody horizon"))?;
+  let new_floor_window=window.extend(absolute).map_err(|_|err("root maintenance next authorization horizon"))?;
+  let renew_role=roles.ordinary.is_some()&&original.record.expires_at<=if due{new_floor_window}else{renew_before};
   if pending.is_none()&&!due&&!renew_role{return Ok(Ok(NextFloorMaintenance::NotDue))}
 
-  if anchor.anchor.expires_at<=renew_before{
+  if anchor.anchor.expires_at<=if due&&pending.is_none(){new_floor_window}else{renew_before}{
    // Only the actual still-live root anchor may be renewed. Bind operation
    // identity to the actual selected previous anchor version, never guess.
    use sha2::{Digest,Sha256};
    use meta_protocol::root_recovery_anchor::{RootRecoveryAnchorAction,RootRecoveryAnchorCommand,RootRecoveryAnchorIntent,MAX_ROOT_RECOVERY_LEASE_MILLIS};
    let mut hash=Sha256::new();hash.update(b"PANGROVA-META-FLOOR-ANCHOR-RENEW-V1\0");hash.update(credential);hash.update(anchor.version.to_be_bytes());
    let intent=RootRecoveryAnchorIntent{operation_id:hash.finalize().to_vec(),administrator_certificate:credential,administrator_revision:actor.enrollment_revision,absolute_deadline:absolute,lease_millis:MAX_ROOT_RECOVERY_LEASE_MILLIS,action:RootRecoveryAnchorAction::Renew{expected_token:owner.actor.fencing_token}};
-   let command=RootRecoveryAnchorCommand::from_intent(&intent,route,now,actor.activation_version,None).map_err(err)?;
+   let evidence=selected_renewal_evidence(inner,view,selected,applied)?;
+   let command=RootRecoveryAnchorCommand::from_intent(&intent,route,now,actor.activation_version,Some(evidence)).map_err(err)?;
    return Ok(Ok(NextFloorMaintenance::Submit(TypedCommand::RootRecoveryAnchor(command))))
   }
   // After first promotion the root ordinary role is separate from all
@@ -71,6 +86,7 @@ pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credentia
   let attempt=FloorAdvanceAttempt::from_pending(&pending).map_err(err)?;
   let routes=meta_state_machine::read_floor_scope_routes(view,g,applied,&route,now)?.ok_or_else(||err("current complete active scope roster unavailable"))?;
   let expires=anchor.anchor.expires_at;
+  window.require_next_authorization(expires,absolute).map_err(|_|err("current pending recovery anchor cannot cover next complete maintenance window"))?;
   let max_index=pending.created.index.checked_add(marker.unreleased_max_log_entries).ok_or_else(||err("maintenance maximum target index overflow"))?;
   let maximum=PersistedLogId{term:applied.term,node_id:applied.node_id,index:max_index};
   // Each iteration returns a single missing exact slot, after reselecting
@@ -100,4 +116,18 @@ pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credentia
   Ok(Ok(NextFloorMaintenance::Ready))
  }).await.map_err(|e|err(format!("current floor maintenance ReadIndex unavailable: {e:?}")))?;
  Ok(cut.value)
+}
+
+#[cfg(test)]mod renewal_tests{
+ use super::*;
+ #[test]fn original_root_renewal_refuses_nonempty_local_shortcut(){
+  use meta_protocol::receipt_archive_model::{ArchiveRoot,ArchiveLimits};
+  let limits=ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:4,max_leaf_bytes:65536};
+  let mut root=ArchiveRoot::empty(ROOT_DIRECTORY_SCOPE.to_vec()).unwrap();
+  assert!(renewal_evidence(&root,limits).is_ok());
+  // Deliberately malformed claimed nonempty root: never turn even this
+  // unqualified nonempty cut into an inferred local empty proof.
+  root.count=1;
+  assert!(renewal_evidence(&root,limits).is_err());
+ }
 }

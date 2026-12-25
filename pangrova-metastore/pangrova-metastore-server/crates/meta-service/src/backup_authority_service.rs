@@ -56,7 +56,7 @@ fn slot(v:Option<wire::MetaBackupSlotClaim>)->Result<BackupSlotClaim,Status>{
  let v=required(v,"slot claim")?;
  Ok(BackupSlotClaim{route:route(required(v.route,"route")?)?,sequence:required(v.sequence,"sequence")?,
   kind:match v.slot{1=>BackupSlotKind::Manifest,2=>BackupSlotKind::Content,_=>return Err(invalid())},target:target(v.target)?,owner:owner(v.owner)?,
-  absolute_deadline:time(required(v.absolute_deadline,"deadline")?)?})
+  absolute_deadline:time(required(v.absolute_deadline,"deadline")?)?,required_through:time(required(v.required_through,"requested fixed protection horizon")?)?})
 }
 fn started(v:Option<wire::MetaBackupStartedClaim>)->Result<BackupStartedClaim,Status>{
  let v=required(v,"original START claim")?;

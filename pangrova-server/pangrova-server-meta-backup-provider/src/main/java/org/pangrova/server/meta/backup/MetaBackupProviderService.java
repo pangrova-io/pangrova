@@ -140,12 +140,18 @@ final class MetaBackupProviderService {
             return;
         }
         run(out, () -> {
+            authority.read(MetaBackupAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setPreflight(request).build(), deadline);
+            var retention = provider.preflightRetention(target(request.getClaim().getTarget()),
+                    instant(request.getClaim().getRequiredThrough()), instant(request.getClaim().getAbsoluteDeadline()),
+                    deadline);
             var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
                     .setOriginalPeerCertificateSha256(leaf).setPreflight(request).build(), deadline);
-            provider.preflight(target(request.getClaim().getTarget()));
             deadline.requireLive();
             out.onNext(MetaBackupPreflightResponse.newBuilder().setClaim(request.getClaim())
-                    .setObservedApplied(observation.getObservedApplied()).build());
+                    .setObservedApplied(observation.getObservedApplied())
+                    .setObservedAt(at(retention.observation().observedAt()))
+                    .setDefaultComplianceThrough(at(retention.observation().availableThrough())).build());
         });
     }
 
@@ -272,6 +278,9 @@ final class MetaBackupProviderService {
                 if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
                 var observation = preview();
                 var current = observation.getPreview();
+                var retention = provider.preflightRetention(target(started.getClaim().getTarget()),
+                        instant(started.getClaim().getRequiredThrough()),
+                        instant(started.getClaim().getAbsoluteDeadline()), deadline);
                 var request = MetaBackupAdmitPutRequest.newBuilder().setStarted(started)
                         .setOriginalPeerCertificateSha256(leaf).setClaimId(current.getClaimId())
                         .setProviderEnrollmentRevision(current.getProviderEnrollmentRevision()).build();
@@ -279,7 +288,8 @@ final class MetaBackupProviderService {
                 var admitted = authority.admit(request, observation, providerLeaf, deadline);
                 if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
                 try (var input = Files.newInputStream(file)) {
-                    var original = provider.putAdmitted(target(started.getClaim().getTarget()), input, deadline);
+                    var original = provider.putAdmitted(target(started.getClaim().getTarget()), input,
+                            retention, deadline);
                     var version = MetaBackupObjectRevision.newBuilder().setTarget(started.getClaim().getTarget())
                             .setVersionId(original.versionId());
                     deadline.requireLive();
@@ -363,6 +373,9 @@ final class MetaBackupProviderService {
             // The START and admission remain immutable, never relabel or re-PUT the old object.
             if (!request.hasCurrentOwner()) throw new IllegalArgumentException("Missing current verification owner");
             requireOwner(request.getCurrentOwner(), leaf);
+            if (!request.hasRequiredThrough() || !request.getRequiredThrough().equals(claim.getRequiredThrough())) {
+                throw new IllegalArgumentException("Verification horizon differs from frozen original START");
+            }
             if (!request.getOriginal().getTarget().equals(claim.getTarget())) {
                 throw new IllegalArgumentException("Original ACK target differs from backup start");
             }
@@ -921,10 +934,13 @@ final class MetaBackupProviderService {
 
     private static void requireClaim(MetaBackupSlotClaim claim) {
         if (!claim.hasSequence() || claim.getSequence() == 0 || !claim.hasOwner() || !claim.hasTarget()
-                || !claim.hasAbsoluteDeadline()) {
+                || !claim.hasAbsoluteDeadline() || !claim.hasRequiredThrough()) {
             throw new IllegalArgumentException("Missing exact original backup claim");
         }
         target(claim.getTarget());
+        if (!instant(claim.getRequiredThrough()).isAfter(instant(claim.getAbsoluteDeadline()))) {
+            throw new IllegalArgumentException("Original retention must cover the full creation window");
+        }
     }
 
     private static void requireOwner(MetaBackupOwner owner, ByteString leaf) {

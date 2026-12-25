@@ -1298,13 +1298,12 @@ pub struct RootBackupPlan{
  manifest:Vec<u8>,sequence:u64,release_qualified:bool,
 }
 impl RootBackupPlan{
- fn new(facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,raw:&[u8],sha:[u8;32],limits:SnapshotLimits,
-  deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
-  use meta_protocol::command_model::InstantValue;
-  let micros=|v:InstantValue|i128::from(v.epoch_second)*1_000_000+i128::from(v.nano/1000);
-  let bound=micros(facts.required_horizon).checked_add(micros(deadline.absolute_deadline())-micros(facts.observed_at)).ok_or_else(||err("root backup protection horizon overflow"))?;
-  let required=InstantValue{epoch_second:i64::try_from(bound.div_euclid(1_000_000)).map_err(ioerr)?,nano:u32::try_from(bound.rem_euclid(1_000_000)*1000).map_err(ioerr)?};
-  if required<=facts.required_horizon{return Err(err("root backup operation has no remaining protection margin"))}
+ pub(super) fn new(facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,raw:&[u8],sha:[u8;32],limits:SnapshotLimits,
+  window:super::read_deadline::RecoveryMaintenanceWindow,deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
+  let deadline=deadline.absolute_deadline();
+  window.require_current_authorization(facts.expires_at,deadline).map_err(|_|err("original current recovery owner cannot cover complete maintenance operation"))?;
+  window.require_next_authorization(facts.next_floor_authorization_until(),deadline).map_err(|_|err("original new floor grant roster cannot cover next complete maintenance window"))?;
+  let required=window.protection_target(facts.required_horizon,facts.observed_at,deadline).map_err(|_|err("root backup protection horizon outside original bounded operation"))?;
   let capture=meta_protocol::receipt_archive_model::root_backup::BackupCapture::from_manifest(facts.purpose.clone(),raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
   let(sequence,_)=capture.preview_target(&facts.transfer,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest,facts.archive_limits().max_object_bytes).map_err(ioerr)?;
   Ok(Self{facts,activation_version,capture,manifest:raw.to_vec(),sequence,release_qualified:true})
@@ -1324,7 +1323,7 @@ impl RootBackupPlan{
     meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>a.content.target().clone()})}
   else{self.capture.preview_target(&self.facts.transfer,kind,self.facts.archive_limits().max_object_bytes).map_err(ioerr)?};
   if sequence!=self.sequence{return Err(err("root backup canonical sequence differs"))}
-  Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline()})
+  Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline(),required_through:self.capture.required_through})
  }
  pub fn owner(&self)->meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.facts.actor.clone(),credential_sha256:self.facts.credential,scoped_role_sha256:self.facts.role_sha256}}
  pub fn manifest(&self)->&[u8]{&self.manifest}
@@ -1332,6 +1331,10 @@ impl RootBackupPlan{
  pub fn sequence(&self)->u64{self.sequence}
  pub fn group(&self)->&meta_protocol::root_directory_model::GroupDescriptor{&self.facts.group}
  pub fn expires_at(&self)->meta_protocol::command_model::InstantValue{self.facts.expires_at}
+ pub fn require_new_dispatch_deadline(&self,window:super::read_deadline::RecoveryMaintenanceWindow,deadline:super::read_deadline::ReadDeadline)->io::Result<()>{
+  window.require_current_authorization(self.facts.expires_at,deadline.absolute_deadline()).map_err(|_|err("original current recovery owner cannot cover complete maintenance operation"))?;
+  window.require_next_authorization(self.facts.next_floor_authorization_until(),deadline.absolute_deadline()).map_err(|_|err("original new floor grant roster cannot cover next complete maintenance window"))
+ }
  pub fn applied(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.applied}
  pub fn ready_at(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.ready_at}
  pub fn route(&self)->&meta_protocol::command_model::MetaScopeRoute{&self.facts.route}
@@ -1723,7 +1726,7 @@ impl StateMachine{
         }).await
     }
     pub(super) async fn capture_root_recovery(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,credential:[u8;32],
-        original:super::root_recovery_local::RootCaptureFacts,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,
+        original:super::root_recovery_local::RootCaptureFacts,clock:Arc<dyn super::TrustedReadClock>,window:super::read_deadline::RecoveryMaintenanceWindow,deadline:super::read_deadline::ReadDeadline,
         chunk:usize)->io::Result<RootRecoveryCapture>{
         let owner=self.snapshots.clone();
         self.core.run(move|inner|{
@@ -1734,6 +1737,10 @@ impl StateMachine{
             if facts.applied!=original.applied||!original.same_authority(&facts){
                 return Err(err("actual root recovery capture authority or exact applied frontier changed; obtain fresh barrier"))
             }
+            // Refuse an insufficient selected owner before physical capture
+            // as well as before the durable reservation and provider preflight.
+            window.require_current_authorization(facts.expires_at,deadline.absolute_deadline()).map_err(|_|err("original current recovery owner cannot cover complete maintenance operation"))?;
+            window.require_next_authorization(facts.next_floor_authorization_until(),deadline.absolute_deadline()).map_err(|_|err("original new floor grant roster cannot cover next complete maintenance window"))?;
             drop(view);
             // Same original physical capture method, same ApplyCore gate.
             // Deliberately never call select_built or any Raft purge.
@@ -1747,7 +1754,7 @@ impl StateMachine{
             let raw=inner.db.read_view().map_err(ioerr)?.read(Family::State,&meta_protocol::state_model::route_key(selected.generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE).map_err(ioerr)?).map_err(ioerr)?.ok_or_else(||err("original root capture selected route absent"))?;
             let(_,route,activation_version)=meta_protocol::state_model::decode_route(&raw).map_err(ioerr)?;
             if route!=facts.route{return inner.corrupt("root capture exact activated route differs")}
-            let plan=RootBackupPlan::new(facts,activation_version,source.manifest(),source.artifact_sha256(),owner.limits,deadline)?;
+            let plan=RootBackupPlan::new(facts,activation_version,source.manifest(),source.artifact_sha256(),owner.limits,window,deadline)?;
             Ok(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())})
         }).await
     }

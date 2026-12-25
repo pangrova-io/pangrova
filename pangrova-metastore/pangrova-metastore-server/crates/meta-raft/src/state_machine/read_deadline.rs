@@ -8,6 +8,62 @@ use tokio::time::Instant;
 pub enum DeadlineFailure{Exceeded,ClockRegressed}
 #[derive(Clone,Copy,Debug)]
 pub struct ReadDeadline{pub(crate) start_wall:InstantValue,pub(crate) absolute:InstantValue,pub(crate) end:Instant}
+/// One configured local maintenance operation and its real polling interval.
+ /// Bounds scheduling only, never a write/clock/retention authority.
+ pub const RECOVERY_MAINTENANCE_POLL_MILLIS:u64=2_000;
+ #[derive(Clone,Copy,Debug,Eq,PartialEq)]
+ pub struct RecoveryMaintenanceWindow{cap:Duration,lead_millis:u64}
+ impl RecoveryMaintenanceWindow{
+  pub fn new(cap:Duration)->Result<Self,DeadlineFailure>{
+   let ms=u64::try_from(cap.as_millis()).map_err(|_|DeadlineFailure::Exceeded)?;
+   // One poll interval for detection latency and a second explicit
+   // interval for positive authorization margin before the old expiry.
+   let slack=RECOVERY_MAINTENANCE_POLL_MILLIS.checked_mul(2).ok_or(DeadlineFailure::Exceeded)?;
+   let lead_millis=ms.checked_add(slack).ok_or(DeadlineFailure::Exceeded)?;
+   let two_windows=lead_millis.checked_mul(2).ok_or(DeadlineFailure::Exceeded)?;
+   // A worst-case successful capture plus its next complete authorized
+   // replacement must both fit the original signed maximum anchor lease.
+   // A 240s operation fits once but cannot sustain the continuous profile.
+   if ms==0||cap!=Duration::from_millis(ms)||two_windows>=meta_protocol::root_recovery_anchor::MAX_ROOT_RECOVERY_LEASE_MILLIS as u64{return Err(DeadlineFailure::Exceeded)}
+   Ok(Self{cap,lead_millis})
+  }
+  pub fn cap(self)->Duration{self.cap}
+  pub fn due_before(self,now:InstantValue)->Result<InstantValue,DeadlineFailure>{self.extend(now)}
+  pub fn extend(self,base:InstantValue)->Result<InstantValue,DeadlineFailure>{
+   if base.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}
+   meta_protocol::receipt_archive_model::retention::archive_protection_horizon(base,self.lead_millis).map_err(|_|DeadlineFailure::Exceeded)
+  }
+  /// Exact bounded current operation remainder plus one complete next
+  /// configured window. Same signed base policy on every selected cut.
+  pub fn protection_target(self,base:InstantValue,observed:InstantValue,absolute:InstantValue)->Result<InstantValue,DeadlineFailure>{
+   for v in [base,observed,absolute]{if v.validate().is_err()||v.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}}
+   let micros=|v:InstantValue|i128::from(v.epoch_second)*1_000_000+i128::from(v.nano/1000);
+   let remainder=micros(absolute)-micros(observed);
+   if remainder<=0||remainder>i128::try_from(self.cap.as_micros()).map_err(|_|DeadlineFailure::Exceeded)?||base<=observed{return Err(DeadlineFailure::Exceeded)}
+   let value=micros(base).checked_add(remainder).ok_or(DeadlineFailure::Exceeded)?;
+   let target=InstantValue{epoch_second:i64::try_from(value.div_euclid(1_000_000)).map_err(|_|DeadlineFailure::Exceeded)?,nano:u32::try_from(value.rem_euclid(1_000_000)*1000).map_err(|_|DeadlineFailure::Exceeded)?};
+   self.extend(target)
+  }
+  /// A fresh external effect needs the original selected owner through
+  /// the complete requested operation. Only already-known immutable ACK
+  /// custody may reduce the deadline to a shorter current authorization.
+  pub fn require_current_authorization(self,authorized:InstantValue,operation_end:InstantValue)->Result<(),DeadlineFailure>{
+   for v in [authorized,operation_end]{if v.validate().is_err()||v.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}}
+   if authorized<operation_end{return Err(DeadlineFailure::Exceeded)}Ok(())
+  }
+  pub fn require_next_authorization(self,authorized:InstantValue,operation_end:InstantValue)->Result<(),DeadlineFailure>{
+   if authorized.validate().is_err()||authorized.nano%1000!=0||authorized<=self.extend(operation_end)?{return Err(DeadlineFailure::Exceeded)}Ok(())
+  }
+  pub fn requires_refresh(self,now:InstantValue,retained:InstantValue,authorized:InstantValue,invalidated:bool)->Result<bool,DeadlineFailure>{
+   let before=self.due_before(now)?;Ok(invalidated||retained<=before||authorized<=before)
+  }
+  /// Bound a caller-supplied manual operation to the same original host
+  /// configured cap while preserving its existing absolute/monotonic end.
+  pub fn constrain(self,deadline:ReadDeadline,now:InstantValue)->Result<ReadDeadline,DeadlineFailure>{
+   let operation=meta_protocol::receipt_archive_model::retention::archive_protection_horizon(now,self.cap.as_millis() as u64).map_err(|_|DeadlineFailure::Exceeded)?;
+   deadline.shorten_recovery_to(now,operation)
+  }
+ }
 impl ReadDeadline{
  pub fn start(start_wall:InstantValue,absolute:InstantValue)->Result<Self,DeadlineFailure>{
   Self::start_bounded(start_wall,absolute,Duration::from_secs(5))
@@ -73,6 +129,42 @@ mod tests{
    let shortened=recovery.shorten_recovery_to(InstantValue{epoch_second:110,nano:0},InstantValue{epoch_second:120,nano:0}).unwrap();
    assert!(shortened.monotonic_end()<=recovery.monotonic_end());assert!(shortened.remaining_monotonic()<=Duration::from_secs(10));
    assert!(recovery.shorten_recovery_to(InstantValue{epoch_second:99,nano:0},absolute).is_err());
+ }
+ #[test]
+ fn configured_recovery_maintenance_window_preserves_full_next_operation(){
+  let t=|epoch_second|InstantValue{epoch_second,nano:0};
+  let short=RecoveryMaintenanceWindow::new(Duration::from_secs(120)).unwrap();
+  let boundary=RecoveryMaintenanceWindow::new(Duration::from_secs(145)).unwrap();
+  assert_eq!(short.due_before(t(100)).unwrap(),t(224));assert_eq!(boundary.due_before(t(100)).unwrap(),t(249));
+  assert!(!short.requires_refresh(t(100),t(225),t(225),false).unwrap());
+  assert!(short.requires_refresh(t(100),t(224),t(400),false).unwrap());
+  assert!(short.requires_refresh(t(100),t(400),t(224),false).unwrap());
+  assert!(short.requires_refresh(t(100),t(400),t(400),true).unwrap());
+  assert_eq!(short.protection_target(t(160),t(100),t(220)).unwrap(),t(404));
+  assert!(short.require_current_authorization(t(219),t(220)).is_err());
+  assert!(short.require_current_authorization(t(220),t(220)).is_ok());
+  assert!(short.require_current_authorization(t(300),t(220)).is_ok());
+  assert!(short.require_next_authorization(t(344),t(220)).is_err());
+  assert!(short.require_next_authorization(t(345),t(220)).is_ok());
+  assert!(short.require_next_authorization(t(180),t(220)).is_err());
+  assert_eq!(short.protection_target(t(160),t(100),t(150)).unwrap(),t(334));
+  assert!(short.protection_target(t(160),t(100),t(221)).is_err());
+  assert!(short.protection_target(t(160),t(100),t(100)).is_err());
+  // Two successful worst-case consecutive operations even when the
+  // next due check is delayed by the entire configured polling interval.
+  for (window,cap,due) in [(short,120,176),(boundary,145,151)]{
+   assert!(!window.requires_refresh(t(cap),t(500),t(300),false).unwrap());
+   assert!(window.requires_refresh(t(due),t(500),t(300),false).unwrap());
+   assert!(!window.requires_refresh(t(due-1),t(500),t(300),false).unwrap());
+   assert!(due+2+cap<300);
+  }
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_millis(145_999)).is_ok());
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_millis(146_000)).is_err());
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_secs(240)).is_err());
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_secs(298)).is_err());
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_secs(300)).is_err());
+  assert!(RecoveryMaintenanceWindow::new(Duration::from_nanos(1)).is_err());
+  assert!(short.due_before(t(31556889864403199)).is_err());
  }
  #[tokio::test]
  async fn actual_late_ready_and_clock_regression_rejected(){

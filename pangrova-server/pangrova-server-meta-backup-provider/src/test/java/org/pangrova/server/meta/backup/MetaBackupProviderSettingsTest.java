@@ -23,6 +23,15 @@ class MetaBackupProviderSettingsTest {
         assertEquals(digest, valid.location().revisionScopeSha256());
         assertEquals(1024, valid.maxObjectBytes());
         assertEquals(269485865, valid.maxCapturedWitnessBytes());
+        assertEquals(java.time.Duration.ofDays(2), valid.maximumInitialRetention());
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.max-initial-retention-days", "0")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.max-initial-retention-days", "36501")));
+        var missingRetention = new HashMap<>(settings);
+        missingRetention.remove("meta.backup-provider.max-initial-retention-days");
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                PangrovaConfiguration.fromYaml(missingRetention)));
         assertTrue(valid.capturedLocations().isEmpty());
         assertTrue(valid.retentionExtensionScopes().isEmpty());
         assertTrue(valid.toString().contains("redacted"));
@@ -144,6 +153,7 @@ class MetaBackupProviderSettingsTest {
                 Map.entry("meta.backup-provider.max-spool-bytes", "538971730"),
                 Map.entry("meta.backup-provider.max-captured-witness-bytes", "269485865"),
                 Map.entry("meta.backup-provider.max-call-ms", "5000"),
+                Map.entry("meta.backup-provider.max-initial-retention-days", "2"),
                 Map.entry("meta.backup-provider.captured-scopes", ""),
                 Map.entry("meta.backup-provider.storage.provider", "S3"),
                 Map.entry("meta.backup-provider.storage.scope-name", "exact-provider"),

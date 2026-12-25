@@ -66,7 +66,7 @@ async fn main()->io::Result<()>{
    }
   }else{let stop=end(shutdown)?;return signals.drain(host.shutdown_at(stop),stop).await}
  }
- host.start_floor_maintenance(recovery)?;
+ host.start_floor_maintenance()?;
  signals.wait().await?;
  let stop=end(shutdown)?;signals.drain(host.shutdown_at(stop),stop).await
 }

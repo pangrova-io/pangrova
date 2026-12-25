@@ -106,3 +106,21 @@ Neither bucket defaults nor latest HEAD stand in for these proofs.
 Local mutual TLS and real SDK tests use isolated synthetic provider stores.
 They are not cloud IAM, multi-node Raft, production retention or deployment
 qualification.
+
+The dedicated primary backup writer also requires an explicit
+`meta.backup-provider.max-initial-retention-days` (positive, at most 36500).
+The authenticated read-only preflight verifies enabled versioning and the
+current fixed object-level COMPLIANCE default. Before original exclusive
+admission it checks again. The single retained object PUT explicitly requests
+no less than both the frozen root minimum and the maximum default duration
+through the bounded latest possible creation, rounded upward to a second.
+A larger horizon than the configured maximum rejects before admission; no
+bucket policy change, implicit fallback, unknown re-PUT or existing-version
+mutation is permitted. The original ACK is persisted before exact version
+content and COMPLIANCE readback. This is distinct from per-scope optional
+coverage retention extension. The operator must keep the independently
+qualified versioned bucket default stable while a backup admission is active;
+SDKs do not atomically bind a bucket-policy read to a later object PUT.
+A provider response never establishes a root retention release without the
+original exact post-ACK version verification. Required provider read permissions include
+`s3:GetBucketObjectLockConfiguration` or `oss:GetBucketObjectWormConfiguration`.

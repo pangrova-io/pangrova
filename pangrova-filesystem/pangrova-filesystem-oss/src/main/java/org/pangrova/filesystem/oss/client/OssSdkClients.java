@@ -68,7 +68,7 @@ public final class OssSdkClients {
         if (binder != null) binder.accept(abort);
     }
 
-    enum DeadlinePurpose { RETENTION, RETENTION_EXTENSION, RESERVED_STAT, RESERVED_PUT, RANGE_OPEN }
+    enum DeadlinePurpose { RETENTION, RETENTION_EXTENSION, RESERVED_STAT, RESERVED_PUT, BUCKET_RETENTION, RANGE_OPEN }
 
     /** One original absolute budget for the exact version HEAD and retention GET only. */
     public static <T> T withImmutableRetentionDeadline(Duration budget, Supplier<T> operation) {
@@ -83,6 +83,11 @@ public final class OssSdkClients {
     /** Bounded original acknowledged version HEAD with encryption evidence. */
     public static <T> T withReservedStatDeadline(Duration budget, Supplier<T> operation) {
         return withExactDeadline(budget, DeadlinePurpose.RESERVED_STAT, operation);
+    }
+
+    /** Current exact bucket versioning and object-level retention GET only. */
+    public static <T> T withBucketRetentionDeadline(Duration budget, Supplier<T> operation) {
+        return withExactDeadline(budget, DeadlinePurpose.BUCKET_RETENTION, operation);
     }
 
     /** Bounded original bucket versioning preflight and single reservation PUT only. */

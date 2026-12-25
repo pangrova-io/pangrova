@@ -88,7 +88,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
   self.root.submit_coverage_maintenance(work,action,deadline,self.clock.clone()).await.map_err(|v|err(format!("coverage maintenance outcome unavailable: {v:?}")))
  }
  async fn coverage_work(&self,credential:[u8;32],deadline:ReadDeadline)->io::Result<Option<CoverageMaintenanceWork>>{
-  self.root.coverage_maintenance_work(credential,self.provider_certificate,deadline,self.clock.clone()).await.map_err(|v|err(format!("current coverage work unavailable: {v:?}")))
+  self.root.coverage_maintenance_work(credential,self.provider_certificate,self.window,deadline,self.clock.clone()).await.map_err(|v|err(format!("current coverage work unavailable: {v:?}")))
  }
  async fn observe_coverage(&self,work:&CoverageMaintenanceWork,slot:&ExtensionSlot,kind:CoverageExtensionKind,admission:&ExtensionAdmission,expected:[u8;32],observation:ExtensionObservation,retention:FixedRetentionEvidence,deadline:ReadDeadline)->io::Result<()>{
   self.coverage_commit(work,ArchiveAction::ObserveCoverageExtension{expected_progress:expected,provider:work.provider.clone(),kind,claim:admission.claim,observation,
@@ -99,7 +99,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
  /// dispatched again. Successive host invocations use the persisted cursor.
  pub(super) async fn maintain_archive_coverage(&self,credential:[u8;32],outer:ReadDeadline)->io::Result<()>{
   loop{
-   self.root.refresh_coverage_maintenance_authority(credential,outer,self.clock.clone()).await?;
+   self.root.refresh_coverage_maintenance_authority(credential,self.window,outer,self.clock.clone()).await?;
    // A bounded leaf completed beyond the prior proven floor and the
    // remaining complete traversal no longer fits. The ordinary existing
    // floor supervisor now must genuinely capture/qualify/publish/purge

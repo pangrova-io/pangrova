@@ -252,6 +252,37 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public DefaultComplianceRetention requireDefaultComplianceRetention(ObjectLocation location,
+            Instant requiredThrough, Duration maxIo) {
+        requireComplianceBucketOwner(location);
+        Objects.requireNonNull(requiredThrough, "Original required retention");
+        long started = System.nanoTime();
+        requireIoBudget(maxIo);
+        Instant observed = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        requireVersionedBucket(location, remainingIo(started, maxIo));
+        try {
+            var response = client.getObjectLockConfiguration(request -> request
+                    .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
+                    .overrideConfiguration(config -> exactIo(config, remainingIo(started, maxIo))));
+            var lock = response.objectLockConfiguration();
+            var rule = lock == null ? null : lock.rule();
+            var retained = rule == null ? null : rule.defaultRetention();
+            if (response.sdkHttpResponse().statusCode() != HTTP_OK || lock == null
+                    || lock.objectLockEnabled() != software.amazon.awssdk.services.s3.model.ObjectLockEnabled.ENABLED
+                    || retained == null
+                    || retained.mode() != software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode.COMPLIANCE
+                    || retained.defaultEventHold() != null) {
+                throw precondition("Original S3 bucket has no fixed COMPLIANCE default");
+            }
+            var proof = DefaultComplianceRetention.fixed(observed, retained.days(), retained.years(), requiredThrough);
+            remainingIo(started, maxIo);
+            return proof;
+        } catch (SdkException | IllegalArgumentException | java.time.DateTimeException | ArithmeticException failure) {
+            throw storageFailure("Original S3 default COMPLIANCE retention unavailable", failure);
+        }
+    }
+
+    @Override
     public Instant extendImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant priorRequiredThrough, Instant requiredThrough, Duration maxIo) {
         Objects.requireNonNull(priorRequiredThrough, "Original fixed retention commitment");
@@ -311,6 +342,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             throw precondition("Exact S3 revision has no fixed compliance retention through the original horizon");
         }
         return retained;
+    }
+
+    private void requireComplianceBucketOwner(ObjectLocation location) {
+        requireExactProfile(location);
+        if (location.profile().expectedBucketOwner() == null) {
+            throw precondition("Fixed S3 backup retention requires its explicitly configured bucket owner");
+        }
     }
 
     private record ExactHead(FileStat stat, HeadObjectResponse response) {}
@@ -558,22 +596,36 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
             long size, String contentType) throws IOException {
-        return putReservedRevisionWithin(location, path, data, size, contentType, null);
+        return putReservedRevisionWithin(location, path, data, size, contentType, null, null);
     }
 
     @Override
     public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
             long size, String contentType, Duration maxIo) throws IOException {
-        return putReservedRevisionWithin(location, path, data, size, contentType, requireIoBudget(maxIo));
+        return putReservedRevisionWithin(location, path, data, size, contentType, requireIoBudget(maxIo), null);
+    }
+
+    @Override
+    public ExactObjectRevision putReservedComplianceRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Instant retainThrough, Duration maxIo) throws IOException {
+        requireComplianceBucketOwner(location);
+        Objects.requireNonNull(retainThrough, "Original fixed retention");
+        if (!retainThrough.isAfter(Instant.now())) throw new IllegalArgumentException("Expired retained PUT horizon");
+        return putReservedRevisionWithin(location, path, data, size, contentType,
+                requireIoBudget(maxIo), retainThrough);
     }
 
     private ExactObjectRevision putReservedRevisionWithin(ObjectLocation location, String path, InputStream data,
-            long size, String contentType, Duration maxIo) throws IOException {
+            long size, String contentType, Duration maxIo, Instant retainThrough) throws IOException {
         long started = System.nanoTime();
         var target = requireReservedPutTarget(location, path, size);
         var input = new ExactUploadStream(data, target.sizeBytes());
         var request = putRequest(location.profile(), target.objectKey(), target.sizeBytes(), contentType);
         S3ReservedEncryption.from(location.profile()).apply(request::serverSideEncryption, request::ssekmsKeyId);
+        if (retainThrough != null) {
+            request.objectLockMode(ObjectLockMode.COMPLIANCE).objectLockRetainUntilDate(retainThrough)
+                    .checksumAlgorithm(software.amazon.awssdk.services.s3.model.ChecksumAlgorithm.SHA256);
+        }
         requireVersionedBucket(location, remainingIo(started, maxIo));
         request.overrideConfiguration(config -> exactIo(config, remainingIo(started, maxIo)));
         try {

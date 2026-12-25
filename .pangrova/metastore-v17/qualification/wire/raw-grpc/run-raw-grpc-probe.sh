@@ -18,7 +18,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 proto="$PROTO_ROOT/pangrova/protocol/meta/v1/meta_service.proto"
 python3 - "$R0_LOCK" "$proto" "$PROTO_ROOT/pangrova/protocol/meta/v1/meta_types.proto" <<'PY'
 import hashlib,pathlib,sys
-expected=["47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2","9593b6cf898bd5cfd97c631cfe16111439e2e2be4b3ce421c0e65835724a9f07","afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97"]
+expected=["47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2","1dd2f4874fb443b065dbd63d956fc98ac2133b98c1fe50cb559afdc41007c481","afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97"]
 for path,digest in zip(sys.argv[1:],expected):
     if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()!=digest:
         raise SystemExit("exact selected lock or canonical Meta proto differs")

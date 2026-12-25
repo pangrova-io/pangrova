@@ -82,6 +82,96 @@ class ExactRetentionExtensionSdkTest {
         }
     }
 
+    @Test void defaultAndSingleExplicitS3CompliancePut(@TempDir Path dir) throws Exception {
+        try (var fixture = new S3VersionedMultipartFixture(dir, "bucket", OWNER);
+                var trust = fixture.trustInIsolatedJvm();
+                var sdk = new S3ObjectStoreAccessorProvider(
+                        software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider.create())) {
+            var profile = profile(StorageType.S3, fixture.endpoint());
+            var location = new ObjectLocation(profile, "root");
+            verifyDefaultAndRetainedPut(sdk.accessor(profile), location, fixture::defaultRetentionXml,
+                    fixture::loseRetainedPutAcknowledgement,
+                    () -> (int) fixture.calls().stream().filter("put"::equals).count(),
+                    () -> fixture.requests().size(), "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>",
+                    "</ObjectLockConfiguration>");
+            assertTrue(fixture.observedSignedOwner());
+            assertEquals(2, fixture.completedObjects());
+        }
+    }
+
+    @Test void defaultAndSingleExplicitOssCompliancePut(@TempDir Path dir) throws Exception {
+        try (var ca = new TestTlsAuthority(dir)) {
+            var leaf = ca.issue("oss-storage", "localhost", false);
+            try (var fixture = OssVersionedObjectFixture.exactRetirement(
+                    TestHttpsEndpoint.serverContext(ca.root(), leaf), bytes -> {
+                        var crc = new com.aliyun.sdk.service.oss2.hash.CRC64();
+                        crc.update(bytes, 0, bytes.length);
+                        return crc.getValue();
+                    });
+                    var sdk = new OssObjectStoreAccessorProvider(
+                            new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
+                            TestHttpsEndpoint.trustContext(ca.root()))) {
+                var profile = profile(StorageType.OSS, fixture.endpoint());
+                var location = new ObjectLocation(profile, "root");
+                verifyDefaultAndRetainedPut(sdk.accessor(profile), location, fixture::defaultRetentionXml,
+                        fixture::loseRetainedPutAcknowledgement,
+                        () -> (int) fixture.requests().stream().filter(r -> r.method().equals("PUT")
+                                && !String.valueOf(r.query()).contains("retention")).count(),
+                        () -> fixture.requests().size(), "<ObjectWormConfiguration><ObjectWormEnabled>Enabled</ObjectWormEnabled>",
+                        "</ObjectWormConfiguration>");
+                assertEquals(2, fixture.currentObjects().size());
+            }
+        }
+    }
+
+    private static void verifyDefaultAndRetainedPut(ObjectStoreAccessor accessor, ObjectLocation location,
+            Consumer<String> setDefault, Consumer<Boolean> lose, IntSupplier puts, IntSupplier requests,
+            String open, String close) throws Exception {
+        Instant required = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(3600);
+        setDefault.accept(open + "<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days>"
+                + "</DefaultRetention></Rule>" + close);
+        int before = requests.getAsInt();
+        assertThrows(RuntimeException.class, () -> accessor.requireDefaultComplianceRetention(
+                location, required, Duration.ZERO));
+        assertEquals(before, requests.getAsInt());
+        var observed = accessor.requireDefaultComplianceRetention(location, required, IO);
+        assertEquals(Duration.ofDays(1), Duration.between(observed.observedAt(), observed.availableThrough()));
+        assertEquals(Duration.ofDays(1), observed.maximumDefaultDuration());
+        assertEquals(0, puts.getAsInt());
+        setDefault.accept(open + "<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days>"
+                + "</DefaultRetention></Rule>" + close);
+        assertThrows(RuntimeException.class, () -> accessor.requireDefaultComplianceRetention(location, required, IO));
+        setDefault.accept(open + "<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days><Years>1</Years>"
+                + "</DefaultRetention></Rule>" + close);
+        assertThrows(RuntimeException.class, () -> accessor.requireDefaultComplianceRetention(location, required, IO));
+        setDefault.accept(open + "<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>1</Years>"
+                + "</DefaultRetention></Rule>" + close);
+        var year = accessor.requireDefaultComplianceRetention(location, required, IO);
+        assertEquals(Duration.ofDays(365), Duration.between(year.observedAt(), year.availableThrough()));
+        assertEquals(Duration.ofDays(366), year.maximumDefaultDuration());
+        setDefault.accept(open + "<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days>"
+                + "</DefaultRetention></Rule>" + close);
+        assertThrows(RuntimeException.class, () -> accessor.requireDefaultComplianceRetention(
+                location, required.plusSeconds(3 * 86_400), IO));
+        assertEquals(0, puts.getAsInt());
+        // Exact SDK retention header is on the same one newly authored PUT;
+        // fixture independently stores it for version-scoped readback.
+        byte[] data = {2, 4, 6};
+        var receipt = accessor.putReservedComplianceRevision(location, "retained", new ByteArrayInputStream(data),
+                data.length, "application/octet-stream", required, IO);
+        assertEquals(1, puts.getAsInt());
+        assertEquals(required, accessor.requireImmutableRetentionThrough(location, receipt, required, IO));
+        try (var read = accessor.openRevisionRange(location, receipt, 0, data.length, IO)) {
+            assertArrayEquals(data, read.readAllBytes());
+        }
+        lose.accept(true);
+        assertThrows(RuntimeException.class, () -> accessor.putReservedComplianceRevision(location, "unknown",
+                new ByteArrayInputStream(data), data.length, "application/octet-stream", required, IO));
+        assertEquals(2, puts.getAsInt());
+        // Missing ACK cannot manufacture a receipt or retry the original key.
+        lose.accept(false);
+    }
+
     private static StorageProfile profile(StorageType type, String endpoint) {
         return new StorageProfile("meta", type, "bucket", "root", endpoint,
                 type == StorageType.S3 ? "us-east-1" : "cn-hangzhou",

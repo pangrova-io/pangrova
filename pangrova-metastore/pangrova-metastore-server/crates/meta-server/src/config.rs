@@ -172,6 +172,9 @@ impl OperatorConfig{
             return Err(invalid("aggregate group/peer resource reservation exceeds host budget"))
         }
         let recovery_operation=finite(host.recovery_operation_ms)?;let ack_persistence=finite(host.ack_persistence_ms)?;
+        if matches!(&authority,ValidatedAuthority::Root{..}){
+            meta_raft::state_machine::read_deadline::RecoveryMaintenanceWindow::new(recovery_operation).map_err(|_|invalid("two complete root recovery operations cannot fit original signed anchor lease and polling margins"))?;
+        }
         if recovery_operation<=finite(host.peer_rpc_ms)?||ack_persistence>recovery_operation{return Err(invalid("invalid recovery/ACK duration relative to ordinary peer bound"))}
         Ok(ValidatedHost{authority,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,root_directory_requests:host.root_directory_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
             blocking_workers:host.blocking_workers,peer_requests:host.peer_requests,max_per_connection:host.max_per_connection,
@@ -243,6 +246,8 @@ mod tests{
         let validate=|value:&serde_json::Value|OperatorConfig::parse(&serde_json::to_vec(value).unwrap()).unwrap().validate();
         let valid=validate(&fixture).unwrap();
         assert_eq!(valid.groups.len(),1);assert_eq!(valid.groups[0].placement.node_id,0);
+        let mut longer=fixture.clone();longer["host"]["recovery_operation_ms"]=serde_json::json!(240000);
+        assert!(validate(&longer).err().unwrap().to_string().contains("two complete root recovery operations"));
         assert!(!root.join("group-zero").exists()); // never create on config validation
         let maximum=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES;
         let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
@@ -258,6 +263,8 @@ mod tests{
         remote["authority"]=serde_json::json!({"kind":"remote","operator_signer_sha256_hex":"22".repeat(32),"root_seeds":[{
             "group_id_hex":"726f6f74","node_id":1,"storage_generation":1,"process_incarnation_hex":"726f6f742d31",
             "certificate_sha256_hex":"11".repeat(32),"https_uri":"https://localhost:9405","dns_name":"localhost"}]});
+        let mut longer_remote=remote.clone();longer_remote["host"]["recovery_operation_ms"]=serde_json::json!(240000);
+        assert!(validate(&longer_remote).is_ok()); // no local root maintenance owner on this host
         let mut validated=validate(&remote).unwrap();
         assert!(validated.take_user_listener().is_err());assert!(validated.take_root_provider().is_err());
         let remote_authority=validated.take_remote_authority().unwrap();assert_eq!(remote_authority.seeds.len(),1);assert_eq!(remote_authority.operator_signer_sha256,[0x22;32]);assert!(validated.take_remote_authority().is_err());

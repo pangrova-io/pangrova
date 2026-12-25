@@ -38,7 +38,7 @@ impl CoverageExtensionAuthorityClaim{
  pub admission:ExtensionAdmission,pub admitted_progress:[u8;32],pub expires_at:InstantValue,pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
 
-use super::{StateMachine,ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,current_anchor_read::with_verified_view,root_control_read::load_root_actor};
+use super::{StateMachine,ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},current_anchor_read::with_verified_view,root_control_read::load_root_actor};
 use crate::codec::MetaConfig;
 use meta_protocol::{root_directory_model::{self,ScopeRoute,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,snapshot_model::SnapshotLimits,
  receipt_archive_model::control::{ArchiveControlCommand,ArchiveAction}};
@@ -204,7 +204,7 @@ impl CoverageMaintenanceWork{
   ArchiveControlCommand::new(self.route.clone(),self.activation,observed,self.root_sha256,self.policy_sha256,&self.owner,&action,self.limits)
  }
 }
-pub(crate) async fn read_coverage_maintenance_work(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],provider_certificate:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
+pub(crate) async fn read_coverage_maintenance_work(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],provider_certificate:[u8;32],snapshot:SnapshotLimits,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
  use meta_protocol::{scope_recovery_slots::{RecoveryRoleSlots,RecoveryVersionUse},snapshot_admin_role,root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key}};
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let g=selected.generation;
@@ -227,6 +227,27 @@ pub(crate) async fn read_coverage_maintenance_work(raft:&openraft::Raft<MetaConf
     else if current.usage==RecoveryVersionUse::Ordinary{current}else{return Ok(Err(ReadFailure::PermissionDenied))};
   if administrator.enrollment.certificate_sha256!=role.record.credential_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
   let owner=ArchiveAuthority{actor:role.record.actor.clone(),credential_sha256:credential,scoped_role_sha256:role.record_sha256().map_err(error)?};
+  // The new backup requires the maximum signed protection across the
+  // whole selected group, not a smaller individual scope policy. Scope
+  // provisioning may have introduced an exact higher bound before its
+  // first snapshot; include it from this same selected pending identity.
+  use meta_protocol::{floor_advance::GroupRecoveryPending,root_scope_model::scope_recovery_pending_key,receipt_archive_model::retention::{ArchiveRetentionPolicy,archive_protection_horizon}};
+  let mut maximum=floor.max_archive_protection_millis;
+  if let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(error)?).map_err(error)?{
+   if let GroupRecoveryPending::ScopeProvision(p)=GroupRecoveryPending::decode(&raw).map_err(error)?{
+    if !p.created.at_or_before(applied)||p.route.cluster_incarnation!=root_route.cluster_incarnation||p.route.group_id!=root_route.group_id{return inner.corrupt("pending scope coverage protection source differs")}
+    let key=root_directory_model::scope_key(g,&p.route.scope_id).map_err(error)?;
+    let Some(raw)=view.read(Family::State,&key).map_err(error)? else{return inner.corrupt("pending coverage protection route missing")};
+    let d=ScopeRoute::decode(&raw).map_err(error)?;
+    if d.binding().map_err(error)?!=p.route||d.state!=root_directory_model::RouteState::Provisioning{return inner.corrupt("pending coverage protection route differs")}
+    let key=state_model::archive_retention_key(g,&p.route.scope_id).map_err(error)?;
+    let Some(raw)=view.read(Family::State,&key).map_err(error)? else{return inner.corrupt("pending coverage protection policy missing")};
+    let(revision,policy)=ArchiveRetentionPolicy::decode(&raw).map_err(error)?;
+    if revision>applied.index||policy.scope_id!=p.route.scope_id{return inner.corrupt("pending coverage protection policy differs")}
+    maximum=maximum.max(policy.min_archive_protection_millis);
+   }
+  }
+  let threshold=window.extend(archive_protection_horizon(deadline.absolute_deadline(),maximum).map_err(error)?).map_err(|_|error("next floor coverage horizon overflow"))?;
   let mut due=None;
   // The last exact all-voter floor has every active local scope. A newer
   // provisioning scope is not yet an ordinary archive scope; no caller
@@ -239,12 +260,12 @@ pub(crate) async fn read_coverage_maintenance_work(raft:&openraft::Raft<MetaConf
    if revision>applied.index||actual!=*route{return Ok(Err(ReadFailure::StaleRoute))}
    let Some(v)=meta_state_machine::select_coverage_maintenance(view,g,applied,route,activation,&owner,&provider,now,deadline.absolute_deadline(),snapshot)?else{return Ok(Err(ReadFailure::PermissionDenied))};
    if v.root.count==0{if v.progress.is_some(){return inner.corrupt("empty archive has coverage progress")}continue}
-   let threshold=meta_protocol::receipt_archive_model::retention::archive_protection_horizon(deadline.absolute_deadline(),v.min_archive_protection_millis).map_err(error)?;
+   if v.min_archive_protection_millis>maximum{return inner.corrupt("current archive protection exceeds selected group signed maximum")}
    let required=if let Some(p)=&v.progress{p.identity.required}else{
     if v.root.min_retained_through.is_some_and(|h|h>=threshold){continue}
-    // Proactive exact new SDK WORM horizon with one additional signed
-    // protection window, so recurring checks do not immediately renew.
-    meta_protocol::receipt_archive_model::retention::archive_protection_horizon(threshold,v.min_archive_protection_millis).map_err(error)?
+    // Add exactly one further configured operation window so progress
+    // completing near its original deadline does not immediately renew.
+    window.extend(threshold).map_err(|_|error("recurring archive coverage horizon overflow"))?
    };
    let active=v.progress.is_some();
    let work=CoverageMaintenanceWork{root_route:root_route.clone(),route:v.route,activation:v.activation_version,applied,observed:now,expires:v.expires_at,root:v.root,transfer:v.transfer,limits:v.archive_limits,root_sha256:v.root_commitment,policy_sha256:v.policy_sha256,safety_sha256:v.safety_sha256,owner:v.current_actor,provider:v.current_provider,progress:v.progress,required};

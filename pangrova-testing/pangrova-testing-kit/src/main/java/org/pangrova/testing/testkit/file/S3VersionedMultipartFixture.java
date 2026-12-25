@@ -58,6 +58,12 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private volatile boolean acknowledgeChecksum = true;
     private volatile boolean omitPutVersion;
     private volatile boolean loseRetentionAcknowledgement;
+    private volatile String defaultRetentionXml;
+    private volatile boolean loseRetainedPutAcknowledgement;
+
+    public void defaultRetentionXml(String value) { defaultRetentionXml = value; }
+    public void loseRetainedPutAcknowledgement(boolean value) { loseRetainedPutAcknowledgement = value; }
+
     private volatile boolean omitCurrentHeadVersion;
     private volatile String ordinaryCurrentReadPrefix;
     private volatile boolean acknowledgeVersion = true;
@@ -218,6 +224,17 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
                 xml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
                 return;
             }
+            if (query != null && query.startsWith("object-lock")) {
+                calls.add("object-lock");
+                if (!"GET".equals(exchange.getRequestMethod())
+                        || !owner.equals(headers.getFirst("x-amz-expected-bucket-owner"))
+                        || defaultRetentionXml == null) {
+                    xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+                } else {
+                    xml(exchange, 200, defaultRetentionXml);
+                }
+                return;
+            }
             String key = key(exchange);
             switch (operation(exchange.getRequestMethod(), query)) {
                 case "put" -> put(exchange, key);
@@ -265,7 +282,19 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             S3UploadWire.read(exchange, output);
         }
         var policy = policy(exchange);
+        var mode = exchange.getRequestHeaders().getFirst("x-amz-object-lock-mode");
+        var until = exchange.getRequestHeaders().getFirst("x-amz-object-lock-retain-until-date");
+        var auth = exchange.getRequestHeaders().getFirst("Authorization");
+        if ((mode != null || until != null) && (!"COMPLIANCE".equals(mode) || until == null || auth == null
+                || !auth.contains("x-amz-object-lock-mode") || !auth.contains("x-amz-object-lock-retain-until-date")
+                || !"SHA256".equals(exchange.getRequestHeaders().getFirst("x-amz-sdk-checksum-algorithm")))) {
+            throw new IOException("Invalid signed fixed-retention PUT");
+        }
         var object = store(key, file, policy);
+        if (until != null) {
+            complianceRetention.put(new Revision(key, object.version()), Instant.parse(until));
+            if (loseRetainedPutAcknowledgement) return;
+        }
         metadata(exchange, object);
         if (omitPutVersion) exchange.getResponseHeaders().remove("x-amz-version-id");
         exchange.sendResponseHeaders(200, -1);

@@ -1,19 +1,19 @@
 //! Existing original root ReadIndex and exact local role/grant recheck,
 //! followed by the same physical SnapshotOwner capture without selection.
-use super::{RootRecoveryCapture,StateMachine,TrustedReadClock,current_anchor_read::with_verified_view,read_deadline::ReadDeadline};
+use super::{RootRecoveryCapture,StateMachine,TrustedReadClock,current_anchor_read::with_verified_view,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}};
 use crate::codec::MetaConfig;
 use meta_protocol::state_model::GroupPlacementIdentity;
 use openraft::Raft;
 use std::{io,sync::Arc};
 pub(crate) async fn capture_ready_root(raft:&Raft<MetaConfig,StateMachine>,placement:&GroupPlacementIdentity,credential:[u8;32],
- clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
+ clock:Arc<dyn TrustedReadClock>,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
  let local=placement.clone();let observed=with_verified_view(raft,deadline,clock.clone(),move|inner,view,selected,_,_,_,now|{
     let facts=super::root_recovery_local::read_root_capture_authority(inner,view,selected,&local,credential,now,inner.entry_limits.membership)?;
     Ok(Ok(facts))
  }).await.map_err(|e|io::Error::other(format!("actual root recovery ReadIndex authority unavailable: {e:?}")))?;
  let local=placement.clone();let retained_clock=clock.clone();
  let result=tokio::time::timeout_at(deadline.end,raft.with_state_machine(move|sm|Box::pin(async move{
-    sm.capture_root_recovery(local,credential,observed.value,retained_clock,deadline,chunk).await
+    sm.capture_root_recovery(local,credential,observed.value,retained_clock,window,deadline,chunk).await
  }))).await.map_err(|_|io::Error::other("actual root recovery capture deadline"))?
    .map_err(|e|io::Error::other(e.to_string()))??;
  let now=clock.now()?;deadline.check(now,None).map_err(|_|io::Error::other("root recovery capture reply deadline"))?;
@@ -28,7 +28,7 @@ pub enum RootBackupRecoveryStatus{
  Idle,
  Active(super::RootBackupPlan),
  Completed{completed:meta_protocol::receipt_archive_model::root_backup::CompletedRootBackup,route:meta_protocol::command_model::MetaScopeRoute,
-     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority},
+     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,floor_authorization:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority},
  Released(meta_protocol::storage_model::PersistedLogId),
 }
 pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,credential:[u8;32],
@@ -65,7 +65,8 @@ pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placemen
    };
    if current{
     let f=super::root_recovery_local::read_root_backup_authority(inner,view,selected,&placement,credential,now,limits.membership,completed.proof.applied(),None)?;
-    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,pending,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:f.actor,credential_sha256:credential,scoped_role_sha256:f.role_sha256}}))
+    let floor_authorization=f.next_floor_authorization_until();
+    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,floor_authorization,pending,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:f.actor,credential_sha256:credential,scoped_role_sha256:f.role_sha256}}))
    }
    if floor.as_ref().is_none_or(|f|f.backup!=completed.proof){return inner.corrupt("completed backup is neither current pending purpose nor exact prior proven floor")}
   }

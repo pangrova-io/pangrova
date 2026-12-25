@@ -146,17 +146,34 @@ class MetaBackupProviderServiceTest {
                             MetaBackupPreflightRequest.newBuilder().setClaim(start.getClaim())
                                     .setExpectedApplied(log(1)).build()));
                     rootFixture.wrongProcess = false;
+                    assertTrue(storage.requestsEmpty());
                     assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,
                             assertThrows(io.grpc.StatusRuntimeException.class, () -> blocking.preflightBackupTarget(
                                     MetaBackupPreflightRequest.getDefaultInstance())).getStatus().getCode());
+                    var preflightRequest = MetaBackupPreflightRequest.newBuilder().setClaim(start.getClaim())
+                            .setExpectedApplied(log(1)).build();
+                    storage.defaultRetentionDays(3);
+                    assertThrows(RuntimeException.class, () -> blocking.preflightBackupTarget(preflightRequest));
+                    assertEquals(0, storage.objectCount());
+                    assertTrue(rootFixture.admitted.isEmpty());
+                    storage.defaultRetentionDays(1);
                     var preflight = blocking.preflightBackupTarget(MetaBackupPreflightRequest.newBuilder()
                             .setClaim(start.getClaim()).setExpectedApplied(log(1)).build());
                     assertEquals(start.getClaim(), preflight.getClaim());
-                    assertTrue(storage.requestsEmpty());
+                    assertTrue(preflight.hasObservedAt() && preflight.hasDefaultComplianceThrough());
+                    assertEquals(0, storage.objectCount());
+                    int beforeMalformed = storage.requestCount();
                     assertThrows(Exception.class, () -> upload(channel, start, new byte[]{9}));
                     assertTrue(rootFixture.admitted.isEmpty());
-                    assertTrue(storage.requestsEmpty());
+                    assertEquals(beforeMalformed, storage.requestCount());
 
+                    // A provider default can change after the original valid root preflight.
+                    // Recheck immediately before admission: no durable admit or content PUT.
+                    storage.defaultRetentionDays(3);
+                    assertThrows(Exception.class, () -> upload(channel, start, DATA));
+                    assertTrue(rootFixture.admitted.isEmpty());
+                    assertEquals(0, storage.objectCount());
+                    storage.defaultRetentionDays(1);
                     var ack = upload(channel, start, DATA);
                     assertEquals(start, ack.getStarted());
                     assertEquals(1, rootFixture.admitted.size());
@@ -167,7 +184,8 @@ class MetaBackupProviderServiceTest {
                     assertThrows(Exception.class, () -> upload(channel, start, DATA));
                     assertEquals(1, storage.objectCount());
 
-                    Instant horizon = Instant.now().plusSeconds(300);
+                    Instant horizon = Instant.ofEpochSecond(start.getClaim().getRequiredThrough().getEpochSecond(),
+                            start.getClaim().getRequiredThrough().getNano());
                     var verify = MetaBackupVerifyRequest.newBuilder().setStarted(start).setAdmission(ack.getAdmission())
                             .setAcknowledgedAt(log(5)).setOriginal(original).setRequiredThrough(at(horizon))
                             .setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
@@ -178,8 +196,6 @@ class MetaBackupProviderServiceTest {
                     assertEquals(io.grpc.Status.Code.PERMISSION_DENIED,
                             assertThrows(io.grpc.StatusRuntimeException.class,
                                     () -> blocking.verifyReservedBackup(verify)).getStatus().getCode());
-                    storage.protect(original.getTarget().getObjectKey(), original.getVersionId(),
-                            horizon.plusSeconds(60));
                     rootFixture.acknowledged = true;
                     // Wait out the *actual original* immutable START deadline;
                     // do not edit the old serialized START or known provider ACK.
@@ -203,6 +219,11 @@ class MetaBackupProviderServiceTest {
                     assertEquals(beforeExpired, rootFixture.verifyCalls);
                     assertEquals(beforeExpiredProvider, storage.requestCount());
                     var currentVerify = verify.toBuilder().setAbsoluteDeadline(at(Instant.now().plusSeconds(15))).build();
+                    assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,
+                            assertThrows(io.grpc.StatusRuntimeException.class, () -> recovery.verifyReservedBackup(
+                                    currentVerify.toBuilder().setRequiredThrough(at(horizon.plusSeconds(1))).build()))
+                                    .getStatus().getCode());
+                    assertEquals(beforeExpiredProvider, storage.requestCount());
                     var verified = recovery.verifyReservedBackup(currentVerify);
                     assertEquals(currentVerify, verified.getRequest());
                     assertEquals(start.getClaim().getTarget().getContentSha256(), verified.getObservedContentSha256());
@@ -241,7 +262,7 @@ class MetaBackupProviderServiceTest {
                     // No captured read method can create this object or infer its authority from matching bytes.
                     byte[] archiveData = new byte[1024 * 1024 + 17];
                     System.arraycopy(DATA, 0, archiveData, 0, DATA.length);
-                    var archive = seedArchive(storage, archiveLocation, cancellation, archiveData);
+                    var archive = seedArchive(storage, archiveLocation, archiveData);
                     storage.protect(archive.objectKey(), archive.versionId(), horizon.plusSeconds(90));
                     var archiveOriginal = original.toBuilder().setVersionId(archive.versionId())
                             .setTarget(original.getTarget().toBuilder().setObjectKey(archive.objectKey())
@@ -293,13 +314,13 @@ class MetaBackupProviderServiceTest {
     }
 
     private static org.pangrova.common.file.ExactObjectRevision seedArchive(StorageFixture storage,
-            ObjectLocation archiveLocation, java.util.concurrent.ScheduledExecutorService cancellation,
-            byte[] data) throws Exception {
-        try (var seed = storage.provider(archiveLocation, cancellation)) {
-            return seed.putAdmitted(archiveLocation.exactTarget("receipt-fixture", data.length),
-                    new java.io.ByteArrayInputStream(data),
-                    org.pangrova.metastore.client.MetaCallDeadline.start(Instant.now().plusSeconds(10),
-                            Duration.ofSeconds(10)));
+            ObjectLocation archiveLocation, byte[] data) throws Exception {
+        // This is a prior independently owned archive, not a new root backup.
+        // Keep the original generic SDK fixture PUT and separate retained evidence.
+        try (var seed = storage.originalProvider(archiveLocation)) {
+            return seed.accessor(archiveLocation.profile()).putReservedRevision(archiveLocation,
+                    "receipt-fixture", new java.io.ByteArrayInputStream(data), data.length,
+                    "application/octet-stream", Duration.ofSeconds(10));
         }
     }
 
@@ -562,7 +583,8 @@ class MetaBackupProviderServiceTest {
                 .setTarget(target).setOwner(MetaBackupOwner.newBuilder().setExecutionId("backup")
                         .setOwnerId("coordinator").setOwnerIncarnation("original").setFencingToken(1)
                         .setCertificateSha256(caller).setScopedRoleSha256(digest(DATA)))
-                .setAbsoluteDeadline(at(Instant.now().plusSeconds(sequence == 1 ? 10 : 60)))).build();
+                .setAbsoluteDeadline(at(Instant.now().plusSeconds(sequence == 1 ? 10 : 60)))
+                .setRequiredThrough(at(Instant.now().plusSeconds(300).truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusNanos(123_000)))).build();
     }
 
     private static ByteString fingerprint(Path cert) throws Exception {
@@ -719,6 +741,17 @@ class MetaBackupProviderServiceTest {
         }
 
         String endpoint() { return s3 != null ? s3.endpoint() : oss.endpoint(); }
+        void defaultRetentionDays(int days) {
+            String rule = "<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>" + days
+                    + "</Days></DefaultRetention></Rule>";
+            if (s3 != null) {
+                s3.defaultRetentionXml("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+                        + rule + "</ObjectLockConfiguration>");
+            } else {
+                oss.defaultRetentionXml("<ObjectWormConfiguration><ObjectWormEnabled>Enabled</ObjectWormEnabled>"
+                        + rule + "</ObjectWormConfiguration>");
+            }
+        }
         boolean requestsEmpty() { return requestCount() == 0; }
         int requestCount() { return s3 != null ? s3.requests().size() : oss.requests().size(); }
         int payloadReadCount() {
@@ -744,13 +777,19 @@ class MetaBackupProviderServiceTest {
             if (s3 != null) s3.protectComplianceVersion(key, version, through);
             else oss.protectComplianceVersion("/bucket/" + key, version, through);
         }
+        org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider originalProvider(ObjectLocation location) throws Exception {
+            if (s3 != null) return org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
+            return new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
+                    new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
+                    org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ossCa.root()));
+        }
         org.pangrova.server.meta.backup.MetaBackupObjectProvider provider(ObjectLocation location,
                 java.util.concurrent.ScheduledExecutorService scheduler) throws Exception {
-            if (s3 != null) return org.pangrova.server.meta.backup.MetaBackupObjectProvider.open(location, 2 * 1024 * 1024, scheduler);
+            if (s3 != null) return org.pangrova.server.meta.backup.MetaBackupObjectProvider.open(location, 2 * 1024 * 1024, Duration.ofDays(2), scheduler);
             var scoped = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
                     new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
                     org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ossCa.root()));
-            return new org.pangrova.server.meta.backup.MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, scheduler);
+            return new org.pangrova.server.meta.backup.MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, Duration.ofDays(2), scheduler, true);
         }
         MetaBackupObjectProvider readOnlyProvider(ObjectLocation location,
                 java.util.concurrent.ScheduledExecutorService scheduler) throws Exception {
@@ -758,7 +797,7 @@ class MetaBackupProviderServiceTest {
             var scoped = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
                     new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
                     org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ossCa.root()));
-            return new MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, scheduler, false);
+            return new MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, Duration.ZERO, scheduler, false);
         }
         @Override public void close() throws Exception {
             if (s3 != null) {

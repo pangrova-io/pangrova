@@ -90,6 +90,49 @@ public interface ObjectStoreAccessor {
         throw new UnsupportedOperationException("Exact immutable retention evidence is unavailable");
     }
 
+    /**
+     * Current read-only bucket default for newly authored versioned objects.
+     * A bucket default is not an exact-version retention receipt or permission
+     * to write. The selected original backup authority still admits exactly one
+     * PUT and independently verifies its actual immutable version afterward.
+     */
+    record DefaultComplianceRetention(Instant observedAt, Instant availableThrough, Duration maximumDefaultDuration) {
+        private static final long MIN_DAYS_PER_YEAR = 365L;
+        private static final long MAX_DAYS_PER_YEAR = 366L;
+
+        public DefaultComplianceRetention {
+            if (observedAt == null || availableThrough == null || !availableThrough.isAfter(observedAt)
+                    || maximumDefaultDuration == null || maximumDefaultDuration.isNegative()
+                    || maximumDefaultDuration.isZero()
+                    || maximumDefaultDuration.compareTo(Duration.between(observedAt, availableThrough)) < 0) {
+                throw new IllegalArgumentException("Invalid current bucket compliance retention observation");
+            }
+        }
+
+        /** One conservative day/year duration; no leap-year or variable/event hold inference. */
+        public static DefaultComplianceRetention fixed(Instant observedAt, Integer days, Integer years,
+                Instant requiredThrough) {
+            if ((days == null) == (years == null) || days != null && days <= 0 || years != null && years <= 0
+                    || requiredThrough == null || !requiredThrough.isAfter(observedAt)) {
+                throw new IllegalArgumentException("Missing, invalid or non-fixed default compliance duration");
+            }
+            long totalDays = days != null ? days.longValue() : Math.multiplyExact(years.longValue(), MIN_DAYS_PER_YEAR);
+            Instant available = observedAt.plus(Duration.ofDays(totalDays));
+            if (available.isBefore(requiredThrough)) {
+                throw new IllegalArgumentException("Current bucket compliance default cannot cover required horizon");
+            }
+            long maximumDays = days != null ? days.longValue()
+                    : Math.multiplyExact(years.longValue(), MAX_DAYS_PER_YEAR);
+            return new DefaultComplianceRetention(observedAt, available, Duration.ofDays(maximumDays));
+        }
+    }
+
+    /** Exact selected provider bucket, enabled versioning, fixed COMPLIANCE default; no writes. */
+    default DefaultComplianceRetention requireDefaultComplianceRetention(ObjectLocation location,
+            Instant requiredThrough, Duration maxIo) {
+        throw new UnsupportedOperationException("Exact bucket default compliance retention is unavailable");
+    }
+
     /** Existing exact retention check with a bounded provider-call budget for a signed response window. */
     default Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant through, Duration maxIo) {
@@ -188,6 +231,17 @@ public interface ObjectStoreAccessor {
     default ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
             long size, String contentType, Duration maxIo) throws IOException {
         throw new UnsupportedOperationException("Deadline-bound reservation-addressed writes are unavailable");
+    }
+
+    /**
+     * The same original one-shot admitted reserved PUT, with fixed COMPLIANCE
+     * retention explicitly on that new immutable version in the original SDK
+     * request. No separate retention mutation, new attempt or fallback to a
+     * generic write. Preserve the original ACK before exact version readback.
+     */
+    default ExactObjectRevision putReservedComplianceRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Instant retainThrough, Duration maxIo) throws IOException {
+        throw new UnsupportedOperationException("Explicit retained reservation-addressed write is unavailable");
     }
 
     /** Qualified original-ACK multipart capability; generic multipart support does not imply it. */

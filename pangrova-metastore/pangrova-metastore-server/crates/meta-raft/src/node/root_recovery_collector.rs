@@ -2,7 +2,7 @@
 //! same root proposal owner. No public network submission of arbitrary proof.
 use super::RunningGroup;
 use std::{io,sync::Arc};
-use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,SnapshotArchiveAuthority,TrustedReadClock,read_deadline::ReadDeadline}};
+use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,SnapshotArchiveAuthority,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use meta_protocol::{root_genesis::{RootGenesisRecoveryAck,RootGenesisRetentionProof,RootGenesisRetentionCommand},
     receipt_archive_model::backup_proof::VerifiedBackupCoverage,storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -44,14 +44,14 @@ impl RunningGroup{
     /// Actual internal leader-only bounded renewal/role/grant staging.
     /// The service never receives raw proposal permission and each phase is
     /// independently reselected after the known original committed response.
-    pub async fn prepare_floor_maintenance(&self,credential:[u8;32],clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<bool>{
+    pub async fn prepare_floor_maintenance(&self,credential:[u8;32],clock:Arc<dyn TrustedReadClock>,window:RecoveryMaintenanceWindow,deadline:ReadDeadline)->io::Result<bool>{
         use crate::state_machine::floor_maintenance_read::{self,NextFloorMaintenance};
         use meta_protocol::snapshot_admin_role::AdminOutcome;
         loop{
             let now=clock.now()?;deadline.check(now,None).map_err(|_|err("floor maintenance deadline"))?;
             if !self.is_local_leader().await{return Err(err("floor maintenance requires current actual local leader"))}
             let pressure=self.log_read.floor_log_pressure().await?;
-            match floor_maintenance_read::next(&self.raft,credential,pressure,deadline,clock.clone()).await?{
+            match floor_maintenance_read::next(&self.raft,credential,pressure,window,deadline,clock.clone()).await?{
                 NextFloorMaintenance::NotDue=>return Ok(false),
                 NextFloorMaintenance::NoFloor|NextFloorMaintenance::Ready=>return Ok(true),
                 NextFloorMaintenance::Submit(command)=>{

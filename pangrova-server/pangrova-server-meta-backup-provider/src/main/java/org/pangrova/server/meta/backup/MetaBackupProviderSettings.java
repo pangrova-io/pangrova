@@ -23,12 +23,18 @@ import java.util.Set;
 record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId, Path processState,
         Path readinessDirectory, Path stagingDirectory, String bindHost, int port, ObjectLocation location,
         int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, Duration callCap,
+        Duration maximumInitialRetention,
         List<ObjectLocation> capturedLocations, Set<CapturedBackupReadRoutes.Scope> retentionExtensionScopes) {
     MetaBackupProviderSettings {
+        if (maximumInitialRetention == null || maximumInitialRetention.isZero()
+                || maximumInitialRetention.isNegative()) {
+            throw new IllegalArgumentException("Invalid explicit maximum initial backup retention");
+        }
         capturedLocations = List.copyOf(capturedLocations);
         retentionExtensionScopes = Set.copyOf(retentionExtensionScopes);
     }
     private static final int MAX_PORT = 65_535;
+    private static final long MAX_INITIAL_RETENTION_DAYS = 36_500;
 
     private record ConfiguredScope(org.pangrova.common.enums.StorageType provider, String sha256) {}
 
@@ -62,6 +68,12 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         }
         long callMillis = positiveLong(config, "meta.backup-provider.max-call-ms");
         if (callMillis > Duration.ofMinutes(10).toMillis()) throw new IllegalArgumentException("Invalid provider cap");
+        long retentionDays = positiveLong(config, "meta.backup-provider.max-initial-retention-days");
+        // Explicit local qualification cap for the original fixed object retention;
+        // both official SDK bucket default APIs represent duration in days/years.
+        if (retentionDays > MAX_INITIAL_RETENTION_DAYS) {
+            throw new IllegalArgumentException("Invalid maximum initial retention days");
+        }
         var location = location(config);
         if (!Sha256Digests.equalSha256(required(config, "meta.backup-provider.storage.scope-sha256"),
                 location.revisionScopeSha256())) {
@@ -71,7 +83,7 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         var extensions = retentionExtensionScopes(config, location, captured);
         return new MetaBackupProviderSettings(meta, role, processState, readiness, staging,
                 required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes, witnessBytes,
-                Duration.ofMillis(callMillis), captured, extensions);
+                Duration.ofMillis(callMillis), Duration.ofDays(retentionDays), captured, extensions);
     }
 
     private static List<String> capturedAliases(PangrovaConfiguration config) {

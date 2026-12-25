@@ -397,16 +397,16 @@ impl RunningUserHost{
     /// Run one bounded maintenance loop on the existing owner. A stop
     /// request prevents new ticks; in-flight original provider/ACK work
     /// drains before the user reverse authority or actual Raft is stopped.
-    pub fn start_floor_maintenance(&mut self,cap:Duration)->io::Result<()>{
-        if self.maintenance.is_some()||cap.is_zero(){return Err(fail("invalid duplicate root maintenance task"))}
+    pub fn start_floor_maintenance(&mut self)->io::Result<()>{
+        if self.maintenance.is_some(){return Err(fail("invalid duplicate root maintenance task"))}
         let(supervisor,credential)=self.host.recovery.as_ref().ok_or_else(||fail("actual root recovery owner not bound"))?;
         let supervisor=supervisor.clone();let credential=*credential;
         let(stop,mut stopped)=oneshot::channel();
         let task=tokio::spawn(async move{
             let mut previous=None;
             loop{
-                tokio::select!{biased;_= &mut stopped=>break,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
-                let result=supervisor.maintenance_tick(credential,cap).await;
+                tokio::select!{biased;_= &mut stopped=>break,_=tokio::time::sleep(Duration::from_millis(meta_raft::state_machine::read_deadline::RECOVERY_MAINTENANCE_POLL_MILLIS))=>{}}
+                let result=supervisor.maintenance_tick(credential).await;
                 match result{
                     Ok(())=>{previous=None;}
                     Err(e)=>{let msg=e.to_string();if previous.as_ref()!=Some(&msg){eprintln!("root maintenance held: {msg}");previous=Some(msg);}}
