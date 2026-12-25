@@ -10,7 +10,6 @@ import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.transport.client.ResultCursor;
-import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
 import org.pangrova.filesystem.api.profile.StorageLocationUri;
 
 import java.nio.charset.StandardCharsets;
@@ -30,6 +29,9 @@ import java.util.stream.Collectors;
 public final class CatalogMetadataClient {
     public static final int MAX_SCHEMA_NAMES = 4096;
     public static final int MAX_SCHEMA_BYTES = 16 * 1024 * 1024;
+    // DESCRIBE emits the exact FILE row display name proven by FileColumnDeclaration's FILE_SIGNATURE.
+    private static final String FILE_ROW_DECLARATION = "ROW(uri VARCHAR,mime_type VARCHAR,size BIGINT,checksum VARCHAR,"
+            + "created_at TIMESTAMP)";
     private static final List<CatalogMetadataPlan.Field> CATALOG = List.of(textField("catalog_name"));
     private static final List<CatalogMetadataPlan.Field> SCHEMA = List.of(textField("schema_name"));
     private static final List<CatalogMetadataPlan.Field> TABLE = List.of(textField("table_name"));
@@ -437,7 +439,7 @@ public final class CatalogMetadataClient {
         String writeDefault = row.value(3) == null ? null : string(row, 3);
         Object value = row.value(2);
         if (value == null) return new ExtendedColumnDescription(name, type, null, writeDefault);
-        if (!(value instanceof String storage) || !fileRowDeclaration(name, type)) throw CatalogMetadataPlan.invalid();
+        if (!(value instanceof String storage) || !fileRowDeclaration(type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
             case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED, writeDefault);
             case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL, writeDefault);
@@ -445,15 +447,9 @@ public final class CatalogMetadataClient {
         };
     }
 
-    private static boolean fileRowDeclaration(String name, String type) {
-        // A connector without a parameterized declaration may publish only the STRUCT family.
-        if ("STRUCT".equals(type)) return true;
-        try {
-            // ROW and MAP both use JDBC OTHER; classify only the fully parsed canonical declaration.
-            return CanonicalTypeDeclarations.describe(name, type).sqlTypeName().startsWith("ROW(");
-        } catch (IllegalArgumentException invalidDeclaration) {
-            return false;
-        }
+    private static boolean fileRowDeclaration(String type) {
+        // Preserve the existing family-only declaration; marked parameterized rows must match the FILE signature.
+        return "STRUCT".equals(type) || FILE_ROW_DECLARATION.equals(type);
     }
 
     private static String text(ResultCursor row, int index) {
