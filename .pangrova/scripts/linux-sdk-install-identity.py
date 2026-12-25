@@ -6,10 +6,74 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
+import sys
 from pathlib import Path, PurePosixPath
 
 ALLOWED = ("bin", "include", "lib", "share")
+LINK_COMPONENTS = ("lib", "include", "share")
+
+
+class HostIdentityMismatch(ValueError):
+    """A well-formed, verified foreign SDK expects different host inputs."""
+
+
+def strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate SDK identity key: {key}")
+        result[key] = value
+    return result
+
+
+def load_object(path: Path):
+    value = json.loads(path.read_text(), object_pairs_hook=strict_object)
+    if not isinstance(value, dict):
+        raise ValueError(f"invalid SDK identity object: {path}")
+    return value
+
+
+def validate_path(root: Path, name: str, components=ALLOWED, *, allow_root=False):
+    if (not isinstance(name, str) or "\x00" in name or PurePosixPath(name).is_absolute()
+            or path_name(root, root / name) != name
+            or name.split("/", 1)[0] not in components
+            or (not allow_root and len(name.split("/")) < 2)):
+        raise ValueError(f"invalid SDK identity path: {name!r}")
+
+
+def validate_identity(root: Path, name: str, value, *, phase="before", target=False):
+    if (not isinstance(value, list) or len(value) < 2 or type(value[1]) is not int
+            or not 0 <= value[1] <= 0o7777):
+        raise ValueError(f"invalid SDK identity: {name}")
+    if value[0] == "file" and len(value) == 4:
+        if (type(value[2]) is int and value[2] >= 0 and isinstance(value[3], str)
+                and re.fullmatch(r"[0-9a-f]{64}", value[3])):
+            return
+    elif target and value[0] == "directory" and len(value) == 2:
+        return
+    elif not target and value[0] == "symlink" and len(value) == (5 if phase == "after" else 3):
+        if isinstance(value[2], str) and value[2] and "\x00" not in value[2]:
+            if phase == "after":
+                validate_path(root, value[3], allow_root=True)
+                validate_identity(root, value[3], value[4], target=True)
+            return
+    raise ValueError(f"invalid SDK identity: {name}")
+
+
+def load_receipt(root: Path, receipt: Path):
+    objects = load_object(receipt)
+    if not objects:
+        raise ValueError("empty SDK installation receipt")
+    for name, identity in objects.items():
+        validate_path(root, name)
+        if not isinstance(identity, dict) or set(identity) != {"before", "after"}:
+            raise ValueError(f"invalid SDK installation receipt entry: {name}")
+        if identity["before"] is not None:
+            validate_identity(root, name, identity["before"])
+        validate_identity(root, name, identity["after"], phase="after")
+    return objects
 
 
 def path_name(root: Path, path: Path) -> str:
@@ -93,9 +157,7 @@ def delta(root: Path, before: Path, marker: Path, listing: Path, receipt: Path, 
 
 
 def verify(root: Path, receipt: Path, phase: str):
-    objects = json.loads(receipt.read_text())
-    if not objects:
-        raise ValueError("empty SDK installation receipt")
+    objects = load_receipt(root, receipt)
     for name, identity in objects.items():
         path = root / name
         if path_name(root, path) != name or PurePosixPath(name).is_absolute():
@@ -114,19 +176,33 @@ def verify(root: Path, receipt: Path, phase: str):
 
 
 def verify_unchanged(root: Path, unchanged: Path, receipt: Path):
-    expected = json.loads(unchanged.read_text())
-    changed = set(json.loads(receipt.read_text()))
+    expected = load_object(unchanged)
+    changed = set(load_receipt(root, receipt))
+    if changed.intersection(expected):
+        raise ValueError("changed and unchanged SDK identity rosters overlap")
+    for name, value in expected.items():
+        validate_path(root, name, LINK_COMPONENTS)
+        validate_identity(root, name, value)
+        for parent in (root / name).parents:
+            if parent == root:
+                break
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                raise ValueError(f"invalid unchanged SDK identity parent: {parent}")
     observed = {path_name(root, p): object_identity(p) for p in walk(root)
-                if p.relative_to(root).parts[0] in ("lib", "include", "share") and path_name(root, p) not in changed}
+                if p.relative_to(root).parts[0] in LINK_COMPONENTS and path_name(root, p) not in changed}
+    for name, value in observed.items():
+        validate_path(root, name, LINK_COMPONENTS)
+        validate_identity(root, name, value)
     if observed != expected:
         names = set(observed) ^ set(expected) or {key for key in expected if expected[key] != observed[key]}
-        raise ValueError(f"unchanged global SDK link inputs differ: {sorted(names)[0]}")
+        raise HostIdentityMismatch(f"unchanged global SDK link inputs differ: {sorted(names)[0]}")
     print(f"verified {len(expected)} unchanged global SDK link inputs")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("capture", "delta", "verify-before", "verify-after", "verify-unchanged"))
+    parser.add_argument("operation", choices=("capture", "delta", "verify-before", "verify-after", "verify-unchanged",
+                                              "check-unchanged-preactivation"))
     parser.add_argument("root", type=Path)
     parser.add_argument("file", type=Path)
     parser.add_argument("--marker", type=Path)
@@ -140,10 +216,16 @@ def main():
         if args.marker is None or args.listing is None or args.receipt is None:
             parser.error("delta requires marker, listing and receipt")
         delta(args.root, args.file, args.marker, args.listing, args.receipt, args.unchanged)
-    elif args.operation == "verify-unchanged":
+    elif args.operation in ("verify-unchanged", "check-unchanged-preactivation"):
         if args.receipt is None:
-            parser.error("verify-unchanged requires receipt")
-        verify_unchanged(args.root, args.file, args.receipt)
+            parser.error("unchanged SDK verification requires receipt")
+        try:
+            verify_unchanged(args.root, args.file, args.receipt)
+        except HostIdentityMismatch as exc:
+            if args.operation != "check-unchanged-preactivation":
+                raise
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(42) from exc
     else:
         verify(args.root, args.file, args.operation.removeprefix("verify-"))
 

@@ -147,9 +147,7 @@ validate_bundle() {
     python3 "$script_dir/validate-linux-sdk-archive.py" install "$bundle/install.tar.zst" "$global" \
         --receipt "$bundle/install-identity.json"
     python3 "$script_dir/linux-sdk-install-identity.py" verify-before "$global" "$bundle/install-identity.json"
-    python3 "$script_dir/linux-sdk-install-identity.py" verify-unchanged "$global" "$bundle/unchanged-link-inputs.json" \
-        --receipt "$bundle/install-identity.json"
-    local expected before_abi sealed_sources actual_sources
+    local expected before_abi sealed_sources actual_sources status
     expected="$(mktemp)"
     before_abi="$(mktemp)"
     sealed_sources="$(mktemp)"
@@ -168,6 +166,19 @@ validate_bundle() {
     sed -n '/^pangrova-sdk-source-roster-v1$/,$p' "$expected" > "$actual_sources"
     [[ "$(wc -l < "$sealed_sources")" -gt 1 ]] || die "Empty SDK source roster"
     diff -u "$sealed_sources" "$actual_sources" || die "SDK tracked source inputs differ"
+    # A sound but different global host roster (including pre-existing Python
+    # caches) is a foreign-host incompatibility, not a corrupt archive. Check
+    # this only after the complete source roster and exact archive preimages.
+    # The helper returns 42 solely for a valid, fully compared host roster;
+    # malformed receipts and all I/O failures remain fatal.
+    status=0
+    python3 "$script_dir/linux-sdk-install-identity.py" check-unchanged-preactivation "$global" \
+        "$bundle/unchanged-link-inputs.json" --receipt "$bundle/install-identity.json" || status=$?
+    case "$status" in
+        0) ;;
+        42) incompatible "SDK unchanged global host inputs differ before activation" ;;
+        *) die "Unable to verify unchanged global SDK identity" ;;
+    esac
     # Both snapshots are checked before extracting anything. The wrapper may
     # run the original local build only for this single typed incompatibility.
     compare_identity "$bundle/dependency-identity.txt" "$expected" "SDK dependency/toolchain identity differs"

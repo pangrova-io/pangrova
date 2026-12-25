@@ -94,12 +94,15 @@ validate_bundle
                        TEST_CURRENT=current)
 
             def check(sealed, abi, expected, corrupt=False, broken_receipt=False,
-                      broken_unchanged=False):
+                      broken_unchanged=False, unchanged_text=None, extra_receipt_key=False):
                 install_entry = {"after": identity.object_identity(install / "lib/a", install)}
                 if not broken_receipt:
                     install_entry["before"] = None
+                if extra_receipt_key:
+                    install_entry["unexpected"] = True
                 (bundle / "install-identity.json").write_text(json.dumps({"lib/a": install_entry}))
-                (bundle / "unchanged-link-inputs.json").write_text("[]" if broken_unchanged else "{}")
+                (bundle / "unchanged-link-inputs.json").write_text(
+                    unchanged_text if unchanged_text is not None else "[]" if broken_unchanged else "{}")
                 exit_marker.unlink(missing_ok=True)
                 (bundle / "dependency-identity.txt").write_text(sealed)
                 (bundle / "build-abi.txt").write_text(abi)
@@ -124,6 +127,49 @@ validate_bundle
             # A malformed unchanged receipt must also never classify as a miss.
             check(current.replace("current-host", "other-host"), "current-abi\n", 1,
                   broken_unchanged=True)
+
+            # Reproduce the actual UBSan host mismatch without silently
+            # excluding any Python bytecode from the native SDK roster.
+            cache = global_root / "lib/python3.12/dist-packages/argcomplete/__pycache__/__init__.cpython-312.pyc"
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b"producer cache")
+            cache_key = cache.relative_to(global_root).as_posix()
+            unchanged_text = json.dumps({cache_key: identity.object_identity(cache)})
+            cache.write_bytes(b"consumer cache")
+            check(current, "current-abi\n", 42, unchanged_text=unchanged_text)
+            check(current.replace(sources, "different-source"), "current-abi\n", 1,
+                  unchanged_text=unchanged_text)
+            check(current, "current-abi\n", 1, corrupt=True, unchanged_text=unchanged_text)
+            check(current, "current-abi\n", 1, extra_receipt_key=True, unchanged_text=unchanged_text)
+            check(current, "current-abi\n", 1, unchanged_text=json.dumps({cache_key: ["file", 420, 0, "invalid"]}))
+            check(current, "current-abi\n", 1, unchanged_text=json.dumps({"lib/a": identity.object_identity(cache)}))
+            check(current, "current-abi\n", 1, unchanged_text="{" + json.dumps(cache_key) + ":null," +
+                  json.dumps(cache_key) + ":null}")
+            # The strict post-activation check must remain fatal on exactly
+            # the same mismatch: no local-build path after mutation.
+            (bundle / "unchanged-link-inputs.json").write_text(unchanged_text)
+            strict = subprocess.run(["python3", str(SCRIPTS / "linux-sdk-install-identity.py"),
+                                     "verify-unchanged", str(global_root), str(bundle / "unchanged-link-inputs.json"),
+                                     "--receipt", str(bundle / "install-identity.json")], capture_output=True)
+            self.assertEqual(strict.returncode, 1)
+
+    def test_changed_receipt_rejects_bool_size_and_mode_before_host_mismatch(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for component in identity.ALLOWED:
+                (root / component).mkdir()
+            path = root / "lib/a"
+            path.write_bytes(b"x")
+            after = identity.object_identity(path)
+            receipt = root / "receipt.json"
+            for position in (1, 2):
+                malformed = after.copy()
+                malformed[position] = True
+                receipt.write_text(json.dumps({"lib/a": {"before": None, "after": malformed}}))
+                with self.assertRaises(ValueError):
+                    identity.load_receipt(root, receipt)
+            receipt.write_text(json.dumps({"lib/a": {"before": None, "after": after}}))
+            self.assertEqual(identity.load_receipt(root, receipt)["lib/a"]["after"], after)
 
     def test_prefix_has_all_roots_and_safe_soname_chain(self):
         entries = [("env.sh", "file", ""), ("native-deps", "dir", ""), ("velox", "dir", ""),
