@@ -163,14 +163,37 @@ async fn actual_explicit_fixture_openraft_storage_suite_all_47() {
     // One independently fresh actual physical group per original method, and
     // both replicas share the same logical group only in transfer_snapshot.
     let completed=Arc::new(AtomicUsize::new(0));
-    let cases=run_cases(AdaptedBuilder{actual,steps:&[],completed});
-    let bytes=std::mem::size_of_val(&cases);
-    println!("explicit fixture dispatcher future: {bytes} bytes");
-    assert!(bytes<=16*1024,"all-case dispatcher must retain only bounded boxed case state");
+    let cases=boxed_cases(AdaptedBuilder{actual,steps:&[],completed});
+    assert!(std::mem::size_of_val(&cases)<=64,"explicit case handle must remain bounded");
     cases.await;
 }
-async fn run_cases<B>(mut builder:AdaptedBuilder<B>)
+fn concrete_future_bytes<A,F:std::future::Future>(_:fn(A)->F)->usize{std::mem::size_of::<F>()}
+fn concrete_case_bytes<A,B,F:std::future::Future>(_:fn(A,B)->F)->usize{std::mem::size_of::<F>()}
+fn borrowed_future_bytes<A,F:std::future::Future>(_:&A,_:impl FnOnce(A)->F)->usize{std::mem::size_of::<F>()}
+/// Measure the actual concrete dispatcher before it is constructed. The
+/// existing 16KiB gate is on its real future, not just the boxed handle.
+#[inline(never)]
+fn boxed_cases<B>(builder:AdaptedBuilder<B>)->std::pin::Pin<Box<dyn std::future::Future<Output=()>+'static>>
+where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+'static {
+    let bytes=concrete_future_bytes(run_cases::<B>);
+    println!("explicit fixture dispatcher future: {bytes} bytes");
+    assert!(bytes<=16*1024,"all-case dispatcher must retain only bounded boxed case state");
+    eprintln!("explicit fixture dispatcher allocation");
+    Box::pin(run_cases(builder))
+}
+/// Construct the original native fixture build outside the upstream case
+/// frame; no task, setup change, extra state or alternate implementation.
+#[inline(never)]
+fn boxed_fixture_build<'a,B>(builder:&'a AdaptedBuilder<B>)
+    ->std::pin::Pin<Box<dyn std::future::Future<Output=Result<(SuiteDirectory,LogStore,FixtureState),StorageError<MetaConfig>>>+'a>>
 where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
+    let bytes=borrowed_future_bytes(&builder,AdaptedBuilder::<B>::build);
+    eprintln!("explicit fixture physical build future: {bytes} bytes");
+    Box::pin(builder.build())
+}
+#[inline(never)]
+async fn run_cases<B>(mut builder:AdaptedBuilder<B>)
+where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+'static {
     let mut errors=Vec::new();
     let mut encountered=0usize;
     macro_rules! case {($name:ident,$steps:expr)=>{
@@ -180,15 +203,24 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync 
             // Failure to provision the real fixture is itself a failure, but
             // must not prevent later original methods from being attempted.
             println!("explicit fixture begin {}",stringify!($name));
-            // Keep construction of each large upstream generic future out
-            // of the all-case dispatcher, including in unoptimized builds.
+            // Separate the original upstream future's construction from the
+            // fixture build and dispatcher stack frames, even in debug builds.
+            #[inline(never)]
+            fn original<B>(logs:LogStore,sm:FixtureState)
+                ->std::pin::Pin<Box<dyn std::future::Future<Output=io::Result<()>>>>
+            where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+'static {
+                let bytes=concrete_case_bytes(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::$name);
+                eprintln!("explicit fixture original {} future: {bytes} bytes",stringify!($name));
+                Box::pin(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::$name(logs,sm))
+            }
             #[inline(never)]
             fn invoke<B>(builder:&AdaptedBuilder<B>)
                 ->std::pin::Pin<Box<dyn std::future::Future<Output=io::Result<()>>+'_>>
-            where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
+            where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+'static {
                 Box::pin(async move {
-                    let (guard,logs,sm)=builder.build().await.map_err(ioerr)?;
-                    let result=Box::pin(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::$name(logs,sm)).await;
+                    let (guard,logs,sm)=boxed_fixture_build(builder).await.map_err(ioerr)?;
+                    eprintln!("explicit fixture physical build complete {}",stringify!($name));
+                    let result=original::<B>(logs,sm).await;
                     drop(guard);
                     result
                 })
@@ -258,6 +290,8 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync 
     fn invoke_transfer<B>(builder:&AdaptedBuilder<B>)
         ->std::pin::Pin<Box<dyn std::future::Future<Output=io::Result<()>>+'_>>
     where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
+        let bytes=borrowed_future_bytes(&builder,Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::transfer_snapshot);
+        eprintln!("explicit fixture original transfer_snapshot future: {bytes} bytes");
         Box::pin(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::transfer_snapshot(builder))
     }
     let transfer=AssertUnwindSafe(invoke_transfer(&builder)).catch_unwind().await;

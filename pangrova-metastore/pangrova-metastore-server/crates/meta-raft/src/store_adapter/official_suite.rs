@@ -400,13 +400,42 @@ mod concrete {
                 let prior=crate::codec::log_from_library(&leader.applied_state().await.unwrap().0.unwrap());
                 Some((ScopedArchiveAuthority::from_selected(&q,&current,&policy,&budget,prior).unwrap(),<[u8;32]>::from(Sha256::digest(db1.read(Family::State,&state_model::archive_retention_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()))))
             };
-            let existing=RecoveryRoleSlots::decode(&db1.read(Family::State,&meta_protocol::snapshot_admin_role::role_key(generation,&route.scope_id).unwrap()).unwrap().unwrap()).unwrap();
-            let expected=existing.ordinary.as_ref().map(|v|v.record_sha256().unwrap());
+            let role_key=meta_protocol::snapshot_admin_role::role_key(generation,&route.scope_id).unwrap();
+            let role_raw=db1.read(Family::State,&role_key).unwrap().unwrap();
+            let existing=RecoveryRoleSlots::decode(&role_raw).unwrap();
+            let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).unwrap();
+            let floor_before=db1.read(Family::State,&floor_key).unwrap().unwrap();
+            // Scope qualification preserves the original root authority in the
+            // current Ordinary cell until the first actual FloorAdvance. A
+            // nonroot ordinary role instead has its separate qualified slot.
+            let expected=if root_scope{
+                assert!(existing.ordinary.is_none()&&existing.pending.is_none());
+                let current=existing.current.as_ref().unwrap();
+                assert_eq!(current.usage,meta_protocol::scope_recovery_slots::RecoveryVersionUse::Ordinary);
+                let sha=current.record_sha256().unwrap();
+                assert_eq!(sha,execution.root.actor.scoped_role_sha256);
+                assert_eq!(current.record.actor,actor);
+                assert!(current.record.active&&current.record.expires_at>admin::t(1190));
+                Some(sha)
+            }else{existing.ordinary.as_ref().map(|v|v.record_sha256().unwrap())};
             let role_action=match &witness{None=>RoleAction::Issue{actor:actor.clone(),capabilities:INSTALL|RETENTION,expires_at:admin::t(1190)},Some((w,policy_sha))=>RoleAction::IssueScopedArchive{actor:actor.clone(),capabilities:INSTALL|RETENTION,expires_at:admin::t(1190),witness:w.clone(),expected_policy_sha256:*policy_sha}};
             let command=ScopedAdminRoleCommand::new(RoleIntent{route:route.clone(),issuer_credential:credential,expected_role:expected,deadline:admin::t(1190),action:role_action},admin::t(1010),1).unwrap();
             let states=[&leader,&*copies[0].1,&*copies[1].1];
             let reply=qualified::apply_replicated(&states,&mut entries,execution.root.next_index,TypedCommand::SnapshotArchiveAdminRole(command)).await;execution.root.next_index+=1;
-            let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256:role_sha,..},..}=reply else{panic!("actual ordinary snapshot role: {reply:?}")};
+            let role_sha=if root_scope{
+                // Correct exact CAS still cannot rotate the live recovery
+                // role before a new whole-voter floor is qualified. Preserve
+                // its identical original bytes and use its existing authority.
+                assert!(matches!(reply,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Denied,..}),"actual live original root role rotation: {reply:?}");
+                for db in [&db1,&db2,&db3]{
+                    assert_eq!(db.read(Family::State,&role_key).unwrap().as_ref(),Some(&role_raw));
+                    assert_eq!(db.read(Family::State,&floor_key).unwrap().as_ref(),Some(&floor_before));
+                }
+                expected.unwrap()
+            }else{
+                let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=reply else{panic!("actual ordinary snapshot role {:?}: {reply:?}",route.scope_id)};
+                record_sha256
+            };
             let existing=RecoveryGrantSlots::decode(&db1.read(Family::State,&meta_protocol::snapshot_install_grant::grant_key(generation,&route.scope_id,destination.node_id).unwrap()).unwrap().unwrap()).unwrap();
             let expected=existing.ordinary.as_ref().map(|v|v.record_sha256().unwrap());
             let grant_action=match &witness{None=>GrantAction::Issue{maximum_target:next_target,expires_at:admin::t(1190)},Some((w,_))=>GrantAction::IssueScopedArchive{maximum_target:next_target,expires_at:admin::t(1190),witness:w.clone()}};
