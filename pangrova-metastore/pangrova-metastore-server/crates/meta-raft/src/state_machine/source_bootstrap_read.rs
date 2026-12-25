@@ -1,7 +1,7 @@
 //! ReadIndex preparation and exact receipt resolution for the original
 //! root-admin pending source bootstrap. No public read of business state.
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
 use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_root_actor,CurrentRootActor},authority_read::{decode_scope,decode_group},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
@@ -36,7 +36,18 @@ pub(super) fn select_pending_domain(inner:&Inner,view:&ReadView<'_>,selected:&Se
  Ok(Ok((actor,archive,limits,activation)))
 }
 pub(crate) enum SourceBootstrapPrepared{New{activation:u64,observed:InstantValue,proof:Option<ArchiveAdmissionEvidence>},Known(SourceAuthorityReceipt)}
-pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapPrepared,ReadFailure>{
+/// Resolve exact selected hot/archived bootstrap operation admission. Missing
+/// or unverifiable proof for a nonempty archive is explicit unavailable, never
+/// a new operation or archive absence permission.
+fn archive_admission(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId,operation:&[u8],intent_sha256:[u8;32],
+ root:&ArchiveRoot,limits:ArchiveLimits,supplied:Option<&ArchiveAdmissionEvidence>)->io::Result<(AdmissionDecision,Option<ArchiveAdmissionEvidence>)>{
+ let evidence=if root.count==0{Some(root.empty_admission_evidence(limits).map_err(err)?)}else{supplied.cloned()};
+ let decision=meta_state_machine::decide_selected(view,selected.generation,applied.index,
+  meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation,kind:ReceiptKind::SourceAuthority,intent_sha256},
+  evidence.as_ref(),None)?;
+ Ok((decision,evidence))
+}
+pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(actor,root,limits,_)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,true,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let g=selected.generation;let op=intent.operation_id().map_err(err)?;let digest=intent.digest().map_err(err)?;
@@ -48,9 +59,16 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
    if intent.action.require_replay(&r,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
    return Ok(Ok(SourceBootstrapPrepared::Known(r)))
   }
-  // No guessing archived absence, and no new log proposed merely to reject
-  // malformed signed input or consume a reserved page/phase slot.
-  if root.count!=0{return Ok(Err(ReadFailure::Unavailable))}
+  let(decision,evidence)=archive_admission(view,&selected,applied,&op,digest,&root,limits,archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
+    if intent.action.require_replay(&r,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+    return Ok(Ok(SourceBootstrapPrepared::Known(r)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>return Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::NotAdmittedUnavailable=>return Ok(Err(ReadFailure::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>{},
+  }
   let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending witness disappeared")};
   let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(err)? else{return inner.corrupt("scope provisioning route lacks exact selected scope recovery kind")};
   let Some(raw)=view.read(Family::State,&source_scope_policy_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending policy disappeared")};
@@ -66,27 +84,41 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
    SourceBootstrapAction::VerifyComplete(evidence)=>progress.as_ref().is_some_and(|(_,p)|p.complete(&pending,&policy).unwrap_or(false))&&evidence.verify(&pending,&policy,applied,provider).is_ok()
   };
   if !valid{return Ok(Err(ReadFailure::PermissionDenied))}
-  Ok(Ok(SourceBootstrapPrepared::New{activation:actor.activation_version,observed,proof:Some(root.empty_admission_evidence(limits).map_err(err)?)}))
+  let Some(proof)=evidence else{return Ok(Err(ReadFailure::Unavailable))};
+  Ok(Ok(SourceBootstrapPrepared::New{activation:actor.activation_version,observed,proof:Some(proof)}))
  }).await?;Ok(cut.value)
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum SourceBootstrapStatus{Receipt(SourceAuthorityReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
-pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
+pub(crate) async fn resolve(root:&ActualRaft,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceBootstrapStatus,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(_,root,limits,_)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,intent.administrator_certificate,intent.administrator_revision,&intent.target_route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let operation=intent.operation_id().map_err(err)?;let digest=intent.digest().map_err(err)?;
   let key=state_model::receipt_key(selected.generation,SECURITY_SOURCE_PUBLICATION_SCOPE,&operation).map_err(err)?;
-  let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if root.count==0{SourceBootstrapStatus::KnownMissing{applied}}else{SourceBootstrapStatus::Unavailable}))};
-  let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
-  if value.operation_id().map_err(err)?!=operation||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("source bootstrap exact stored receipt key or revision mismatch")}
-  let OperationReceipt::SourceAuthority(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-  if intent.action.require_replay(&receipt,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-  Ok(Ok(SourceBootstrapStatus::Receipt(receipt)))
+  if let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?{
+   let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
+   if value.operation_id().map_err(err)?!=operation||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("source bootstrap exact stored receipt key or revision mismatch")}
+   let OperationReceipt::SourceAuthority(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
+   if intent.action.require_replay(&receipt,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+   return Ok(Ok(SourceBootstrapStatus::Receipt(receipt)))
+  }
+  if root.count==0{return Ok(Ok(SourceBootstrapStatus::KnownMissing{applied}))}
+  let(decision,_)=archive_admission(view,&selected,applied,&operation,digest,&root,limits,archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(receipt))=>{
+    if intent.action.require_replay(&receipt,&digest,intent.absolute_deadline).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+    Ok(Ok(SourceBootstrapStatus::Receipt(receipt)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceBootstrapStatus::KnownMissing{applied})),
+   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceBootstrapStatus::Unavailable)),
+  }
  }).await?;Ok(cut.value)
 }
 
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct CatalogConfigQualificationOriginal{pub route:MetaScopeRoute,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent_sha256:[u8;32],pub qualification:InstallCatalogConfigQualification}
+pub struct CatalogConfigQualificationOriginal{pub route:MetaScopeRoute,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent_sha256:[u8;32],pub qualification:InstallCatalogConfigQualification,
+ pub archive_evidence:Option<ArchiveAdmissionEvidence>}
 fn accepted_qualification(original:&CatalogConfigQualificationOriginal,actor:CurrentRootActor,activation:u64,observed:InstantValue,proof:Option<ArchiveAdmissionEvidence>)->Result<SourceAuthorityCommand,ReadFailure>{
  let transport_actor=SourceTransportActor{certificate_sha256:actor.enrollment.certificate_sha256,enrollment_revision:actor.enrollment_revision,enrollment_sha256:actor.enrollment_sha256,permanent_process_sha256:actor.permanent_process_sha256,root_route:actor.route.clone(),registry_route:actor.route};
  let command=SourceAuthorityCommand{route:original.route.clone(),operation_id:original.operation_id.clone(),absolute_deadline:original.absolute_deadline,intent:SourceIntent::QualifyCatalogConfig(original.qualification.clone()),intent_sha256:original.intent_sha256,observed_at:observed,activation_version:activation,archive_evidence:proof,transport_actor};
@@ -109,13 +141,23 @@ pub(crate) async fn prepare_qualification(root:&ActualRaft,root_route:MetaScopeR
    let OperationReceipt::SourceAuthority(r)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
    if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}return Ok(Ok(CatalogConfigPrepared::Known(r)))
   }
-  if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
+  let(decision,evidence)=archive_admission(view,&selected,applied,&cmd.operation_id,cmd.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
+    if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}
+    return Ok(Ok(CatalogConfigPrepared::Known(r)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>return Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::NotAdmittedUnavailable=>return Ok(Err(ReadFailure::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>{},
+  }
   let Some(raw)=view.read(Family::State,&source_scope_policy_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source config pending policy absent")};
   let(pr,policy)=SourceScopePolicy::decode(&raw).map_err(err)?;
   if pr>applied.index||q.verify(&policy,inner.crypto_provider()?).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   let key=catalog_config_qualification_key(g).map_err(err)?;
   if view.read(Family::State,&key).map_err(err)?.is_some(){return Ok(Err(ReadFailure::PermissionDenied))}
-  cmd.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);if cmd.validate().is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+  let Some(evidence)=evidence else{return Ok(Err(ReadFailure::Unavailable))};
+  cmd.archive_evidence=Some(evidence);if cmd.validate().is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok(CatalogConfigPrepared::New(cmd)))
  }).await?;Ok(cut.value)
 }
@@ -125,10 +167,22 @@ pub(crate) async fn resolve_qualification(root:&ActualRaft,root_route:MetaScopeR
   let(actor,archive,limits,activation)=match select_pending_domain(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,q.administrator_certificate_sha256,q.administrator_enrollment_revision,&original.route,false,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let cmd=match accepted_qualification(&original,actor,activation,observed,None){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let key=state_model::receipt_key(selected.generation,SECURITY_SOURCE_PUBLICATION_SCOPE,&cmd.operation_id).map_err(err)?;
-  let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if archive.count==0{SourceBootstrapStatus::KnownMissing{applied}}else{SourceBootstrapStatus::Unavailable}))};
-  let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
-  if value.operation_id().map_err(err)?!=cmd.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("catalog qualifier exact selected receipt mismatch")}
-  let OperationReceipt::SourceAuthority(r)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-  if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(SourceBootstrapStatus::Receipt(r)))
+  if let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?{
+   let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
+   if value.operation_id().map_err(err)?!=cmd.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("catalog qualifier exact selected receipt mismatch")}
+   let OperationReceipt::SourceAuthority(r)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
+   if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}return Ok(Ok(SourceBootstrapStatus::Receipt(r)))
+  }
+  if archive.count==0{return Ok(Ok(SourceBootstrapStatus::KnownMissing{applied}))}
+  let(decision,_)=archive_admission(view,&selected,applied,&cmd.operation_id,cmd.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
+    if !qualifier_receipt_matches(&r,&cmd){return Ok(Err(ReadFailure::PermissionDenied))}
+    Ok(Ok(SourceBootstrapStatus::Receipt(r)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceBootstrapStatus::KnownMissing{applied})),
+   AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceBootstrapStatus::Unavailable)),
+  }
  }).await?;Ok(cut.value)
 }

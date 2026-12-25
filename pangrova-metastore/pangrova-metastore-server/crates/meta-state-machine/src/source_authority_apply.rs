@@ -387,13 +387,48 @@ fn selected_session_reader(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,
  let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?else{return Ok(false)};
  Ok(super::recovery_horizon::require_current_read(&raw,applied,target,now,selected.membership.log_id)?&&!selected.exhausted)
 }
-fn original_sql_receipt(selected:&mut Selected<'_,'_>,operation:&[u8])->io::Result<Option<SourceAuthorityReceipt>>{
+fn archived_sql_receipt(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,operation:&[u8],budget:&ReceiptBudget,
+ archive_evidence:Option<&meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>)
+ ->io::Result<Option<SourceAuthorityReceipt>>{
+ use meta_protocol::receipt_archive_model::{ArchiveRoot,LookupDecision,ReceiptKind,lookup,retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
+ let g=selected.generation;let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
+ let Some(policy_raw)=selected.get(state_model::archive_retention_key(g,scope).map_err(err)?)?else{return Ok(None)};
+ let(pr,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;prior(pr,selected.previous)?;
+ if policy.scope_id!=scope{return Err(err("source archive policy scope mismatch"))}
+ let limits=policy.limits(budget).map_err(err)?;
+ let Some(root_raw)=selected.get(state_model::archive_root_key(g,scope).map_err(err)?)?else{return Ok(None)};
+ let(ar,root)=ArchiveRoot::decode(&root_raw,limits).map_err(err)?;prior(ar,selected.previous)?;
+ if root.scope_id!=scope{return Err(err("source archive root scope mismatch"))}
+ if root.count==0{return Ok(None)}
+ let Some(transfer_raw)=selected.get(state_model::archive_transfer_key(g,scope).map_err(err)?)?else{return Ok(None)};
+ let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(err)?;prior(tr,selected.previous)?;
+ transfer.require_applied(tr,selected.applied).map_err(err)?;
+ transfer.require_current_route(target).map_err(err)?;
+ root.require_original_transfer(&transfer,limits).map_err(err)?;
+ // A missing hot receipt is unavailable unless this exact selected
+ // committed root and authenticated immutable proof identify the original
+ // receipt. Invalid, stale or forged external evidence never proves absence.
+ let Some(evidence)=archive_evidence else{return Ok(None)};
+ let Ok(proof)=evidence.decode_for_policy(limits) else{return Ok(None)};
+ let Some(leaf)=proof.membership.leaf.as_ref() else{return Ok(None)};
+ if leaf.scope_id!=scope||leaf.operation_id!=operation||leaf.kind!=ReceiptKind::SourceAuthority{return Ok(None)}
+ let Ok(decision)=lookup(&root,scope,operation,ReceiptKind::SourceAuthority,leaf.intent_sha256,Some(&proof.membership),limits)else{return Ok(None)};
+ let LookupDecision::Historical(leaf)=decision else{return Ok(None)};
+ let Some(bytes)=proof.archived_receipt_bytes.as_ref() else{return Ok(None)};
+ let Ok(OperationReceipt::SourceAuthority(receipt))=leaf.verify_receipt_bytes(bytes,limits)else{return Ok(None)};
+ prior(receipt.applied_revision,selected.previous)?;
+ if receipt.operation_id!=operation{return Ok(None)}
+ Ok(Some(receipt))
+}
+fn original_sql_receipt(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,operation:&[u8],
+ archive_evidence:Option<&meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>)
+ ->io::Result<Option<SourceAuthorityReceipt>>{
  let g=selected.generation;let Some(raw)=selected.get(state_model::receipt_budget_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
  let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;prior(rev,selected.previous)?;
  let key=state_model::receipt_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE,operation).map_err(err)?;
- // Retirement of Source domain receipts is not yet qualified; missing hot
- // receipt is unavailable, never a historical absence or permission to reissue.
- let Some(raw)=selected.get_family(Family::Auxiliary,key)?else{return Ok(None)};
+ let Some(raw)=selected.get_family(Family::Auxiliary,key)?else{
+  return archived_sql_receipt(selected,target,operation,&budget,archive_evidence)
+ };
  let OperationReceipt::SourceAuthority(receipt)=state_model::decode_operation_receipt(&raw,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(err)?else{return Err(err("foreign original SQL receipt kind"))};
  prior(receipt.applied_revision,selected.previous)?;
  if receipt.operation_id!=operation{return Err(err("original SQL receipt key/body mismatch"))}
@@ -405,6 +440,7 @@ pub fn read_source_sql_session(
  view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&sql::SqlSessionReadIntent,
  transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
  membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+ archive_evidence:Option<&meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
 )->io::Result<sql::SelectedSqlSessionRead>{
  use sql::SelectedSqlSessionRead::{Observed,Unavailable};
  if intent.validate().is_err(){return Ok(Unavailable)}
@@ -422,7 +458,7 @@ pub fn read_source_sql_session(
   }
   sql::SqlSessionReadPurpose::AssignmentReceipt{operation_id}=>{
    let operation=sql::assignment_receipt_operation_id(&intent.owner,intent.session_id,operation_id).map_err(err)?;
-   let Some(receipt)=original_sql_receipt(&mut selected,&operation)?else{return Ok(Unavailable)};
+   let Some(receipt)=original_sql_receipt(&mut selected,target,&operation,archive_evidence)?else{return Ok(Unavailable)};
    let SourceOutcome::SqlSession{revision:assigned,..}=&receipt.outcome else{return Err(err("original assignment receipt outcome mismatch"))};
    let Some((row_rev,SqlSessionCell::Revision(revision)))=selected.session_record(sql::sql_revision_key(g,intent.session_id,*assigned).map_err(err)?)?else{return Ok(Unavailable)};
    sql::SqlSessionReadObservation::from_assignment(intent,&head,&revision,row_rev,&receipt,now).map_err(err)?
@@ -438,6 +474,7 @@ pub fn read_source_sql_open_receipt(
  view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&sql::SqlSessionOpenReadIntent,
  transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
  membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+ archive_evidence:Option<&meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
 )->io::Result<sql::SelectedSqlSessionRead>{
  use sql::SelectedSqlSessionRead::Unavailable;
  if intent.validate().is_err(){return Ok(Unavailable)}
@@ -448,7 +485,7 @@ pub fn read_source_sql_open_receipt(
  let Some(SqlSessionCell::Head(head))=selected.session(sql::sql_head_key(g,index.session_id).map_err(err)?)?else{return Ok(Unavailable)};
  let Some((row_rev,SqlSessionCell::Revision(revision)))=selected.session_record(sql::sql_revision_key(g,index.session_id,0).map_err(err)?)?else{return Ok(Unavailable)};
  let operation=sql::open_receipt_operation_id(&intent.owner,intent.key_sha256).map_err(err)?;
- let Some(receipt)=original_sql_receipt(&mut selected,&operation)?else{return Ok(Unavailable)};
+ let Some(receipt)=original_sql_receipt(&mut selected,target,&operation,archive_evidence)?else{return Ok(Unavailable)};
  let result=sql::SqlSessionReadObservation::from_open(intent,&index,&head,&revision,row_rev,&receipt,now).map_err(err)?;
  if selected.exhausted{return Ok(Unavailable)}Ok(result)
 }

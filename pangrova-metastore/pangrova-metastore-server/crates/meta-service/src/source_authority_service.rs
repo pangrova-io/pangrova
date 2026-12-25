@@ -16,7 +16,7 @@ fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOrigina
  let intent=SourceIntent::decode_body(tag,&body).map_err(|_|invalid("invalid canonical original source action body"))?;
  if matches!(&intent,SourceIntent::QualifyCatalogConfig(_)){return Err(invalid("pending qualifier requires dedicated source bootstrap action"))}
  let operation_id=w.operation_id;if meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(invalid("invalid original source operation identity"))}
- Ok(SourceAuthorityOriginal{route,operation_id,absolute_deadline:time(required(w.absolute_deadline,"original source deadline")?)?,intent_sha256:digest(w.intent_sha256)?,intent})
+ Ok(SourceAuthorityOriginal{route,operation_id,absolute_deadline:time(required(w.absolute_deadline,"original source deadline")?)?,intent_sha256:digest(w.intent_sha256)?,intent,archive_evidence:None})
 }
 fn wire_properties(v:meta_protocol::source_sql_session_model::SqlProperties)->Vec<wire::SourceSqlProperty>{
  use wire::source_sql_property::Value;
@@ -158,7 +158,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     i.validate().map_err(|_|invalid("exact original SQL OPEN receipt identity"))?;(OriginalSqlSessionRead::Open(i),O::OpenReceipt(v))
    },
   };
-  let result=async{let d=self.deadline(absolute)?;match self.root.read_source_sql_session(target,intent,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=self.deadline(absolute)?;match self.root.read_source_sql_session(target,intent,None,certificate,d,self.clock.clone()).await?{
    SelectedSqlSessionObservation::Rejected(reason)=>Ok(R::Rejected(wire::SourceSqlSessionRejected{reason:reason as i32})),
    SelectedSqlSessionObservation::Observed{selected:v,expires_at}=>{let a=v.value;
     Ok(R::Observation(wire::SourceSqlSessionObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(expires_at)),tenant:a.owner.tenant,principal:a.owner.principal,session_id:a.session_id.to_vec(),revision:Some(a.revision),properties:wire_properties(a.properties),expires_at:Some(wire_time(a.expires_at)),row_revision:Some(a.row_revision),purpose:Some(echo)}))
@@ -217,7 +217,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   if original.validate_selector().is_err(){return Err(invalid("invalid original task selection selector"))}
   let result=async{
    let d=self.deadline(absolute)?;
-   match self.root.register_original_source_task(route,original,certificate,d,self.clock.clone()).await?{
+   match self.root.register_original_source_task(route,original,None,certificate,d,self.clock.clone()).await?{
     TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
     TypedResponse::SourceAuthorityRejected{reason,..}=>Ok(R::Unavailable(rejected(reason))),
     TypedResponse::NotAdmitted{..}=>Ok(R::Unavailable(unavailable(4))),

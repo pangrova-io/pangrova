@@ -125,9 +125,49 @@ impl TerminalReceiptClass{fn tag(self)->u8{match self{Self::EligibleTerminal=>1,
 pub fn classify_terminal_receipt(scope:&[u8],r:&crate::state_model::OperationReceipt)->Result<TerminalReceiptClass,CodecError>{
  use crate::state_model::OperationReceipt;
  super::ReceiptKind::of(r).require_scope(scope)?;
- Ok(match r{OperationReceipt::Worker(_)=>TerminalReceiptClass::EligibleTerminal,OperationReceipt::ExecutionOwner(r) if r.is_terminal_bulk()=>TerminalReceiptClass::EligibleTerminal,_=>TerminalReceiptClass::HeldNonterminal})
+ Ok(match r{
+  OperationReceipt::Worker(_)=>TerminalReceiptClass::EligibleTerminal,
+  OperationReceipt::ExecutionOwner(r) if r.is_terminal_bulk()=>TerminalReceiptClass::EligibleTerminal,
+  OperationReceipt::SourceAuthority(r) if terminal_source_receipt(r)=>TerminalReceiptClass::EligibleTerminal,
+  _=>TerminalReceiptClass::HeldNonterminal,
+ })
 }
-pub fn terminal_archive_scope(scope:&[u8])->bool{scope==crate::worker_model::WORKER_REGISTRY_SCOPE||scope==crate::root_directory_model::EXECUTION_OWNER_SCOPE}
+/// Only completed single-Raft-apply Source outcomes without an independent
+/// unresolved external side effect may retire. In-flight stage work, task
+/// issue progress, task frame start/ack/verify progress, bootstrap pages,
+/// catalog-transfer progress and managed-format slot effects remain held hot
+/// until a future explicit original-domain retention proof exists.
+fn terminal_source_receipt(r:&crate::source_publication_model::SourceAuthorityReceipt)->bool{
+ use crate::source_publication_model::SourceOutcome as O;
+ matches!(&r.outcome,
+  O::Accepted{..}|O::RevokedInsert{..}|O::SubjectAttested{..}|O::SqlSession{..}|O::QueryFrozen{..}
+  |O::CatalogChanged{..}|O::SourceAllocated{..}|O::SourcePrepared{..}
+  |O::Qualified{..}|O::CatalogConfigQualified{..}|O::NativeProofPolicyQualified{..}
+  // Task Finish/Elect and Task Register are completed deterministic Task
+  // actions; task action 5 shares its tag with TaskFrame Reserve (a pure
+  // pre-I/O reservation commitment). Task Issue/FreezePlan and TaskFrame
+  // Start/Ack/Verify progress remain held for in-flight/UNKNOWN externals.
+  |O::TaskProgress{action:3|4|5,..})
+}
+/// Required hot retention/deadline before an eligible terminal receipt may be
+/// archived and retired. The committed policy safe_before watermark must be
+/// strictly later than this instant. Session and frozen-query receipts stay
+/// required through their committed expiry; other terminal receipts stay
+/// required through their original operation deadline.
+pub fn terminal_receipt_retain_until(receipt:&crate::state_model::OperationReceipt)->Result<InstantValue,CodecError>{
+ use crate::state_model::OperationReceipt as R;
+ let deadline=receipt.absolute_deadline()?;
+ match receipt{
+  R::SourceAuthority(v)=>match &v.outcome{
+   crate::source_publication_model::SourceOutcome::SqlSession{expires_at,..}|crate::source_publication_model::SourceOutcome::QueryFrozen{expires_at,..}=>{
+    expires_at.validate()?;Ok(deadline.max(*expires_at))
+   },
+   _=>Ok(deadline),
+  },
+  _=>Ok(deadline),
+ }
+}
+pub fn terminal_archive_scope(scope:&[u8])->bool{scope==crate::worker_model::WORKER_REGISTRY_SCOPE||scope==crate::root_directory_model::EXECUTION_OWNER_SCOPE||scope==crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct TerminalRosterCommitment{pub count:u64,pub bytes:u64,pub terminal_count:u64,pub terminal_bytes:u64,pub digest:Hash}
 pub struct TerminalHotRoster{scope:Vec<u8>,prior:PersistedLogId,budget:crate::state_model::ReceiptBudget,last:Option<Vec<u8>>,count:u64,bytes:u64,terminal_count:u64,terminal_bytes:u64,digest:Sha256}

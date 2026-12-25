@@ -78,7 +78,7 @@ impl ArchiveLeaf{
     pub fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
         valid_limits(limits)?;opaque(&self.scope_id)?;opaque(&self.operation_id)?;
         self.kind.require_scope(&self.scope_id)?;
-        if !matches!(self.kind,ReceiptKind::Worker|ReceiptKind::ExecutionOwner)||!safety::terminal_archive_scope(&self.scope_id){return Err(CodecError::Inconsistent)}
+        if !matches!(self.kind,ReceiptKind::Worker|ReceiptKind::ExecutionOwner|ReceiptKind::SourceAuthority)||!safety::terminal_archive_scope(&self.scope_id){return Err(CodecError::Inconsistent)}
         self.absolute_deadline.validate()?;
         self.object.validate(limits.max_object_bytes)?;
         if self.applied_revision==0||self.length==0||self.length>u64::try_from(storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?).map_err(|_|CodecError::Bounds)?

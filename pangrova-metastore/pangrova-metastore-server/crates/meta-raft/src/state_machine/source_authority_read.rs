@@ -4,14 +4,18 @@
 #[path="worker_execution_authority_raft.rs"]
 pub(crate) mod worker_execution_authority_raft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
 use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct SourceAuthorityOriginal{pub route:MetaScopeRoute,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent_sha256:[u8;32],pub intent:SourceIntent}
+pub struct SourceAuthorityOriginal{pub route:MetaScopeRoute,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent_sha256:[u8;32],pub intent:SourceIntent,
+ /// Exact caller/provider-admitted immutable archive evidence. Absent evidence
+ /// is fail-closed when the selected archive root is nonempty; it never grants
+ /// absence, permission or a new operation.
+ pub archive_evidence:Option<ArchiveAdmissionEvidence>}
 fn selected_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,scope:&[u8])->io::Result<Result<(MetaScopeRoute,u64),ReadFailure>>{
  let Some(directory)=decode_scope(inner,view,selected,scope,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
  let route=directory.binding().map_err(err)?;
@@ -87,13 +91,35 @@ fn known_receipt(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:Pers
  Ok(Ok(Some(receipt)))
 }
 pub(crate) enum SourceAuthorityPrepared{Known(SourceAuthorityReceipt),New(SourceAuthorityCommand)}
+/// Resolve exact hot/archived operation admission under one pinned selected
+/// view. An empty committed archive yields its canonical empty admission
+/// evidence; a nonempty archive requires supplied exact proof. Missing or
+/// unverifiable proof is explicit not-admitted-unavailable, never a new op.
+fn resolve_archive_admission(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId,operation:&[u8],intent_sha256:[u8;32],
+ archive:&ArchiveRoot,limits:ArchiveLimits,supplied:Option<&ArchiveAdmissionEvidence>)->io::Result<(AdmissionDecision,Option<ArchiveAdmissionEvidence>)>{
+ let evidence=if archive.count==0{Some(archive.empty_admission_evidence(limits).map_err(err)?)}else{supplied.cloned()};
+ let decision=meta_state_machine::decide_selected(view,selected.generation,applied.index,
+  meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation,kind:ReceiptKind::SourceAuthority,intent_sha256},
+  evidence.as_ref(),None)?;
+ Ok((decision,evidence))
+}
 pub(crate) async fn prepare(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityPrepared,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(mut command,archive,limits)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{Ok(Some(r))=>return Ok(Ok(SourceAuthorityPrepared::Known(r))),Ok(None)=>(),Err(e)=>return Ok(Err(e))}
+  let(decision,evidence)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
+    if r.intent_sha256!=command.intent_sha256||r.absolute_deadline!=command.absolute_deadline||command.intent.require_outcome(&r.outcome).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+    return Ok(Ok(SourceAuthorityPrepared::Known(r)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>return Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::NotAdmittedUnavailable=>return Ok(Err(ReadFailure::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>{},
+  }
   if !meta_state_machine::source_custody_completion(&command.intent){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
-  if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
-  command.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);
+  let Some(evidence)=evidence else{return Ok(Err(ReadFailure::Unavailable))};
+  command.archive_evidence=Some(evidence);
   if command.validate().is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok(SourceAuthorityPrepared::New(command)))
  }).await?;Ok(cut.value)
@@ -103,7 +129,7 @@ pub(crate) async fn prepare(root:&ActualRaft,original:SourceAuthorityOriginal,ce
 /// command path. The raw canonical request/seal/write-binding are verified
 /// against current selected source/ACL/catalog/admission/worker/qualification
 /// state before the deterministic Register action is submitted.
-pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:MetaScopeRoute,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityPrepared,ReadFailure>{
+pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:MetaScopeRoute,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityPrepared,ReadFailure>{
  let absolute=deadline.absolute;
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
@@ -138,9 +164,19 @@ pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:Me
   if !meta_state_machine::qualify_source_transport(view,g,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{
    return Ok(Err(ReadFailure::PermissionDenied))
   }
+  let(decision,evidence)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,archive_evidence.as_ref())?;
+  match decision{
+   AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(receipt))=>{
+    if !matches!(receipt.outcome,SourceOutcome::TaskProgress{action:5,..})||receipt.absolute_deadline!=absolute{return Ok(Err(ReadFailure::PermissionDenied))}
+    return Ok(Ok(SourceAuthorityPrepared::Known(receipt)))
+   },
+   AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>return Ok(Err(ReadFailure::PermissionDenied)),
+   AdmissionDecision::NotAdmittedUnavailable=>return Ok(Err(ReadFailure::Unavailable)),
+   AdmissionDecision::ProvenNewOperation=>{},
+  }
   if !meta_state_machine::source_custody_completion(&command.intent){if let Err(e)=super::authority_read::require_live_ordinary_floor(inner,view,observed)?{return Ok(Err(e))}}
-  if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
-  command.archive_evidence=Some(archive.empty_admission_evidence(limits).map_err(err)?);
+  let Some(evidence)=evidence else{return Ok(Err(ReadFailure::Unavailable))};
+  command.archive_evidence=Some(evidence);
   if command.validate().is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok(SourceAuthorityPrepared::New(command)))
  }).await?;Ok(cut.value)
@@ -151,7 +187,19 @@ pub(crate) async fn resolve(root:&ActualRaft,original:SourceAuthorityOriginal,ce
   let(command,archive,limits)=match select(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   match known_receipt(inner,view,selected,applied,&command,limits)?{
    Ok(Some(r))=>Ok(Ok(SourceAuthorityStatus::Receipt(r))),
-   Ok(None)=>Ok(Ok(if archive.count==0{SourceAuthorityStatus::KnownMissing{applied,observed}}else{SourceAuthorityStatus::Unavailable})),
+   Ok(None)=>{
+    if archive.count==0{return Ok(Ok(SourceAuthorityStatus::KnownMissing{applied,observed}))}
+    let(decision,_)=resolve_archive_admission(view,&selected,applied,&command.operation_id,command.intent_sha256,&archive,limits,original.archive_evidence.as_ref())?;
+    match decision{
+     AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>{
+      if r.intent_sha256!=command.intent_sha256||r.absolute_deadline!=command.absolute_deadline||command.intent.require_outcome(&r.outcome).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+      Ok(Ok(SourceAuthorityStatus::Receipt(r)))
+     },
+     AdmissionDecision::ExactReplay(_)|AdmissionDecision::Conflict=>Ok(Err(ReadFailure::PermissionDenied)),
+     AdmissionDecision::ProvenNewOperation=>Ok(Ok(SourceAuthorityStatus::KnownMissing{applied,observed})),
+     AdmissionDecision::NotAdmittedUnavailable=>Ok(Ok(SourceAuthorityStatus::Unavailable)),
+    }
+   },
    Err(e)=>Ok(Err(e))}
  }).await?;Ok(cut.value)
 }
@@ -196,14 +244,14 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
  Observed{selected:SourceSelectedObservation<meta_protocol::source_sql_session_model::SqlSessionReadObservation>,expires_at:InstantValue},
  Rejected(meta_protocol::source_sql_session_model::SqlSessionRejection),
 }
-pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
+pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
  use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let(route,_,actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let membership=crate::codec::stored_from_library(&selected.applied.1);
   let result=match &intent{
-   OriginalSqlSessionRead::Known(i)=>meta_state_machine::read_source_sql_session(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?,
-   OriginalSqlSessionRead::Open(i)=>meta_state_machine::read_source_sql_open_receipt(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?,
+   OriginalSqlSessionRead::Known(i)=>meta_state_machine::read_source_sql_session(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?,archive_evidence.as_ref())?,
+   OriginalSqlSessionRead::Open(i)=>meta_state_machine::read_source_sql_open_receipt(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?,archive_evidence.as_ref())?,
   };
   match result{
    SelectedSqlSessionRead::Observed(value)=>{

@@ -201,6 +201,7 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
   ||leaf.absolute_deadline>=policy.safe_before{return Err(CodecError::Inconsistent)}
  let actual=leaf.verify_receipt_bytes(exact_hot_receipt,limits)?;
  if super::safety::classify_terminal_receipt(&policy.scope_id,&actual)?!=super::safety::TerminalReceiptClass::EligibleTerminal{return Err(CodecError::Inconsistent)}
+ if super::safety::terminal_receipt_retain_until(&actual)?>=policy.safe_before{return Err(CodecError::Inconsistent)}
 
  // Pure exact byte parity with the physically verified original chunk.
  // A leaf/range digest alone cannot prove the actual original provider body.

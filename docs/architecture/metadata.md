@@ -46,6 +46,25 @@ machine, snapshot/restart and live production-listener tests, including
 coordinator replacement with an unchanged scope fence and a real mounted
 TaskWindow RPC service.
 
+The Rust MetaServer's S19 terminal receipt archive also admits the Source
+publication scope. Only completed single-Raft-apply Source outcomes are
+eligible for retirement (SQL session open/assignment/close, source
+accept/prepare/revoke/subject/catalog/qualification receipts and unambiguous
+completed task actions); in-flight stage progress, task issue progress, task
+frame start/ack/verify progress and managed-format slot effects stay held hot. Retirement requires an exact committed retention policy/watermark
+covering the receipt's original deadline and, for session and frozen-query
+receipts, its committed expiry, together with matching scoped archive
+authority and provider transfer, root CAS and authoritative actor checks. SQL
+session and source bootstrap read/preflight paths accept exact archive
+admission evidence against the committed immutable root; exact historical
+receipts or observations are returned only after root commitment, proof path,
+leaf identity/digest and original receipt revision verify. Missing, stale,
+forged or unverified proof fails closed as unavailable/UNKNOWN and is never
+absence, permission to reissue or a new operation. Wire-level remote provider
+admission of SourceAuthority cold receipts is not yet part of the existing
+backup provider admission purposes; callers without exact supplied evidence
+remain unavailable when the Source archive root is nonempty.
+
 
 The historical generic object-dependency graph (metadata relation service,
 catalog dependency store, and optional maintenance lineage adapter) has been

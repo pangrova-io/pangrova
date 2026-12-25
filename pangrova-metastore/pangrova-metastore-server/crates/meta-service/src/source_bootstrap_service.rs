@@ -18,7 +18,7 @@ fn decode(w:wire::SourceBootstrapMutationRequest)->Result<(MetaScopeRoute,Source
 fn decode_qualification(w:wire::InstallCatalogConfigQualificationRequest)->Result<(MetaScopeRoute,CatalogConfigQualificationOriginal),Status>{
  let root=route(required(w.root_route,"root route")?)?;let target=route(required(w.target_route,"pending source route")?)?;
  let intent=InstallCatalogConfigQualification{scope_policy_sha256:hash(w.scope_policy_sha256)?,administrator_certificate_sha256:hash(w.original_admin_certificate_sha256)?,administrator_enrollment_revision:required(w.original_admin_enrollment_revision,"original admin revision")?,evidence:SignedOriginalReleaseRole{signer_key:hash(w.signer_public_key)?,body:w.canonical_original_acceptance,signature:w.detached_signature.try_into().map_err(|_|invalid("exact detached signature"))?}};
- let original=CatalogConfigQualificationOriginal{route:target,operation_id:w.operation_id,absolute_deadline:time(required(w.absolute_deadline,"original qualification deadline")?)?,qualification:intent,intent_sha256:hash(w.intent_sha256)?};
+ let original=CatalogConfigQualificationOriginal{route:target,operation_id:w.operation_id,absolute_deadline:time(required(w.absolute_deadline,"original qualification deadline")?)?,qualification:intent,intent_sha256:hash(w.intent_sha256)?,archive_evidence:None};
  if meta_protocol::state_model::receipt_key(1,&original.route.scope_id,&original.operation_id).is_err(){return Err(invalid("invalid qualifier operation identity"))}Ok((root,original))
 }
 fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceBootstrapMutationReceipt,ReadFailure>{
@@ -63,7 +63,7 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   let certificate=certificate(&request)?;let permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source bootstrap admission"))?;
   let(root,intent)=decode(request.into_inner())?;
   let result=async{let d=self.deadline(intent.absolute_deadline)?;
-   match self.root.mutate_source_bootstrap(root,intent,certificate,d,self.clock.clone()).await?{
+   match self.root.mutate_source_bootstrap(root,intent,None,certificate,d,self.clock.clone()).await?{
     TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
     TypedResponse::RootActorRejected{reason,..}=>Ok(R::Unavailable(unavailable(match reason{RootActorRejection::PermissionDenied=>3,RootActorRejection::StaleRoute=>2,RootActorRejection::ClockRegression=>8,RootActorRejection::Conflict=>5,RootActorRejection::Capacity=>6}))),
     TypedResponse::NotAdmitted{..}=>Ok(R::Unavailable(unavailable(6))),
@@ -77,7 +77,7 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent source status deadline")?)?;
   let(root,intent)=decode(required(w.original,"exact original source bootstrap intent")?)?;
   let operation_id=intent.operation_id().map_err(|_|invalid("source operation identity"))?;let intent_sha256=intent.digest().map_err(|_|invalid("source operation digest"))?.to_vec();
-  let result=async{let d=self.deadline(absolute)?;match self.root.resolve_source_bootstrap(root,intent,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=self.deadline(absolute)?;match self.root.resolve_source_bootstrap(root,intent,None,certificate,d,self.clock.clone()).await?{
    SourceBootstrapStatus::Receipt(r)=>Ok(R::Receipt(receipt(r)?)),
    SourceBootstrapStatus::KnownMissing{applied}=>Ok(R::Missing(wire::RootRecoveryOperationMissing{operation_id,intent_sha256,applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)})})),
    SourceBootstrapStatus::Unavailable=>Ok(R::Unavailable(unavailable(7)))}}

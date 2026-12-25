@@ -305,7 +305,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
     let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
     let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
     let original=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
-    if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||original.applied_revision().map_err(ioerr)?>policy.safe_through_revision||original.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
+    if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||original.applied_revision().map_err(ioerr)?>policy.safe_through_revision||original.absolute_deadline().map_err(ioerr)?>=policy.safe_before||meta_protocol::receipt_archive_model::safety::terminal_receipt_retain_until(&original).map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
     let a=anchor.as_ref().ok_or_else(||err("archive recovery missing current anchor"))?;
     let selected_transfer=if active.actor==actor{transfer.clone()}else{
      if require_current_archive_maintenance(view,generation,&route,&active.actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?.is_none(){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
@@ -368,7 +368,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
    if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))}
    let key=state_model::receipt_key(generation,scope,&operation_id).map_err(ioerr)?;let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
    let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&r).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
-   if rr>policy.safe_through_revision||r.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
+   if rr>policy.safe_through_revision||r.absolute_deadline().map_err(ioerr)?>=policy.safe_before||meta_protocol::receipt_archive_model::safety::terminal_receipt_retain_until(&r).map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
    let n=transfer.begin(&route,actor,anchor.as_ref().ok_or_else(||err("archive begin missing selected anchor"))?,clock,&root,&raw,target,applied,limits);hot=Some((key,raw));n
   }
   ArchiveAction::ClaimRecovery{sequence:s} if exact_active(s)=>transfer.claim_recovery(actor,anchor.as_ref().ok_or_else(||err("archive recovery missing selected anchor"))?,clock,limits.max_object_bytes),

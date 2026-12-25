@@ -65,11 +65,11 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  let Some(receipt_raw)=view.read(Family::Auxiliary,&receipt_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(HotReceiptUnknown))};
  let actual=decode_operation_receipt(&receipt_raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
  prior(actual.applied_revision().map_err(ioerr)?,previous)?;
- if !matches!(&actual,meta_protocol::state_model::OperationReceipt::Worker(_))&&!matches!(&actual,meta_protocol::state_model::OperationReceipt::ExecutionOwner(v) if v.is_terminal_bulk()){return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
+ if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&actual).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
  if actual.operation_id().map_err(ioerr)?!=command.leaf.operation_id||actual.encode(limits.max_receipt_payload).map_err(ioerr)?!=receipt_raw{return Err(err("hot receipt canonical key/body mismatch"))}
  let actual_bytes=operation_receipt_storage_bytes(scope,&actual,limits.max_receipt_payload).map_err(ioerr)?;
  if actual_bytes!=u64::try_from(receipt_key.len().checked_add(receipt_raw.len()).ok_or_else(||err("hot receipt byte overflow"))?).map_err(ioerr)?||budget.used_count==0||budget.used_bytes<actual_bytes{return Err(err("hot receipt committed occupancy mismatch"))}
- if actual.applied_revision().map_err(ioerr)?>policy.safe_through_revision||actual.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
+ if actual.applied_revision().map_err(ioerr)?>policy.safe_through_revision||actual.absolute_deadline().map_err(ioerr)?>=policy.safe_before||meta_protocol::receipt_archive_model::safety::terminal_receipt_retain_until(&actual).map_err(ioerr)?>=policy.safe_before{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
  if command.actor.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let anchor_key=state_model::anchor_key(generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,&command.actor.actor.execution_id).map_err(ioerr)?;
  let Some(anchor_raw)=view.read(Family::State,&anchor_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
