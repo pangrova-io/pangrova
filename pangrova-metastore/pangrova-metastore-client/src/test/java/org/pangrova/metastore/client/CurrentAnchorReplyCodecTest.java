@@ -116,17 +116,17 @@ final class CurrentAnchorReplyCodecTest {
     }
 
     @Test
-    void unknownAndDuplicateRawFramesRejectedBeforeConversion() {
-        byte[] canonical = ReadCurrentExecutionAnchorResponse.newBuilder()
+    void standardUnknownAndRepeatedFramesAreBoundedBeforeConversion() {
+        byte[] wire = ReadCurrentExecutionAnchorResponse.newBuilder()
                 .setObservation(observation().setAbsent(CurrentAnchorAbsent.getDefaultInstance())).build().toByteArray();
-        byte[] unknown = Arrays.copyOf(canonical, canonical.length + 3);
-        unknown[canonical.length] = (byte) 0xa0;
-        unknown[canonical.length + 1] = 6;
-        unknown[canonical.length + 2] = 1;
-        assertThrows(IllegalArgumentException.class, () -> CurrentAnchorReplyCodec.parseCanonical(unknown));
-        byte[] duplicate = Arrays.copyOf(canonical, canonical.length * 2);
-        System.arraycopy(canonical, 0, duplicate, canonical.length, canonical.length);
-        assertThrows(IllegalArgumentException.class, () -> CurrentAnchorReplyCodec.parseCanonical(duplicate));
+        byte[] unknown = Arrays.copyOf(wire, wire.length + 3);
+        unknown[wire.length] = (byte) 0xa0;
+        unknown[wire.length + 1] = 6;
+        unknown[wire.length + 2] = 1;
+        assertTrue(CurrentAnchorReplyCodec.parseCanonical(unknown).hasObservation());
+        byte[] repeatedMessageField = Arrays.copyOf(wire, wire.length * 2);
+        System.arraycopy(wire, 0, repeatedMessageField, wire.length, wire.length);
+        assertTrue(CurrentAnchorReplyCodec.parseCanonical(repeatedMessageField).hasObservation());
         assertThrows(IllegalArgumentException.class, () -> CurrentAnchorReplyCodec.parseCanonical(new byte[16385]));
     }
 

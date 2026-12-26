@@ -1,5 +1,12 @@
-//! The single strict Protobuf wire decoder, before generated object admission.
-//! gRPC transport must also enforce matching full message-size limit.
+//! Bounded Protobuf transport codec for generated Meta v1 RPCs.
+//!
+//! The transport accepts standard protobuf encodings: arbitrary field order,
+//! unknown fields, and interleaved `oneof` layouts from Java or Prost all decode
+//! to the same generated message. This codec enforces only the shared wire-size
+//! bound and rejects malformed frames; canonical byte equality is no longer
+//! enforced at the transport. Canonical bytes for signed or persisted intents
+//! remain enforced at the application boundaries where those contracts apply.
+//! gRPC transport must also enforce a matching full message-size limit.
 #[cfg(test)]
 use prost::bytes::BufMut;
 use prost::{bytes::Buf, Message};
@@ -8,14 +15,18 @@ use tonic::{
     codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder},
     Status,
 };
+/// Full-message wire bound shared by Meta v1 transport and callers' frame limits.
 pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded standard-protobuf codec for one generated unary or streaming message pair.
 pub struct CanonicalCodec<E, D>(PhantomData<(E, D)>);
 impl<E, D> Default for CanonicalCodec<E, D> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
+/// Encodes generated messages after enforcing [`MAX_WIRE_BYTES`].
 pub struct CanonicalEncoder<E>(PhantomData<E>);
+/// Decodes any valid protobuf encoding after enforcing [`MAX_WIRE_BYTES`].
 pub struct CanonicalDecoder<D>(PhantomData<D>);
 impl<E, D> Codec for CanonicalCodec<E, D>
 where
@@ -33,33 +44,42 @@ where
         CanonicalDecoder(PhantomData)
     }
 }
+
+fn check_wire_bound(len: usize) -> Result<(), Status> {
+    if len > MAX_WIRE_BYTES {
+        return Err(Status::resource_exhausted("Meta wire bound"));
+    }
+    Ok(())
+}
+
+pub(super) fn encode_frame<E: Message>(
+    item: &E,
+    dst: &mut impl prost::bytes::BufMut,
+) -> Result<(), Status> {
+    check_wire_bound(item.encoded_len())?;
+    item.encode(dst)
+        .map_err(|_| Status::internal("Meta canonical encoding"))
+}
+
+pub(super) fn decode_frame<D: Message + Default>(wire: &[u8]) -> Result<D, Status> {
+    check_wire_bound(wire.len())?;
+    D::decode(wire).map_err(|_| Status::invalid_argument("malformed Meta wire"))
+}
+
 impl<E: Message> Encoder for CanonicalEncoder<E> {
     type Item = E;
     type Error = Status;
     fn encode(&mut self, item: E, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        if item.encoded_len() > MAX_WIRE_BYTES {
-            return Err(Status::resource_exhausted("Meta wire bound"));
-        }
-        item.encode(dst)
-            .map_err(|_| Status::internal("Meta canonical encoding"))
+        encode_frame(&item, dst)
     }
 }
 impl<D: Message + Default> Decoder for CanonicalDecoder<D> {
     type Item = D;
     type Error = Status;
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<D>, Status> {
-        if src.remaining() > MAX_WIRE_BYTES {
-            return Err(Status::resource_exhausted("Meta wire bound"));
-        }
+        check_wire_bound(src.remaining())?;
         let wire = src.copy_to_bytes(src.remaining());
-        let message =
-            D::decode(wire.clone()).map_err(|_| Status::invalid_argument("malformed Meta wire"))?;
-        // Prost discards unknown fields and merges duplicate singular/oneof fields;
-        // compare before handing the decoded object to any handler.
-        if message.encode_to_vec().as_slice() != wire.as_ref() {
-            return Err(Status::invalid_argument("noncanonical Meta wire"));
-        }
-        Ok(Some(message))
+        decode_frame(&wire).map(Some)
     }
 }
 /// Test and adversarial client only: raw bytes are sent without normalization.

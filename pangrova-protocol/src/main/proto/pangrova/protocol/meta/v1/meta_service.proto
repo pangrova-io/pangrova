@@ -2090,6 +2090,7 @@ message SourceAuthorityMutationRequest {
   bytes operation_id = 2;
   AnchorInstant absolute_deadline = 3;
   bytes intent_sha256 = 4;
+  reserved 5 to 9;
   oneof action {
     SourceAcceptOperationIntent accept = 10;
     SourceRevokeOperationIntent revoke = 11;
@@ -2242,6 +2243,7 @@ message SourceAuthorityMutationReceipt {
   bytes intent_sha256 = 2;
   AnchorInstant original_deadline = 3;
   optional uint64 applied_revision = 4;
+  reserved 5 to 9;
   oneof outcome {
     SourceAcceptedOutcome accepted = 10;
     SourceRevokedInsertOutcome revoked_insert = 11;
@@ -2659,6 +2661,7 @@ message QueryJournalMutationRequest {
   bytes operation_id = 2;
   AnchorInstant absolute_deadline = 3;
   bytes intent_sha256 = 4;
+  reserved 5 to 9;
   oneof action {
     JournalQualifyProviderIntent qualify_provider = 10;
     JournalReserveIntent reserve = 11;
@@ -2688,6 +2691,7 @@ message QueryJournalMutationReceipt {
   bytes intent_sha256 = 2;
   AnchorInstant original_deadline = 3;
   optional uint64 applied_revision = 4;
+  reserved 5 to 9;
   oneof outcome {
     QueryJournalQualifiedOutcome qualified = 10;
     QueryJournalProgressOutcome progress = 11;
@@ -3043,6 +3047,7 @@ message TaskWindowMutationRequest {
   CoordinatorProcessFence owner = 6;
   AnchorInstant absolute_deadline = 7;
   bytes intent_sha256 = 8;
+  reserved 9;
   oneof action {
     TaskWindowOpenAction open = 10;
     TaskWindowReserveAction reserve = 11;
@@ -3136,6 +3141,7 @@ message TaskWindowMutationReceipt {
   optional bool released = 12;
   optional uint64 credits_used = 13;
   optional uint32 slots_reserved = 14;
+  reserved 15 to 19;
   oneof outcome {
     TaskWindowOpenedOutcome opened = 20;
     TaskWindowReservedOutcome reserved = 21;
@@ -3258,6 +3264,7 @@ message ReadTaskWindowResponse {
 message ReadFileRegistryRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
+  reserved 3 to 9;
   oneof query {
     FileRegistryFileSpaceById file_space_by_id = 10;
     FileRegistryFileSpaceByName file_space_by_name = 11;

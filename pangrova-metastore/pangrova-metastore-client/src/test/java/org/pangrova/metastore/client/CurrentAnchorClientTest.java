@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CurrentAnchorClientTest {
     @Test
-    void actualGrpcCanonicalResponseOnlyAndDeadline() throws Exception {
+    void actualGrpcBoundedResponseAndDeadline() throws Exception {
         String name = InProcessServerBuilder.generateName();
         var generated = ExecutionOwnerServiceGrpc.getReadCurrentExecutionAnchorMethod();
         var raw = generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<byte[]>() {
@@ -46,7 +46,8 @@ final class CurrentAnchorClientTest {
                 }
             }
         }).build();
-        AtomicBoolean corrupt = new AtomicBoolean();
+        AtomicBoolean unknown = new AtomicBoolean();
+        AtomicBoolean malformed = new AtomicBoolean();
         AtomicBoolean late = new AtomicBoolean();
         var service = ServerServiceDefinition.builder(ExecutionOwnerServiceGrpc.SERVICE_NAME)
                 .addMethod(raw, ServerCalls.asyncUnaryCall((request, observer) -> {
@@ -66,12 +67,15 @@ final class CurrentAnchorClientTest {
                                     .setObservedAt(AnchorInstant.newBuilder().setEpochSecond(now.getEpochSecond())
                                             .setNano(now.getNano()))
                                     .setAbsent(CurrentAnchorAbsent.getDefaultInstance())).build().toByteArray();
-                    if (corrupt.get()) {
+                    if (unknown.get()) {
                         byte[] changed = Arrays.copyOf(response, response.length + 3);
                         changed[response.length] = (byte) 0xa0;
                         changed[response.length + 1] = 6;
                         changed[response.length + 2] = 1;
                         response = changed;
+                    }
+                    if (malformed.get()) {
+                        response = new byte[] {0x08};
                     }
                     observer.onNext(response);
                     observer.onCompleted();
@@ -82,10 +86,13 @@ final class CurrentAnchorClientTest {
             var client = new CurrentAnchorClient(channel);
             var route = new MetaRoute(new byte[] {1}, new byte[] {2}, new byte[] {3}, 1, 1, 1);
             assertTrue(client.read(route, "query", Instant.now().plusSeconds(2), OptionalLong.of(2)).isEmpty());
-            corrupt.set(true);
+            unknown.set(true);
+            assertTrue(client.read(route, "query", Instant.now().plusSeconds(2), OptionalLong.of(2)).isEmpty());
+            unknown.set(false);
+            malformed.set(true);
             assertThrows(RuntimeException.class, () ->
                     client.read(route, "query", Instant.now().plusSeconds(2), OptionalLong.of(2)));
-            corrupt.set(false);
+            malformed.set(false);
             late.set(true);
             assertThrows(RuntimeException.class, () ->
                     client.read(route, "query", Instant.now().plusMillis(10), OptionalLong.of(2)));

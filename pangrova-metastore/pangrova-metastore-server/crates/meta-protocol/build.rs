@@ -103,10 +103,12 @@ fn generate_meta_rpc() {
     for path in &files {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Meta protocol generated output"));
     tonic_prost_build::configure()
         .codec_path("crate::rpc::canonical_codec::CanonicalCodec")
         .build_server(true)
         .build_client(true)
+        .file_descriptor_set_path(out.join("meta-v1.descriptor"))
         .compile_protos(&files, &[root])
         .expect("generate sole canonical Meta v1 RPC");
 }

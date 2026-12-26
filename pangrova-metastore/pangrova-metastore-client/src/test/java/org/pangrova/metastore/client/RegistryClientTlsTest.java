@@ -687,9 +687,7 @@ final class RegistryClientTlsTest {
     @Test void registrationAndHardLeaseUseSeparateBoundedMethodsOnSameAuthenticatedChannel() throws Exception {
         try (var f = new Fixture()) {
             var request = f.client.prepareWorkerMutation(ROUTE, draft(42));
-            var field = MetaClient.class.getDeclaredField("channel");
-            field.setAccessible(true);
-            var raw = WorkerRegistryServiceGrpc.newBlockingStub((io.grpc.Channel) field.get(f.client))
+            var raw = WorkerRegistryServiceGrpc.newBlockingStub(f.client.channel())
                     .withDeadlineAfter(4, TimeUnit.SECONDS);
             assertEquals(Status.Code.INVALID_ARGUMENT,
                     assertThrows(StatusRuntimeException.class, () -> raw.mutateWorker(request)).getStatus().getCode());
@@ -1598,7 +1596,7 @@ final class RegistryClientTlsTest {
         }
     }
 
-    @Test void strictSoftTelemetryWireCanonicalRejectAndBounds() {
+    @Test void softTelemetryStandardWireEvolutionAndCodecBounds() {
         var sample = WorkerSoftTelemetry.newBuilder()
                 .setMemoryPressure(org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
                 .setCpuUtilization(0.25).setInFlightTaskCount(2).setAvailableMemoryBytes(4096)
@@ -1607,14 +1605,19 @@ final class RegistryClientTlsTest {
                         .setMemoryBytes(128).setActiveQueries(1))
                 .setSampleSequence(1).build();
         WorkerSoftTelemetryCodec.requireSample(sample);
-        // Duplicate scalar field is not canonical even if protobuf could merge it.
+        // Standard protobuf evolution: duplicate singular fields last-win and unknown fields are tolerated.
         byte[] duplicate = new byte[]{0x38, 1, 0x38, 2};
-        assertThrows(IllegalArgumentException.class,
-                () -> MetaWireCodec.parseCanonical(duplicate, WorkerSoftTelemetry.parser(), 1024));
-        // Unknown field is rejected by the strict canonical boundary.
+        assertEquals(2, MetaWireCodec.parseCanonical(duplicate, WorkerSoftTelemetry.parser(), 1024)
+                .getSampleSequence());
         byte[] unknown = new byte[]{0x78, 1};
+        var evolved = MetaWireCodec.parseCanonical(unknown, WorkerSoftTelemetry.parser(), 1024);
+        assertEquals(0, evolved.getSampleSequence());
+        assertThrows(IllegalArgumentException.class, () -> MetaWireCodec.requireKnown(evolved));
+        // Malformed or oversized frames still fail the bounded transport.
         assertThrows(IllegalArgumentException.class,
-                () -> MetaWireCodec.parseCanonical(unknown, WorkerSoftTelemetry.parser(), 1024));
+                () -> MetaWireCodec.parseCanonical(new byte[]{0x08}, WorkerSoftTelemetry.parser(), 1024));
+        assertThrows(IllegalArgumentException.class,
+                () -> MetaWireCodec.parseCanonical(new byte[1025], WorkerSoftTelemetry.parser(), 1024));
         for (WorkerSoftTelemetry bad : java.util.List.of(
                 sample.toBuilder().setSampleSequence(0).build(),
                 sample.toBuilder().setCpuUtilization(Double.NaN).build(),

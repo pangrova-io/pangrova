@@ -16,10 +16,9 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.List;
 
-/** Strict conversion and bounded canonical parsing for generated Meta messages. */
+/** Conversion and bounded standard-protobuf parsing for generated Meta messages. */
 @org.pangrova.common.api.annotation.Internal
 public final class MetaWireCodec {
     private static final int NANOS_PER_SECOND = 1_000_000_000;
@@ -76,22 +75,20 @@ public final class MetaWireCodec {
         return epoch > 0 || epoch == 0 && Long.compareUnsigned(node, priorNode) >= 0;
     }
 
-    /** Parses a bounded frame and verifies its exact canonical encoding before returning the message. */
+    /**
+     * Parses a bounded protobuf frame with standard protobuf semantics.
+     * Unknown fields and arbitrary field order are accepted; only malformed or oversized frames are rejected.
+     */
     public static <T extends Message> T parseCanonical(byte[] wire, Parser<T> parser, int maxBytes) {
         if (wire.length > maxBytes) throw new IllegalArgumentException("Meta response exceeds method bound");
         try {
-            T value = parser.parseFrom(wire);
-            requireKnown(value);
-            if (!Arrays.equals(wire, MetaWireOrder.encode(value))) {
-                throw new IllegalArgumentException("Noncanonical Meta response");
-            }
-            return value;
+            return parser.parseFrom(wire);
         } catch (InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Malformed Meta response", failure);
         }
     }
 
-    /** Rejects unknown fields at any depth, including repeated messages. */
+    /** Rejects unknown fields at any depth; callers use this only at application-level canonical encoders. */
     public static void requireKnown(Message message) {
         if (!message.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Unknown Meta message fields");
@@ -106,28 +103,28 @@ public final class MetaWireCodec {
         }
     }
 
-    /** The same generated canonical decoder for a private server's bounded incoming frame. */
+    /** Standard bounded protobuf request decoding for a private server's incoming frame. */
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strictIncoming(
             MethodDescriptor<Q, S> generated, Parser<Q> parser, int maxRequestBytes) {
         return generated.toBuilder(new MethodDescriptor.Marshaller<Q>() {
-            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(MetaWireOrder.encode(value)); }
+            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(value.toByteArray()); }
             @Override public Q parse(InputStream stream) {
                 try {
                     return parseCanonical(stream.readNBytes(maxRequestBytes + 1), parser, maxRequestBytes);
                 } catch (IOException | IllegalArgumentException failure) {
-                    throw Status.INVALID_ARGUMENT.withDescription("Invalid canonical Meta request").withCause(failure)
+                    throw Status.INVALID_ARGUMENT.withDescription("Invalid Meta request").withCause(failure)
                             .asRuntimeException();
                 }
             }
         }, generated.getResponseMarshaller()).build();
     }
 
-    /** Writes requests in canonical Meta field order while preserving the response marshaller. */
+    /** Retained for source compatibility; standard protobuf encoding needs no request reordering. */
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> orderedRequest(
             MethodDescriptor<Q, S> method) {
         return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
             @Override public InputStream stream(Q value) {
-                return new ByteArrayInputStream(MetaWireOrder.encode(value));
+                return new ByteArrayInputStream(value.toByteArray());
             }
 
             @Override public Q parse(InputStream stream) {
@@ -136,18 +133,18 @@ public final class MetaWireCodec {
         }, method.getResponseMarshaller()).build();
     }
 
-    /** Decodes bounded canonical responses and reports malformed frames as DATA_LOSS. */
+    /** Decodes bounded protobuf responses and reports malformed frames as DATA_LOSS. */
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strict(
             MethodDescriptor<Q, S> generated, Parser<S> parser, int maxResponseBytes) {
         return generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<S>() {
             @Override
-            public InputStream stream(S value) { return new ByteArrayInputStream(MetaWireOrder.encode(value)); }
+            public InputStream stream(S value) { return new ByteArrayInputStream(value.toByteArray()); }
             @Override
             public S parse(InputStream stream) {
                 try {
                     return parseCanonical(stream.readNBytes(maxResponseBytes + 1), parser, maxResponseBytes);
                 } catch (IOException | IllegalArgumentException failure) {
-                    throw Status.DATA_LOSS.withDescription("Invalid canonical Meta response").withCause(failure)
+                    throw Status.DATA_LOSS.withDescription("Invalid Meta response").withCause(failure)
                             .asRuntimeException();
                 }
             }
