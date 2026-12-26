@@ -1,6 +1,8 @@
 //! One reusable HTTP/2 channel per immutable local seed. Each use still
 //! performs its own mTLS identity checks and root RPC with a fresh deadline.
-use super::{denied, endpoint, unavailable, Client, RemoteDirectoryClient, RootDirectorySeed};
+mod dial;
+
+use super::{denied, unavailable, Client, RemoteDirectoryClient, RootDirectorySeed};
 use crate::transport::tls::PinnedPeerVerifier;
 use meta_raft::state_machine::read_deadline::ReadDeadline;
 use rustls::pki_types::UnixTime;
@@ -10,14 +12,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Mutex as AsyncMutex},
+    sync::oneshot,
     time::{timeout_at, Instant},
 };
-use tonic::transport::ClientTlsConfig;
 
 pub(super) struct Seed {
     pub(super) pin: RootDirectorySeed,
-    dial: AsyncMutex<()>,
+    dial: dial::Dial,
     current: Arc<Mutex<Option<Cached>>>,
 }
 
@@ -71,6 +72,16 @@ impl RequestChannel<'_> {
         owner: &RemoteDirectoryClient,
         now: UnixTime,
     ) -> io::Result<()> {
+        // A concurrent retirement cannot downgrade an invalid certificate
+        // to an outage that would let discovery move on to another seed.
+        if !self.transport.verifier.current_at(now)
+            || owner
+                .local_verifier
+                .verify_client_cert(&owner.chain[0], &owner.chain[1..], now)
+                .is_err()
+        {
+            return Err(denied());
+        }
         if !self
             .seed
             .current
@@ -80,14 +91,6 @@ impl RequestChannel<'_> {
             .is_some_and(|entry| Arc::ptr_eq(&entry.transport, &self.transport))
         {
             return Err(unavailable());
-        }
-        if !self.transport.verifier.current_at(now)
-            || owner
-                .local_verifier
-                .verify_client_cert(&owner.chain[0], &owner.chain[1..], now)
-                .is_err()
-        {
-            return Err(denied());
         }
         Ok(())
     }
@@ -111,7 +114,7 @@ impl Seed {
     pub(super) fn new(pin: RootDirectorySeed) -> Self {
         Self {
             pin,
-            dial: AsyncMutex::new(()),
+            dial: dial::Dial::default(),
             current: Arc::default(),
         }
     }
@@ -176,48 +179,13 @@ impl RemoteDirectoryClient {
         seed: &'a Seed,
         deadline: ReadDeadline,
     ) -> io::Result<RequestChannel<'a>> {
-        // Serialize only construction. Independent reads multiplex over the
-        // selected channel after the dial gate is released.
-        let _dial = seed.dial.lock().await;
         deadline
             .check(self.clock.now()?, None)
             .map_err(|_| unavailable())?;
         let transport = if let Some(live) = seed.live_channel()? {
             live
         } else {
-            let pin = &seed.pin;
-            let verifier = PinnedPeerVerifier::directory(
-                self.roots.clone(),
-                pin.certificate_sha256,
-                self.crypto.clone(),
-            )?;
-            let cap = self.connect_timeout.min(deadline.remaining_monotonic());
-            if cap.is_zero() {
-                return Err(unavailable());
-            }
-            let tls = ClientTlsConfig::new()
-                .domain_name(pin.dns_name.clone())
-                .identity(self.identity.clone())
-                .timeout(cap);
-            let channel = endpoint(pin)?
-                .connect_timeout(cap)
-                .tls_config_with_verifier(tls, verifier.clone())
-                .map_err(|_| denied())?
-                .connect()
-                .await
-                .map_err(|_| {
-                    if verifier.rejected() {
-                        denied()
-                    } else {
-                        unavailable()
-                    }
-                })?;
-            let client = Client::new(channel)
-                .max_encoding_message_size(4096)
-                .max_decoding_message_size(self.max_response);
-            let transport = Arc::new(Transport { client, verifier });
-            seed.install(transport.clone(), self.idle_limit())?;
-            transport
+            self.dial(seed, deadline).await?
         };
         Ok(RequestChannel {
             seed,

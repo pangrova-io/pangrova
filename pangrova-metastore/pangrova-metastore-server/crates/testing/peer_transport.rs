@@ -260,6 +260,15 @@ pub(super) struct Host {
 
 impl Host {
     pub(super) async fn start(timeout: Duration, alternate: Option<SocketAddr>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        Self::start_on(listener, timeout, alternate).await
+    }
+
+    pub(super) async fn start_on(
+        listener: TcpListener,
+        timeout: Duration,
+        alternate: Option<SocketAddr>,
+    ) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "directory-{}-{}",
@@ -285,7 +294,6 @@ impl Host {
             .unwrap();
         let identity = Identity::from_pem(cert, read("target.key"));
         fs::remove_dir_all(&dir).unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let seed = RootDirectorySeed {
             placement: place(b"root", 1),
             process_incarnation: b"root-process".to_vec(),

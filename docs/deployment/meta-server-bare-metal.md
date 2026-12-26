@@ -309,9 +309,15 @@ Remote-only hosts use the authenticated peer placement read:
   <process-incarnation-hex> <timeout-ms>
 ```
 
-Root discovery divides the remaining time among the remaining pinned seeds.
-Each attempt is also capped by `peer_rpc_ms`. A stalled connection cannot use
-the entire budget while another seed remains. An authenticated permission
+Root discovery tries pinned seeds in configuration order, dividing the
+remaining time among the remaining seeds. Each attempt is also capped by
+`peer_rpc_ms`. A stalled connection cannot use the entire budget while
+another seed remains. Concurrent lookups can share an in-progress TLS
+handshake to the same seed. Each lookup keeps its own deadline. If the
+caller opening the connection is cancelled, a waiting caller can open
+a connection within its own remaining time. A failed dial is never cached.
+The next lookup still checks the first seed even if a later seed has an
+open connection. A certificate rejection or authenticated permission
 denial terminates discovery immediately.
 
 Remote hosts keep at most one reusable mTLS channel per configured root
