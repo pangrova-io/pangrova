@@ -313,10 +313,16 @@ public final class ManagedIcebergCatalogIntentCodec {
         return sorted;
     }
 
+    static boolean validReceiptRevisions(long namespaceRevision, long headRevision) {
+        // Namespace-only actions carry a zero head. Table actions match a positive head below.
+        return namespaceRevision > 0 && headRevision >= 0;
+    }
+
     static boolean matches(Action action, int actualTag, String catalog, String expectedCatalog,
                            String namespace, String table, String tableUuid, long namespaceRevision,
                            long headRevision, String metadataLocation) {
-        if (actualTag != action.tag() || !catalog.equals(expectedCatalog)) return false;
+        if (actualTag != action.tag() || !catalog.equals(expectedCatalog)
+                || !validReceiptRevisions(namespaceRevision, headRevision)) return false;
         if (action instanceof CreateNamespace a) {
             return actualTag == 1 && namespace.equals(a.namespace())
                     && table.isEmpty() && zeroUuid(tableUuid) && namespaceRevision == 1
@@ -325,7 +331,7 @@ public final class ManagedIcebergCatalogIntentCodec {
         if (action instanceof AlterNamespace a) {
             return actualTag == 2 && namespace.equals(a.namespace())
                     && table.isEmpty() && zeroUuid(tableUuid)
-                    && namespaceRevision == a.expectedRevision() + 1
+                    && SourceAuthorityChecks.nextRevision(a.expectedRevision(), namespaceRevision)
                     && headRevision == 0 && metadataLocation.isEmpty();
         }
         if (action instanceof DropNamespace a) {
@@ -337,27 +343,25 @@ public final class ManagedIcebergCatalogIntentCodec {
         if (action instanceof CreateTable a) {
             return actualTag == 4 && namespace.equals(a.namespace())
                     && table.equals(a.table()) && tableUuid.equals(uuidHex(a.tableUuid()))
-                    && namespaceRevision > 0 && headRevision == 1
+                    && headRevision == 1
                     && metadataLocation.equals(a.metadataLocation());
         }
         if (action instanceof CommitTable a) {
             return actualTag == 5 && namespace.equals(a.namespace())
                     && table.equals(a.table()) && tableUuid.equals(uuidHex(a.tableUuid()))
-                    && namespaceRevision > 0
-                    && headRevision == a.expectedHeadRevision() + 1
+                    && SourceAuthorityChecks.nextRevision(a.expectedHeadRevision(), headRevision)
                     && metadataLocation.equals(a.nextMetadataLocation());
         }
         if (action instanceof RenameTable a) {
             return actualTag == 6 && namespace.equals(a.namespace())
                     && table.equals(a.table()) && !zeroUuid(tableUuid)
-                    && namespaceRevision > 0
-                    && headRevision == a.expectedHeadRevision() + 1
+                    && SourceAuthorityChecks.nextRevision(a.expectedHeadRevision(), headRevision)
                     && metadataLocation.equals(a.expectedMetadataLocation());
         }
         if (action instanceof DropTable a) {
             return actualTag == 7 && namespace.equals(a.namespace())
                     && table.equals(a.table()) && !zeroUuid(tableUuid)
-                    && namespaceRevision > 0 && headRevision == a.expectedHeadRevision()
+                    && headRevision == a.expectedHeadRevision()
                     && metadataLocation.isEmpty();
         }
         return false;

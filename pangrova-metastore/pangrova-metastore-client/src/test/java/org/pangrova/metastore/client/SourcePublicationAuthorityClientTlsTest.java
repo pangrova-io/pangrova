@@ -23,6 +23,7 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAcceptedOutcome;
 import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
@@ -175,14 +176,62 @@ final class SourcePublicationAuthorityClientTlsTest {
 
     private static SourcePublicationAuthorityClient.OriginalCall original(SourcePublicationAuthorityClient api,
             String certificate, Instant deadline) {
+        return api.originalStage(write(certificate, deadline, 8, 9), certificate,
+                new SourcePublicationIntentCodec.Start(2), ByteString.copyFromUtf8("start"), deadline);
+    }
+
+    private static SourcePublicationIntentCodec.Write write(String certificate, Instant deadline,
+            long baseHeadRevision, long baseVersion) {
         var source = new SourcePublicationIntentCodec.SourceIdentity("tenant", "lake", "raw", "events",
                 "table-id", "s3://bucket/dataset", "deployment", 1, 7, "aa".repeat(32));
         var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "coord", "inc", 5,
                 Instant.ofEpochSecond(1), deadline.plusSeconds(10)), certificate, 6);
-        var write = new SourcePublicationIntentCodec.Write(source, owner, "writer", "05".repeat(32),
-                "06".repeat(32), 8, 9);
-        return api.originalStage(write, certificate, new SourcePublicationIntentCodec.Start(2),
-                ByteString.copyFromUtf8("start"), deadline);
+        return new SourcePublicationIntentCodec.Write(source, owner, "writer", "05".repeat(32),
+                "06".repeat(32), baseHeadRevision, baseVersion);
+    }
+
+    @Test
+    void nativeAcceptanceMatchesOnlyTheNextPositiveVersionAndRevision() throws Exception {
+        try (var f = new Fixture()) {
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(30);
+            var accept = new SourcePublicationIntentCodec.Acceptance("01".repeat(32), "02".repeat(32),
+                    "03".repeat(32), "72".repeat(32));
+            var outcome = SourceAcceptedOutcome.newBuilder()
+                    .setNativeRootSha256(ByteString.copyFromUtf8("r".repeat(32)))
+                    .setManifestSha256(ByteString.copyFromUtf8("m".repeat(32)));
+            assertThrows(IllegalArgumentException.class, () -> write(f.certificate, deadline, 1, -1));
+            assertThrows(IllegalArgumentException.class, () -> write(f.certificate, deadline, -1, 0));
+
+            var first = api.originalAcceptance(write(f.certificate, deadline, 1, 0), accept,
+                    "6d".repeat(32), ByteString.copyFromUtf8("first"), deadline);
+            f.service.accepted = outcome.setVersion(1).setHeadRevision(2).build();
+            var initial = assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.mutate(first, workflow(deadline)));
+            assertEquals(f.service.accepted, initial.receipt().getAccepted());
+            for (long invalid : new long[]{0, -1, Long.MIN_VALUE, 2}) {
+                f.service.accepted = outcome.setVersion(invalid).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> api.resolve(first, deadline, workflow(deadline))).getStatus().getCode());
+            }
+
+            var last = api.originalAcceptance(write(f.certificate, deadline, Long.MAX_VALUE - 1,
+                    Long.MAX_VALUE - 1), accept, "6d".repeat(32), ByteString.copyFromUtf8("last"), deadline);
+            f.service.accepted = outcome.setVersion(Long.MAX_VALUE).setHeadRevision(Long.MAX_VALUE).build();
+            assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.resolve(last, deadline, workflow(deadline)));
+            var versionOverflow = api.originalAcceptance(write(f.certificate, deadline, 1, Long.MAX_VALUE),
+                    accept, "6d".repeat(32), ByteString.copyFromUtf8("version-overflow"), deadline);
+            f.service.accepted = outcome.setVersion(Long.MIN_VALUE).setHeadRevision(2).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> api.mutate(versionOverflow, workflow(deadline))).getStatus().getCode());
+            var headOverflow = api.originalAcceptance(write(f.certificate, deadline, Long.MAX_VALUE, 0),
+                    accept, "6d".repeat(32), ByteString.copyFromUtf8("head-overflow"), deadline);
+            f.service.accepted = outcome.setVersion(1).setHeadRevision(Long.MIN_VALUE).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> api.resolve(headOverflow, deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(2, f.service.mutations.get());
+        }
     }
 
     @Test
@@ -342,6 +391,7 @@ final class SourcePublicationAuthorityClientTlsTest {
         final AtomicInteger resolutions = new AtomicInteger();
         final AtomicInteger registrations = new AtomicInteger();
         volatile RegisterOriginalSourceTaskRequest last;
+        volatile SourceAcceptedOutcome accepted;
         volatile int mode;
 
         @Override
@@ -410,7 +460,9 @@ final class SourcePublicationAuthorityClientTlsTest {
             if (mode == 4) {
                 receipt = receipt.toBuilder().setAppliedRevision(request.getRoute().getDirectoryRevision()).build();
             }
-            if (mode >= 11 && mode <= 15) {
+            if (request.hasAccept()) {
+                response.setReceipt(receipt.toBuilder().setAccepted(accepted));
+            } else if (mode >= 11 && mode <= 15) {
                 receipt = nativeReceipt(request, mode);
                 if (mode == 12) response.setEntered(SourceAuthorityEntered.newBuilder()
                         .setKind(SourceAuthorityEntered.Kind.NATIVE_PROVIDER).setReceipt(receipt));
@@ -446,6 +498,7 @@ final class SourcePublicationAuthorityClientTlsTest {
             resolutions.incrementAndGet();
             var exact = request.getOriginal().hasManagedFormat() ? nativeReceipt(request.getOriginal(), 11)
                     : receipt(request.getOriginal(), 2, 2);
+            if (request.getOriginal().hasAccept()) exact = exact.toBuilder().setAccepted(accepted).build();
             out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(exact).build());
             out.onCompleted();
         }

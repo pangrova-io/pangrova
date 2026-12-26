@@ -1,0 +1,502 @@
+use super::*;
+use crate::command_model::InstantValue;
+use crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE;
+use crate::source_publication_model::{
+    SourceAuthorityCommand, SourceAuthorityReceipt, SourceCell, SourceIntent, SourceOutcome,
+};
+
+fn properties() -> Vec<(String, String)> {
+    vec![("owner".into(), "data".into())]
+}
+
+fn binding() -> ManagedIcebergTable {
+    ManagedIcebergTable {
+        tenant: "tenant-a".into(),
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [7; 16],
+        location: "file:///warehouse/lake/raw/events".into(),
+        metadata_location: "file:///warehouse/lake/raw/events/metadata/00001.json".into(),
+        previous_metadata_location: Some(
+            "file:///warehouse/lake/raw/events/metadata/00000.json".into(),
+        ),
+        format_version: 2,
+        head_revision: 3,
+    }
+}
+
+#[test]
+fn managed_iceberg_table_roundtrip_keeps_only_small_pointer_fields() {
+    let table = binding();
+    let mut out = Vec::new();
+    table.append(&mut out).unwrap();
+    let mut r = Cursor::new(&out);
+    assert_eq!(ManagedIcebergTable::read(&mut r).unwrap(), table);
+    r.finish().unwrap();
+    assert!(out.len() < 4096);
+    assert_eq!(table.table_identity().catalog, "lake");
+}
+
+#[test]
+fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
+    let mut table = ManagedIcebergTable {
+        tenant: "tenant-a".into(),
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [7; 16],
+        location: "/warehouse/events".into(),
+        metadata_location: "/warehouse/events/metadata/a.json".into(),
+        previous_metadata_location: None,
+        format_version: 2,
+        head_revision: 1,
+    };
+    assert!(table.append(&mut Vec::new()).is_ok());
+    table.metadata_location = "/warehouse/events/metadata/a.json".into();
+    table.previous_metadata_location = Some(table.metadata_location.clone());
+    assert!(table.append(&mut Vec::new()).is_err());
+    table.previous_metadata_location = None;
+    table.table_uuid = [0; 16];
+    assert!(table.append(&mut Vec::new()).is_err());
+    let action = ManagedIcebergCatalogAction::CommitTable {
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [7; 16],
+        expected_head_revision: 1,
+        expected_metadata_location: "/warehouse/events/metadata/a.json".into(),
+        format_version: 2,
+        next_metadata_location: "/warehouse/events/metadata/a.json".into(),
+    };
+    assert!(action.append(&mut Vec::new()).is_err());
+}
+
+#[test]
+fn managed_iceberg_source_intent_and_receipt_roundtrip() {
+    let (intent, outcome) = catalog_case(1);
+    let source_intent = SourceIntent::ManagedIcebergCatalog(intent);
+    let body = source_intent.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(MANAGED_ICEBERG_INTENT_TAG, &body).unwrap(),
+        source_intent
+    );
+    let receipt = SourceAuthorityReceipt {
+        operation_id: vec![1],
+        intent_sha256: [2; 32],
+        applied_revision: 1,
+        absolute_deadline: InstantValue {
+            epoch_second: 10,
+            nano: 0,
+        },
+        outcome: SourceOutcome::ManagedIcebergCatalog(outcome),
+    };
+    let raw = receipt.encode(1024).unwrap();
+    assert_eq!(SourceAuthorityReceipt::decode(&raw, 1024).unwrap(), receipt);
+}
+
+#[test]
+fn managed_iceberg_intent_and_outcome_roundtrip() {
+    let (intent, outcome) = catalog_case(1);
+    let mut raw = Vec::new();
+    intent.append(&mut raw).unwrap();
+    let mut r = Cursor::new(&raw);
+    assert_eq!(ManagedIcebergCatalogIntent::read(&mut r).unwrap(), intent);
+    r.finish().unwrap();
+    assert!(raw.len() <= MAX_MANAGED_ICEBERG_COMMAND_BYTES);
+    let mut raw = Vec::new();
+    outcome.append(&mut raw).unwrap();
+    let mut r = Cursor::new(&raw);
+    assert_eq!(ManagedIcebergCatalogOutcome::read(&mut r).unwrap(), outcome);
+    r.finish().unwrap();
+}
+
+#[test]
+fn managed_iceberg_keys_order_namespaces_and_tables_by_exact_bytes() {
+    let a = namespace_key(1, "tenant-a", "lake", "raw").unwrap();
+    let b = namespace_key(1, "tenant-a", "lake", "raw2").unwrap();
+    assert!(a < b);
+    let t = table_key(1, "tenant-a", "lake", "raw", "events").unwrap();
+    assert!(t.starts_with(&table_prefix(1, "tenant-a", "lake", "raw").unwrap()));
+    assert_ne!(
+        namespace_prefix(1, "tenant-a", "lake").unwrap(),
+        namespace_key(1, "tenant-a", "lake", "raw").unwrap()
+    );
+    assert!(namespace_key(1, "tenant-a", "lake", "*").is_err());
+    assert!(
+        t < crate::state_model::prefix_upper_bound(
+            &table_prefix(1, "tenant-a", "lake", "raw").unwrap()
+        )
+        .unwrap()
+    );
+}
+
+fn catalog_intent(action: ManagedIcebergCatalogAction) -> ManagedIcebergCatalogIntent {
+    ManagedIcebergCatalogIntent {
+        coordinator_certificate_sha256: [3; 32],
+        tenant: "tenant-a".into(),
+        principal: "alice".into(),
+        catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 2,
+        action,
+    }
+}
+
+fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome) {
+    use ManagedIcebergCatalogAction::*;
+    let namespace = "raw".to_owned();
+    let table = "events".to_owned();
+    let table_uuid = [7; 16];
+    let action = match tag {
+        1 => CreateNamespace {
+            namespace,
+            properties: properties(),
+        },
+        2 => AlterNamespace {
+            namespace,
+            expected_revision: 5,
+            updates: properties(),
+            removals: vec!["color".into()],
+        },
+        3 => DropNamespace {
+            namespace,
+            expected_revision: 5,
+        },
+        4 => CreateTable {
+            namespace,
+            table,
+            table_uuid,
+            location: "s3://bucket/table".into(),
+            metadata_location: "s3://bucket/v1".into(),
+            format_version: 2,
+        },
+        5 => CommitTable {
+            namespace,
+            table,
+            table_uuid,
+            expected_head_revision: 7,
+            expected_metadata_location: "s3://bucket/v1".into(),
+            format_version: 3,
+            next_metadata_location: "s3://bucket/v2".into(),
+        },
+        6 => RenameTable {
+            namespace,
+            table,
+            expected_head_revision: 7,
+            expected_metadata_location: "s3://bucket/v1".into(),
+            new_namespace: "clean".into(),
+            new_table: "clicks".into(),
+        },
+        7 => DropTable {
+            namespace,
+            table,
+            expected_head_revision: 7,
+            expected_metadata_location: "s3://bucket/v1".into(),
+        },
+        _ => unreachable!(),
+    };
+    let outcome = ManagedIcebergCatalogOutcome {
+        action: tag,
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        table: if tag >= 4 {
+            "events".into()
+        } else {
+            String::new()
+        },
+        table_uuid: if tag >= 4 { table_uuid } else { [0; 16] },
+        namespace_revision: match tag {
+            1 => 1,
+            2 => 6,
+            _ => 5,
+        },
+        head_revision: match tag {
+            4 => 1,
+            5 | 6 => 8,
+            7 => 7,
+            _ => 0,
+        },
+        metadata_location: match tag {
+            4 | 6 => "s3://bucket/v1".into(),
+            5 => "s3://bucket/v2".into(),
+            _ => String::new(),
+        },
+    };
+    (catalog_intent(action), outcome)
+}
+
+fn digest(intent: SourceIntent) -> [u8; 32] {
+    SourceAuthorityCommand::intent_digest(
+        SECURITY_SOURCE_PUBLICATION_SCOPE,
+        b"catalog-operation",
+        InstantValue {
+            epoch_second: 15,
+            nano: 0,
+        },
+        &intent,
+    )
+    .unwrap()
+}
+
+#[test]
+fn original_catalog_commands_and_receipts_keep_their_canonical_bytes() {
+    use sha2::{Digest, Sha256};
+    let mut bytes = Sha256::new();
+    for tag in 1..=7 {
+        let (intent, outcome) = catalog_case(tag);
+        let original = SourceIntent::ManagedIcebergCatalog(intent);
+        let encoded = original.encode_body().unwrap();
+        let replay = SourceIntent::decode_body(MANAGED_ICEBERG_INTENT_TAG, &encoded).unwrap();
+        assert_eq!(replay, original);
+        bytes.update(encoded);
+        let receipt = SourceAuthorityReceipt {
+            operation_id: b"catalog-operation".to_vec(),
+            intent_sha256: digest(original),
+            applied_revision: 21,
+            absolute_deadline: InstantValue {
+                epoch_second: 15,
+                nano: 0,
+            },
+            outcome: SourceOutcome::ManagedIcebergCatalog(outcome),
+        };
+        let archived = receipt.encode(1024).unwrap();
+        assert_eq!(
+            SourceAuthorityReceipt::decode(&archived, 1024).unwrap(),
+            receipt
+        );
+        replay.require_outcome(&receipt.outcome).unwrap();
+        bytes.update(archived);
+    }
+    // Digest of all seven original requests and persisted receipts before the split.
+    assert_eq!(
+        format!("{:x}", bytes.finalize()),
+        "ce784f7396f6cf6101a01bf3574b3af15ee575d3059e85e76c55d364b81066ce"
+    );
+}
+
+#[test]
+fn original_receipt_must_match_the_action_revision_and_target() {
+    for tag in 1..=7 {
+        let (intent, mut outcome) = catalog_case(tag);
+        assert!(intent.matches_outcome(&outcome));
+        let mut forged = outcome.clone();
+        if tag <= 3 {
+            forged.namespace_revision += 1;
+        } else {
+            forged.head_revision += 1;
+        }
+        assert!(
+            SourceIntent::ManagedIcebergCatalog(intent.clone())
+                .require_outcome(&SourceOutcome::ManagedIcebergCatalog(forged))
+                .is_err(),
+            "tag {tag} accepted another revision"
+        );
+        outcome.namespace = "other".into();
+        assert!(!intent.matches_outcome(&outcome));
+    }
+    let (intent, mut receipt) = catalog_case(5);
+    receipt.table_uuid = [9; 16];
+    assert!(!intent.matches_outcome(&receipt));
+    receipt.table_uuid = [7; 16];
+    receipt.metadata_location = "s3://bucket/v1".into();
+    assert!(!intent.matches_outcome(&receipt));
+}
+
+#[test]
+fn rename_receipt_binds_source_and_original_digest_binds_destination() {
+    let (mut original, mut receipt) = catalog_case(6);
+    let before = digest(SourceIntent::ManagedIcebergCatalog(original.clone()));
+    assert!(original.matches_outcome(&receipt));
+    receipt.namespace = "clean".into();
+    receipt.table = "clicks".into();
+    assert!(!original.matches_outcome(&receipt));
+    let mut other_namespace = original.clone();
+    let ManagedIcebergCatalogAction::RenameTable { new_namespace, .. } =
+        &mut other_namespace.action
+    else {
+        unreachable!()
+    };
+    *new_namespace = "different".into();
+    assert_ne!(
+        digest(SourceIntent::ManagedIcebergCatalog(other_namespace)),
+        before
+    );
+    let ManagedIcebergCatalogAction::RenameTable { new_table, .. } = &mut original.action else {
+        unreachable!()
+    };
+    *new_table = "late".into();
+    assert_ne!(
+        digest(SourceIntent::ManagedIcebergCatalog(original)),
+        before
+    );
+}
+
+#[test]
+fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
+    let max = i64::MAX as u64;
+    let mut view = ManagedIcebergCatalogRead {
+        catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: max,
+        present: false,
+        namespaces: Vec::new(),
+        tables: Vec::new(),
+    };
+    view.require_bounds().unwrap();
+    view.catalog_revision = max + 1;
+    assert!(view.require_bounds().is_err());
+    for (expected, actual, matches) in [
+        (0, 1, false),
+        (max - 1, max, true),
+        (max, max + 1, false),
+        (u64::MAX, 0, false),
+        (u64::MAX, 1, false),
+    ] {
+        let (mut intent, mut outcome) = catalog_case(5);
+        let ManagedIcebergCatalogAction::CommitTable {
+            expected_head_revision,
+            ..
+        } = &mut intent.action
+        else {
+            unreachable!()
+        };
+        *expected_head_revision = expected;
+        outcome.head_revision = actual;
+        assert_eq!(intent.matches_outcome(&outcome), matches);
+        assert_eq!(
+            intent.append(&mut Vec::new()).is_ok(),
+            (1..=max).contains(&expected)
+        );
+        assert_eq!(
+            outcome.append(&mut Vec::new()).is_ok(),
+            (1..=max).contains(&actual)
+        );
+    }
+}
+
+#[test]
+fn namespace_budgets_apply_to_utf8_content_and_canonical_sets() {
+    let mut record = ManagedIcebergNamespace {
+        tenant: "tenant-a".into(),
+        catalog: "lake".into(),
+        namespace: "ø".repeat(128),
+        properties: (0..16)
+            .map(|i| (format!("{i:02}"), "x".repeat(1022)))
+            .collect(),
+        revision: 1,
+    };
+    let mut bytes = Vec::new();
+    record.append(&mut bytes).unwrap();
+    assert_eq!(
+        ManagedIcebergNamespace::read(&mut Cursor::new(&bytes)).unwrap(),
+        record
+    );
+    let create = |record: &ManagedIcebergNamespace| ManagedIcebergCatalogAction::CreateNamespace {
+        namespace: record.namespace.clone(),
+        properties: record.properties.clone(),
+    };
+    let mut canonical = Vec::new();
+    create(&record).append(&mut canonical).unwrap();
+    record.properties.reverse();
+    assert!(record.append(&mut Vec::new()).is_err());
+    let mut sorted = Vec::new();
+    create(&record).append(&mut sorted).unwrap();
+    assert_eq!(sorted, canonical);
+    record.properties.reverse();
+    record.properties[0].1.push('x');
+    assert!(record.append(&mut Vec::new()).is_err());
+    assert!(create(&record).append(&mut Vec::new()).is_err());
+    record.properties.truncate(1);
+    record.properties[0].1 = "x".repeat(MAX_PROPERTY_BYTES);
+    assert!(record.append(&mut Vec::new()).is_ok());
+    record.properties[0].1.push('x');
+    assert!(record.append(&mut Vec::new()).is_err());
+    record.properties = Vec::new();
+    record.namespace.push('x');
+    assert!(record.append(&mut Vec::new()).is_err());
+    assert!(namespace_key(1, "tenant-a", "lake", &record.namespace).is_err());
+}
+
+#[test]
+fn namespace_removal_limit_is_identical_for_encode_and_decode() {
+    let action = |count: usize| ManagedIcebergCatalogAction::AlterNamespace {
+        namespace: "raw".into(),
+        expected_revision: 1,
+        updates: Vec::new(),
+        removals: (0..count).map(|n| format!("key-{n:03}")).collect(),
+    };
+    let mut bytes = Vec::new();
+    action(MAX_PROPERTIES).append(&mut bytes).unwrap();
+    assert_eq!(
+        ManagedIcebergCatalogAction::read(&mut Cursor::new(&bytes)).unwrap(),
+        action(MAX_PROPERTIES)
+    );
+    let over = action(MAX_PROPERTIES + 1);
+    assert!(over.append(&mut Vec::new()).is_err());
+    // tag, framed namespace, revision and empty updates precede the count.
+    let offset = 1 + 2 + 3 + 8 + 2;
+    bytes[offset..offset + 2].copy_from_slice(&129u16.to_be_bytes());
+    assert!(matches!(
+        ManagedIcebergCatalogAction::read(&mut Cursor::new(&bytes)),
+        Err(CodecError::Bounds)
+    ));
+}
+
+#[test]
+fn stored_namespace_and_table_keep_their_original_keys_and_bytes() {
+    use sha2::{Digest, Sha256};
+    let mut bytes = Sha256::new();
+    let namespace = ManagedIcebergNamespace {
+        tenant: "tenant-a".into(),
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        properties: properties(),
+        revision: 5,
+    };
+    for record in [
+        SourceCell::ManagedIcebergNamespace(Box::new(namespace)),
+        SourceCell::ManagedIcebergTable(Box::new(binding())),
+    ] {
+        let key = record.key(12).unwrap();
+        let value = record.encode(19).unwrap();
+        let (revision, restored) = SourceCell::decode(&value).unwrap();
+        assert_eq!(revision, 19);
+        assert_eq!(restored, record);
+        assert_eq!(restored.key(12).unwrap(), key);
+        bytes.update(key);
+        bytes.update(value);
+    }
+    assert_eq!(
+        format!("{:x}", bytes.finalize()),
+        "cd1eaa81cacd44f3fe9300fb34acdb057edc148531b8f45270ada416c84eb98c"
+    );
+}
+
+#[test]
+fn native_table_versions_agree_for_cells_and_mutations() {
+    let mut table = binding();
+    let mut cell = Vec::new();
+    table.append(&mut cell).unwrap();
+    let version_offset = cell.len() - 1 - size_of::<u64>();
+    for version in [0, 1, 2, 3, 4, u8::MAX] {
+        let supported = (1..=3).contains(&version);
+        table.format_version = version;
+        assert_eq!(table.append(&mut Vec::new()).is_ok(), supported);
+        cell[version_offset] = version;
+        assert_eq!(
+            ManagedIcebergTable::read(&mut Cursor::new(&cell)).is_ok(),
+            supported
+        );
+        for tag in [4, 5] {
+            let mut action = catalog_case(tag).0.action;
+            match &mut action {
+                ManagedIcebergCatalogAction::CreateTable { format_version, .. }
+                | ManagedIcebergCatalogAction::CommitTable { format_version, .. } => {
+                    *format_version = version
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(action.append(&mut Vec::new()).is_ok(), supported);
+        }
+    }
+}

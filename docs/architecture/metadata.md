@@ -354,6 +354,14 @@ SourceCell tags 19/20, receipt outcome tag 19) with create/alter/drop namespace
 and create/commit/rename/drop table actions. Each mutation compares the expected
 namespace revision or the table UUID, head revision and current metadata
 location; a stale comparison returns a conflict without moving the pointer.
+For namespace changes, Meta checks the final set after removals and updates.
+More than 128 properties or more than 16 KiB of UTF-8 keys and values in
+that set produces a conflict. A revision that would exceed the positive
+signed 64-bit range also produces a conflict. Both outcomes leave the previous
+binding intact. Drop compares the current revision without incrementing it.
+A corrupt stored value still fails the operation. The Java client checks
+each receipt against the original action and rejects wrapped revisions.
+
 Exact original operation replay returns the original receipt, and an unknown
 application acknowledgement is reconciled by resolving that exact original
 operation id over the selected mTLS channel rather than resending the mutation.

@@ -66,6 +66,12 @@ final class SourceAuthorityChecks {
         if (MessageDigest.isEqual(value, ZERO_DIGEST)) throw new IllegalArgumentException("Zero " + label);
     }
 
+    /** Source versions are positive signed longs. A new publication may start at base zero. */
+    static boolean nextRevision(long base, long actual) {
+        // Subtract only after checking the sign. Neither operand can wrap at Long.MAX_VALUE.
+        return actual > 0 && actual - 1 == base;
+    }
+
     static boolean digestMatches(String expected, ByteString actual) {
         return actual.size() == 32 && MessageDigest.isEqual(SourceCatalogIntentCodec.digestBytes(expected),
                 actual.toByteArray());

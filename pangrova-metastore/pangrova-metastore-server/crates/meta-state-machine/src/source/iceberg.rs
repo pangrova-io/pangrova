@@ -6,7 +6,7 @@ use super::{err, prior, load_acl, Change, Selected, SOURCE_PAGE_RECORDS, SOURCE_
 use meta_protocol::managed_iceberg_catalog::{
     ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome,
     ManagedIcebergCatalogQuery, ManagedIcebergCatalogRead, ManagedIcebergNamespace, ManagedIcebergTable,
-    MAX_LIST_RECORDS,
+    next_revision, require_property_budget, MAX_LIST_RECORDS,
 };
 use meta_protocol::{
     command_model::{InstantValue, MetaScopeRoute},
@@ -20,6 +20,9 @@ use meta_protocol::{
 use meta_storage::{Family, ReadView, ScanStart, StateFamily};
 use std::collections::BTreeMap;
 use std::io;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) enum PlanDecision {
     Conflict,
@@ -72,14 +75,6 @@ fn decode_table(
 
 fn properties_map(entries: &[(String, String)]) -> BTreeMap<String, String> {
     entries.iter().cloned().collect()
-}
-
-fn sorted_entries(map: &BTreeMap<String, String>) -> Result<Vec<(String, String)>, CodecError> {
-    let entries: Vec<_> = map.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-    if entries.len() > meta_protocol::managed_iceberg_catalog::MAX_PROPERTIES {
-        return Err(CodecError::Bounds);
-    }
-    Ok(entries)
 }
 
 fn cell_change(
@@ -232,17 +227,16 @@ pub(super) fn plan(
             if selected.get(key.clone())?.is_some() {
                 return Ok(PlanDecision::Conflict);
             }
-            let map = properties_map(properties);
             let record = ManagedIcebergNamespace {
                 tenant: intent.tenant.clone(),
                 catalog: intent.catalog.clone(),
                 namespace: namespace.clone(),
-                properties: sorted_entries(&map).map_err(err)?,
+                properties: properties_map(properties).into_iter().collect(),
                 revision: 1,
             };
             let change = cell_change(
                 selected, g, revision,
-                SourceCell::ManagedIcebergNamespace(Box::new(record.clone())),
+                SourceCell::ManagedIcebergNamespace(Box::new(record)),
             )?;
             Ok(PlanDecision::Applied {
                 changes: vec![change],
@@ -270,19 +264,29 @@ pub(super) fn plan(
             if existing.revision != *expected_revision {
                 return Ok(PlanDecision::Conflict);
             }
-            let mut map = properties_map(&existing.properties);
+            let Some(next_revision) = next_revision(existing.revision).map_err(err)? else {
+                return Ok(PlanDecision::Conflict);
+            };
+            let mut map: BTreeMap<_, _> = existing.properties.into_iter().collect();
             for removal in removals {
                 map.remove(removal);
             }
             for (field, value) in updates {
                 map.insert(field.clone(), value.clone());
             }
-            let next_revision = existing.revision.checked_add(1).ok_or_else(|| err("namespace revision overflow"))?;
+            // Both inputs have been decoded independently. Only the merged
+            // set can exceed the aggregate count or UTF-8 byte budget here.
+            let properties: Vec<_> = map.into_iter().collect();
+            match require_property_budget(&properties) {
+                Ok(()) => {}
+                Err(CodecError::Bounds) => return Ok(PlanDecision::Conflict),
+                Err(e) => return Err(err(e)),
+            }
             let record = ManagedIcebergNamespace {
                 tenant: existing.tenant,
                 catalog: existing.catalog,
                 namespace: existing.namespace,
-                properties: sorted_entries(&map).map_err(err)?,
+                properties,
                 revision: next_revision,
             };
             let change = cell_change(
@@ -401,7 +405,9 @@ pub(super) fn plan(
             {
                 return Ok(PlanDecision::Conflict);
             }
-            let next_revision = existing.head_revision.checked_add(1).ok_or_else(|| err("table head revision overflow"))?;
+            let Some(next_revision) = next_revision(existing.head_revision).map_err(err)? else {
+                return Ok(PlanDecision::Conflict);
+            };
             let record = ManagedIcebergTable {
                 tenant: existing.tenant,
                 catalog: existing.catalog,
@@ -467,7 +473,9 @@ pub(super) fn plan(
             if selected.get(new_key.clone())?.is_some() {
                 return Ok(PlanDecision::Conflict);
             }
-            let next_revision = existing.head_revision.checked_add(1).ok_or_else(|| err("table head revision overflow"))?;
+            let Some(next_revision) = next_revision(existing.head_revision).map_err(err)? else {
+                return Ok(PlanDecision::Conflict);
+            };
             let record = ManagedIcebergTable {
                 tenant: existing.tenant,
                 catalog: existing.catalog,

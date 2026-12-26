@@ -133,7 +133,9 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     public record Receipt(long namespaceRevision, long headRevision, String metadataLocation) {
         public Receipt {
-            if (namespaceRevision <= 0) throw invalid("namespace revision");
+            if (!ManagedIcebergCatalogIntentCodec.validReceiptRevisions(namespaceRevision, headRevision)) {
+                throw invalid("Invalid managed Iceberg receipt revisions");
+            }
             String checked = metadataLocation == null || metadataLocation.isEmpty() ? null : metadataLocation;
             if (checked != null) requireLocation(checked);
             metadataLocation = checked;

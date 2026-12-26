@@ -663,9 +663,8 @@ public final class SourcePublicationAuthorityClient {
             if (!receipt.hasAccepted()
                     || !value.hasVersion()
                     || !value.hasHeadRevision()
-                    || value.getVersion() != Math.addExact(original.write.baseVersion(), 1)
-                    || value.getHeadRevision()
-                            != Math.addExact(original.write.baseHeadRevision(), 1)
+                    || !SourceAuthorityChecks.nextRevision(original.write.baseVersion(), value.getVersion())
+                    || !SourceAuthorityChecks.nextRevision(original.write.baseHeadRevision(), value.getHeadRevision())
                     || !SourceAuthorityChecks.digestMatches(
                             original.acceptance.candidateSha256(), value.getNativeRootSha256())
                     || !SourceAuthorityChecks.digestMatches(
@@ -696,17 +695,12 @@ public final class SourcePublicationAuthorityClient {
         } else if (original.managedIceberg != null) {
             var value = receipt.getManagedIcebergCatalog();
             if (!receipt.hasManagedIcebergCatalog()
-                    || value.getAction() == 0
-                    || value.getNamespaceRevision() == 0
                     || !ManagedIcebergCatalogIntentCodec.matches(
                             original.managedIceberg.action(), value.getAction(), value.getCatalog(),
                             original.managedIceberg.catalog(), value.getNamespace(), value.getTable(),
                             uuidHex(value.getTableUuid()), value.getNamespaceRevision(),
                             value.getHeadRevision(), value.getMetadataLocation())) {
                 throw invalid("Wrong exact managed Iceberg catalog receipt");
-            }
-            if (value.getTableUuid().size() != 16 && !value.getTableUuid().isEmpty()) {
-                throw invalid("Wrong managed Iceberg catalog table UUID");
             }
         } else if (original.nativeFormat instanceof NativeFormatReceipt nativeFormat) {
             var value = receipt.getManagedFormat();

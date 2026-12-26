@@ -15,6 +15,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateName
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.Intent;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
+import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableObservation;
@@ -62,8 +63,9 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     @TempDir Path temporary;
     private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
             ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final UUID TABLE_ID = UUID.fromString("01020304-0506-0708-1112-131415161718");
     private static final byte[] TABLE_UUID = java.nio.ByteBuffer.allocate(16)
-            .putLong(0x0102030405060708L).putLong(0x1112131415161718L).array();
+            .putLong(TABLE_ID.getMostSignificantBits()).putLong(TABLE_ID.getLeastSignificantBits()).array();
 
     @Test
     void unknownAckReconcilesExactOriginalOperationWithoutResending() throws Exception {
@@ -86,6 +88,64 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertTrue(f.service.lastResolvedStatusDeadline.getEpochSecond() > 0);
             assertFalse(Instant.ofEpochSecond(f.service.lastResolvedStatusDeadline.getEpochSecond(),
                     f.service.lastResolvedStatusDeadline.getNano()).isAfter(deadline));
+        }
+    }
+
+    @Test
+    void receiptHeadCannotWrapAtTheSignedBoundaryOnCommitOrRenameReplay() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(30);
+            var current = "s3://bucket/v1";
+            var next = "s3://bucket/v2";
+            var receipt = ManagedIcebergCatalogOutcome.newBuilder()
+                    .setAction(5).setCatalog("lake").setNamespace("raw").setTable("events")
+                    .setTableUuid(ByteString.copyFrom(TABLE_UUID)).setNamespaceRevision(1)
+                    .setHeadRevision(Long.MAX_VALUE).setMetadataLocation(next);
+            var last = client.intent("tenant-a", "alice", "lake", "inc", 3,
+                    new ManagedIcebergCatalogIntentCodec.CommitTable("raw", "events", TABLE_ID,
+                            Long.MAX_VALUE - 1, current, 2, next));
+            f.service.catalogReceipt = receipt.build();
+            var committed = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class,
+                    client.mutate(last, deadline, workflow(deadline)));
+            assertEquals(Long.MAX_VALUE, committed.receipt().headRevision());
+
+            var commit = client.intent("tenant-a", "alice", "lake", "inc", 3,
+                    new ManagedIcebergCatalogIntentCodec.CommitTable("raw", "events", TABLE_ID,
+                            Long.MAX_VALUE, current, 2, next));
+            f.service.catalogReceipt = receipt.setHeadRevision(Long.MIN_VALUE).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutate(commit, deadline, workflow(deadline))).getStatus().getCode());
+
+            var rename = client.intent("tenant-a", "alice", "lake", "inc", 3,
+                    new ManagedIcebergCatalogIntentCodec.RenameTable("raw", "events", Long.MAX_VALUE,
+                            current, "clean", "clicks"));
+            f.service.catalogReceipt = receipt.setAction(6).setMetadataLocation(current).build();
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutate(rename, deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
+        }
+    }
+
+    @Test
+    void sourceReceiptRejectsWrappedNamespaceBeforeProjection() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var publication = f.client.sourcePublicationAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(30);
+            var alter = client.intent("tenant-a", "alice", "lake", "inc", 3,
+                    new ManagedIcebergCatalogIntentCodec.AlterNamespace("raw", Long.MAX_VALUE,
+                            Map.of("owner", "data"), List.of()));
+            var original = publication.originalManagedIceberg(alter, ByteString.copyFromUtf8("alter"), deadline);
+            f.service.catalogReceipt = f.service.catalogReceipt.toBuilder().setAction(2)
+                    .setNamespaceRevision(Long.MIN_VALUE).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> publication.mutate(original, workflow(deadline))).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> new ManagedIcebergCatalogAuthorityClient.Receipt(1, -1, null)).getStatus().getCode());
         }
     }
 
@@ -259,7 +319,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertTrue(observation.expiresAt().isAfter(Instant.now()));
             var table = observation.value().tables().get(0);
             assertEquals("events", table.table());
-            assertEquals(UUID.fromString("01020304-0506-0708-1112-131415161718").toString(), table.tableUuid());
+            assertEquals(TABLE_ID.toString(), table.tableUuid());
             assertEquals(2, table.formatVersion());
             assertEquals(1, table.headRevision());
             assertEquals("file:///warehouse/raw/events/metadata/00001.metadata.json", table.metadataLocation());
@@ -328,6 +388,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int READ_WRONG_REVISION = 6;
         static final int READ_WRONG_SHAPE = 7;
 
+        volatile ManagedIcebergCatalogOutcome catalogReceipt = ManagedIcebergCatalogOutcome.newBuilder()
+                .setAction(1).setCatalog("lake").setNamespace("raw").setNamespaceRevision(1).build();
         volatile int mutationMode;
         volatile int resolveMode;
         volatile int readMode;
@@ -451,16 +513,14 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             out.onCompleted();
         }
 
-        private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest request,
-                                                               boolean wrongHead) {
+        private SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest request, boolean wrongHead) {
             return SourceAuthorityMutationReceipt.newBuilder()
                     .setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256())
                     .setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(8)
-                    .setManagedIcebergCatalog(org.pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome.newBuilder()
-                            .setAction(1).setCatalog("lake").setNamespace("raw")
-                            .setNamespaceRevision(1).setHeadRevision(wrongHead ? 9 : 0))
+                    .setManagedIcebergCatalog(wrongHead
+                            ? catalogReceipt.toBuilder().setHeadRevision(9).build() : catalogReceipt)
                     .build();
         }
     }
