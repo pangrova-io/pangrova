@@ -169,6 +169,7 @@ struct ProviderStub {
     verify_calls: Arc<AtomicUsize>,
     read_calls: Arc<AtomicUsize>,
     authorized_read_calls: Arc<AtomicUsize>,
+    check_admission: bool,
     reverse_reads: Arc<AtomicUsize>,
     admits: Arc<AtomicUsize>,
 }
@@ -234,6 +235,7 @@ struct ProviderCounters {
     verify_calls: Arc<AtomicUsize>,
     read_calls: Arc<AtomicUsize>,
     authorized_read_calls: Arc<AtomicUsize>,
+    check_admission: bool,
     reverse_reads: Arc<AtomicUsize>,
     admits: Arc<AtomicUsize>,
 }
@@ -269,6 +271,7 @@ async fn start_provider(
         verify_calls: counters.verify_calls,
         read_calls: counters.read_calls,
         authorized_read_calls: counters.authorized_read_calls,
+        check_admission: counters.check_admission,
         reverse_reads: counters.reverse_reads,
         admits: counters.admits,
     };
@@ -406,18 +409,49 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             return Err(Status::permission_denied("provider preview identity"));
         }
         let mut client = self.authority().await?;
-        let admitted = client
-            .admit_backup_put(wire::MetaBackupAdmitPutRequest {
-                started: Some(header.clone()),
-                original_peer_certificate_sha256: self.admin_leaf.to_vec(),
-                claim_id: preview.claim_id,
-                provider_enrollment_revision: preview.provider_enrollment_revision,
-            })
-            .await
-            .map_err(|e| e)?
-            .into_inner();
+        let request = wire::MetaBackupAdmitPutRequest {
+            started: Some(header.clone()),
+            original_peer_certificate_sha256: self.admin_leaf.to_vec(),
+            claim_id: preview.claim_id,
+            provider_enrollment_revision: preview.provider_enrollment_revision,
+        };
+        if self.check_admission {
+            // A real provider leaf cannot claim its own identity as the
+            // original administrator. Keep all other signed facts intact.
+            let invalid = wire::MetaBackupAuthorityRequest {
+                original_peer_certificate_sha256: self.provider_leaf.to_vec(),
+                operation: Some(wire::meta_backup_authority_request::Operation::PreviewPut(
+                    header.clone(),
+                )),
+            };
+            assert_eq!(
+                client.read_current_backup_authority(invalid).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+            let mut changed = request.clone();
+            changed.claim_id[0] ^= 1;
+            assert_eq!(
+                client.admit_backup_put(changed).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let admitted = client.admit_backup_put(request.clone()).await?.into_inner();
         if admitted.admission.is_none() || admitted.started.as_ref() != Some(&header) {
             return Err(Status::internal("provider admission echo differs"));
+        }
+        if self.check_admission {
+            let receipt = admitted.admission.as_ref().unwrap();
+            assert_eq!(receipt.claim_id, request.claim_id);
+            assert_eq!(receipt.provider_certificate_sha256, self.provider_leaf);
+            assert_eq!(receipt.provider_enrollment_revision, request.provider_enrollment_revision);
+            assert_eq!(receipt.started_at, header.started_at);
+            assert!(receipt.admitted_at.as_ref().unwrap().index.unwrap()
+                    > receipt.started_at.as_ref().unwrap().index.unwrap());
+            // The same exact bytes cannot grant a second physical PUT.
+            assert_eq!(
+                client.admit_backup_put(request).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
         }
         self.admits.fetch_add(1, Ordering::AcqRel);
         let slot = header.claim.as_ref().map(|c| c.slot).unwrap_or(0);
@@ -1295,7 +1329,7 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         .await
         .unwrap();
 
-    let counters = ProviderCounters::default();
+    let counters = ProviderCounters { check_admission: true, ..Default::default() };
     let (_provider, provider_stop, provider_task) = start_provider(
         dir.clone(),
         root_user,
