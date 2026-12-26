@@ -76,6 +76,13 @@ their original generation for comparison and cannot authorize a replacement
 replica. An empty slot describes only this observed position. It cannot
 establish that a previous proposal will never commit.
 
+A Worker point lookup and the start of a list use the activation version
+from the same route check that verified the scope and its committed clock.
+During a list, the first member selects the root and registry authority
+epochs for that pinned view. Every member still needs its own permanent
+process identity, enrollment, lease and lifecycle checks. The server checks
+the list owner again at page boundaries and reads fresh epochs for a new view.
+
 For a live Worker registry, execution owner or source publication scope,
 `readScopedArchiveRoleSlot` requests the activation witness and digest of
 the entire retention policy record at the same applied position. The v1

@@ -25,9 +25,12 @@ async fn actual_worker_fixed_revision_list_does_not_mix_later_registry_write(){
  let mut wrong=am.fence.clone();wrong.token+=1;
  assert!(matches!(read.point(&a.worker_id,Some(&wrong),&mut clock).unwrap(),WorkerPoint::Fenced{expected} if expected==wrong));
  let mut cursor=read.list(WorkerListLimits{max_members:1,max_response_bytes:1<<20,scan_bytes:8<<20},&mut clock).unwrap();
+ assert_eq!(cursor.directory_reads(),0);
  let first=cursor.next_page(&mut clock).unwrap();assert_eq!(first.members.len(),1);assert!(first.has_more);
+ assert_eq!(cursor.directory_reads(),2);
  f.apply(&mut sm,4,TypedCommand::Worker(f.initial(c.clone(),4,14))).await;
  let second=cursor.next_page(&mut clock).unwrap();assert_eq!(second.members.len(),1);assert!(!second.has_more);
+ assert_eq!(cursor.directory_reads(),2);
  assert_eq!(first.revision,second.revision);let distinct=first.members[0].member.fence.identity.worker_id.clone();
  assert_ne!(distinct,second.members[0].member.fence.identity.worker_id);
  assert!(matches!(read.point(&c.worker_id,None,&mut clock).unwrap(),WorkerPoint::KnownAbsent));
@@ -36,6 +39,7 @@ async fn actual_worker_fixed_revision_list_does_not_mix_later_registry_write(){
  assert!(matches!(current.point(&c.worker_id,None,&mut clock).unwrap(),WorkerPoint::Member(ref v) if !v.ready_at_revision));
  let mut all=current.list(WorkerListLimits{max_members:128,max_response_bytes:1<<20,scan_bytes:8<<20},&mut clock).unwrap();
  let page=all.next_page(&mut clock).unwrap();assert_eq!(page.members.len(),3);assert!(!page.has_more);
+ assert_eq!(all.directory_reads(),2);
  assert!(matches!(current.list(WorkerListLimits{max_members:1,max_response_bytes:9<<20,scan_bytes:8<<20},&mut clock),Err(WorkerReadError::Capacity)));
  let mut tiny=current.list(WorkerListLimits{max_members:1,max_response_bytes:1,scan_bytes:8<<20},&mut clock).unwrap();
  assert!(matches!(tiny.next_page(&mut clock),Err(WorkerReadError::Capacity)));
@@ -66,6 +70,7 @@ async fn actual_worker_point_and_list_never_translate_missing_lease_into_absence
  assert!(matches!(read.point(&id.worker_id,None,&mut clock),Err(WorkerReadError::Corrupt(_))));
  let mut page=read.list(WorkerListLimits{max_members:2,max_response_bytes:1<<20,scan_bytes:8<<20},&mut clock).unwrap();
  assert!(matches!(page.next_page(&mut clock),Err(WorkerReadError::Corrupt(_))));
+ assert_eq!(page.directory_reads(),0);
  assert!(matches!(page.next_page(&mut clock),Err(WorkerReadError::ResyncRequired)));
  drop(page);drop(read);drop(view);drop(sm);drop(db);
 }
@@ -94,4 +99,85 @@ async fn actual_worker_future_registration_is_never_ready_in_a_pinned_read(){
  assert!(matches!(list.next_page(&mut clock),Err(WorkerReadError::Unavailable(_))));
  assert!(matches!(list.next_page(&mut clock),Err(WorkerReadError::ResyncRequired)));
  drop(list);drop(read);drop(view);drop(sm);drop(db);
+}
+
+#[tokio::test]
+async fn actual_worker_list_checks_each_process_and_reloads_directory_on_new_pin() {
+    use super::super::{
+        read_deadline::ReadDeadline,
+        worker_read::{WorkerListLimits, WorkerReadError, WorkerReadSession},
+    };
+    use crate::codec::log_from_library;
+    use meta_protocol::root_directory_model::{self, RootActorProcess};
+    use meta_storage::AtomicBatch;
+
+    let mut f = Fixture::new(8);
+    let first = worker("worker-a", 1);
+    let second = worker("worker-b", 2);
+    let (db, mut sm) = f.create(&[first.clone(), second.clone()], 8).await;
+    f.apply(&mut sm, 1, TypedCommand::Worker(f.initial(first.clone(), 1, 10))).await;
+    f.apply(&mut sm, 2, TypedCommand::Worker(f.initial(second.clone(), 2, 11))).await;
+    let generation = Fixture::generation(&db);
+    let applied = log_from_library(&f.log_id(2));
+    let now = t(15);
+    let deadline = ReadDeadline::start(now, t(20)).unwrap();
+    let mut clock = || Ok(now);
+    let limits = WorkerListLimits { max_members: 1, max_response_bytes: 1 << 20, scan_bytes: 8 << 20 };
+
+    let route = f.route.clone();
+    let activation = f.activation;
+    sm.current_read_core().run(move |inner| {
+        use super::super::read::{exact_scope, ReadFailure};
+
+        let view = inner.db.read_view().unwrap();
+        let selected = inner.selected(&view)?;
+        let check = |expected: &MetaScopeRoute, observed| {
+            exact_scope(
+                inner, &view, &selected, &inner.placement.cluster_incarnation,
+                &inner.placement.group_id, applied, observed, expected,
+            )
+        };
+        assert_eq!(check(&route, now)?, Ok(activation));
+        let mut stale = route.clone();
+        stale.owner_epoch += 1;
+        assert_eq!(check(&stale, now)?, Err(ReadFailure::StaleRoute));
+        assert_eq!(check(&route, t(9))?, Err(ReadFailure::Unavailable));
+        Ok(())
+    }).await.unwrap();
+
+    // Damage only the second worker after the original commits. A successful
+    // first page must not stand in for its missing permanent process identity.
+    let key = RootActorProcess::worker_identity_key(generation, &second).unwrap();
+    let mut damage = AtomicBatch::new(f.batch);
+    damage.delete(Family::State, &key).unwrap();
+    db.commit(damage).unwrap();
+    let view = db.read_view().unwrap();
+    let session = WorkerReadSession::open_after_shared_read_index(
+        &view, &f.route, f.activation, applied, now, deadline, &mut clock,
+    ).unwrap();
+    let mut list = session.list(limits, &mut clock).unwrap();
+    let page = list.next_page(&mut clock).unwrap();
+    assert_eq!(page.members[0].member.fence.identity, first);
+    assert!(page.has_more);
+    assert_eq!(list.directory_reads(), 2);
+    assert!(matches!(list.next_page(&mut clock), Err(WorkerReadError::Corrupt(_))));
+    assert_eq!(list.directory_reads(), 2);
+    assert!(matches!(list.next_page(&mut clock), Err(WorkerReadError::ResyncRequired)));
+    drop(list);
+    drop(session);
+    drop(view);
+
+    // The physical binding still exists. A missing directory scope on a
+    // later pin must be observed before looking up either worker's actor.
+    let key = root_directory_model::scope_key(generation, &f.route.scope_id).unwrap();
+    let mut damage = AtomicBatch::new(f.batch);
+    damage.delete(Family::State, &key).unwrap();
+    db.commit(damage).unwrap();
+    let view = db.read_view().unwrap();
+    let session = WorkerReadSession::open_after_shared_read_index(
+        &view, &f.route, f.activation, applied, now, deadline, &mut clock,
+    ).unwrap();
+    let mut list = session.list(limits, &mut clock).unwrap();
+    assert!(matches!(list.next_page(&mut clock), Err(WorkerReadError::StaleRoute)));
+    assert_eq!(list.directory_reads(), 2);
 }

@@ -3,12 +3,11 @@
 //! no detached cursor can reopen a newer view. Each page reauthorizes the
 //! current Coordinator and exact scope under the one original deadline.
 use crate::ActualRaft;
-use std::{io,sync::{Arc,mpsc}};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::GroupDescriptor,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::{self,APPLIED_MEMBERSHIP_KEY},worker_model::{WorkerFence,WORKER_REGISTRY_SCOPE},watch_model::WatchCursor};
+use std::sync::{Arc,mpsc};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::GroupDescriptor,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::APPLIED_MEMBERSHIP_KEY,worker_model::{WorkerFence,WORKER_REGISTRY_SCOPE},watch_model::WatchCursor};
 use meta_storage::{Family,GroupDb};
 use tokio::sync::{OwnedSemaphorePermit,oneshot};
 use super::{authority_read::{authorize_live as authorize,authorize_worker_self,exact_membership,root_actor_role,short_deadline_until,VerifiedActorContext,VerifiedWorkerSelfContext},read::{checked_clock,with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,worker_read::{WorkerReadSession,WorkerReadError,WorkerReadRevision,WorkerPoint,WorkerListLimits,WorkerPage,WorkerWatchPage}};
-fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn map_read(db:&GroupDb,e:WorkerReadError)->ReadFailure{match e{WorkerReadError::InvalidRequest=>ReadFailure::PermissionDenied,WorkerReadError::StaleRoute|WorkerReadError::ResyncRequired=>ReadFailure::StaleRoute,WorkerReadError::Expired=>ReadFailure::DeadlineExceeded,WorkerReadError::Corrupt(_)=>{db.quarantine();ReadFailure::Unavailable},WorkerReadError::NotApplied|WorkerReadError::Capacity|WorkerReadError::Unavailable(_)=>ReadFailure::Unavailable}}
 fn now(clock:&dyn TrustedReadClock)->Result<InstantValue,WorkerReadError>{clock.now().map_err(WorkerReadError::Unavailable)}
 /// A process-local cursor seal binds only to this original authenticated
@@ -42,9 +41,12 @@ pub(crate) async fn read_worker_point(root:&ActualRaft,coordinator:&ActualRaft,w
  let deadline=short_deadline_until(deadline,expiry,clock.as_ref())?;
  let route=request.route.clone();let c=clock.clone();let worker_id=request.worker_id.clone();let expected=request.expected.clone();let minimum=request.minimum;
  let selected=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
-  if observed<before_observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&target_group,cluster,group,applied){return Ok(Err(e))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&route)?{return Ok(Err(e))}
+  if observed<before_observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&target_group,cluster,group,applied){return Ok(Err(e))}
+  let activation = match exact_scope(inner, view, selected, cluster, group, applied, observed, &route)? {
+   Ok(activation) => activation,
+   Err(error) => return Ok(Err(error)),
+  };
   if minimum.is_some_and(|min|!min.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
-  let raw=view.read(Family::State,&state_model::route_key(selected.generation,&route.scope_id).map_err(err)?).map_err(err)?.ok_or_else(||err("exact worker route missing"))?;let(_,_,activation)=state_model::decode_route(&raw).map_err(err)?;
   let mut trusted=||now(c.as_ref());let session=match WorkerReadSession::open_after_shared_read_index(view,&route,activation,applied,observed,deadline,&mut trusted){Ok(s)=>s,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};
   let point=match session.point(&worker_id,expected.as_ref(),&mut trusted){Ok(p)=>p,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};Ok(Ok((session.revision().clone(),point)))
  }).await?;
@@ -100,8 +102,12 @@ fn run_list(seed:ListSeed,limits:WorkerListLimits,deadline:ReadDeadline,clock:Ar
 pub(crate) async fn open_worker_list(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,request:WorkerListRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,permit:OwnedSemaphorePermit)->Result<WorkerListSession,ReadFailure>{
  if request.route.scope_id!=WORKER_REGISTRY_SCOPE{return Err(ReadFailure::StaleRoute)}let before=authorize(root,coordinator,request.route.clone(),certificate,deadline,clock.clone()).await?;let deadline=short_deadline_until(deadline,before.authority_expires_at(),clock.as_ref())?;let lookup=before.clone();let limits=request.limits;
  let seed=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
-  if observed<lookup.observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&lookup.cut.target_group,cluster,group,applied){return Ok(Err(e))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&request.route)?{return Ok(Err(e))}if request.minimum.is_some_and(|min|!min.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
-  let raw=view.read(Family::State,&state_model::route_key(selected.generation,&request.route.scope_id).map_err(err)?).map_err(err)?.ok_or_else(||err("worker list route absent"))?;let(_,_,activation)=state_model::decode_route(&raw).map_err(err)?;
+  if observed<lookup.observed{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_membership(selected,&lookup.cut.target_group,cluster,group,applied){return Ok(Err(e))}
+  let activation = match exact_scope(inner, view, selected, cluster, group, applied, observed, &request.route)? {
+   Ok(activation) => activation,
+   Err(error) => return Ok(Err(error)),
+  };
+  if request.minimum.is_some_and(|min|!min.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
   Ok(Ok(ListSeed{db:inner.db.clone(),descriptor:lookup.cut.target_group,membership_limits:inner.entry_limits.membership,minimum:applied,activation,route:request.route,observed}))
  }).await?;
  let(sender,receiver)=mpsc::sync_channel(1);let(opened,ready)=oneshot::channel();let worker_clock=clock.clone();let _task=tokio::task::spawn_blocking(move||run_list(seed.value,limits,deadline,worker_clock,receiver,opened,permit));
@@ -109,9 +115,13 @@ pub(crate) async fn open_worker_list(root:&ActualRaft,coordinator:&ActualRaft,wo
  deadline_check(deadline,clock.as_ref(),None)?;Ok(WorkerListSession{sender,before,deadline,revision,finished:false})
 }
 async fn verify_list_owner(worker:&ActualRaft,session:&WorkerListSession,clock:Arc<dyn TrustedReadClock>)->Result<(),ReadFailure>{let cut=session.revision.clone();let descriptor=session.before.cut.target_group.clone();let result=with_verified_view(worker,session.deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
- if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&cut.route)?{return Ok(Err(e))}
+ if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
+  let activation = match exact_scope(inner, view, selected, cluster, group, applied, observed, &cut.route)? {
+   Ok(activation) => activation,
+   Err(error) => return Ok(Err(error)),
+  };
  if selected.generation!=cut.generation||applied.term!=cut.applied.term||applied.node_id!=cut.applied.node_id||applied.index<cut.applied.index{return Ok(Err(ReadFailure::StaleRoute))}
- let raw=view.read(Family::State,&state_model::route_key(selected.generation,&cut.route.scope_id).map_err(err)?).map_err(err)?.ok_or_else(||err("pinned Worker List current route missing"))?;let(_,_,activation)=state_model::decode_route(&raw).map_err(err)?;if activation!=cut.activation_version{return Ok(Err(ReadFailure::StaleRoute))}Ok(Ok(()))
+ if activation!=cut.activation_version{return Ok(Err(ReadFailure::StaleRoute))}Ok(Ok(()))
  }).await?;Ok(result.value)}
 pub(crate) async fn next_worker_list(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,certificate:[u8;32],session:&mut WorkerListSession,clock:Arc<dyn TrustedReadClock>)->Result<WorkerRegistryPage,ReadFailure>{
  if session.finished||session.before.certificate!=certificate{return Err(ReadFailure::StaleRoute)}

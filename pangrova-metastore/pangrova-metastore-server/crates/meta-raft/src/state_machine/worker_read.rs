@@ -69,6 +69,63 @@ pub enum WorkerPoint{
  Member(WorkerObservation),
 }
 
+/// Directory epochs belong to the immutable cursor revision. They carry no
+/// per-member identity or permission and never cross into a new view.
+#[derive(Clone, Copy)]
+struct DirectoryEpochs {
+    root: u64,
+    registry: u64,
+}
+
+#[derive(Default)]
+struct WorkerDirectory {
+    epochs: Option<DirectoryEpochs>,
+    #[cfg(test)]
+    scope_reads: usize,
+}
+
+impl WorkerDirectory {
+    fn scope(&mut self, session: &WorkerReadSession<'_, '_>, id: &[u8]) -> Result<ScopeRoute> {
+        let key = root_directory_model::scope_key(session.revision.generation, id).map_err(corrupt)?;
+        #[cfg(test)]
+        {
+            self.scope_reads += 1;
+        }
+        let raw = session.view.read(Family::State, &key).map_err(storage)?
+            .ok_or(WorkerReadError::StaleRoute)?;
+        let route = ScopeRoute::decode(&raw).map_err(corrupt)?;
+        session.part_revision(route.directory_revision)?;
+        Ok(route)
+    }
+
+    fn epochs(&mut self, session: &WorkerReadSession<'_, '_>) -> Result<DirectoryEpochs> {
+        if let Some(epochs) = self.epochs {
+            return Ok(epochs);
+        }
+        let pinned = &session.revision.route;
+        let root = self.scope(session, ROOT_DIRECTORY_SCOPE)?;
+        let root_route = root.binding().map_err(corrupt)?;
+        if root.stable_scope_id != ROOT_DIRECTORY_SCOPE
+            || root.state != root_directory_model::RouteState::Active
+            || root.transfer_id.is_some()
+            || root_route.group_id != pinned.group_id
+            || root_route.cluster_incarnation != pinned.cluster_incarnation
+        {
+            return Err(WorkerReadError::StaleRoute);
+        }
+        let registry = self.scope(session, &pinned.scope_id)?;
+        if !registry.permits_ordinary(pinned).map_err(corrupt)? {
+            return Err(WorkerReadError::StaleRoute);
+        }
+        let epochs = DirectoryEpochs {
+            root: root_route.authority_epoch,
+            registry: registry.authority_epoch,
+        };
+        self.epochs = Some(epochs);
+        Ok(epochs)
+    }
+}
+
 /// One exact selected view and one bounded lifetime. The expected route and
 /// minimum applied log identity come from the trusted caller's *existing*
 /// fresh read barrier; this helper only verifies they match the pinned view.
@@ -120,15 +177,9 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
  fn part_revision(&self,revision:u64)->Result<()>{
   if revision>self.revision.applied.index{return Err(WorkerReadError::Corrupt("worker record beyond selected applied revision"))}Ok(())
  }
- fn transport_fenced(&self,member:&WorkerMember)->Result<bool>{
+ fn transport_fenced(&self,member:&WorkerMember,directory:&mut WorkerDirectory)->Result<bool>{
   let g=self.revision.generation;
-  let root_raw=self.view.read(Family::State,&root_directory_model::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(corrupt)?).map_err(storage)?.ok_or(WorkerReadError::StaleRoute)?;
-  let root=ScopeRoute::decode(&root_raw).map_err(corrupt)?;self.part_revision(root.directory_revision)?;
-  let root_route=root.binding().map_err(corrupt)?;
-  if root.stable_scope_id!=ROOT_DIRECTORY_SCOPE||root.state!=root_directory_model::RouteState::Active||root.transfer_id.is_some()||root_route.group_id!=self.revision.route.group_id||root_route.cluster_incarnation!=self.revision.route.cluster_incarnation{return Err(WorkerReadError::StaleRoute)}
-  let registry_raw=self.view.read(Family::State,&root_directory_model::scope_key(g,&self.revision.route.scope_id).map_err(corrupt)?).map_err(storage)?.ok_or(WorkerReadError::StaleRoute)?;
-  let registry=ScopeRoute::decode(&registry_raw).map_err(corrupt)?;self.part_revision(registry.directory_revision)?;
-  if !registry.permits_ordinary(&self.revision.route).map_err(corrupt)?{return Err(WorkerReadError::StaleRoute)}
+  let epochs=directory.epochs(self)?;
   let key=RootActorProcess::worker_identity_key(g,&member.fence.identity).map_err(corrupt)?;
   let raw=self.view.read(Family::State,&key).map_err(storage)?.ok_or(WorkerReadError::Corrupt("worker member lacks permanent root process identity"))?;
   let(index_rev,index)=RootActorProcess::decode(&raw).map_err(corrupt)?;self.part_revision(index_rev)?;
@@ -138,9 +189,13 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
   let(actor_rev,actor)=RootActorEnrollment::decode(&raw).map_err(corrupt)?;self.part_revision(actor_rev)?;
   if actor_rev<index_rev||RootActorProcess::for_actor(&actor).map_err(corrupt)?!=index||actor.role!=RootActorRole::Worker{return Err(WorkerReadError::Corrupt("worker enrollment/process identity mismatch"))}
   if actor.qualified_worker_pool_id!=member.qualified_worker_pool_id{return Err(WorkerReadError::Corrupt("immutable worker pool differs from exact root enrollment"))}
-  Ok(!actor.active||actor.cluster_incarnation!=root_route.cluster_incarnation||actor.root_authority_epoch!=root_route.authority_epoch||actor.registry_authority_epoch!=registry.authority_epoch||actor.allowed_scopes.as_slice()!=[self.revision.route.scope_id.clone()])
+  Ok(!actor.active
+      || actor.cluster_incarnation != self.revision.route.cluster_incarnation
+      || actor.root_authority_epoch != epochs.root
+      || actor.registry_authority_epoch != epochs.registry
+      || actor.allowed_scopes.as_slice() != std::slice::from_ref(&self.revision.route.scope_id))
  }
- fn complete_member(&self,registration:WorkerRegistrationRecord,lease_raw:&[u8])->Result<WorkerObservation>{
+ fn complete_member(&self,registration:WorkerRegistrationRecord,lease_raw:&[u8],directory:&mut WorkerDirectory)->Result<WorkerObservation>{
   self.part_revision(registration.revision)?;
   let lease=WorkerLeaseRecord::decode(lease_raw).map_err(corrupt)?;self.part_revision(lease.revision)?;
   let member=WorkerMember::join_records(registration,lease).map_err(corrupt)?;
@@ -157,7 +212,7 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
    (WorkerLifecycle::Retired,None)|(_,Some(_))=>return Err(WorkerReadError::Corrupt("worker lifecycle and terminal tombstone differ")),
    (_,None)=>()
   }
-  let transport_fenced=self.transport_fenced(&member)?;
+  let transport_fenced=self.transport_fenced(&member,directory)?;
   let ready_at_revision=!transport_fenced&&member.lifecycle==WorkerLifecycle::Ready&&member.expires_at>self.revision.observed_at;
   Ok(WorkerObservation{member,ready_at_revision,transport_fenced})
  }
@@ -192,7 +247,7 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
    (Some(r),Some(l))=>{
     let r=WorkerRegistrationRecord::decode(&r).map_err(corrupt)?;
     if r.fence.identity.worker_id!=worker_id{return Err(WorkerReadError::Corrupt("worker point key identity differs"))}
-    let member=self.complete_member(r,&l)?;
+    let member=self.complete_member(r,&l,&mut WorkerDirectory::default())?;
     if let Some(f)=expected{
      if member.member.fence!=*f||member.member.lifecycle==WorkerLifecycle::Retired||member.member.expires_at<=self.revision.observed_at{
       return Ok(WorkerPoint::Fenced{expected:f.clone()})
@@ -211,7 +266,7 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
   let (start,end)=worker_model::registration_range(self.revision.generation,&self.revision.route.scope_id).map_err(corrupt)?;
   let cursor=self.view.state_cursor(StateFamily::State,ScanStart::Inclusive(&start),Some(&end)).map_err(storage)?;
   let end=trusted_now()?;self.deadline(end)?;if end<now{return Err(WorkerReadError::Unavailable(io::Error::other("trusted read clock regressed")))}
-  Ok(WorkerList{session:self,cursor,limits,pending:None,finished:false,failed:false,last_now:end,emitted:0})
+  Ok(WorkerList{session:self,cursor,limits,directory:WorkerDirectory::default(),pending:None,finished:false,failed:false,last_now:end,emitted:0})
  }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -241,6 +296,7 @@ pub struct WorkerList<'s,'view,'db>{
  session:&'s WorkerReadSession<'view,'db>,
  cursor:OrderedCursor<'s,'db>,
  limits:WorkerListLimits,
+ directory:WorkerDirectory,
  // At most one fully validated member retained when the next would exceed
  // this page's byte budget. Its bytes still belong to this same ReadView.
  pending:Option<(WorkerObservation,usize)>,
@@ -250,6 +306,11 @@ pub struct WorkerList<'s,'view,'db>{
  emitted:u64,
 }
 impl WorkerList<'_,'_,'_>{
+ #[cfg(test)]
+ pub(super) fn directory_reads(&self) -> usize {
+     self.directory.scope_reads
+ }
+
  fn take_one(&mut self)->Result<Option<(WorkerObservation,usize)>>{
   if let Some(pending)=self.pending.take(){return Ok(Some(pending))}
   if self.finished{return Ok(None)}
@@ -270,7 +331,7 @@ impl WorkerList<'_,'_,'_>{
   let charge=row.key.len().checked_add(row.value.len()).and_then(|n|n.checked_add(lkey.len())).and_then(|n|n.checked_add(lease.len()))
    .ok_or(WorkerReadError::Capacity)?;
   if charge>self.limits.max_response_bytes{return Err(WorkerReadError::Capacity)}
-  let obs=self.session.complete_member(r,&lease)?;
+  let obs=self.session.complete_member(r,&lease,&mut self.directory)?;
   Ok(Some((obs,charge)))
  }
  /// Every successful page uses one fixed revision. An error permanently

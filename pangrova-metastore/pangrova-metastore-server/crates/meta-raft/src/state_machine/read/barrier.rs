@@ -1,0 +1,153 @@
+//! One linearizable ReadIndex and a synchronous domain lookup on its pinned view.
+use super::{checked_clock, deadline_check, diagnostics, err, ReadFailure, TrustedReadClock};
+use crate::{
+    codec::log_from_library,
+    state_machine::{
+        apply_core::{Inner, Selected},
+        read_deadline::ReadDeadline,
+    },
+    ActualRaft,
+};
+use meta_protocol::{command_model::InstantValue, storage_model::PersistedLogId};
+use meta_storage::ReadView;
+use openraft::{
+    errors::{LinearizableReadError, RaftError},
+    ReadPolicy,
+};
+use std::{io, sync::Arc, time::Duration};
+
+pub(in crate::state_machine) struct PinnedResult<T> {
+    pub(in crate::state_machine) value: T,
+    pub(in crate::state_machine) applied: PersistedLogId,
+    pub(in crate::state_machine) observed: InstantValue,
+}
+/// Generic only within the state owner; no remote arbitrary read API.
+/// Each domain supplies a fixed typed lookup on the same pinned view.
+pub(in crate::state_machine) async fn with_verified_view<T, F>(
+    raft: &ActualRaft,
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+    f: F,
+) -> Result<PinnedResult<T>, ReadFailure>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            &Inner,
+            &ReadView<'_>,
+            &Selected,
+            &[u8],
+            &[u8],
+            PersistedLogId,
+            InstantValue,
+        ) -> io::Result<Result<T, ReadFailure>>
+        + Send
+        + 'static,
+{
+    let check = |observed, barrier| {
+        deadline_check(deadline, clock.as_ref(), observed).inspect_err(|failure| {
+            if *failure == ReadFailure::Unavailable {
+                diagnostics::CLOCK.report(raft, barrier, None);
+            }
+        })
+    };
+    check(None, None)?;
+    let cap = deadline.end;
+    let bound = cap.saturating_duration_since(tokio::time::Instant::now());
+    let option = openraft::LinearizerOption::from(ReadPolicy::ReadIndex)
+        .with_wait_timeout(bound.min(Duration::from_secs(2)));
+    let barrier = match tokio::time::timeout_at(cap, raft.ensure_linearizable(option)).await {
+        Ok(Ok(value)) => log_from_library(value.log_id()),
+        Ok(Err(error)) => {
+            let (stage, failure) = match error {
+                RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {
+                    (&diagnostics::NO_QUORUM, ReadFailure::NoQuorum)
+                }
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(_)) => {
+                    (&diagnostics::FORWARD, ReadFailure::Unavailable)
+                }
+                RaftError::Fatal(_) => (&diagnostics::FATAL, ReadFailure::Unavailable),
+            };
+            let deadline_result = check(None, None);
+            stage.report(raft, None, None);
+            deadline_result?;
+            return Err(failure);
+        }
+        Err(_) => {
+            diagnostics::BARRIER_TIMEOUT.report(raft, None, None);
+            return Err(ReadFailure::DeadlineExceeded);
+        }
+    };
+    check(None, Some(barrier))?;
+    let view_clock = clock.clone();
+    let view = raft.with_state_machine(move |sm| {
+        Box::pin(async move {
+            let core = sm.current_read_core();
+            let (cluster, group) = sm.current_group_identity();
+            core.run(move |inner| {
+                inner.db.check_healthy().map_err(err)?;
+                let view = inner.db.read_view().map_err(err)?;
+                let selected = inner.selected(&view)?;
+                let Some(applied) = selected.applied.0.as_ref().map(log_from_library) else {
+                    return Ok(Err((
+                        ReadFailure::Unavailable,
+                        &diagnostics::NO_APPLIED,
+                        None,
+                    )));
+                };
+                if applied.term != barrier.term
+                    || applied.node_id != barrier.node_id
+                    || applied.index < barrier.index
+                    || applied.index == 0
+                {
+                    return Ok(Err((
+                        ReadFailure::Unavailable,
+                        &diagnostics::MISMATCH,
+                        Some(applied),
+                    )));
+                }
+                let observed = match checked_clock(view_clock.as_ref()) {
+                    Ok(observed) => observed,
+                    Err(error) => return Ok(Err((error, &diagnostics::CLOCK, Some(applied)))),
+                };
+                if let Err(error) = deadline_check(deadline, view_clock.as_ref(), Some(observed)) {
+                    return Ok(Err((error, &diagnostics::CLOCK, Some(applied))));
+                }
+                let value = f(inner, &view, &selected, &cluster, &group, applied, observed)?;
+                inner.db.check_healthy().map_err(err)?;
+                Ok(value
+                    .map(|value| PinnedResult {
+                        value,
+                        applied,
+                        observed,
+                    })
+                    .map_err(|error| (error, &diagnostics::DOMAIN, Some(applied))))
+            })
+            .await
+        })
+    });
+    // Report after releasing the physical state gate. Neither storage errors
+    // nor application payloads are forwarded to the process diagnostics.
+    let observation = match tokio::time::timeout_at(cap, view).await {
+        Ok(Ok(Ok(Ok(value)))) => value,
+        Ok(Ok(Ok(Err((error, stage, applied))))) => {
+            if error == ReadFailure::Unavailable {
+                stage.report(raft, Some(barrier), applied);
+            }
+            return Err(error);
+        }
+        Ok(Ok(Err(_))) => {
+            diagnostics::VIEW_ERROR.report(raft, Some(barrier), None);
+            return Err(ReadFailure::Unavailable);
+        }
+        Ok(Err(_)) => {
+            diagnostics::VIEW_STOPPED.report(raft, Some(barrier), None);
+            return Err(ReadFailure::Unavailable);
+        }
+        Err(_) => {
+            diagnostics::VIEW_TIMEOUT.report(raft, Some(barrier), None);
+            return Err(ReadFailure::DeadlineExceeded);
+        }
+    };
+    check(Some(observation.observed), Some(barrier))?;
+    Ok(observation)
+}
