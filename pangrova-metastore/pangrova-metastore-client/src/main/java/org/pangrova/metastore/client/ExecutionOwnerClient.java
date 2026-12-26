@@ -75,6 +75,11 @@ public final class ExecutionOwnerClient {
         return route.equals(expectedRoute) && owner.equals(expectedOwner) && maxAnchors == expectedCap;
     }
 
+    /** Recover an external-write reservation using this same selected authority and process. */
+    public TaskWindowRecovery taskWindows() {
+        return new TaskWindowRecovery(this, selected, MetaWireCodec.encodeRoute(route), owner);
+    }
+
     /** Exact current persisted row, even expired/yielded; typed unavailable is not known absence. */
     public ReadExecutionOwnershipResponse read(String executionId, Instant deadline) {
         AnchorIdentity.requireOrdinaryExecution(executionId);
@@ -280,13 +285,13 @@ public final class ExecutionOwnerClient {
                 && !expiry.isBefore(acquired), "Different exact persisted execution");
     }
 
-    private void requireApplied(org.pangrova.protocol.meta.v1.RaftLogId log) {
+    void requireApplied(org.pangrova.protocol.meta.v1.RaftLogId log) {
         MetaWireCodec.requireLog(log);
         require(log.getIndex() != 0 && Long.compareUnsigned(log.getIndex(), route.directoryRevision()) >= 0,
                 "Missing or regressed actual persisted execution revision");
     }
 
-    private static Instant requireObserved(AnchorInstant observed, AnchorInstant deadline) {
+    static Instant requireObserved(AnchorInstant observed, AnchorInstant deadline) {
         var time = MetaWireCodec.decodeInstant(observed);
         ExecutionOwnerIntentCodec.requireMicros(time);
         require(!time.isAfter(Instant.now()) && time.isBefore(MetaWireCodec.decodeInstant(deadline)),

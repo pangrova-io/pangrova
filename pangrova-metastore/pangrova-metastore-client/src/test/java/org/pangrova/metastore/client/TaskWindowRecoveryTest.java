@@ -1,0 +1,301 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.task.ExternalWriteReservation;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadTaskWindowRequest;
+import org.pangrova.protocol.meta.v1.ReadTaskWindowResponse;
+import org.pangrova.protocol.meta.v1.ResolveTaskWindowRequest;
+import org.pangrova.protocol.meta.v1.ResolveTaskWindowResponse;
+import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
+import org.pangrova.protocol.meta.v1.TaskWindowMissing;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationResponse;
+import org.pangrova.protocol.meta.v1.TaskWindowObservation;
+import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
+import org.pangrova.protocol.meta.v1.TaskWindowReplacedOutcome;
+import org.pangrova.protocol.meta.v1.TaskWindowScopeFence;
+import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
+import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
+import org.pangrova.protocol.meta.v1.TaskWindowSlotObservation;
+import org.pangrova.protocol.meta.v1.TaskWindowState;
+
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+final class TaskWindowRecoveryTest {
+    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
+            LiveTaskWindowRecovery.SCOPE.toByteArray(), 1, 1, 1);
+    private static final CoordinatorProcessFence OWNER = CoordinatorProcessFence.newBuilder()
+            .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId("coord").setIncarnation("inc"))
+            .setGeneration(4).setToken(7).build();
+    private static final ExternalWriteReservation EXPECTED = new ExternalWriteReservation("query",
+            ByteString.copyFromUtf8("window"), 1, 8, ByteString.copyFromUtf8("A".repeat(32)), 0, "task-0", 1,
+            ByteString.copyFromUtf8("a".repeat(16)));
+    private static final ByteString NEXT = ByteString.copyFromUtf8("b".repeat(16));
+    private static final ByteString OP = ByteString.copyFromUtf8("replace");
+    private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(8).build();
+
+    private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+
+    @Test
+    void lossAndKnownMissingLeaveTheSingleEntryConsumed() throws Exception {
+        try (var f = new Fixture()) {
+            var pending = assertInstanceOf(TaskWindowRecovery.Replacement.class, f.prepare());
+            assertEquals(Status.Code.UNAVAILABLE,
+                    assertThrows(StatusRuntimeException.class, pending::submit).getStatus().getCode());
+            assertEquals(pending.original(), f.service.entered.get());
+            assertTrue(f.recovery.resolve(pending.original(), now().plusSeconds(4)).hasMissing());
+            assertThrows(IllegalStateException.class, pending::submit);
+            assertEquals(1, f.service.reads.get());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            var altered = pending.original().toBuilder().setWindowId(OP).build();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(altered, now().plusSeconds(4)));
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void changedOrUncertainAttemptNeverProducesAReplacement() throws Exception {
+        try (var f = new Fixture()) {
+            var original = f.service.view.get();
+            var selected = original.getSlots(0);
+            for (var slot : new TaskWindowSlotObservation[] {
+                    selected.toBuilder().setState(TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_UNKNOWN).build(),
+                    selected.toBuilder().setState(TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_DISPATCHED).build(),
+                    selected.toBuilder().setCreditReleased(true).build(),
+                    selected.toBuilder().setRequestChecksum(EXPECTED.planRosterSha256()).build(),
+                    selected.toBuilder().setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT).build(),
+                    selected.toBuilder().setAttemptId(NEXT).build()}) {
+                f.service.view.set(original.toBuilder().setSlots(0, slot).build());
+                assertInstanceOf(TaskWindowRecovery.Changed.class, f.prepare());
+            }
+            f.service.view.set(original.toBuilder().addSlots(selected).setSlotsReserved(2).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, f::prepare)
+                    .getStatus().getCode());
+            f.service.view.set(original.toBuilder().setSlots(0, selected.toBuilder().setSlotIndex(2)).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, f::prepare)
+                    .getStatus().getCode());
+            f.service.view.set(original.toBuilder().setApplied(APPLIED.toBuilder().setIndex(0)).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, f::prepare)
+                    .getStatus().getCode());
+            assertEquals(9, f.service.reads.get());
+            assertEquals(0, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void everyVisibleAttemptHasAnIdentityAndEachUnreleasedAttemptCostsAtLeastOneCredit() throws Exception {
+        try (var f = new Fixture()) {
+            var original = f.service.view.get();
+            var other = original.getSlots(0).toBuilder().setSlotIndex(1).setTaskId("task-1")
+                    .setAttemptId(ByteString.copyFromUtf8("c".repeat(16))).setAttemptNumber(4).build();
+            var both = original.toBuilder().addSlots(other).setSlotsReserved(2).setCreditsUsed(3).build();
+            for (var invalid : new TaskWindowObservation[] {
+                    original.toBuilder().setCreditsUsed(0).build(),
+                    both.toBuilder().setCreditsUsed(1).build(),
+                    both.toBuilder().setSlots(1, other.toBuilder().clearCreditReleased()).build(),
+                    both.toBuilder().setSlots(1, other.toBuilder().clearAttemptNumber()).build(),
+                    both.toBuilder().setSlots(1, other.toBuilder().setAttemptNumber(5)).build(),
+                    both.toBuilder().setSlots(1, other.toBuilder().setAttemptId(ByteString.EMPTY)).build(),
+                    both.toBuilder().setSlots(1, other.toBuilder().setAttemptId(ByteString.copyFrom(new byte[16])))
+                            .build()}) {
+                f.service.view.set(invalid);
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, f::prepare)
+                        .getStatus().getCode());
+            }
+            f.service.view.set(both);
+            assertInstanceOf(TaskWindowRecovery.Replacement.class, f.prepare());
+            assertEquals(8, f.service.reads.get());
+            assertEquals(0, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void aSuccessfulReplacementUsesOneObservationAndOneMutation() throws Exception {
+        try (var f = new Fixture()) {
+            var pending = assertInstanceOf(TaskWindowRecovery.Replacement.class, f.prepare());
+            var receipt = receipt(pending.original(), APPLIED.getIndex() + 1);
+            f.service.reply.set(receipt);
+            assertEquals(receipt, pending.submit().getReceipt());
+            assertEquals(1, f.service.reads.get());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+            assertEquals(receipt, f.recovery.resolve(pending.original(), now().plusSeconds(4)).getReceipt());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void anotherSlotMayFinishAnOverlappingRangeBeforeReplacementApplies() throws Exception {
+        try (var f = new Fixture()) {
+            var initial = f.service.view.get();
+            var other = initial.getSlots(0).toBuilder().setSlotIndex(1).setTaskId("task-1")
+                    .setAttemptId(ByteString.copyFromUtf8("c".repeat(16)))
+                    .setState(TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_DISPATCHED)
+                    .setPlanRosterSha256(EXPECTED.planRosterSha256()).setRequestChecksum(EXPECTED.planRosterSha256())
+                    .setWorkerIncarnationSha256(EXPECTED.planRosterSha256());
+            var before = initial.toBuilder().setSlotCount(3).setExpectedSlots(3).setSlotsReserved(2)
+                    .setCreditsUsed(2).addSlots(other).build();
+            f.service.view.set(before);
+            var pending = assertInstanceOf(TaskWindowRecovery.Replacement.class, f.prepare());
+            // Slot 1 finishes coverage [0,1] before the slot 0 CAS. Slot 2 is still outstanding.
+            var covered = ByteString.copyFrom(ByteBuffer.allocate(Long.BYTES).putLong(3).array());
+            var committed = receipt(pending.original(), APPLIED.getIndex() + 2).toBuilder().setSlotsReserved(2)
+                    .setCoverageBitmap(covered).setConfirmedFrontier(2).build();
+            f.service.reply.set(committed);
+            assertEquals(committed, pending.submit().getReceipt());
+            assertEquals(committed, f.recovery.resolve(pending.original(), now().plusSeconds(4)).getReceipt());
+            f.service.reply.set(committed.toBuilder().setConfirmedFrontier(1).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> f.recovery.resolve(pending.original(), now().plusSeconds(4))).getStatus().getCode());
+            f.service.view.set(before.toBuilder().setCoverageBitmap(covered).setConfirmedFrontier(2).build());
+            assertInstanceOf(TaskWindowRecovery.Changed.class, f.prepare());
+            assertEquals(2, f.service.reads.get());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void receiptMustFollowTheReadAndResolveMustBindTheOriginalAttempt() throws Exception {
+        try (var f = new Fixture()) {
+            var pending = assertInstanceOf(TaskWindowRecovery.Replacement.class, f.prepare());
+            var original = pending.original();
+            var stale = receipt(original, APPLIED.getIndex());
+            f.service.reply.set(stale);
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, pending::submit)
+                    .getStatus().getCode());
+            assertThrows(IllegalStateException.class, pending::submit);
+            f.service.reply.set(stale.toBuilder().setAppliedRevision(APPLIED.getIndex() + 1)
+                    .setReplaced(stale.getReplaced().toBuilder().setNewAttemptId(EXPECTED.attemptId())).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> f.recovery.resolve(original, now().plusSeconds(4))).getStatus().getCode());
+            assertEquals(1, f.service.reads.get());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    private static TaskWindowMutationReceipt receipt(TaskWindowMutationRequest original, long revision) {
+        return TaskWindowMutationReceipt.newBuilder().setOperationId(OP).setIntentSha256(original.getIntentSha256())
+                .setOriginalDeadline(original.getAbsoluteDeadline()).setAppliedRevision(revision).setOwner(OWNER)
+                .setExecutionId(EXPECTED.executionId()).setWindowId(EXPECTED.windowId()).setWindowAttemptNumber(1)
+                .setState(TaskWindowState.TASK_WINDOW_STATE_OPEN).setCoverageBitmap(ByteString.copyFrom(new byte[8]))
+                .setConfirmedFrontier(0).setReleased(false).setCreditsUsed(1).setSlotsReserved(1)
+                .setReplaced(TaskWindowReplacedOutcome.newBuilder().setOwnerFence(original.getReplace().getOwnerFence())
+                        .setSlotIndex(0).setSupersededAttemptNumber(1).setSupersededAttemptId(EXPECTED.attemptId())
+                        .setNewAttemptNumber(2).setNewAttemptId(NEXT).setCreditCost(1)).build();
+    }
+
+    private static final class Service extends TaskWindowServiceGrpc.TaskWindowServiceImplBase {
+        private final AtomicInteger reads = new AtomicInteger();
+        private final AtomicInteger mutations = new AtomicInteger();
+        private final AtomicInteger resolutions = new AtomicInteger();
+        private final AtomicReference<TaskWindowObservation> view = new AtomicReference<>();
+        private final AtomicReference<TaskWindowMutationReceipt> reply = new AtomicReference<>();
+        private final AtomicReference<TaskWindowMutationRequest> entered = new AtomicReference<>();
+
+        @Override public void readTaskWindow(ReadTaskWindowRequest read, StreamObserver<ReadTaskWindowResponse> out) {
+            reads.incrementAndGet();
+            out.onNext(ReadTaskWindowResponse.newBuilder().setObservation(view.get()).build());
+            out.onCompleted();
+        }
+
+        @Override public void mutateTaskWindow(TaskWindowMutationRequest request,
+                StreamObserver<TaskWindowMutationResponse> out) {
+            mutations.incrementAndGet();
+            entered.set(request);
+            var result = reply.get();
+            if (result == null) {
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            out.onNext(TaskWindowMutationResponse.newBuilder().setReceipt(result).build());
+            out.onCompleted();
+        }
+
+        @Override public void resolveTaskWindow(ResolveTaskWindowRequest request,
+                StreamObserver<ResolveTaskWindowResponse> out) {
+            resolutions.incrementAndGet();
+            assertEquals(entered.get(), request.getOriginal());
+            var result = reply.get();
+            if (result != null) {
+                out.onNext(ResolveTaskWindowResponse.newBuilder().setReceipt(result).build());
+                out.onCompleted();
+                return;
+            }
+            out.onNext(ResolveTaskWindowResponse.newBuilder().setMissing(TaskWindowMissing.newBuilder()
+                    .setOperationId(request.getOriginal().getOperationId())
+                    .setIntentSha256(request.getOriginal().getIntentSha256()).setApplied(APPLIED)
+                    .setObservedAt(MetaWireCodec.encodeInstant(now()))).build());
+            out.onCompleted();
+        }
+    }
+
+    private static final class Fixture implements AutoCloseable {
+        private final Service service = new Service();
+        private final io.grpc.Server server;
+        private final io.grpc.ManagedChannel channel;
+        private final TaskWindowRecovery recovery;
+
+        Fixture() throws Exception {
+            var route = MetaWireCodec.encodeRoute(ROUTE);
+            var fence = TaskWindowOwnerFence.newBuilder().setExecutionId(EXPECTED.executionId()).setOwnerId("coord")
+                    .setOwnerIncarnation("inc").setFencingToken(EXPECTED.fencingToken());
+            service.view.set(TaskWindowObservation.newBuilder().setRoute(route).setApplied(APPLIED)
+                    .setObservedAt(MetaWireCodec.encodeInstant(now())).setExecutionId(EXPECTED.executionId())
+                    .setWindowId(EXPECTED.windowId()).setWindowAttemptNumber(1).setOwnerFence(fence)
+                    .setState(TaskWindowState.TASK_WINDOW_STATE_OPEN).setCoverageBitmap(ByteString.copyFrom(new byte[8]))
+                    .setConfirmedFrontier(0).setReleased(false).setCreditsUsed(1).setSlotsReserved(1)
+                    .setScopeFence(TaskWindowScopeFence.newBuilder().setClusterIncarnation(route.getClusterIncarnation())
+                            .setGroupId(route.getGroupId()).setScopeId(route.getScopeId()).setOwnerEpoch(1)
+                            .setAuthorityEpoch(1))
+                    .setReservedCredits(3).setSlotCount(2).setExpectedSlots(2)
+                    .setPlanRosterSha256(EXPECTED.planRosterSha256()).setParticipantSetSha256(EXPECTED.planRosterSha256())
+                    .setCanonicalRosterManifestRef(LiveTaskWindowRecovery.manifest())
+                    .setExpiresAt(MetaWireCodec.encodeInstant(now().plusSeconds(60)))
+                    .addSlots(TaskWindowSlotObservation.newBuilder().setSlotIndex(0).setTaskId(EXPECTED.taskId())
+                            .setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES)
+                            .setState(TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_RESERVED)
+                            .setAttemptNumber(1).setAttemptId(EXPECTED.attemptId()).setCreditReleased(false)).build());
+            String name = InProcessServerBuilder.generateName();
+            server = InProcessServerBuilder.forName(name).directExecutor().addService(service).build().start();
+            channel = InProcessChannelBuilder.forName(name).directExecutor().disableRetry().build();
+            recovery = new ExecutionOwnerClient(channel, ROUTE, OWNER, 8).taskWindows();
+        }
+
+        TaskWindowRecovery.Selection prepare() {
+            return recovery.prepare(EXPECTED, OP, NEXT, 1, now().plusSeconds(4));
+        }
+
+        @Override public void close() throws Exception {
+            channel.shutdown();
+            server.shutdown();
+            assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS));
+            assertTrue(server.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+}

@@ -42,6 +42,7 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.RenewWorker;
 import org.pangrova.protocol.meta.v1.RootCatalogConfigProviderPolicy;
 import org.pangrova.protocol.meta.v1.RootCoordinatorScopePolicy;
+import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.RootEnrollActor;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
@@ -458,14 +459,36 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             server.stopGracefully();
             server = startRootRecover(binary, configPath, processes);
             server.awaitRelease(WAIT);
+            MetaClient adminFive = client(clients, authority, adminId, userPort, userLeafHex);
+            rootAdmin = adminFive.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
+
+            var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var executionSpec = scopeSpec(LiveTaskWindowRecovery.policy(
+                    Sha256Digests.sha256().digest(rawPublic(journalSigner))), fill(24), "archive/execution");
+            var execution = provisionScope(rootAdmin, "provision-execution", executionSpec).provisionedRoute();
+            var executionScope = LiveTaskWindowRecovery.SCOPE;
+            var executionPending = pending(rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
+            assertEquals(execution, executionPending.route());
+            LiveJournalQualification.qualify(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    adminId.certificateChain(), adminId.privateKey(), userLeafHex),
+                    executionSpec, executionPending, journalSigner, adminLeaf, adminRev);
+            for (MetaRoute route : List.of(sourceRoute, workerRoute, coordRoute, execution)) {
+                stageRecovery(rootAdmin, executionScope, route, executionPending.created(), anchorFence, recoveryExpiry,
+                        rootTarget, maximumTarget);
+            }
+            adminFive.close();
+            server.stopGracefully();
+            server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
             MetaClient adminFinal = client(clients, authority, adminId, userPort, userLeafHex);
             rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
-            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
 
             var workerRoles = qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
 
             // 6. Enroll the exact Coordinator and Worker root actor identities through root recovery authority.
-            List<ByteString> coordScopes = List.of(COORD_SCOPE, SOURCE_SCOPE, WORKER_SCOPE);
+            List<ByteString> coordScopes = List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE);
             enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-a", "inc-one", null, coordScopes), "enroll-coord-a", deadline(10));
             enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
@@ -502,6 +525,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
+            LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
+                    new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                            coordAId.certificateChain(), coordAId.privateKey(), userLeafHex));
             Duration hardLease = Duration.ofSeconds(180);
             var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
                     inventory, true);
@@ -983,6 +1009,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static ScopeReceipt provisionScope(RootRecoveryAuthorityClient admin, MetaRoute rootRoute,
             String operation, com.google.protobuf.Message policy, byte[] archiveScope, String archivePrefix) {
+        return provisionScope(admin, operation, scopeSpec(policy, archiveScope, archivePrefix));
+    }
+
+    private static ProvisionRootScope scopeSpec(com.google.protobuf.Message policy, byte[] archiveScope,
+            String archivePrefix) {
         var scope = ProvisionRootScope.newBuilder()
                 .setReceipt(RootScopeReceiptPolicy.newBuilder().setMaxRosterAnchors(8).setMaxReceiptPayload(32768)
                         .setMaxCount(64).setMaxBytes(4 * 1024 * 1024))
@@ -994,10 +1025,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         if (policy instanceof RootSecuritySourceScopePolicy source) scope.setSecuritySourcePublication(source);
         else if (policy instanceof RootWorkerScopePolicy worker) scope.setWorker(worker);
         else if (policy instanceof RootCoordinatorScopePolicy coordinator) scope.setCoordinator(coordinator);
+        else if (policy instanceof RootExecutionOwnerScopePolicy execution) scope.setExecutionOwner(execution);
         else throw new IllegalArgumentException("Unsupported provision scope policy");
+        return scope.build();
+    }
+
+    private static ScopeReceipt provisionScope(RootRecoveryAuthorityClient admin, String operation,
+            ProvisionRootScope original) {
         Instant d = deadline(10);
         byte[] id = operation.getBytes(StandardCharsets.UTF_8);
-        var original = scope.build();
         var result = admin.provisionScope(id, original, d, call(d));
         var receipt = assertInstanceOf(ScopeReceipt.class, result, () -> "provision " + operation + ": " + result);
         Instant status = deadline(10);

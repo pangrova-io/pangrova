@@ -189,6 +189,26 @@ Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
 
+For an external write that was reserved and never dispatched, the Java
+Coordinator can use `ExecutionOwnerClient.taskWindows()` on its existing
+authenticated channel. `prepare` reads the window once and matches the
+execution owner, scope, roster digest, slot, task and attempt against the
+original reservation. Every visible attempt must identify its credit
+release state. Unreleased visible attempts set a lower bound on credits
+used because prior attempts can retain credits and costs can exceed one.
+A missing, changed or unavailable reservation yields no submission handle.
+An eligible replacement shares the same deadline
+with the read. If dispatch wins the race, MetaServer rejects replacement
+of that external write when it applies the command. A different slot can
+finish a range covering this slot between selection and commit. Its coverage
+may appear in the committed receipt. That receipt proves supersession only.
+Dispatch requires a separate current authorization.
+
+Preserve `Replacement.original()` before the single `submit()` call.
+After a lost reply, use `resolve` with that exact request and a fresh
+status deadline. A missing receipt leaves the outcome uncertain. Neither
+a status read nor an expired window proves worker drain or releases credit.
+
 Confirmed coverage is the strict contiguous prefix from roster index 0;
 out-of-order and partial completions are accepted, duplicates and overlapping
 conflicts are rejected, and the root is complete only when the whole expected
