@@ -4,20 +4,32 @@
 use std::{future::Future,io};
 use tokio::{signal::unix::{signal,Signal,SignalKind},time::{Instant,timeout_at}};
 
-pub struct ShutdownSignals {interrupt:Signal,terminate:Signal}
+pub struct ShutdownSignals {
+    interrupt: Signal,
+    terminate: Signal,
+    metrics: Signal,
+}
 impl ShutdownSignals{
     pub fn install()->io::Result<Self>{
-        Ok(Self{interrupt:signal(SignalKind::interrupt())?,terminate:signal(SignalKind::terminate())?})
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            metrics: signal(SignalKind::user_defined1())?,
+        })
     }
-    pub async fn wait(&mut self)->io::Result<()>{
-        let received=tokio::select!{
-            v=self.interrupt.recv()=>v,
-            v=self.terminate.recv()=>v,
+    pub async fn wait(&mut self, mut report: impl FnMut()) -> io::Result<()> {
+        let received = loop {
+            tokio::select! {
+                biased;
+                v = self.interrupt.recv() => break v,
+                v = self.terminate.recv() => break v,
+                Some(()) = self.metrics.recv() => report(),
+            }
         };
         received.ok_or_else(||io::Error::other("process shutdown signal stream closed"))
     }
     pub async fn drain(self,shutdown:impl Future<Output=io::Result<()>>,end:Instant)->io::Result<()>{
-        let Self{mut interrupt,mut terminate}=self;
+        let Self{mut interrupt,mut terminate,..}=self;
         let join=timeout_at(end,shutdown);
         tokio::pin!(join);
         loop{

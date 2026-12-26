@@ -1486,7 +1486,15 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let mut activations = Vec::with_capacity(voter_count);
     for (node, target) in targets.iter().enumerate() {
         assert!(target.peer_running(), "target voter {node} peer listener inactive before activation");
+        // Wall expiry has already arrived, although the monotonic budget
+        // remains positive. No late result may arm the local readiness RPC.
+        let now = clock.now().unwrap();
+        let expired = ReadDeadline::start(shift(now, -1), now).unwrap();
+        let error = target.await_activated_until(expired).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!target.ready_for_test());
         let active = target.await_activated(Duration::from_secs(30)).await.unwrap();
+        assert!(target.ready_for_test());
         assert_eq!(active.descriptor, target_descriptor);
         assert_eq!(active.descriptor.replica_nodes.len(), voter_count);
         assert_eq!(active.descriptor.replica_nodes[node].placement.node_id, node as u64);
@@ -1581,6 +1589,19 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let restarted_owner = owners[restarted_node].clone();
     active_hosts.pop().unwrap().shutdown().await.unwrap();
     assert!(restarted_owner.upgrade().is_none(), "stopped active target retained physical owner");
+    // This is a real late bind failure after durable authorization. A
+    // failed process must release its group before the same-disk restart.
+    let occupied = TcpListener::bind(target_peers[restarted_node]).await.unwrap();
+    let denied = tokio::time::timeout(Duration::from_secs(20), spawn_active(restarted_node))
+        .await.expect("remote startup did not drain its earlier owner").unwrap();
+    match denied {
+        Err(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            assert!(!error.to_string().contains("shutdown not confirmed"), "{error}");
+        }
+        Ok(_) => panic!("remote listener unexpectedly bound an occupied address"),
+    }
+    drop(occupied);
     let restarted = await_active(vec![spawn_active(restarted_node)]).await.pop().unwrap();
     assert!(restarted.peer_running(), "restarted active target peer inactive");
     assert_eq!(restarted.group_count(), 1);

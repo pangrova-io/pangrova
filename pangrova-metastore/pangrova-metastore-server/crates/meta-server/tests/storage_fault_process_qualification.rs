@@ -4,8 +4,8 @@
 //! Each case launches the actual production binary with pinned mTLS and
 //! exercises real committed root metadata over the production RPC:
 //! - ordinary commit plus abrupt SIGKILL / ordinary restart (RPO=0);
-//! - corrupted WAL, truncated MANIFEST, deleted CURRENT and deleted WAL fail
-//!   closed without replacement durable state;
+//! - corrupted WAL, truncated MANIFEST, deleted CURRENT and lost WAL before
+//!   or after recovery to SST fail closed without replacement durable state;
 //! - read-only storage fails safe and recovers the exact prior state;
 //! - real bounded APFS volume ENOSPC on live writes and fresh-root startup
 //!   (macOS `hdiutil`) plus portable OS `RLIMIT_FSIZE` EFBIG allocation limit;
@@ -39,7 +39,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
@@ -68,13 +68,17 @@ impl Drop for TempRoot {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct BoundedVolume {
     mount: PathBuf,
+    device: u64,
     attached: bool,
 }
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl BoundedVolume {
     fn create(base: &Path, size: &str, name: &str) -> Self {
-        let image = base.join(format!("{name}.dmg"));
-        let mount = base.join(format!("{name}-mnt"));
+        // hdiutil also attaches while formatting. Keep both APFS tests on
+        // distinct volumes and exclude Spotlight writes on the tiny images.
+        let label = format!("PangrovaS12-{}-{name}", std::process::id());
+        let image = base.join(format!("{label}.dmg"));
+        let mount = base.join(format!("{label}-mnt"));
         fs::DirBuilder::new().mode(0o700).create(&mount).unwrap();
         let mount = fs::canonicalize(&mount).unwrap();
         let create = Command::new("hdiutil")
@@ -85,17 +89,25 @@ impl BoundedVolume {
                 "-fs",
                 "APFS",
                 "-volname",
-                name,
+                &label,
+                "-nospotlight",
+                "-verbose",
                 &path_arg(&image),
             ])
             .output()
             .unwrap_or_else(|error| panic!("execute hdiutil create for bounded storage: {error}"));
         assert!(
             create.status.success(),
-            "hdiutil create failed: {} {}",
+            "hdiutil create APFS {label} size={size} failed ({}): {} {}",
+            create.status,
             String::from_utf8_lossy(&create.stdout),
             String::from_utf8_lossy(&create.stderr)
         );
+        let mut volume = Self {
+            device: fs::metadata(&mount).unwrap().dev(),
+            mount,
+            attached: false,
+        };
         let attach = Command::new("hdiutil")
             .args([
                 "attach",
@@ -103,20 +115,25 @@ impl BoundedVolume {
                 "-nobrowse",
                 "-noverify",
                 "-mountpoint",
-                &path_arg(&mount),
+                &path_arg(&volume.mount),
             ])
             .output()
             .unwrap_or_else(|error| panic!("execute hdiutil attach for bounded storage: {error}"));
         assert!(
             attach.status.success(),
-            "hdiutil attach failed: {} {}",
+            "hdiutil attach {label} failed ({}): {} {}",
+            attach.status,
             String::from_utf8_lossy(&attach.stdout),
             String::from_utf8_lossy(&attach.stderr)
         );
-        Self {
-            mount,
-            attached: true,
-        }
+        // Own the successful attachment before any fallible inspection.
+        // Never detach a path still on its original parent filesystem.
+        volume.attached = true;
+        let device = fs::metadata(&volume.mount).expect("inspect attached APFS volume").dev();
+        volume.attached = device != volume.device;
+        assert!(volume.attached, "bounded filesystem is not mounted on its own device");
+        volume.device = device;
+        volume
     }
     fn mount(&self) -> &Path {
         &self.mount
@@ -151,22 +168,22 @@ impl Drop for BoundedVolume {
     }
 }
 
-fn is_no_space(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::StorageFull
-        || matches!(error.raw_os_error(), Some(28) | Some(27) | Some(122))
-}
-
 /// Consume every allocatable block on the bounded volume through ordinary OS
 /// writes to a real file. The final writes must observe ENOSPC so a following
 /// production write cannot succeed because of unaccounted free space.
-fn fill_until_enospc(directory: &Path) -> (PathBuf, u64) {
-    let filler = directory.join("s12-allocation-filler");
+#[cfg(target_os = "macos")]
+fn fill_until_enospc(volume: &BoundedVolume) -> (PathBuf, u64) {
+    let filler = volume.mount().join("s12-allocation-filler");
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&filler)
         .unwrap();
+    assert_eq!(
+        file.metadata().unwrap().dev(), volume.device,
+        "filler must be on the original APFS device"
+    );
     let mut written = 0u64;
     let mut chunk = 256 * 1024usize;
     let mut one_byte_failures = 0usize;
@@ -183,7 +200,9 @@ fn fill_until_enospc(directory: &Path) -> (PathBuf, u64) {
                 written += count as u64;
                 one_byte_failures = 0;
             }
-            Err(error) if is_no_space(&error) => {
+            // EFBIG and EDQUOT are separate allocation failures. Neither
+            // proves exhaustion of this APFS volume.
+            Err(error) if error.kind() == std::io::ErrorKind::StorageFull => {
                 if chunk > 1 {
                     chunk = (chunk / 4).max(1);
                     one_byte_failures = 0;
@@ -488,7 +507,8 @@ fn setup_fixture_with_volume(name: &str, bounded_size: Option<&str>, soak: bool)
             .as_nanos()
     ));
     let dir = private_dir(&base);
-    let volume = bounded_size.map(|size| BoundedVolume::create(&dir, size, "PangrovaS12"));
+    let root = TempRoot(dir.clone());
+    let volume = bounded_size.map(|size| BoundedVolume::create(&dir, size, name));
     pki::write_ca(&dir);
     let mut sockets = reserve_ports(3);
     let provider_socket = sockets.pop().unwrap();
@@ -621,7 +641,7 @@ fn setup_fixture_with_volume(name: &str, bounded_size: Option<&str>, soak: bool)
     );
     Fixture {
         _volume: volume,
-        _root: TempRoot(dir.clone()),
+        _root: root,
         dir,
         cluster,
         user_addr,
@@ -1482,6 +1502,92 @@ async fn durable_commit_survives_sigkill_and_ordinary_serve_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_active_wal_after_sst_recovery_cannot_serve_a_stale_prefix() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let fixture = setup_fixture("sst-tail");
+    let group = fixture.dir.join("node-0").join(GROUP_COMPONENT);
+    let mut fresh = spawn_fresh(&fixture);
+    let genesis = await_listener_ready(fresh.take_stderr(), Duration::from_secs(30))
+        .expect("fresh-root committed genesis");
+    let (baseline, baseline_receipt) =
+        commit_readonly_actor(&fixture, genesis, b"storage-fault-before-sst").await;
+    fresh.kill_abruptly(Duration::from_secs(10));
+    let initial_wals = find_wal_files(&group);
+    assert!(!initial_wals.is_empty());
+
+    // Ordinary writable recovery flushes the first WAL. A later lost WAL
+    // can now leave a readable identity and an apparently healthy old root.
+    let mut resumed = spawn_serve(&fixture.config, "serve-before-tail-write");
+    let _ = await_listener_ready(resumed.take_stderr(), Duration::from_secs(30));
+    assert_eq!(
+        resolve_actor_receipt(&fixture.dir, fixture.user_addr, &baseline).await,
+        baseline_receipt
+    );
+    assert!(fs::read_dir(&group).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.extension().is_some_and(|ext| ext == "sst") && fs::metadata(path).unwrap().len() > 0
+    }), "ordinary recovery did not create an SST");
+    let cert = pki::issue_cert(&fixture.dir, "tail-probe");
+    let tail = enroll_backup_provider_request(
+        &fixture.cluster,
+        genesis,
+        fixture.admin_cert,
+        b"storage-fault-after-sst",
+        cert,
+        "tail-probe",
+        "tail-probe-inc",
+        shift(now_utc(), 120),
+    );
+    let response = mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, tail.clone())
+        .await
+        .expect("post-SST enrollment RPC");
+    let Some(wire::root_recovery_mutation_response::Result::Actor(receipt)) = response.result else {
+        panic!("post-SST operation was not acknowledged: {response:?}");
+    };
+    assert_eq!(receipt.certificate_sha256, cert);
+    assert_eq!(receipt.active, Some(true));
+    let revision = receipt.applied_revision.unwrap();
+    assert!(revision > baseline_receipt.applied_revision.unwrap());
+    assert_eq!(resolve_actor_receipt(&fixture.dir, fixture.user_addr, &tail).await, receipt);
+    resumed.kill_abruptly(Duration::from_secs(10));
+
+    let (storage, config, addr) = prepare_isolated_copy(&fixture, &group, "missing-active-wal");
+    let copy = storage.join(GROUP_COMPONENT);
+    let intact = durable_fingerprint(&copy);
+    assert_eq!(intact, durable_fingerprint(&group));
+    let wals = find_wal_files(&copy);
+    let [active] = wals.as_slice() else {
+        panic!("expected the new active WAL after SST recovery: {wals:?}");
+    };
+    assert!(!initial_wals.contains(&group.join(active.file_name().unwrap())));
+    assert!(fs::metadata(active).unwrap().len() > 0);
+    let held = fixture.dir.join("held-active-wal");
+    fs::rename(active, &held).unwrap();
+    let damaged = durable_fingerprint(&copy);
+    let diagnostics = expect_serve_startup_failure(&config, "missing active WAL", Duration::from_secs(20));
+    assert!(
+        diagnostics.contains("existing RocksDB group is missing its active WAL"),
+        "startup failed for an unrelated reason: {diagnostics}"
+    );
+    assert_eq!(durable_fingerprint(&copy), damaged, "failed serve rewrote durable state");
+
+    fs::rename(held, active).unwrap();
+    assert_eq!(durable_fingerprint(&copy), intact);
+    let mut restored = spawn_serve(&config, "serve-restored-active-wal");
+    let _ = await_listener_ready(restored.take_stderr(), Duration::from_secs(30));
+    assert_eq!(resolve_actor_receipt(&fixture.dir, addr, &baseline).await, baseline_receipt);
+    assert_eq!(resolve_actor_receipt(&fixture.dir, addr, &tail).await, receipt);
+    let probe = run_probe_ready(
+        &fixture.dir, addr, fixture.user_leaf, "tail-probe", &fixture.cluster, genesis, 3000,
+    );
+    assert!(probe.status.success(), "restored actor probe: {}", String::from_utf8_lossy(&probe.stderr));
+    let ready: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(ready["ready"], true);
+    assert!(ready["applied_index"].as_u64().unwrap() >= revision);
+    restored.stop_gracefully(Duration::from_secs(20));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corrupted_truncated_and_deleted_storage_files_fail_closed_without_replacement() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fixture = setup_fixture("corruption");
@@ -1641,9 +1747,9 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
         baseline_receipt
     );
 
-    let volume_root = fixture._volume.as_ref().expect("bounded volume").mount().to_owned();
-    let (filler, filled_bytes) = fill_until_enospc(&volume_root);
-    eprintln!("S12_ENOSPC_FILL filler_bytes={filled_bytes} mount={}", volume_root.display());
+    let volume = fixture._volume.as_ref().expect("bounded volume");
+    let (filler, filled_bytes) = fill_until_enospc(volume);
+    eprintln!("S12_ENOSPC_FILL filler_bytes={filled_bytes} mount={}", volume.mount().display());
 
     let failed_cert = pki::issue_cert(&fixture.dir, "enospc-target");
     let failed_request = enroll_backup_provider_request(
@@ -1777,8 +1883,9 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
 async fn fresh_root_on_full_bounded_filesystem_fails_closed_without_replacement_state() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut fixture = setup_bounded_fixture("enospc-startup", "8m");
-    let volume_root = fixture._volume.as_ref().expect("bounded volume").mount().to_owned();
-    let (filler, filled_bytes) = fill_until_enospc(&volume_root);
+    let volume = fixture._volume.as_ref().expect("bounded volume");
+    let volume_root = volume.mount();
+    let (filler, filled_bytes) = fill_until_enospc(volume);
     eprintln!("S12_ENOSPC_STARTUP_FILL filler_bytes={filled_bytes}");
     let diagnostics = expect_fresh_startup_failure(
         &fixture,
@@ -1786,10 +1893,8 @@ async fn fresh_root_on_full_bounded_filesystem_fails_closed_without_replacement_
         Duration::from_secs(20),
     );
     assert!(
-        diagnostics.contains("No space left on device")
-            || diagnostics.contains("Disk quota exceeded")
-            || diagnostics.contains("File too large"),
-        "full-volume startup did not report the real OS allocation error: {diagnostics}"
+        diagnostics.contains("No space left on device"),
+        "full-volume startup did not report ENOSPC: {diagnostics}"
     );
     assert!(
         diagnostics.contains("\"event\":\"startup_failed\"")

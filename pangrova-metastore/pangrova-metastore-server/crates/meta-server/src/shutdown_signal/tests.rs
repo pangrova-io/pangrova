@@ -34,7 +34,7 @@ fn run_child() {
     runtime.block_on(async {
         let mut signals = ShutdownSignals::install().unwrap();
         announce("SIGNAL_ARMED");
-        signals.wait().await.unwrap();
+        signals.wait(|| announce("METRICS_REQUEST")).await.unwrap();
 
         let (ack, acknowledged) = oneshot::channel();
         std::thread::spawn(move || {
@@ -80,6 +80,8 @@ fn check_process(first: &str) {
     });
     let until = Instant::now() + OUTER_BOUND;
     expect_marker(&rx, "SIGNAL_ARMED", until);
+    signal_child(&child.0, "-USR1");
+    expect_marker(&rx, "METRICS_REQUEST", until);
     signal_child(&child.0, first);
     expect_marker(&rx, "DRAIN_STARTED", until);
     signal_child(&child.0, "-INT");

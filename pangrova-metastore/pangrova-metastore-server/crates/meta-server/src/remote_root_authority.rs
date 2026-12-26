@@ -15,7 +15,13 @@ impl RemoteRootAuthority{
   for(i,p)in local.iter().enumerate(){p.encode().map_err(|_|denied())?;if local[..i].iter().any(|x|x.group_id==p.group_id){return Err(denied())}}
   Ok(Self{client,local})
  }
- pub async fn current_qualified(&self,local:&GroupPlacementIdentity)->io::Result<meta_service::remote_directory_client::VerifiedActivePlacement>{if !self.local.contains(local){return Err(denied())}self.client.current(local,self.client.deadline()?).await}
+ pub async fn current_qualified(&self,local:&GroupPlacementIdentity)->io::Result<meta_service::remote_directory_client::VerifiedActivePlacement>{
+  self.current_qualified_until(local,self.client.deadline()?).await
+ }
+ pub(crate) async fn current_qualified_until(&self,local:&GroupPlacementIdentity,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_service::remote_directory_client::VerifiedActivePlacement>{
+  if !self.local.contains(local){return Err(denied())}
+  self.client.current(local,deadline).await
+ }
  async fn descriptor(&self,local:&GroupPlacementIdentity)->io::Result<GroupDescriptor>{
   if !self.local.contains(local){return Err(denied())}Ok(self.client.current(local,self.client.deadline()?).await?.descriptor)
  }

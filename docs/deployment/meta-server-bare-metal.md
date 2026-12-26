@@ -11,11 +11,9 @@ prerequisites. Run one process per voter. Use one approved release on every host
 the same target architecture; a process supervisor may restart it, but must not select
 a different startup mode or change its membership.
 
-**Status:** Release packaging/verification, bare-metal staging, real readiness probes
-and single-host OS-process qualification are implemented and recorded in
-`.pangrova/metastore-v17/status.md`. This is a candidate deployment contract and
-acceptance checklist, not a claim that a signed production release or a real production
-cutover has passed. The Rust service has no PostgreSQL, ZooKeeper, etcd or Java
+**Release status.** Use this candidate deployment contract to qualify a specific
+build. Record signed release verification, host staging, readiness and process
+qualification separately for the exact commit being installed. The Rust service has no PostgreSQL, ZooKeeper, etcd or Java
 recovery-daemon runtime dependency or configuration path. That does not make the
 existing Java Coordinator/Worker distribution PostgreSQL-free; qualify replacement of
 application callers as a separate gate.
@@ -97,11 +95,20 @@ copied binary from another worktree in place of the approved release artifact.
    - Generate canonical unsigned genesis and manifest-body bytes offline with
      `meta-server prepare-genesis <spec.json> <genesis-out> <manifest-body-out>`, sign
      `<manifest-body-out>` externally with the operator Ed25519 key, and initialize
-     fresh voters with `fresh-root`. The optional `max_scopes` genesis spec field bounds
-     the directory scope roster (default `1` when omitted; set it to the complete
-     number of provisioned scopes including the root directory).
+     fresh voters with `fresh-root`. Use two distinct, new absolute output paths in
+     canonical directories. Check both files and the returned digest before signing.
+     The optional fields `max_groups`, `max_scopes` and `max_transfers` each default to
+     `1`. Specify positive limits for the planned group and scope rosters, including
+     the root, and the required transfer capacity. The directory records and receipt
+     budget must fit within `max_group_records`. The sum of `max_directory_bytes`
+     and `max_receipt_bytes` must fit within `max_group_bytes`. Set
+     `max_receipt_count` to at most 65,536 so a snapshot can prove all hot receipts.
+     Each voter also checks its local storage, snapshot and recovery limits.
    - Ordinary `serve` expects an already admitted store and must not create one on
-     error. Preserve the original directories and identities across a restart. The
+     error. The group ID must match a configured local placement, including on a
+     remote-only host. Only a root host accepts `root-recover`, `fresh-root` or
+     `resume-root`. Only a remote-only host accepts `fresh-target` or `resume-target`.
+     Preserve the original directories and identities across a restart. The
      supervisor must allow the configured shutdown window to complete. Deployment or
      restart must not automatically change voter membership.
    - After `fresh-root`, only the enrolled root Administrator over pinned mTLS may call
@@ -147,7 +154,9 @@ copied binary from another worktree in place of the approved release artifact.
    message limits and configured `task_window_requests` admission limit. Task windows
    require an active execution-owner scope and a live Coordinator-owned
    ExecutionAnchor; provisioning that scope requires the qualified journal provider
-   role. A cancelled superseded dispatched attempt requires proven drain, preserves
+   role. Task window reads and receipt resolution check the request deadline and
+   live Coordinator lease again before returning a result, including an absence.
+   A cancelled superseded dispatched attempt requires proven drain, preserves
    the replacement attempt, and releases its quota/slot occupancy only after that
    drain is committed; expiry, maximum counts or restart never release held custody.
    Do not expose `TaskWindowService` or the backup provider service on peer or
@@ -267,6 +276,14 @@ observation deadline over pinned mTLS `RootDirectoryReadService.ResolveScopeRout
 live PID, open port, TCP/TLS handshake or leader election alone is insufficient. A
 read-only deployment role must not need administrator credentials.
 
+The JSON result includes the applied term, node ID and index, the full
+`group_membership` log ID and both timestamps as epoch seconds with separate
+nanosecond fields. The applied log must cover the membership and requested directory
+revision. The probe rejects an observation dated in the future, expired on receipt or
+valid beyond the request deadline. For a directory refusal, reason `4` means
+permission denied, `3` means a stale route, `2` means unavailable and `5` means the
+deadline elapsed. Check enrollment and the current route before changing credentials.
+
 Remote-only hosts use the authenticated peer placement read:
 
 ```text
@@ -274,9 +291,26 @@ Remote-only hosts use the authenticated peer placement read:
   <process-incarnation-hex> <timeout-ms>
 ```
 
-It succeeds only when the current root quorum placement for this exact certificate and
-process incarnation is qualified and active; pending, denied, unavailable, revoked or
-foreign placements fail closed.
+Root discovery divides the remaining time among the remaining pinned seeds.
+Each attempt is also capped by `peer_rpc_ms`. A stalled connection cannot use
+the entire budget while another seed remains. An authenticated permission
+denial terminates discovery immediately.
+
+The probe resolves the qualified placement through a root quorum read, then
+connects directly to the configured local peer listener over pinned mTLS.
+`MetaPeerService.ReadLocalGroupReadiness` accepts the local peer identity only.
+The running host independently checks the root placement and its local applied
+state, membership and bootstrap marker in a single storage view. A stopped,
+pending, draining or revoked host cannot satisfy the probe. The `applied_*`
+fields refer to the root log. Compare `local_applied` with `bootstrap_committed`
+and `group_membership` on the target log. A follower can report its own applied
+position. This observation grants no authority for a business read.
+
+Deploy the probe from the same release as the server. An older probe
+can succeed based on the root directory alone. A current probe fails if
+the target returns `UNIMPLEMENTED`. It never falls back to the directory
+result. The probe limits both local request and response to 4 KiB. The
+shared peer listener retains its separate pre-decode limit.
 
 Operational liveness may observe only the local peer listener (for example a local TCP
 check on port 9402). It must not require quorum and must not be used as readiness.
@@ -290,6 +324,48 @@ releases.
 The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
 defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)
 defines the accepted fields.
+
+### Inspect a running voter
+
+The rate-limited `read_index_failure` event identifies the failed read
+stage, voter, term, leader, quorum acknowledgement age and available log
+positions. Compare the barrier with the applied index on the same voter.
+Missing samples cannot establish availability.
+
+
+After the process has installed its signal handlers, send `SIGUSR1` to the
+specific voter PID. On Unix, use `kill -USR1 "$META_SERVER_PID"` after
+verifying the PID against the running executable. Look for the
+`host_metrics` JSON record on standard error. Keep the supervisor's log
+reader running. A bounded queue coalesces outstanding samples and can drop
+diagnostics under sustained backpressure. After serving stops the process
+allows up to 250 ms to flush diagnostics.
+
+- `group` reports the selected local group's node, role, term, leader,
+  last log, local and cluster commit indexes, applied index, snapshot and
+  purge index. A missing observation is null. A cluster commit can lead the
+  local commit. Compare the latter to the applied index to spot an apply lag.
+- `groups` reports the number of configured local owners, running owners,
+  leaders and owners without a known leader. These fields come from local
+  OpenRaft observations. Use the authenticated readiness probe to verify
+  current authority.
+- `peer` and `user` report connection limits, active and peak sockets,
+  accepted sockets, accept errors, received and sent bytes, capacity wait
+  counts and completed wait time in microseconds. These approximate counters
+  start at process launch and include TLS traffic. They do not count
+  successful operations. Remote-only hosts have no user listener.
+
+### Recovery command deadlines
+
+`root-recover` holds an in-progress recovery task through the shutdown window so
+that the host can finish its outstanding provider acknowledgements. Wait for the
+committed recovery release before proceeding. For emergency administrator
+recovery, `submit-root-emergency` uses the earlier of the signed intent expiry
+and the local timeout of 1 to 5,000 milliseconds. The same budget covers connection,
+submission and receipt validation. If the outcome is unknown, use
+`resolve-root-emergency` with the exact original signed intent and a fresh
+read timeout. This lookup remains possible after the original intent expires.
+Do not automatically resubmit the mutation.
 
 ## Decide whether the requested profile fits
 
@@ -367,7 +443,30 @@ prerequisite is missing; do not change the profile or advertise the service as r
   returned startup error after `startup_begin` and before `listener_ready` emits
   `startup_failed` with an `error_class` (`capacity_exhausted`, `permission_denied`,
   `deadline_exceeded`, `invalid_input`, `unavailable`, `network_bind` or
-  `runtime_error`). A failed startup never emits `listener_ready`.
+  `runtime_error`). A failed startup never emits `listener_ready`. Unexpected
+  termination of a listener, recovery maintenance task or group activation task
+  triggers `runtime_failed`. Inspect the event for the failing task. The process
+  rejects new business requests, drains within the configured shutdown window and
+  exits with an error.
+
+### Verify each voter after a restart
+
+The bare-metal qualification runner records minority writes separately
+from acknowledged writes. After quorum returns it resolves each uncertain
+operation by its original ID and bytes. A late commit must match the
+original intent. The runner then terminates every voter abruptly and uses
+ordinary `serve` to reopen the same directories. It verifies the receipts
+over mTLS and inspects each stopped replica's active generation, including
+actor records, process indexes and receipts.
+
+The default post-restart read phase lasts one second. To observe a longer
+interval, use `--voter-soak-seconds` on the S36 qualification runner or
+select `--three-voter-soak-seconds` and `--five-voter-soak-seconds`
+separately. Durations range from 1 to 604800 seconds per topology. Compare
+the actual duration, acknowledged operations, latency percentiles, peak
+resident memory and disk usage across replicas. Record the physical host
+layout separately. A local process run cannot establish failure-domain
+independence.
 
 ## Acceptance: record each gate separately
 

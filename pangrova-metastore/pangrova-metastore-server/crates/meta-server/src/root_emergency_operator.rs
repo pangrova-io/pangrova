@@ -2,7 +2,7 @@
 //! Does not open local Raft/storage or mint an administrator identity.
 use std::{io,path::Path,sync::Arc,time::Duration};
 use meta_protocol::{command_model::InstantValue,root_emergency::{RootEmergencyIntent,RootEmergencyReceipt,MAX_EMERGENCY_BODY_BYTES},rpc as wire};
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::state_machine::{TrustedReadClock, read_deadline::{DeadlineFailure, ReadDeadline}};
 use tonic::transport::{ClientTlsConfig,Endpoint,Identity};
 use rustls::{RootCertStore,pki_types::{CertificateDer,pem::PemObject}};
 use meta_service::peer_tls::PinnedPeerVerifier;
@@ -11,19 +11,71 @@ use crate::{config_model::{invalid,hex,read_local,TLS_FILE_MAX},system_clock::Sy
 pub const USAGE:&str="meta-server <submit-root-emergency|resolve-root-emergency> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <new-admin.pem> <new-admin.key> <canonical-intent.bin> <raw-operator-public-key> <detached-signature> <timeout-ms>";
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn parse_timeout(text:&str)->io::Result<Duration>{
-    let millis=text.parse::<u64>().map_err(ioerr)?;
+    if text.len()>20 || !text.bytes().all(|v|v.is_ascii_digit()){
+        return Err(invalid("operator RPC timeout must be decimal milliseconds"))
+    }
+    let millis=text.parse::<u64>().map_err(|_|invalid("invalid operator RPC timeout"))?;
     if !(1..=5000).contains(&millis){return Err(invalid("operator RPC timeout must be 1..5000 ms"))}
     Ok(Duration::from_millis(millis))
 }
-fn wall_deadline(now:InstantValue,cap:Duration)->io::Result<InstantValue>{
-    let n=u64::from(now.nano)+u64::from(cap.subsec_nanos());
-    let s=cap.as_secs().checked_add(n/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(||invalid("operator deadline overflow"))?;
-    Ok(InstantValue{epoch_second:now.epoch_second.checked_add(s).ok_or_else(||invalid("operator deadline overflow"))?,nano:(n%1_000_000_000) as u32})
+fn outcome_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut,
+        "original emergency outcome unknown; use resolve-root-emergency with the exact original intent, never reissue automatically")
 }
+
+fn clock_error(failure: DeadlineFailure) -> io::Error {
+    match failure {
+        DeadlineFailure::Exceeded => outcome_timeout(),
+        DeadlineFailure::ClockRegressed => io::Error::other("operator clock invalid or regressed"),
+    }
+}
+
+// Only submission is bounded by the signed window. Resolution is a new
+// read of the same original receipt and remains valid after that window.
+fn operator_deadline(
+    now: InstantValue,
+    cap: Duration,
+    submission: Option<(InstantValue, InstantValue)>,
+) -> io::Result<ReadDeadline> {
+    let millis = i64::try_from(cap.as_millis()).map_err(|_| invalid("operator deadline overflow"))?;
+    let mut until = meta_protocol::state_model::plus_millis(now, millis)
+        .map_err(|_| invalid("invalid operator deadline"))?;
+    if let Some((not_before, expires)) = submission {
+        if now < not_before {
+            return Err(invalid("signed emergency submission window has not started"));
+        }
+        until = until.min(expires);
+    }
+    ReadDeadline::start(now, until).map_err(clock_error)
+}
+
+fn unavailable(value: wire::RootRecoveryUnavailable) -> io::Error {
+    use wire::RootRecoveryUnavailableReason as Reason;
+    let reason = value.reason();
+    let kind = match reason {
+        Reason::PermissionDenied => io::ErrorKind::PermissionDenied,
+        Reason::Deadline => return outcome_timeout(),
+        Reason::Unspecified => io::ErrorKind::InvalidData,
+        _ => io::ErrorKind::WouldBlock,
+    };
+    io::Error::new(kind, format!("original emergency receipt unavailable ({}); no new intent or automatic retry",
+        reason.as_str_name()))
+}
+
+fn rpc_error(status: tonic::Status) -> io::Error {
+    if status.code() == tonic::Code::DeadlineExceeded {
+        return outcome_timeout();
+    }
+    io::Error::other(format!("emergency RPC failed ({:?}); resolve the exact original intent, never reissue automatically",
+        status.code()))
+}
+
 pub(crate) fn receipt_result(intent:&RootEmergencyIntent,result:wire::RootEmergencyRecoveryResponse)->io::Result<Vec<u8>>{
     use wire::root_emergency_recovery_response::Result;
-    let Some(Result::Receipt(value))=result.result else{
-        return Err(io::Error::new(io::ErrorKind::WouldBlock,"original emergency receipt unavailable; no new intent or automatic retry"));
+    let value = match result.result {
+        Some(Result::Receipt(value)) => value,
+        Some(Result::Unavailable(reason)) => return Err(unavailable(reason)),
+        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "missing emergency RPC outcome")),
     };
     let r=RootEmergencyReceipt::decode(&value.canonical_receipt,RootEmergencyReceipt::MAX_PAYLOAD_BYTES).map_err(ioerr)?;
     let cut=value.observed_applied.ok_or_else(||invalid("missing actual committed receipt cut"))?;
@@ -67,28 +119,73 @@ pub(crate) async fn run_with_clock(args:&[String],clock:&dyn TrustedReadClock)->
     let pin=PinnedPeerVerifier::new(Arc::new(roots),expected_leaf,Arc::new(rustls::crypto::aws_lc_rs::default_provider()))?;
     let tls=ClientTlsConfig::new().domain_name(&args[2])
         .identity(Identity::from_pem(read_local(Path::new(&args[5]),TLS_FILE_MAX,false)?,read_local(Path::new(&args[6]),TLS_FILE_MAX,true)?));
-    let now=clock.now()?;
-    let deadline=wall_deadline(now,cap)?;
+    let submit=args[0]=="submit-root-emergency";
+    let limit=operator_deadline(clock.now()?,cap,submit.then_some((intent.not_before,intent.absolute_deadline)))?;
+    let deadline=limit.absolute_deadline();
     let request=async{
         let channel=endpoint.tls_config_with_verifier(tls,pin).map_err(ioerr)?.connect_timeout(cap).timeout(cap).connect().await.map_err(ioerr)?;
+        limit.check(clock.now()?,None).map_err(clock_error)?;
         let mut client=wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(channel);
-        let result=if args[0]=="submit-root-emergency"{
-            client.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original)}).await.map_err(ioerr)?.into_inner()
+        let result=if submit{
+            client.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original)}).await.map_err(rpc_error)?.into_inner()
         }else{
-            client.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(deadline.epoch_second),nano:Some(deadline.nano)})}).await.map_err(ioerr)?.into_inner()
+            client.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(deadline.epoch_second),nano:Some(deadline.nano)})}).await.map_err(rpc_error)?.into_inner()
         };
-        receipt_result(&intent,result)
+        let receipt=receipt_result(&intent,result)?;
+        // timeout_at can return an already-ready future after a scheduler
+        // stall. Confirm both clocks again before printing any receipt.
+        limit.check(clock.now()?,None).map_err(clock_error)?;
+        Ok(receipt)
     };
-    tokio::time::timeout(cap,request).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"original emergency outcome unknown; resolve exact original intent, never reissue automatically"))?
+    tokio::time::timeout_at(limit.monotonic_end(),request).await.map_err(|_|outcome_timeout())?
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     #[test]fn exact_operator_timeout_bound(){
-        for bad in ["0","5001","-1","no"]{assert!(parse_timeout(bad).is_err())}
+        for bad in ["0","5001","-1","+1","no","","18446744073709551616"]{
+            assert_eq!(parse_timeout(bad).unwrap_err().kind(),io::ErrorKind::InvalidInput);
+        }
         assert_eq!(parse_timeout("1").unwrap(),Duration::from_millis(1));
         assert_eq!(parse_timeout("5000").unwrap(),Duration::from_secs(5));
-        assert_eq!(wall_deadline(InstantValue{epoch_second:9,nano:999_000_000},Duration::from_millis(1)).unwrap(),InstantValue{epoch_second:10,nano:0});
-        assert!(wall_deadline(InstantValue{epoch_second:i64::MAX,nano:999_000_000},Duration::from_millis(1)).is_err());
+        let start = InstantValue { epoch_second: 9, nano: 999_000_000 };
+        let local = operator_deadline(start, Duration::from_millis(1), None).unwrap();
+        assert_eq!(local.absolute_deadline(), InstantValue { epoch_second: 10, nano: 0 });
+        let overflow = InstantValue { epoch_second: i64::MAX, nano: 999_000_000 };
+        assert!(operator_deadline(overflow, Duration::from_millis(1), None).is_err());
+    }
+
+    #[test]
+    fn only_submission_needs_a_current_signed_window() {
+        let at = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let cap = Duration::from_secs(5);
+        let signed = Some((at(10), at(12)));
+        let early = operator_deadline(at(9), cap, signed).unwrap_err();
+        assert_eq!(early.kind(), io::ErrorKind::InvalidInput);
+        let valid = operator_deadline(at(10), cap, signed).unwrap();
+        assert_eq!(valid.absolute_deadline(), at(12));
+        assert_eq!(valid.check(at(12), None), Err(DeadlineFailure::Exceeded));
+        let late = operator_deadline(at(12), cap, signed).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+        assert!(late.to_string().contains("resolve-root-emergency"));
+        let resolve = operator_deadline(at(12), cap, None).unwrap();
+        assert_eq!(resolve.absolute_deadline(), at(17));
+        assert_eq!(resolve.check(at(11), None), Err(DeadlineFailure::ClockRegressed));
+    }
+
+    #[test]
+    fn typed_failure_and_transport_errors_do_not_expose_server_text_or_suggest_retry() {
+        use wire::RootRecoveryUnavailableReason as Reason;
+        for (reason, kind) in [
+            (Reason::PermissionDenied, io::ErrorKind::PermissionDenied),
+            (Reason::Deadline, io::ErrorKind::TimedOut),
+            (Reason::Unspecified, io::ErrorKind::InvalidData),
+            (Reason::NoQuorum, io::ErrorKind::WouldBlock),
+        ] {
+            assert_eq!(unavailable(wire::RootRecoveryUnavailable { reason: reason as i32 }).kind(), kind);
+        }
+        let error = rpc_error(tonic::Status::unavailable("untrusted remote detail"));
+        assert!(!error.to_string().contains("untrusted remote detail"));
+        assert!(error.to_string().contains("resolve the exact original intent"));
     }
 }

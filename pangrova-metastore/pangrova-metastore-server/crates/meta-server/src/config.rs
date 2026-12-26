@@ -10,7 +10,7 @@ use openraft::{Config,SnapshotPolicy};
 use std::{collections::BTreeSet,ffi::OsStr,io,net::SocketAddr,path::Path,sync::Arc,time::Duration};
 use tokio::sync::Semaphore;
 
-use crate::config_model::{AuthorityFiles,StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local};
+use crate::config_model::{AuthorityFiles,StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local,sha32};
 pub use crate::config_model::OperatorConfig;
 fn other(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn finite(ms:u64)->io::Result<Duration>{
@@ -121,7 +121,7 @@ impl OperatorConfig{
         if user_tls.certificate==tls.certificate||user_tls.key==tls.key{return Err(invalid("separate actual user/peer TLS identity required"))}
         let user_listener=crate::runtime::UserListenerConfig{bind:user.bind,tls:user_tls,max_groups:host.max_groups,
             requests:user.requests,admin_requests:user.admin_requests,provider_control_requests:user.provider_control_requests,per_connection:user.per_connection,max_message_bytes_total:user_bytes,startup:finite(host.startup_ms)?,admission:user.admission};
-        let cert:[u8;32]=hex(&p.certificate_sha256_hex)?.try_into().map_err(|_|invalid("exact provider SHA-256"))?;
+        let cert=sha32(&p.certificate_sha256_hex,"exact provider SHA-256")?;
         if cert==[0;32]||p.https_uri.len()>512||p.dns_name.is_empty()||p.dns_name.len()>253{return Err(invalid("invalid fixed original provider endpoint"))}
         let endpoint=tonic::transport::Endpoint::from_shared(p.https_uri.clone()).map_err(|_|invalid("invalid fixed original provider endpoint"))?;
         if endpoint.uri().scheme_str()!=Some("https")||endpoint.uri().host()!=Some(p.dns_name.as_str())||endpoint.uri().path()!="/"||
@@ -150,7 +150,7 @@ impl OperatorConfig{
 
             },
             AuthorityFiles::Remote{root_seeds,operator_signer_sha256_hex}=>{
-                let operator_signer_sha256:[u8;32]=hex(&operator_signer_sha256_hex)?.try_into().map_err(|_|invalid("exact original operator signer SHA-256 pin"))?;
+                let operator_signer_sha256=sha32(&operator_signer_sha256_hex,"exact original operator signer SHA-256 pin")?;
                 if operator_signer_sha256==[0;32]{return Err(invalid("zero original operator signer pin"))}
                 if root_seeds.is_empty()||root_seeds.len()>5{return Err(invalid("invalid bounded original root seed roster"))}
                 let mut seeds:Vec<meta_service::remote_directory_client::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
@@ -159,7 +159,7 @@ impl OperatorConfig{
                     if groups.iter().any(|g|g.placement.group_id==group_id){return Err(invalid("remote-only host cannot own a root discovery group"))}
                     let placement=GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id,node_id:raw.node_id,storage_generation:raw.storage_generation};
                     let seed=meta_service::remote_directory_client::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
-                        certificate_sha256:hex(&raw.certificate_sha256_hex)?.try_into().map_err(|_|invalid("exact root seed SHA-256"))?,
+                        certificate_sha256:sha32(&raw.certificate_sha256_hex,"exact root seed SHA-256")?,
                         https:raw.https_uri,dns_name:raw.dns_name};
                     seed.validate()?;
                     if seeds.iter().any(|x|x.placement.group_id!=seed.placement.group_id||x.placement.node_id==seed.placement.node_id||x.certificate_sha256==seed.certificate_sha256||x.https==seed.https){return Err(invalid("root discovery roster must name one group and distinct pinned peers"))}

@@ -30,6 +30,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "support/pki.rs"]
 mod pki;
+#[path = "support/denied.rs"]
+mod denied;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
 
@@ -58,7 +60,10 @@ impl ManagedProcess {
     fn spawn(mut cmd: Command, node_id: u64) -> Self {
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let child = cmd.spawn().expect("spawn actual meta-server process");
-        Self { child: Some(child), node_id }
+        let process = Self { child: Some(child), node_id };
+        // Check fresh, rejoined and restarted voters against the staged executable.
+        assert_eq!(process_executable(process.pid()), fs::canonicalize(bin_path()).unwrap());
+        process
     }
     fn pid(&self) -> u32 {
         self.child.as_ref().expect("running process").id()
@@ -324,6 +329,14 @@ fn write_node_config(
 }
 
 fn await_listener_ready(stderr: std::process::ChildStderr, timeout: Duration) -> Option<u64> {
+    observe_listener(stderr, timeout).0
+}
+
+fn observe_listener(
+    stderr: std::process::ChildStderr,
+    timeout: Duration,
+) -> (Option<u64>, std::sync::mpsc::Receiver<serde_json::Value>) {
+    let (metrics, samples) = std::sync::mpsc::sync_channel(1);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stderr);
@@ -332,21 +345,24 @@ fn await_listener_ready(stderr: std::process::ChildStderr, timeout: Duration) ->
             if std::env::var_os("PANGROVA_META_TEST_CHILD_STDERR").is_some() {
                 eprintln!("[child-stderr] {line}");
             }
-            if !notified {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if v.get("event").and_then(|e| e.as_str()) == Some("listener_ready") {
-                        let idx = v.get("applied_index").and_then(|i| i.as_u64());
-                        let _ = tx.send(Ok(idx));
-                        notified = true;
-                    } else if v.get("event").and_then(|e| e.as_str()) == Some("startup_failed") {
-                        let _ = tx.send(Err(line));
-                        notified = true;
-                    }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            match v.get("event").and_then(|e| e.as_str()) {
+                Some("listener_ready") if !notified => {
+                    let _ = tx.send(Ok(v.get("applied_index").and_then(|i| i.as_u64())));
+                    notified = true;
                 }
+                Some("startup_failed") if !notified => {
+                    let _ = tx.send(Err(line));
+                    notified = true;
+                }
+                Some("host_metrics") => { let _ = metrics.try_send(v); }
+                _ => {}
             }
         }
     });
-    rx.recv_timeout(timeout).expect("timed out awaiting listener_ready").expect("meta-server startup failed")
+    let index = rx.recv_timeout(timeout).expect("timed out awaiting listener_ready")
+        .expect("meta-server startup failed");
+    (index, samples)
 }
 
 fn run_probe_ready(
@@ -650,10 +666,7 @@ fn spawn_serve(dir: &Path, node_id: u64) -> ManagedProcess {
     ManagedProcess::spawn(cmd, node_id)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    // Gate 1: Provenance of exact compiled executable
+fn release_identity() -> (PathBuf, String, String) {
     let bin = bin_path();
     let bin_bytes = fs::read(&bin).expect("read compiled meta-server executable");
     let bin_sha = hex(&Sha256::digest(&bin_bytes));
@@ -661,9 +674,18 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).unwrap();
     assert!(ver_text.starts_with("meta-server "), "{ver_text}");
+    assert_eq!(ver_text.trim(), concat!("meta-server ", env!("CARGO_PKG_VERSION")));
     if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
         assert_eq!(bin_sha, expected, "release artifact binary digest differs from running process");
     }
+    (bin, bin_sha, ver_text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Gate 1: Provenance of exact compiled executable
+    let (bin, bin_sha, ver_text) = release_identity();
 
     let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
         setup_cluster_fixture("single", 1);
@@ -686,13 +708,17 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
         eprintln!("BARE_METAL_RELEASE_IDENTITY verified=true sha256={expected}");
     }
-    let genesis_rev = await_listener_ready(proc0.take_stderr(), Duration::from_secs(30))
-        .expect("fresh-root must emit committed genesis index");
+    let (genesis, metrics) = observe_listener(proc0.take_stderr(), Duration::from_secs(30));
+    let genesis_rev = genesis.expect("fresh-root must emit committed genesis index");
     assert!(genesis_rev >= 1);
 
     // Unauthorized client must fail readiness probe closed
     let unauth_out = run_probe_ready(dir, users[0], user_leaves[0], "unauthorized", &cluster, genesis_rev, 3000);
     assert!(!unauth_out.status.success(), "unauthorized client unexpectedly passed probe-ready");
+
+    assert!(unauth_out.stdout.is_empty());
+    let denied = String::from_utf8(unauth_out.stderr).unwrap();
+    assert!(denied.contains("PermissionDenied") && denied.contains("reason=4"), "{denied}");
 
     // Admin enrolls a non-admin BackupProvider actor over real mTLS
     let admin_ch = connect_channel(dir, users[0], "admin").await;
@@ -724,12 +750,51 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     assert_eq!(probe_json["ready"], serde_json::json!(true));
     assert!(probe_json["applied_index"].as_u64().unwrap() >= committed_rev);
 
+    assert!(probe_json["group_membership"]["index"].as_u64().unwrap() <= committed_rev);
+    let instant = |prefix: &str| (
+        probe_json[format!("{prefix}_epoch_second")].as_i64().unwrap(),
+        probe_json[format!("{prefix}_nano")].as_u64().unwrap(),
+    );
+    assert!(instant("observed") < instant("expires"));
+    let stale = run_probe_ready(dir, users[0], user_leaves[0], "readonly-probe", &cluster, committed_rev, 3000);
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    let error = String::from_utf8(stale.stderr).unwrap();
+    assert!(error.contains("WouldBlock") && error.contains("reason=3"), "{error}");
+
     // Non-admin must NOT be allowed to mutate root recovery
     let ro_ch = connect_channel(dir, users[0], "readonly-probe").await;
     let mut ro_admin_client = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ro_ch.clone());
     let forbidden = ro_admin_client.mutate_root_recovery(enroll_req.clone()).await.unwrap().into_inner();
-    assert!(matches!(forbidden.result, Some(wire::root_recovery_mutation_response::Result::Unavailable(_))), "{forbidden:?}");
+    assert!(matches!(
+        forbidden.result,
+        Some(wire::root_recovery_mutation_response::Result::Unavailable(reason))
+            if reason.reason() == wire::RootRecoveryUnavailableReason::PermissionDenied
+    ), "{forbidden:?}");
 
+    // Diagnostics use the process-local signal path and must leave its
+    // existing authenticated channel usable.
+    assert!(Command::new("kill").args(["-USR1", &pid0.to_string()]).status().unwrap().success());
+    let sample = metrics.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sample["pid"], pid0);
+    assert_eq!(sample["groups"]["running"], 1);
+    assert_eq!(sample["group"]["state"], "Leader");
+    assert_eq!(sample["group"]["node_id"], 0);
+    assert!(sample["group"]["applied"].as_u64().unwrap() >= committed_rev);
+    assert!(sample["user"]["active"].as_u64().unwrap() > 0);
+    assert!(sample["user"]["accepted_total"].as_u64().unwrap() >= 4);
+    assert!(sample["peer"]["connection_limit"].as_u64().unwrap() > 0);
+    for key in ["received_bytes_total", "sent_bytes_total"] {
+        assert!(sample["user"][key].as_u64().unwrap() > 0);
+    }
+    let status_limit = shift(now_utc(), 3);
+    let after = admin_client.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
+        original: Some(enroll_req.clone()),
+        status_deadline: Some(wire::AnchorInstant {
+            epoch_second: Some(status_limit.epoch_second), nano: Some(status_limit.nano),
+        }),
+    }).await.unwrap().into_inner();
+    assert!(matches!(after.result,
+        Some(wire::resolve_root_recovery_operation_response::Result::Actor(saved)) if saved == original_receipt));
     drop(ro_admin_client);
     drop(ro_ch);
     drop(admin_client);
@@ -737,6 +802,14 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     // Gate 3: Clean SIGTERM shutdown & ordinary `serve` restart (NO signed bootstrap args)
     proc0.stop_gracefully(Duration::from_secs(20));
 
+    // Use the complete target argument shape. A usage error would never
+    // exercise the host authority check or detect an accidental disk open.
+    for mode in ["fresh-target", "resume-target"] {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg(mode).arg(dir.join("config-0.json")).arg(hex(b"root"))
+            .arg(hex(b"proc-0")).arg(&manifest).args(["1", "0", "1"]);
+        denied::reject_mixed_mode(mode, cmd);
+    }
     let mut restarted = spawn_serve(dir, 0);
     let restarted_pid = restarted.pid();
     assert_ne!(restarted_pid, pid0, "restart must be a fresh OS process");
@@ -810,6 +883,9 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     restarted.stop_gracefully(Duration::from_secs(20));
 }
 
+#[path = "support/voters.rs"]
+mod voters;
+
 async fn find_leader_index(
     dir: &Path,
     users: &[SocketAddr],
@@ -839,6 +915,7 @@ async fn find_leader_index(
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_s1() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    voters::verify_release(3);
     let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
         setup_cluster_fixture("three", 3);
     let dir = &root.0;
@@ -865,6 +942,7 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
         }
     }
     let genesis_rev = genesis_rev.unwrap();
+    let mut campaign = voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
 
     // Find current leader and commit op-1 (enroll non-admin probe-1)
     let (leader1, _) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2], "admin", &cluster, genesis_rev, Duration::from_secs(20)).await;
@@ -877,6 +955,7 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt1)) = r1.result else {
         panic!("3-voter op-1 failed: {r1:?}");
     };
+    campaign.acknowledged(op1_req.clone(), receipt1.clone());
     drop(client1);
 
     // Non-admin probe-1 readiness succeeds on leader1
@@ -912,6 +991,7 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt2)) = r2.result else {
         panic!("2/3 quorum op-2 failed: {r2:?}");
     };
+    campaign.acknowledged(op2_req.clone(), receipt2.clone());
     drop(client2);
 
     // Gate 4b (Quorum loss fail-closed 2->1): stop leader2 so only 1/3 voter remains
@@ -922,6 +1002,7 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
 
     let no_quorum_probe = run_probe_ready(dir, users[lone], user_leaves[lone], "probe-1", &cluster, genesis_rev, 1500);
     assert!(!no_quorum_probe.status.success(), "1/3 lone voter without quorum must NOT report ready");
+    campaign.require_minority_unavailable(lone).await;
 
     // Gate 4c (Rejoin & full convergence 1->3): restart BOTH stopped nodes in ordinary `serve` mode
     for stopped in [leader1, leader2] {
@@ -957,7 +1038,7 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
             scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
             absolute_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
         }).await.unwrap().into_inner();
-        assert!(matches!(resp.result, Some(wire::resolve_scope_route_response::Result::Route(_))));
+        campaign.check_route(resp);
         read_us.push(t0.elapsed().as_micros());
     }
     let read_s = read_start.elapsed().as_secs_f64();
@@ -980,9 +1061,9 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
             shift(now_utc(), 30),
         );
         let t0 = Instant::now();
-        let resp = client3.mutate_root_recovery(req).await.unwrap().into_inner();
-        assert!(matches!(resp.result, Some(wire::root_recovery_mutation_response::Result::Actor(_))), "{resp:?}");
+        let resp = client3.mutate_root_recovery(req.clone()).await.unwrap().into_inner();
         write_us.push(t0.elapsed().as_micros());
+        campaign.record_write(req, resp);
     }
     let write_s = write_start.elapsed().as_secs_f64();
     let (wp50, wp95, wp99) = percentiles_us(&mut write_us);
@@ -997,16 +1078,19 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
 
     drop(dir_client);
     drop(client3);
+    campaign.restart_and_verify(&mut procs, leader3, "probe-2").await;
     for p in procs.iter_mut() {
         if let Some(mut proc) = p.take() {
             proc.stop_gracefully(Duration::from_secs(20));
         }
     }
+    campaign.verify_stopped_replicas();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    voters::verify_release(5);
     let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
         setup_cluster_fixture("five", 5);
     let dir = &root.0;
@@ -1027,6 +1111,7 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
         }
     }
     let genesis_rev = genesis_rev.unwrap();
+    let mut campaign = voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
 
     let (leader1, _) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2, 3, 4], "admin", &cluster, genesis_rev, Duration::from_secs(25)).await;
     let ch1 = connect_channel(dir, users[leader1], "admin").await;
@@ -1038,6 +1123,7 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt1)) = r1.result else {
         panic!("5-voter op-1 failed: {r1:?}");
     };
+    campaign.acknowledged(op1_req.clone(), receipt1.clone());
     drop(client1);
 
     // Tolerate TWO simultaneous voter losses (5 -> 3, quorum = 3)
@@ -1063,6 +1149,7 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt2)) = r2.result else {
         panic!("3/5 quorum op-2 failed: {r2:?}");
     };
+    campaign.acknowledged(op2_req.clone(), receipt2.clone());
     drop(client2);
 
     // Loss of a 3rd voter (3 -> 2/5) must lose quorum and fail closed
@@ -1073,6 +1160,7 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
         assert!(procs[m].as_mut().unwrap().is_alive());
         let no_quorum = run_probe_ready(dir, users[m], user_leaves[m], "five-probe-1", &cluster, genesis_rev, 1500);
         assert!(!no_quorum.status.success(), "2/5 minority voter {m} must NOT report ready");
+        campaign.require_minority_unavailable(m).await;
     }
 
     // Rejoin all three stopped voters in ordinary `serve` mode -> 5/5 convergence (RPO=0)
@@ -1107,7 +1195,7 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
             scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
             absolute_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
         }).await.unwrap().into_inner();
-        assert!(matches!(resp.result, Some(wire::resolve_scope_route_response::Result::Route(_))));
+        campaign.check_route(resp);
         read_us.push(t0.elapsed().as_micros());
     }
     let read_s = read_start.elapsed().as_secs_f64();
@@ -1128,9 +1216,9 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
             shift(now_utc(), 30),
         );
         let t0 = Instant::now();
-        let resp = client3.mutate_root_recovery(req).await.unwrap().into_inner();
-        assert!(matches!(resp.result, Some(wire::root_recovery_mutation_response::Result::Actor(_))), "{resp:?}");
+        let resp = client3.mutate_root_recovery(req.clone()).await.unwrap().into_inner();
         write_us.push(t0.elapsed().as_micros());
+        campaign.record_write(req, resp);
     }
     let write_s = write_start.elapsed().as_secs_f64();
     let (wp50, wp95, wp99) = percentiles_us(&mut write_us);
@@ -1145,20 +1233,22 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     drop(directory);
     drop(client3);
 
+    campaign.restart_and_verify(&mut procs, leader3, "five-probe-2").await;
     for p in procs.iter_mut() {
         if let Some(mut proc) = p.take() {
             proc.stop_gracefully(Duration::from_secs(20));
         }
     }
+    campaign.verify_stopped_replicas();
 }
 
 fn expect_mounted<T>(label: &str, result: Result<T, tonic::Status>) {
     match result {
-        Ok(_) => {}
+        Ok(_) => panic!("{label} accepted an empty request"),
         Err(status) => {
-            assert!(
-                !matches!(status.code(), tonic::Code::Unimplemented | tonic::Code::NotFound),
-                "{label} is not mounted on the production listener: {status:?}"
+            assert_eq!(
+                status.code(), tonic::Code::InvalidArgument,
+                "{label} did not reject the malformed request at its typed boundary: {status:?}"
             );
             assert!(
                 !status.message().contains("transport probe only"),
@@ -1171,7 +1261,7 @@ fn expect_mounted<T>(label: &str, result: Result<T, tonic::Status>) {
 /// Audit every real Meta v1 user/peer RPC against the compiled production
 /// `meta-server` process over pinned mTLS. Each declared handler must be
 /// mounted and reject an empty request through its real authority/state
-/// checks (invalid argument / typed unavailable), never UNIMPLEMENTED or a
+/// checks (invalid argument), never UNIMPLEMENTED or a
 /// test-only probe. `MetaBackupProviderService` is deliberately absent from
 /// the MetaServer listener because it is the separate provider process role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1259,7 +1349,7 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("RootGroupProvisionService/ResolveRootGroup", groups.resolve_root_group(wire::ResolveRootGroupRequest::default()).await);
     expect_mounted("RootGroupProvisionService/ReadRootGroupStatus", groups.read_root_group_status(wire::ReadRootGroupStatusRequest::default()).await);
 
-    // SourceAuthorityService (8)
+    // SourceAuthorityService
     let mut source = wire::source_authority_service_client::SourceAuthorityServiceClient::new(channel.clone());
     expect_mounted("SourceAuthorityService/MutateSourceAuthority", source.mutate_source_authority(wire::SourceAuthorityMutationRequest::default()).await);
     expect_mounted("SourceAuthorityService/ResolveSourceAuthority", source.resolve_source_authority(wire::ResolveSourceAuthorityRequest::default()).await);
@@ -1323,16 +1413,15 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     );
     drop((execution, workers, recovery, backup, coordinators, directory, bootstrap, groups, source, journal, task_windows, provider));
 
-    // MetaPeerService (11) is mounted on the dedicated mTLS peer listener.
+    // MetaPeerService is mounted on the dedicated mTLS peer listener.
     let peer_channel = connect_channel(dir, peers[0], "admin").await;
     let mut peer = wire::meta_peer_service_client::MetaPeerServiceClient::new(peer_channel);
     expect_mounted("MetaPeerService/Vote", peer.vote(wire::PeerVoteRequest::default()).await);
     expect_mounted("MetaPeerService/PreVote", peer.pre_vote(wire::PeerVoteRequest::default()).await);
     expect_mounted("MetaPeerService/AppendEntries", peer.append_entries(wire::PeerAppendRequest::default()).await);
-    expect_mounted(
-        "MetaPeerService/InstallSnapshot",
-        peer.install_snapshot(tokio_stream::iter(Vec::<wire::PeerSnapshotFrame>::new())).await,
-    );
+    let mut snapshot = tonic::Request::new(tokio_stream::empty::<wire::PeerSnapshotFrame>());
+    snapshot.set_timeout(Duration::from_secs(3));
+    expect_mounted("MetaPeerService/InstallSnapshot", peer.install_snapshot(snapshot).await);
     expect_mounted("MetaPeerService/ReadRootGenesisApplied", peer.read_root_genesis_applied(wire::PeerRootGenesisAppliedRequest::default()).await);
     expect_mounted("MetaPeerService/ReadRootRecovery", peer.read_root_recovery(wire::PeerRootRecoveryRequest::default()).await);
     expect_mounted("MetaPeerService/ReadScopeRecovery", peer.read_scope_recovery(wire::PeerRootRecoveryRequest::default()).await);
@@ -1340,6 +1429,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     expect_mounted("MetaPeerService/ReadDirectoryPlacement", peer.read_directory_placement(wire::PeerDirectoryPlacementRequest::default()).await);
     expect_mounted("MetaPeerService/ReadPendingGroupPlacement", peer.read_pending_group_placement(wire::PeerPendingGroupPlacementRequest::default()).await);
     expect_mounted("MetaPeerService/ReadGroupBootstrapApplied", peer.read_group_bootstrap_applied(wire::PeerGroupBootstrapAppliedRequest::default()).await);
+    // This method enforces the remote-only host role before decoding a
+    // placement. A root process must refuse it even for an administrator.
+    let refusal = peer.read_local_group_readiness(wire::PeerLocalGroupReadinessRequest::default())
+        .await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
+    assert_eq!(refusal.message(), "local target readiness denied");
     drop(peer);
 
     proc0.stop_gracefully(Duration::from_secs(20));

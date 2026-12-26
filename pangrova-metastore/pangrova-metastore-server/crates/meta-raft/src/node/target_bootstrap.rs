@@ -107,6 +107,19 @@ impl TargetBootstrapProposer{
     }
 }
 
+impl<A: PeerAuthorizer> PeerIngress<A> {
+    /// The private peer service has authenticated this voter and fetched a
+    /// current root observation. Read only this existing Raft owner's state.
+    pub async fn local_target_applied(
+        &self, descriptor: GroupDescriptor, qualified: QualifiedGroupProvision,
+        root_applied: PersistedLogId, local: crate::state_machine::LocalRootRecoveryIdentity,
+    ) -> io::Result<PersistedLogId> {
+        crate::state_machine::target_readiness::local_target_applied(
+            &self.group.raft, self.group.placement.clone(), descriptor, qualified, root_applied, local,
+        ).await
+    }
+}
+
 impl RunningGroup{
     /// Exact persisted local target commit inspection; only the currently
     /// requalified same original pending proof may resolve its outcome.

@@ -28,6 +28,7 @@ mod worker_state_native_qualification;
 mod worker_read;
 
 mod authority_read;
+pub(crate) mod target_readiness;
 pub(crate) use authority_read::{read_authorized_current_anchor,local_root_peer_descriptor,local_root_genesis_ack,read_directory_group,read_directory_scope};
 
 mod authority_snapshot;

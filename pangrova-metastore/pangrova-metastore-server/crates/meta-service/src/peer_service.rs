@@ -10,7 +10,7 @@ use crate::{codec::{invalid, required}, peer_tls::certificate};
 use std::{collections::BTreeMap,future::Future,io,time::Duration,sync::{Arc,RwLock}};
 use tonic::{Request,Response,Status,Streaming,transport::{Certificate,Identity,Server,ServerTlsConfig}};
 use tokio::{net::TcpListener,sync::{Semaphore,OwnedSemaphorePermit}};
-use crate::bounded_transport::{bounded_incoming,payload_charge};
+use crate::bounded_transport::{bounded_incoming,payload_charge,ListenerMetrics};
 
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"current exact peer authority denied")}
 fn peer_error(e:io::Error)->Status{
@@ -119,11 +119,12 @@ fn wall_upper(start:meta_protocol::command_model::InstantValue,cap:Duration)->Re
  let nano=u64::from(start.nano)+u64::from(cap.subsec_nanos());let seconds=cap.as_secs().checked_add(nano/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(||invalid("snapshot deadline overflow"))?;
  Ok(meta_protocol::command_model::InstantValue{epoch_second:start.epoch_second.checked_add(seconds).ok_or_else(||invalid("snapshot deadline overflow"))?,nano:(nano%1_000_000_000) as u32})
 }
+mod target_readiness;
 struct GroupPeer<R>{placement:GroupPlacementIdentity,ingress:PeerIngress<TlsPeerAuthority<R>>,limits:PeerTransportLimits}
 /// A single dedicated listener hosts the exact one/many local Raft owners.
 /// The route is selected only from pre-enrolled actual local placement; every
 /// RPC still resolves authenticated current committed peer authority.
-pub struct PeerService<R>{bootstrap_authority:Option<Arc<dyn PendingGroupBootstrapAuthority>>,local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,recovery_timeout:Duration,admission:Arc<Semaphore>,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,directory_admission:Arc<Semaphore>,max_per_connection:usize,max_connections:usize}
+pub struct PeerService<R>{readiness:Option<target_readiness::LocalReadiness>,bootstrap_authority:Option<Arc<dyn PendingGroupBootstrapAuthority>>,local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,recovery_timeout:Duration,admission:Arc<Semaphore>,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,directory_admission:Arc<Semaphore>,max_per_connection:usize,max_connections:usize}
 /// Bounded process-local routing index only. Registration does NOT grant
 /// peer authority: every method still checks the independently committed
 /// resolver and the actual group-owned limits. Same actual Arc is retained.
@@ -162,7 +163,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         for group in groups{registration.register(group)?}
         // Fixed canonical cap is already included in actual host-wide
         // reservation. Every group-specific smaller limit is still checked.
-        Ok((Self{bootstrap_authority,local_recovery,clock,groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,recovery_timeout,admission,recovery_admission,role_admission,directory_admission,max_per_connection,max_connections},registration))
+        Ok((Self{readiness:None,bootstrap_authority,local_recovery,clock,groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,recovery_timeout,admission,recovery_admission,role_admission,directory_admission,max_per_connection,max_connections},registration))
     }
     fn group(&self,claim:&ClaimedRoute)->Result<Arc<GroupPeer<R>>,Status>{
         let map=self.groups.read().map_err(|_|Status::unavailable("peer routing index unavailable"))?;
@@ -393,9 +394,9 @@ impl<R:CommittedPeerResolver> PeerService<R>{
     /// Dedicated private peer-only listener, actual TLS with required client
     /// certificate. No client/admin service or insecure option on this port.
     pub async fn serve(self,listener:TcpListener,identity:Identity,trusted_clients:Certificate,
-        ready:tokio::sync::oneshot::Sender<()>,shutdown:impl Future<Output=()>+Send+'static)->io::Result<()>{
+        ready:tokio::sync::oneshot::Sender<()>,metrics:Arc<ListenerMetrics>,on_failure:impl FnOnce()+Send+'static,shutdown:impl Future<Output=()>+Send+'static)->io::Result<()>{
         let max=self.wire_max;
-        let incoming=bounded_incoming(listener,self.max_connections)?;
+        let incoming=bounded_incoming(listener,self.max_connections,metrics,on_failure)?;
         let tls=ServerTlsConfig::new().identity(identity).client_ca_root(trusted_clients).client_auth_optional(false);
         let router=Server::builder().concurrency_limit_per_connection(self.max_per_connection).max_concurrent_streams(Some(self.max_per_connection as u32)).tls_config(tls).map_err(|_|io::Error::other("peer TLS configuration rejected"))?
             .add_service(wire::meta_peer_service_server::MetaPeerServiceServer::new(self)
@@ -446,6 +447,15 @@ impl<R:CommittedPeerResolver> wire::meta_peer_service_server::MetaPeerService fo
     async fn read_group_bootstrap_applied(&self,req:Request<wire::PeerGroupBootstrapAppliedRequest>)->Result<Response<wire::PeerGroupBootstrapAppliedResponse>,Status>{
         let _permit=self.directory_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded bootstrap witness admission"))?;
         tokio::time::timeout(self.timeout,self.group_bootstrap_applied_request(req)).await.map_err(|_|Status::deadline_exceeded("target bootstrap witness deadline"))?.map(Response::new)
+    }
+    async fn read_local_group_readiness(&self, req: Request<wire::PeerLocalGroupReadinessRequest>)
+        -> Result<Response<wire::PeerLocalGroupReadinessResponse>, Status>
+    {
+        let _permit = self.directory_admission.clone().try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("bounded target readiness admission"))?;
+        tokio::time::timeout(self.timeout, self.local_readiness_request(req)).await
+            .map_err(|_| Status::deadline_exceeded("local target readiness deadline"))?
+            .map(Response::new)
     }
     async fn install_snapshot(&self,req:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<Response<wire::PeerSnapshotResponse>,Status>{
         let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;

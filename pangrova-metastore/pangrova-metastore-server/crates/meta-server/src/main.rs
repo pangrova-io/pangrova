@@ -1,7 +1,7 @@
 //! Sole actual Meta server process. Explicit signed fresh/resume or ordinary
 //! Ready-existing root startup; no fallback creation or old service runtime.
 mod shutdown_signal;
-use std::{io,path::Path,sync::Arc,time::Duration};
+use std::{io::{self,Write},path::Path,sync::Arc,time::Duration};
 use meta_server::{config::OperatorConfig,bootstrap_input::VerifiedBootstrapInput,current_root_authority::CurrentRootAuthority,
  runtime::{self,RootStart,TargetStart},system_clock::SystemReadClock};
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
@@ -20,6 +20,48 @@ fn decimal_u64(text:&str)->io::Result<u64>{
  if text.is_empty()||text.len()>20||!text.bytes().all(|b|b.is_ascii_digit()){return Err(invalid())}
  text.parse().map_err(|_|invalid())
 }
+/// A listener or maintenance exit is terminal even if the task returned
+/// successfully. Prefer an already reported failure over a concurrent signal.
+async fn wait_for_stop(
+    signals: &mut shutdown_signal::ShutdownSignals,
+    monitor: &runtime::HostMonitor,
+    mode: &str,
+    group: &str,
+) -> io::Result<()> {
+    tokio::select! {
+        biased;
+        reason = monitor.failure() => {
+            meta_server::observability::emit("runtime_failed", mode, group, "error", Some(reason), None);
+            Err(io::Error::other(reason))
+        }
+        result = signals.wait(|| monitor.report_metrics(mode, group)) => result,
+    }
+}
+
+/// All serving modes drain the original owners once, on one absolute
+/// deadline. A completed drain must never turn a failed host into a clean exit.
+async fn drain_host<F>(
+    signals: shutdown_signal::ShutdownSignals,
+    mode: &str,
+    group: &str,
+    shutdown: Duration,
+    stopped: io::Result<()>,
+    shutdown_at: impl FnOnce(Instant) -> F,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = io::Result<()>>,
+{
+    let stop = end(shutdown)?;
+    meta_server::observability::emit("shutdown_begin", mode, group, "draining", None, None);
+    let outcome = signals.drain(shutdown_at(stop), stop).await.and(stopped);
+    match &outcome {
+        Ok(()) => meta_server::observability::emit("shutdown_complete", mode, group, "ok", None, None),
+        Err(error) => meta_server::observability::emit("shutdown_complete", mode, group, "error",
+            Some(meta_server::observability::error_class(error)), None),
+    }
+    outcome
+}
+
 /// Fixed worker stack for the sole product runtime. The mounted mTLS peer,
 /// user and provider services plus Raft replication produce deep poll frames
 /// for multi-voter requests; the 2 MiB Tokio default aborts the process with
@@ -27,32 +69,70 @@ fn decimal_u64(text:&str)->io::Result<u64>{
 /// production frames. Virtual reservation is per worker thread; pages are
 /// committed only when used.
 const WORKER_STACK_BYTES:usize=8*1024*1024;
-fn main()->io::Result<()>{
- tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK_BYTES).build()?.block_on(serve())
+fn main() -> io::Result<std::process::ExitCode> {
+    use meta_server::observability::{diagnostic, flush_diagnostics, start_diagnostics};
+    use std::process::ExitCode;
+    start_diagnostics()?;
+    let status = match run_process(serve()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostic(format!("Error: {error:?}"));
+            ExitCode::FAILURE
+        }
+    };
+    flush_diagnostics();
+    Ok(status)
 }
+
+fn run_process(entry: impl std::future::Future<Output = io::Result<()>>) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all().thread_stack_size(WORKER_STACK_BYTES).build()?;
+    let result = runtime.block_on(entry);
+    if result.is_err() {
+        // The host already attempted its bounded drain. Runtime::drop would
+        // wait forever on a stuck spawn_blocking operation. The process is
+        // failing; no claim that the outstanding physical work completed.
+        runtime.shutdown_background();
+    }
+    result
+}
+fn cli_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Vec<String>> {
+    args.map(|arg| arg.into_string().map_err(|_| invalid())).collect()
+}
+
+fn write_hex(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
+    let mut line = Vec::with_capacity(bytes.len() * 2 + 1);
+    for byte in bytes {
+        write!(line, "{byte:02x}")?;
+    }
+    line.push(b'\n');
+    output.write_all(&line)?;
+    output.flush()
+}
+
 async fn serve()->io::Result<()>{
- let args=std::env::args().skip(1).collect::<Vec<_>>();
- if args.as_slice()==["--version"]{println!("meta-server {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ let args=cli_arguments(std::env::args_os().skip(1))?;
+ if args.as_slice()==["--version"]{return writeln!(io::stdout(),"meta-server {}",env!("CARGO_PKG_VERSION"))}
  if args.first().is_some_and(|v|v=="prepare-genesis"){
   let digest=meta_server::genesis_bundle::run(&args)?;
-  for byte in digest{print!("{byte:02x}")}
-  println!();return Ok(())
+  return write_hex(io::stdout(),&digest).map_err(|error|
+   io::Error::new(error.kind(),"genesis files created but digest output failed"))
  }
  if args.first().is_some_and(|v|v=="probe-ready"){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
   let proof=meta_server::readiness_probe::run(&args).await?;
-  println!("{}",proof.to_json());return Ok(())
+  return writeln!(io::stdout(),"{}",proof.to_json())
  }
  if args.first().is_some_and(|v|v=="probe-remote-ready"){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
   let proof=meta_server::readiness_probe::run_remote(&args).await?;
-  println!("{}",proof.to_json());return Ok(())
+  return writeln!(io::stdout(),"{}",proof.to_json())
  }
  if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
   let receipt=meta_server::root_emergency_operator::run(&args).await?;
-  for byte in receipt{print!("{byte:02x}")}
-  println!();return Ok(())
+  return write_hex(io::stdout(),&receipt).map_err(|error|
+   io::Error::new(error.kind(),"receipt output failed; use resolve-root-emergency with the exact original intent"))
  }
  if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
  let mode_arg=args[0].clone();
@@ -74,66 +154,48 @@ async fn serve()->io::Result<()>{
  let provider=Arc::new(provider);
  let clock:Arc<dyn TrustedReadClock>=Arc::new(SystemReadClock::default());
  let current=Arc::new(CurrentRootAuthority::new(clock.clone()));
- let mut config=OperatorConfig::load(Path::new(&args[1]))?.validate()?;
  let root_id=OperatorConfig::decode_identity_hex(&args[2])?;
  let process=OperatorConfig::decode_identity_hex(&args[3])?;
+ let operator=OperatorConfig::load(Path::new(&args[1]))?;
+ runtime::require_local_group(&operator,&args[2])?;
+ let mut config=operator.validate()?;
  let startup=config.startup_timeout();let shutdown=config.shutdown_timeout();let recovery=config.recovery_timeout();
+ let allowed=if config.is_remote_only(){
+  matches!(mode,"serve"|"fresh-target"|"resume-target")
+ }else{
+  matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root")
+ };
+ if !allowed{
+  return Err(io::Error::new(io::ErrorKind::InvalidInput,"start mode is incompatible with the configured host authority"))
+ }
  if config.is_remote_only(){
-  if !matches!(mode,"serve"|"fresh-target"|"resume-target"){return Err(invalid())}
   let result=if mode=="serve"{
    let host=runtime::start_remote_host(config,&process,clock.clone(),provider).await?;
    ready_probe.store(true,std::sync::atomic::Ordering::Release);
    meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,None);
-   signals.wait().await?;
-   meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
-   let stop=end(shutdown)?;
-   let outcome=signals.drain(host.shutdown(),stop).await;
-   match &outcome{
-    Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
-    Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
-   }
-   outcome
+   let stopped=wait_for_stop(&mut signals,host.monitor(),mode,&args[2]).await;
+   drain_host(signals,mode,&args[2],shutdown,stopped,|end|host.shutdown_at(end)).await
   }else{
    let root_created=PersistedLogId{term:decimal_u64(&args[5])?,node_id:decimal_u64(&args[6])?,index:decimal_u64(&args[7])?};
    if root_created.index==0{return Err(invalid())}
    let target=runtime::start_pending_target(config,&root_id,&process,Path::new(&args[4]),root_created,
     if mode=="fresh-target"{TargetStart::Fresh}else{TargetStart::ResumePending},clock.clone(),provider).await?;
    meta_server::observability::emit("bootstrap_ready",mode,&args[2],"ok",None,None);
-   let activated={
-    let activation=target.await_activated(startup);tokio::pin!(activation);
-    tokio::select!{
-     result=&mut activation=>Some(result),
-     signal=signals.wait()=>{signal?;None}
-    }
+   let activated=tokio::select!{
+    biased;
+    stopped=wait_for_stop(&mut signals,target.monitor(),mode,&args[2])=>stopped.map(|_|None),
+    result=target.await_activated(startup)=>result.map(|placement|Some(placement.root_applied.index)),
    };
-   let applied=match activated{
-    Some(Ok(placement))=>Some(placement.root_applied.index),
-    Some(Err(error))=>{
-     let stop=end(shutdown)?;let _=signals.drain(target.shutdown(),stop).await;
-     return Err(error)
-    }
-    None=>{
-     meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
-     let stop=end(shutdown)?;
-     let outcome=signals.drain(target.shutdown(),stop).await;
-     match &outcome{
-      Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
-      Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
-     }
-     return outcome
-    }
+   let stopped=match activated{
+    Ok(Some(applied))=>{
+     ready_probe.store(true,std::sync::atomic::Ordering::Release);
+     meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,Some(applied));
+     wait_for_stop(&mut signals,target.monitor(),mode,&args[2]).await
+    },
+    Ok(None)=>Ok(()),
+    Err(error)=>Err(error),
    };
-   ready_probe.store(true,std::sync::atomic::Ordering::Release);
-   meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,applied);
-   signals.wait().await?;
-   meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
-   let stop=end(shutdown)?;
-   let outcome=signals.drain(target.shutdown(),stop).await;
-   match &outcome{
-    Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
-    Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
-   }
-   outcome
+   drain_host(signals,mode,&args[2],shutdown,stopped,|end|target.shutdown_at(end)).await
   };
   return result;
   }
@@ -145,11 +207,22 @@ async fn serve()->io::Result<()>{
   if input.verified.manifest().descriptor.group_id!=root_id{return Err(invalid())}
   let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
    input.verified,input.command,&process,current,clock.clone(),provider.clone()).await?;
-  tokio::select!{
-   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;return Err(e)}},
-   signal=signals.wait()=>{signal?;return signals.drain(boot.shutdown(),end(shutdown)?).await}
-  }
-  let index=match boot.status().await?{meta_raft::node::RootBootstrapStatus::Committed(id)=>Some(id.index),_=>None};
+  let monitor=boot.monitor().clone();
+  let initialized=tokio::select!{
+   biased;
+   stopped=wait_for_stop(&mut signals,&monitor,mode,&args[2])=>stopped.map(|_|None),
+   result=async{
+    boot.await_initial_ready(startup).await?;
+    match boot.status().await?{
+     meta_raft::node::RootBootstrapStatus::Committed(id)=>Ok(Some(id.index)),
+     meta_raft::node::RootBootstrapStatus::Pending=>Err(io::Error::other("root genesis lost committed status")),
+    }
+   }=>result,
+  };
+  let index=match initialized{
+   Ok(Some(index))=>Some(index),
+   stopped=>return drain_host(signals,mode,&args[2],shutdown,stopped.map(|_|()),|end|boot.shutdown_at(end)).await,
+  };
   (boot.into_committed().await?,index)
  }else{
   (runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?,None)
@@ -157,30 +230,29 @@ async fn serve()->io::Result<()>{
  let mut host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
  ready_probe.store(true,std::sync::atomic::Ordering::Release);
  meta_server::observability::emit("listener_ready",mode,&args[2],"ok",None,genesis_index);
- if mode=="root-recover"{
-  let result=tokio::select!{
-   result=host.run_root_recovery(deadline(clock.as_ref(),recovery)?)=>Some(result),
-   signal=signals.wait()=>{signal?;None}
-  };
-  if let Some(result)=result{
-   match result{
-    Ok(out)=>{eprintln!("root recovery release committed at {}",out.released_at.index);
-        if let Err(error)=out.floor_hydration{let stop=end(shutdown)?;let _=signals.drain(host.shutdown_at(stop),stop).await;return Err(error);}
-    },
-    Err(error)=>{let stop=end(shutdown)?;let _=signals.drain(host.shutdown_at(stop),stop).await;return Err(error);}
-   }
-  }else{let stop=end(shutdown)?;return signals.drain(host.shutdown_at(stop),stop).await}
- }
- host.start_floor_maintenance()?;
- signals.wait().await?;
- meta_server::observability::emit("shutdown_begin",mode,&args[2],"draining",None,None);
- let stop=end(shutdown)?;
- let outcome=signals.drain(host.shutdown_at(stop),stop).await;
- match &outcome{
-  Ok(())=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"ok",None,None),
-  Err(e)=>meta_server::observability::emit("shutdown_complete",mode,&args[2],"error",Some(meta_server::observability::error_class(e)),None),
- }
- outcome
+ let stopped=async{
+  if mode=="root-recover"{
+   let limit=deadline(clock.as_ref(),recovery)?;
+   let monitor=host.monitor().clone();
+   let out=tokio::select!{
+    biased;
+    stopped=wait_for_stop(&mut signals,&monitor,mode,&args[2])=>return stopped,
+    result=host.supervised_root_recovery(limit)=>result?,
+   };
+   // Never interrupt a valid original ACK with a second outer timeout.
+   // A late completion cannot establish readiness for ongoing maintenance.
+   limit.check(clock.now()?,None).map_err(|reason|match reason{
+    meta_raft::state_machine::read_deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root recovery deadline exceeded"),
+    _=>io::Error::other("root recovery clock regressed"),
+   })?;
+   // Preserve the Java operator notice without panicking on a closed pipe.
+   meta_server::observability::diagnostic(format!("root recovery release committed at {}",out.released_at.index));
+   out.floor_hydration?;
+  }
+  host.start_floor_maintenance()?;
+  wait_for_stop(&mut signals,host.monitor(),mode,&args[2]).await
+ }.await;
+ drain_host(signals,mode,&args[2],shutdown,stopped,|end|host.shutdown_at(end)).await
 }.await;
 if let Err(error)=&startup{
  if !ready_flag.load(std::sync::atomic::Ordering::Acquire){
@@ -188,4 +260,69 @@ if let Err(error)=&startup{
  }
 }
 startup
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_argument_encoding_and_failed_output_are_io_errors() {
+        use std::os::unix::{ffi::OsStringExt, net::UnixStream};
+        let arg = std::ffi::OsString::from_vec(vec![0xff]);
+        assert_eq!(cli_arguments([arg].into_iter()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let mut output = Vec::new();
+        write_hex(&mut output, &[0, 15, 255]).unwrap();
+        assert_eq!(output, b"000fff\n");
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        assert!(write_hex(writer, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn runtime_failure_does_not_wait_forever_on_blocking_io() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let runtime = std::thread::spawn(move || {
+            let error = run_process(async move {
+                let (entered, started) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    entered.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                started.await.unwrap();
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            }).unwrap_err();
+            done.send(error.kind()).unwrap();
+        });
+        let outcome = result.recv_timeout(Duration::from_secs(5));
+        // Always release the actual blocking task, even on test failure.
+        release.send(()).unwrap();
+        runtime.join().unwrap();
+        assert_eq!(outcome.unwrap(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn failed_host_drains_once_and_does_not_exit_cleanly() {
+        let signals = shutdown_signal::ShutdownSignals::install().unwrap();
+        let (joined, done) = tokio::sync::oneshot::channel();
+        let error = drain_host(signals, "serve", "67", Duration::from_secs(1),
+            Err(io::Error::other("peer_listener_exited")), |stop| async move {
+                assert!(stop > Instant::now());
+                joined.send(()).unwrap();
+                Ok(())
+            }).await.unwrap_err();
+        assert_eq!(error.to_string(), "peer_listener_exited");
+        done.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn original_drain_deadline_also_applies_after_listener_failure() {
+        let signals = shutdown_signal::ShutdownSignals::install().unwrap();
+        let error = drain_host(signals, "serve", "67", Duration::from_millis(20),
+            Err(io::Error::other("user_listener_exited")), |_| std::future::pending())
+            .await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 }

@@ -118,9 +118,11 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
   Arc::new(CurrentRootAuthority::new(clock.clone())),clock.clone(),crypto.clone()).await;
  match denied{Err(e)=>assert_eq!(e.to_string(),"local physical snapshot cannot cover original backup/floor authority"),Ok(_)=>panic!("undersized local root snapshot unexpectedly started")}
  assert!(!dir.join("node-0").join("group-zero").exists());
+ let first_authority=Arc::new(CurrentRootAuthority::new(clock.clone()));
  let mut starts=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
-  starts.spawn(async move{runtime::start_root(c,RootStart::Fresh,v,cmd,format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),clock,crypto).await});
+  let authority=if n==0{first_authority.clone()}else{Arc::new(CurrentRootAuthority::new(clock.clone()))};
+  starts.spawn(async move{runtime::start_root(c,RootStart::Fresh,v,cmd,format!("process-{n}").as_bytes(),authority,clock,crypto).await});
  }
  let mut boots=Vec::new();while let Some(r)=starts.join_next().await{boots.push(r.unwrap().unwrap());}
  // Actual Genesis only, not Ready. Try only the explicit known
@@ -152,6 +154,17 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let denied=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
  match runtime::start_existing_root(denied,b"root",b"process-0",Arc::new(CurrentRootAuthority::new(clock.clone())),crypto.clone(),clock.clone()).await{
   Err(e)=>assert_eq!(e.to_string(),"initial root all-voter readiness pending"),Ok(_)=>panic!("ordinary startup incorrectly accepted pending root")};
+ // A process-local authority is one-use. Rebinding it fails after the actual
+ // Raft owner starts. The unused proposal handles must release that owner
+ // before the normal signed resume below opens the very same RocksDB path.
+ let resumed=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
+ let failed=tokio::time::timeout(resumed.shutdown_timeout()/2,runtime::start_root(resumed,
+  RootStart::ResumePending,verified.clone(),command.clone(),b"process-0",first_authority,
+  clock.clone(),crypto.clone())).await.expect("failed startup retained its own physical owner");
+ match failed{
+  Err(error)=>assert_eq!(error.to_string(),"exact current root directory authority denied"),
+  Ok(_)=>panic!("already-bound root authority admitted"),
+ }
  let mut resumes=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
   resumes.spawn(async move{runtime::start_root(c,RootStart::ResumePending,v,cmd,format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),clock,crypto).await});
@@ -235,7 +248,16 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
   dir.join("emergency.bin").display().to_string(),dir.join("operator.raw").display().to_string(),dir.join("emergency.sig").display().to_string(),"5000".into()];
  assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
  assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
- assert!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","admin"),clock.as_ref()).await.is_err());
+ let denied=crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","admin"),clock.as_ref()).await.unwrap_err();
+ assert_eq!(denied.kind(),std::io::ErrorKind::PermissionDenied);
+ // An expired submission cannot authorize another mutation. The original
+ // signed bytes can still resolve the committed receipt over the same mTLS endpoint.
+ struct ExpiredClient(InstantValue);
+ impl TrustedReadClock for ExpiredClient{fn now(&self)->std::io::Result<InstantValue>{Ok(self.0)}}
+ let expired=ExpiredClient(emergency.absolute_deadline);
+ let late=crate::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),&expired).await.unwrap_err();
+ assert_eq!(late.kind(),std::io::ErrorKind::TimedOut);
+ assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),&expired).await.unwrap(),first.canonical_receipt);
  let mut forged=receipt.clone();forged.anchor.owner_id="foreign-owner".into();
  let substituted=wire::RootEmergencyRecoveryReceipt{canonical_receipt:forged.encode(RootEmergencyReceipt::MAX_PAYLOAD_BYTES).unwrap(),observed_applied:first.observed_applied.clone()};
  assert!(crate::root_emergency_operator::receipt_result(&emergency,wire::RootEmergencyRecoveryResponse{result:Some(Response::Receipt(substituted))}).is_err());

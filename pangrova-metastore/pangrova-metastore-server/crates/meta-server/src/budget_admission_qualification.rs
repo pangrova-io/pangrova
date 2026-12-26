@@ -1242,33 +1242,6 @@ fn transient_root_read_failure(error: &std::io::Error) -> bool {
 // production dispatch with a fresh bounded operation deadline instead of
 // masking the failure or fabricating a new attempt. Any non-transient error
 // fails immediately.
-async fn run_root_recovery_resumable(
-    serving: &runtime::RunningUserHost,
-    clock: Arc<dyn TrustedReadClock>,
-    label: &str,
-) {
-    for attempt in 0..3 {
-        let now = clock.now().unwrap();
-        let deadline = ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
-        match serving.run_root_recovery(deadline).await {
-            Ok(result) => {
-                assert!(result.released_at.index > 0, "root recovery {label} did not release");
-                assert!(result.floor_hydration.unwrap(), "root recovery {label} lacked floor hydration");
-                return;
-            }
-            Err(error) if attempt < 2 && transient_root_read_failure(&error) => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(error) => panic!("root recovery {label} failed: {error}"),
-        }
-    }
-    unreachable!("bounded recovery resume loop returned");
-}
-
-async fn recover_once(serving: &runtime::RunningUserHost, clock: Arc<dyn TrustedReadClock>, label: &str) {
-    run_root_recovery_resumable(serving, clock, label).await;
-}
-
 async fn recover_on_current_leader(
     groups: &[Option<Arc<meta_raft::node::RunningGroup>>],
     servings: &[Option<runtime::RunningUserHost>],
@@ -2375,7 +2348,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
         groups[node] = hosts[node].as_ref().unwrap().group(ROOT_GROUP);
         assert!(groups[node].is_some(), "signed root voter {node} owner absent");
     }
-    let first_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
+    let bootstrap_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     let mut servings: Vec<Option<runtime::RunningUserHost>> = (0..3).map(|_| None).collect();
     for node in 0..3usize {
         let host = hosts[node].take().unwrap();
@@ -2385,15 +2358,14 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     }
 
     let (provider, provider_stop, provider_task) = start_provider(
-        dir.clone(), user_addrs[first_leader], provider_addr, provider_leaf, admin_leaf, advancing.clone(),
+        dir.clone(), user_addrs[bootstrap_leader], provider_addr, provider_leaf, admin_leaf, advancing.clone(),
     ).await;
     // Election may settle on a different voter once all three user listeners
     // are live; bind the provider reverse authority and admin channel to the
     // actual current leader rather than the pre-listener election sample.
     let current_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     provider.set_root_addr(user_addrs[current_leader]);
-    let admin_channel = channel(dir, user_addrs[current_leader], "admin").await;
-    let mut admin = RecoveryControl::new(admin_channel.clone());
+    let mut admin = RecoveryControl::new(channel(dir, user_addrs[current_leader], "admin").await);
     let (root_route, admin_rev) = find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
     enroll_actor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev, provider_leaf, 5,
         "backup-provider", "provider-inc", None, vec![ROOT_DIRECTORY_SCOPE.to_vec()], b"enroll-provider").await;
@@ -2404,7 +2376,14 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
         let grant = issue_root_grant(&mut admin, &advancing, &root_route, &anchor, root_role_sha, node, authority_expiry).await;
         assert_ne!(grant, [0; 32], "empty root voter {node} grant");
     }
-    recover_once(servings[current_leader].as_ref().unwrap(), clock.clone(), "initial-root").await;
+    // The enrollment, anchor and role grants above are separate proposals.
+    // Select the recovery owner only after all three grants commit. A host
+    // sampled before the grants can already be a follower at dispatch.
+    let first_leader = recover_on_current_leader(
+        &groups, &servings, &user_addrs, &provider, admin_leaf, clock.clone(), "initial-root",
+    ).await;
+    let admin_channel = channel(dir, user_addrs[first_leader], "admin").await;
+    let mut admin = RecoveryControl::new(admin_channel.clone());
     assert!(provider.put_calls.load(Ordering::Acquire) >= 2, "root backup provider PUT protocol was not exercised");
     assert!(provider.reverse_reads.load(Ordering::Acquire) > 0, "root backup reverse authority was not exercised");
 

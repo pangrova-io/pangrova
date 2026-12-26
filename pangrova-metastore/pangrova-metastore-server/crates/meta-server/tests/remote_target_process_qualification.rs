@@ -4,7 +4,8 @@
 //! host runs the real production runtime, pinned mTLS listeners and reverse
 //! provider protocol; the pending target voters are real `fresh-target` /
 //! `resume-target` / `serve` processes with distinct PIDs, identities, ports
-//! and RocksDB/Raft storage. The test proves signed bootstrap, 2/3 bootstrap
+//! and RocksDB/Raft storage. The test proves production prepare-genesis,
+//! signed bootstrap, 2/3 bootstrap
 //! quorum versus all-voter activation witness collection, qualified
 //! activation, production remote-directory reads, live root writes, pending
 //! SIGTERM plus `resume-target` durable restart, active SIGTERM plus `serve`
@@ -45,7 +46,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener as StdListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -65,6 +66,9 @@ use tonic::{
 
 #[path = "support/pki.rs"]
 mod pki;
+#[path = "support/denied.rs"]
+mod denied;
+use denied::run_expect_denied;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
 
@@ -132,6 +136,82 @@ fn private_file(path: &Path, bytes: &[u8]) {
         options.mode(0o600);
     }
     options.open(path).unwrap().write_all(bytes).unwrap();
+}
+
+/// Drive the operator binary with the public spec. Independent protocol
+/// encodings below must match the files exactly before signing either cut.
+fn prepare_root_bundle(
+    bin: &Path,
+    dir: &Path,
+    body: &RootGenesisBody,
+    manifest: &RootBootstrapManifest,
+) -> (RootGenesisCommand, Vec<u8>) {
+    let replica = &body.group.replica_nodes[0];
+    let spec = serde_json::json!({
+        "cluster_incarnation_hex": hex(CLUSTER),
+        "group_id_hex": hex(ROOT_GROUP),
+        "initializer_node_id": 0,
+        "operator_signer_sha256_hex": hex(&body.operator_signer_sha256),
+        "minimum_distinct_voter_domains": 1,
+        "capability_set": FEATURES,
+        "replicas": [{
+            "node_id": 0,
+            "storage_generation": 1,
+            "failure_domain": "zone-root",
+            "peer_endpoint": replica.peer_endpoint,
+            "peer_certificate_sha256_hex": hex(&replica.peer_certificate_sha256),
+            "process_incarnation_hex": hex(ROOT_PROCESS)
+        }],
+        "admin": {
+            "certificate_sha256_hex": hex(&body.admin.certificate_sha256),
+            "logical_id": "admin",
+            "process_incarnation": "admin-inc"
+        },
+        "max_groups": 8,
+        "max_scopes": 8,
+        "max_transfers": 1,
+        "max_actors": 32,
+        "max_directory_bytes": 8 * 1024 * 1024,
+        "max_receipt_count": 32,
+        "max_receipt_bytes": 1024 * 1024,
+        "max_group_records": 2048,
+        "max_group_bytes": 64 * 1024 * 1024,
+        "unreleased_max_log_entries": 512,
+        "unreleased_max_log_bytes": 512 * 1024 * 1024,
+        "clock_epoch_second": body.clock.epoch_second,
+        "not_before_epoch_second": manifest.not_before.epoch_second,
+        "expires_at_epoch_second": manifest.expires_at.epoch_second,
+        "archive_provider": "s3",
+        "archive_scope_sha256_hex": hex(&[7; 32]),
+        "archive_key_prefix": "archive/root",
+        "min_hot_replay_millis": 1000,
+        "min_archive_protection_millis": 60_000,
+        "max_object_bytes": 8 * 1024 * 1024,
+        "max_leaf_bytes": 8192
+    });
+    let input = dir.join("root-spec.json");
+    let genesis = dir.join("root-genesis.bin");
+    let unsigned = dir.join("root-manifest.body");
+    private_file(&input, &serde_json::to_vec(&spec).unwrap());
+    let prepare = |output: &Path| {
+        let mut cli = Command::new(bin);
+        cli.arg("prepare-genesis").arg(&input).arg(output).arg(&unsigned);
+        cli
+    };
+    let result = prepare(&genesis).output().expect("run prepare-genesis");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(result.stdout, format!("{}\n", hex(&body.digest().unwrap())).as_bytes());
+    let command = RootGenesisCommand { canonical_body: fs::read(&genesis).unwrap() };
+    let unsigned_bytes = fs::read(&unsigned).unwrap();
+    assert_eq!(command, RootGenesisCommand::from_body(body).unwrap());
+    assert_eq!(unsigned_bytes, manifest.canonical_bytes().unwrap());
+
+    let other = dir.join("other-genesis.bin");
+    let denial = run_expect_denied("existing unsigned manifest", prepare(&other));
+    assert!(denial.contains("genesis output already exists"), "{denial}");
+    assert!(!other.exists());
+    assert_eq!(fs::read(&unsigned).unwrap(), unsigned_bytes);
+    (command, unsigned_bytes)
 }
 
 fn shift(time: InstantValue, seconds: i64) -> InstantValue {
@@ -962,6 +1042,39 @@ fn run_probe_remote_ready(config: &Path, process: &[u8], timeout_ms: u64) -> std
         .expect("execute meta-server probe-remote-ready")
 }
 
+fn check_seed_discovery(dir: &Path, config: &Path, process: &[u8]) {
+    // Accept TCP in the kernel but never complete the TLS handshake. Both
+    // configured per-seed timeouts exceed the probe's entire observation.
+    let stalled = StdListener::bind("127.0.0.1:0").unwrap();
+    stalled.set_nonblocking(true).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    json["host"]["connect_ms"] = serde_json::json!(5000);
+    let mut seed = json["authority"]["root_seeds"][0].clone();
+    seed["node_id"] = serde_json::json!(1);
+    seed["https_uri"] = serde_json::json!(format!("https://{}", stalled.local_addr().unwrap()));
+    seed["certificate_sha256_hex"] = serde_json::json!(hex(&pki::issue_cert(dir, "stalled-seed")));
+    seed["process_incarnation_hex"] = serde_json::json!(hex(b"stalled-root"));
+    json["authority"]["root_seeds"].as_array_mut().unwrap().insert(0, seed);
+    let first = dir.join("probe-stalled-first.json");
+    private_file(&first, &serde_json::to_vec(&json).unwrap());
+    let probe = run_probe_remote_ready(&first, process, 3000);
+    drop(stalled.accept().expect("first root seed was not contacted"));
+    assert!(probe.status.success(), "second root seed was starved: {}",
+        String::from_utf8_lossy(&probe.stderr));
+    let proof: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(proof["ready"], true);
+    assert_eq!(proof["group_id_hex"], hex(TARGET_GROUP));
+
+    // A current authenticated refusal is final, even with time remaining.
+    json["authority"]["root_seeds"].as_array_mut().unwrap().reverse();
+    let second = dir.join("probe-denial-first.json");
+    private_file(&second, &serde_json::to_vec(&json).unwrap());
+    let denied = run_probe_remote_ready(&second, b"foreign-proc", 3000);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("placement authority denied"));
+    assert_eq!(stalled.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
 fn target_args(
     mode: &str,
     config: &Path,
@@ -993,14 +1106,13 @@ struct ObservedProcess {
 }
 
 impl ObservedProcess {
-    fn spawn(mut command: Command, label: &str) -> Self {
+    fn spawn(command: Command, label: &str) -> Self {
+        Self::spawn_verified(command, label, &bin_path())
+    }
+
+    fn spawn_verified(mut command: Command, label: &str, expected: &Path) -> Self {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = command.spawn().expect("spawn actual meta-server process");
-        assert_eq!(
-            process_executable(child.id()),
-            fs::canonicalize(bin_path()).unwrap(),
-            "{label}: running process executable differs from verified meta-server artifact"
-        );
         let stderr = child.stderr.take().expect("piped child stderr");
         let (sender, events) = mpsc::channel();
         let transcript = Arc::new(Mutex::new(Vec::new()));
@@ -1020,13 +1132,19 @@ impl ObservedProcess {
                 }
             }
         });
-        Self {
+        let process = Self {
             child: Some(child),
             label: label.into(),
             events,
             transcript,
             reader: Some(reader),
-        }
+        };
+        assert_eq!(
+            process_executable(process.pid()),
+            fs::canonicalize(expected).unwrap(),
+            "{label}: running process executable differs from verified meta-server artifact"
+        );
+        process
     }
 
     fn pid(&self) -> u32 {
@@ -1198,34 +1316,6 @@ impl Drop for ObservedProcess {
     }
 }
 
-fn run_expect_denied(label: &str, command: Command) {
-    let mut command = command;
-    command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn denied probe process");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().expect("poll denied process") {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
-            }
-            assert!(!status.success(), "{label} unexpectedly succeeded");
-            let lower = stderr.to_ascii_lowercase();
-            assert!(
-                lower.contains("denied") || lower.contains("invalid") || lower.contains("error"),
-                "{label} failed without an explicit error: {stderr}"
-            );
-            return;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{label} did not exit within the denial deadline");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 fn run_qualification<F, Fut>(name: &'static str, run: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -1380,7 +1470,9 @@ async fn three_voter_remote_target_scenario() {
         max_group_bytes: 64 * 1024 * 1024,
         unreleased_max_log_entries: 512,
         unreleased_max_log_bytes: 512 * 1024 * 1024,
-        clock: base_time,
+        // The public genesis spec encodes whole seconds. Keep all live
+        // probes and target windows on their original precise clock.
+        clock: InstantValue { epoch_second: base_time.epoch_second, nano: 0 },
         archive_namespace: ArchiveNamespace {
             provider: ObjectProvider::S3,
             scope_sha256: [7; 32],
@@ -1391,17 +1483,16 @@ async fn three_voter_remote_target_scenario() {
         max_object_bytes: 8 * 1024 * 1024,
         max_leaf_bytes: 8192,
     };
-    let command = RootGenesisCommand::from_body(&body).unwrap();
     let root_manifest = RootBootstrapManifest {
         descriptor: root_descriptor.clone(),
         initializer_node_id: 0,
-        root_genesis_sha256: command.digest().unwrap(),
+        root_genesis_sha256: body.digest().unwrap(),
         unreleased_max_log_entries: body.unreleased_max_log_entries,
         unreleased_max_log_bytes: body.unreleased_max_log_bytes,
-        not_before: shift(base_time, -2),
-        expires_at: shift(base_time, 300),
+        not_before: shift(body.clock, -2),
+        expires_at: shift(body.clock, 300),
     };
-    let manifest_body = root_manifest.canonical_bytes().unwrap();
+    let (command, manifest_body) = prepare_root_bundle(&bin, &dir, &body, &root_manifest);
     let mut signed_manifest = manifest_body.clone();
     signed_manifest.extend(pki::sign_operator(&dir, &manifest_body));
     let verified = Arc::new(
@@ -1779,17 +1870,16 @@ async fn three_voter_remote_target_scenario() {
     );
     assert!(!group_data(0).exists(), "denied active serve created target DB");
     let mut wrong_root_mode = target_args(
-        "fresh-root",
+        "fresh-target",
         &target_configs[0],
         &target_processes[0],
         &signed_path,
         root_created,
     );
-    wrong_root_mode.truncate(8);
-    run_expect_denied(
-        "mixed profile remote config with fresh-root mode",
-        cli_command(&wrong_root_mode),
-    );
+    for mode in ["fresh-root", "resume-root"] {
+        wrong_root_mode[0] = mode.to_owned();
+        denied::reject_mixed_mode(mode, cli_command(&wrong_root_mode));
+    }
     assert!(!group_data(0).exists(), "mixed profile created target DB");
     run_expect_denied(
         "fresh-target foreign process identity",
@@ -1940,10 +2030,17 @@ async fn three_voter_remote_target_scenario() {
         let proof: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert_eq!(proof["ready"], serde_json::json!(true));
         assert_eq!(proof["group_id_hex"], serde_json::json!(hex(TARGET_GROUP)));
+        assert_eq!(proof["group_membership"], serde_json::json!(target_descriptor.membership_log_id));
+        assert!(proof["bootstrap_committed"]["index"].as_u64().unwrap() > 0);
+        assert!(proof["local_applied"]["index"].as_u64().unwrap()
+            >= proof["bootstrap_committed"]["index"].as_u64().unwrap());
         assert!(proof["applied_index"].as_u64().unwrap() > 0);
         assert!(proof["observed_epoch_second"].as_i64().unwrap() > 0);
-        assert!(proof["expires_epoch_second"].as_i64().unwrap() > proof["observed_epoch_second"].as_i64().unwrap());
+        let expires = (proof["expires_epoch_second"].as_i64().unwrap(), proof["expires_nano"].as_u64().unwrap());
+        let observed = (proof["observed_epoch_second"].as_i64().unwrap(), proof["observed_nano"].as_u64().unwrap());
+        assert!(expires > observed);
     }
+    check_seed_discovery(&dir, &target_configs[0], &target_processes[0]);
     let foreign_probe = run_probe_remote_ready(&target_configs[0], b"foreign-proc", 1500);
     assert!(!foreign_probe.status.success(), "foreign process passed probe-remote-ready");
     let wrong_group_probe = Command::new(bin_path())
@@ -2115,15 +2212,101 @@ async fn three_voter_remote_target_scenario() {
     assert_eq!(after_write.descriptor, target_descriptor);
     assert!(after_write.root_applied.index >= activated_id.index);
 
+    // The peer RPC must deny a different voter even on the same machine.
+    // The caller sends voter 0's exact current claim using voter 1's leaf.
+    let expected = &target_descriptor.replica_nodes[0].placement;
+    let request = wire::PeerLocalGroupReadinessRequest {
+        cluster_incarnation: expected.cluster_incarnation.clone(),
+        group_id: expected.group_id.clone(),
+        node_id: Some(expected.node_id),
+        storage_generation: Some(expected.storage_generation),
+        process_incarnation: target_processes[0].clone(),
+        root_applied: Some(wire_log(after_write.root_applied)),
+        qualification_sha256: after_write.qualification_sha256().unwrap().to_vec(),
+        absolute_deadline: Some(wire_time(shift(clock.now().unwrap(), 5))),
+    };
+    let mut sibling = wire::meta_peer_service_client::MetaPeerServiceClient::new(
+        admin_channel(&dir, target_peers[0], &target_cert_names[1]).await,
+    );
+    let denied = sibling.read_local_group_readiness(request.clone()).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    drop(sibling);
+    let mut local = wire::meta_peer_service_client::MetaPeerServiceClient::new(
+        admin_channel(&dir, target_peers[0], &target_cert_names[0]).await,
+    );
+    let mut incorrect = request.clone();
+    incorrect.qualification_sha256[0] ^= 1;
+    let denied = local.read_local_group_readiness(incorrect).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let response = local.read_local_group_readiness(request.clone()).await.unwrap().into_inner();
+    assert_eq!(response.original, Some(request));
+    assert_eq!(response.bootstrap_committed, Some(wire_log(bootstrap_id)));
+    assert!(bootstrap_id.at_or_before(from_wire_log(response.local_applied.as_ref().unwrap())));
+    drop(local);
+
     // Stop one active voter with SIGTERM while siblings stay alive, then
     // restart it through ordinary remote `serve` over the same durable state.
     let old_pid2 = voter2.pid();
     voter2.stop_gracefully(Duration::from_secs(20));
+    // Root membership persists and is still readable, but it cannot attest
+    // that this particular target process is running after shutdown.
+    let still_enrolled = production_clients[2].current(
+        &target_descriptor.replica_nodes[2].placement,
+        production_clients[2].deadline().unwrap(),
+    ).await.unwrap();
+    assert_eq!(still_enrolled.qualified.activated, activated_id);
+    let stopped = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
+    assert!(!stopped.status.success(), "stopped remote voter passed readiness");
+    assert!(stopped.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("local target peer unavailable"),
+        "unexpected stopped-voter denial: {}", String::from_utf8_lossy(&stopped.stderr));
     assert!(voter0.is_alive(), "stopping active voter 2 killed voter 0");
     assert!(
         voter1_resumed.is_alive(),
         "stopping active voter 2 killed resumed voter 1"
     );
+    let mut wrong_group = target_args(
+        "serve",
+        &target_configs[2],
+        &target_processes[2],
+        &signed_path,
+        root_created,
+    );
+    wrong_group[2] = hex(b"unconfigured-group");
+    let denial = run_expect_denied("serve unconfigured group", cli_command(&wrong_group));
+    assert!(denial.contains("requested group is absent from the local placement roster"), "{denial}");
+    assert!(denial.contains("startup_failed") && denial.contains("invalid_input"), "{denial}");
+    assert!(!denial.contains("listener_ready"), "{denial}");
+
+    // An optional, separately pinned pre-readiness executable can serve the
+    // same activated replica. It cannot prove local readiness to a new probe.
+    // Never include a mixed-version restart in single-artifact evidence.
+    let previous_bin = std::env::var_os("PANGROVA_META_PRE_READINESS_BINARY");
+    let previous_sha = std::env::var_os("PANGROVA_META_PRE_READINESS_SHA256");
+    assert_eq!(previous_bin.is_some(), previous_sha.is_some(), "incomplete mixed-version inputs");
+    if let (Some(path), Some(digest)) = (previous_bin, previous_sha) {
+        assert!(expected_release.is_none(), "mixed version test requires a separate run");
+        let previous = fs::canonicalize(path).unwrap();
+        let digest = digest.into_string().unwrap();
+        assert_ne!(digest, bin_sha);
+        assert_eq!(hex(&Sha256::digest(fs::read(&previous).unwrap())), digest);
+        let mut command = Command::new(&previous);
+        command.args(target_args(
+            "serve", &target_configs[2], &target_processes[2], &signed_path, root_created,
+        ));
+        let mut older = ObservedProcess::spawn_verified(command, "target-2-pre-readiness", &previous);
+        let event = older.wait_for_event("listener_ready", Duration::from_secs(30));
+        assert_eq!(event["result"], serde_json::json!("ok"));
+        let result = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("peer lacks local readiness RPC"), "{error}");
+        assert!(older.is_alive());
+        older.stop_gracefully(Duration::from_secs(20));
+        eprintln!("REMOTE_TARGET_MIXED_VERSION previous={digest} probe={bin_sha} rejected=unimplemented");
+    }
+
     let mut voter2_serving = ObservedProcess::spawn(
         cli_command(&target_args(
             "serve",
@@ -2148,6 +2331,12 @@ async fn three_voter_remote_target_scenario() {
         .unwrap();
     assert_eq!(reopened.descriptor, target_descriptor);
     assert_eq!(reopened.qualified.activated, activated_id);
+    let restarted = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
+    assert!(restarted.status.success(), "reopened voter readiness failed: {}",
+        String::from_utf8_lossy(&restarted.stderr));
+    let proof: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(proof["bootstrap_committed"], serde_json::json!(bootstrap_id));
+    assert!(proof["local_applied"]["index"].as_u64().unwrap() >= bootstrap_id.index);
 
     // All three active OS processes drain cleanly on SIGTERM.
     voter0.stop_gracefully(Duration::from_secs(20));

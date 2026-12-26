@@ -283,6 +283,29 @@ file {
     field { name: "local_applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "localApplied" }
     field { name: "authorization_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationSha256" }
   }
+  message_type {
+    name: "PeerLocalGroupReadinessRequest"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "node_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "nodeId" proto3_optional: true }
+    field { name: "storage_generation" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "storageGeneration" proto3_optional: true }
+    field { name: "process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "processIncarnation" }
+    field { name: "root_applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "qualification_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualificationSha256" }
+    field { name: "absolute_deadline" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    oneof_decl { name: "_node_id" }
+    oneof_decl { name: "_storage_generation" }
+  }
+  message_type {
+    name: "PeerLocalGroupReadinessResponse"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerLocalGroupReadinessRequest" json_name: "original" }
+    field { name: "responder_certificate_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "responderCertificateSha256" }
+    field { name: "root_applied" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "group_membership" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "groupMembership" }
+    field { name: "bootstrap_committed" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "bootstrapCommitted" }
+    field { name: "local_applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "localApplied" }
+    field { name: "observed_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
   service {
     name: "MetaPeerService"
     method { name: "Vote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
@@ -296,6 +319,7 @@ file {
     method { name: "ReadDirectoryPlacement" input_type: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementRequest" output_type: ".pangrova.protocol.meta.v1.PeerDirectoryPlacementResponse" }
     method { name: "ReadPendingGroupPlacement" input_type: ".pangrova.protocol.meta.v1.PeerPendingGroupPlacementRequest" output_type: ".pangrova.protocol.meta.v1.PeerPendingGroupPlacementResponse" }
     method { name: "ReadGroupBootstrapApplied" input_type: ".pangrova.protocol.meta.v1.PeerGroupBootstrapAppliedRequest" output_type: ".pangrova.protocol.meta.v1.PeerGroupBootstrapAppliedResponse" }
+    method { name: "ReadLocalGroupReadiness" input_type: ".pangrova.protocol.meta.v1.PeerLocalGroupReadinessRequest" output_type: ".pangrova.protocol.meta.v1.PeerLocalGroupReadinessResponse" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"

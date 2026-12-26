@@ -1,6 +1,7 @@
 //! Local operator-only signed root bootstrap input. No network fallback,
 //! no JSON genesis body and no inferred signing key from peer certificates.
-use crate::config_model::read_local;
+use crate::config_model::{invalid,read_local};
+use meta_protocol::root_scope_model::GroupScopeCapacity;
 use meta_protocol::{bootstrap_model::{VerifiedRootBootstrap,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES},command_model::InstantValue,group_provision_model::{SignedGroupBootstrap,MAX_ROOT_GROUP_RPC_BYTES},root_genesis::{RootGenesisBody,RootGenesisCommand},storage_model::PersistedLogId};
 use rustls::crypto::CryptoProvider;
 use std::{io,path::Path,sync::Arc};
@@ -9,6 +10,29 @@ pub struct VerifiedBootstrapInput{
     pub verified:Arc<VerifiedRootBootstrap>,pub command:RootGenesisCommand,
 }
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+
+/// Common lower bound before either signing or accepting a local bundle.
+/// The state-machine preflight still accounts for the remaining recovery
+/// and history rows, physical batch limits and actual local snapshot limits.
+pub(crate) fn require_root_budget(body: &RootGenesisBody) -> io::Result<()> {
+    let exceeded = || invalid("directory and receipt quotas exceed the root group budget");
+    let capacity = GroupScopeCapacity {
+        max_records: body.max_group_records,
+        max_bytes: body.max_group_bytes,
+        reserved_records: 0,
+        reserved_bytes: 0,
+        reserved_hot_receipts: 0,
+    };
+    let directory = &body.directory_budget;
+    let receipts = &body.receipt_budget;
+    let records = directory.max_directory_records().ok_or_else(exceeded)?;
+    let reserved = capacity.admit(records, directory.max_bytes, 0)
+        .map_err(|_| exceeded())?.ok_or_else(exceeded)?;
+    reserved.admit(receipts.max_count, receipts.max_bytes, receipts.max_count)
+        .map_err(|_| exceeded())?.ok_or_else(exceeded)?;
+    Ok(())
+}
+
 impl VerifiedBootstrapInput{
     /// Only the trusted local deployment supplies the independently pinned
     /// operator key hash. The signed manifest and canonical command are
@@ -22,11 +46,12 @@ impl VerifiedBootstrapInput{
             .map_err(|_|io::Error::new(io::ErrorKind::InvalidInput,"operator raw Ed25519 key length"))?;
         let signed=read_local(manifest_file,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES,false)?;
         let verified=VerifiedRootBootstrap::verify(&signed,&key,trusted_operator_sha256,provider,now).map_err(err)?;
-        let bytes=read_local(genesis_file,max_genesis_bytes,false)?;
-        let body=RootGenesisBody::decode(&bytes).map_err(err)?;
-        let command=RootGenesisCommand::from_body(&body).map_err(err)?;
-        if command.canonical_body!=bytes||command.digest().map_err(err)?!=verified.manifest().root_genesis_sha256||
+        let command=RootGenesisCommand{canonical_body:read_local(genesis_file,max_genesis_bytes,false)?};
+        // body() verifies byte-for-byte canonicality against the protocol codec.
+        let body=command.body().map_err(err)?;
+        if body.operator_signer_sha256!=verified.signer_sha256()||body.digest().map_err(err)?!=verified.manifest().root_genesis_sha256||
             body.group!=verified.manifest().descriptor||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes{return Err(io::Error::other("root genesis differs from operator signed manifest"))}
+        require_root_budget(&body)?;
         Ok(Self{verified:Arc::new(verified),command})
     }
 }

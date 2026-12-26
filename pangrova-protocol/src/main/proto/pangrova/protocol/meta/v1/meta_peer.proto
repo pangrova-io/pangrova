@@ -239,6 +239,29 @@ message PeerGroupBootstrapAppliedResponse {
   bytes authorization_sha256 = 7;
 }
 
+// Local operator readiness is a read-only self-check over the actual peer
+// listener. The caller's root observation is a lower bound only. The voter
+// re-reads its active placement and inspects the selected physical group.
+message PeerLocalGroupReadinessRequest {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  optional uint64 node_id = 3;
+  optional uint64 storage_generation = 4;
+  bytes process_incarnation = 5;
+  RaftLogId root_applied = 6;
+  bytes qualification_sha256 = 7;
+  AnchorInstant absolute_deadline = 8;
+}
+message PeerLocalGroupReadinessResponse {
+  PeerLocalGroupReadinessRequest original = 1;
+  bytes responder_certificate_sha256 = 2;
+  RaftLogId root_applied = 3;
+  RaftLogId group_membership = 4;
+  RaftLogId bootstrap_committed = 5;
+  RaftLogId local_applied = 6;
+  AnchorInstant observed_at = 7;
+}
+
 service MetaPeerService {
   rpc Vote(PeerVoteRequest) returns (PeerVoteResponse);
   rpc PreVote(PeerVoteRequest) returns (PeerVoteResponse);
@@ -251,4 +274,5 @@ service MetaPeerService {
   rpc ReadDirectoryPlacement(PeerDirectoryPlacementRequest) returns (PeerDirectoryPlacementResponse);
   rpc ReadPendingGroupPlacement(PeerPendingGroupPlacementRequest) returns (PeerPendingGroupPlacementResponse);
   rpc ReadGroupBootstrapApplied(PeerGroupBootstrapAppliedRequest) returns (PeerGroupBootstrapAppliedResponse);
+  rpc ReadLocalGroupReadiness(PeerLocalGroupReadinessRequest) returns (PeerLocalGroupReadinessResponse);
 }

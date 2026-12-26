@@ -9,12 +9,25 @@ pub(crate) fn hex(s:&str)->io::Result<Vec<u8>>{
     let nibble=|v|match v{b'0'..=b'9'=>Ok(v-b'0'),b'a'..=b'f'=>Ok(v-b'a'+10),_=>Err(invalid("noncanonical lowercase hex identity"))};
     s.as_bytes().chunks_exact(2).map(|b|Ok(nibble(b[0])?*16+nibble(b[1])?)).collect()
 }
-pub(crate) fn read_local(path:&Path,max:usize,private:bool)->io::Result<Vec<u8>>{
-    if !path.is_absolute()||fs::canonicalize(path)?!=path{return Err(invalid("operator file path is not absolute canonical"))}
+pub(crate) fn sha32(text: &str, name: &'static str) -> io::Result<[u8; 32]> {
+    hex(text)?.try_into().map_err(|_| invalid(name))
+}
+/// Inputs and new output files must be rooted at the same kind of
+/// canonical local directory. A final component may not yet exist.
+pub(crate) fn require_local_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("missing operator file name"))?;
+    if !path.is_absolute() || path.file_name().is_none() || fs::canonicalize(parent)? != parent {
+        return Err(invalid("operator file path is not absolute canonical"));
+    }
     for parent in path.ancestors().skip(1){
         let meta=fs::symlink_metadata(parent)?;
         if !meta.is_dir()||meta.file_type().is_symlink(){return Err(invalid("operator path contains non-directory or symlink"))}
     }
+    Ok(())
+}
+pub(crate) fn read_local(path:&Path,max:usize,private:bool)->io::Result<Vec<u8>>{
+    require_local_parent(path)?;
+    if fs::canonicalize(path)?!=path{return Err(invalid("operator file path is not absolute canonical"))}
     let meta=fs::symlink_metadata(path)?;
     if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>max as u64{return Err(invalid("operator file type/size invalid"))}
     #[cfg(unix)]{

@@ -37,6 +37,17 @@ pub fn max_directory_response_bytes()->io::Result<usize>{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct VerifiedActivePlacement{pub descriptor:GroupDescriptor,pub qualified:meta_protocol::group_provision_model::QualifiedGroupProvision,pub root_applied:PersistedLogId}
+impl VerifiedActivePlacement {
+    /// Bind both observations to the full qualified witness, including the
+    /// original creator, activation and bootstrap cuts and descriptor digest.
+    pub fn qualification_sha256(&self) -> io::Result<[u8; 32]> {
+        use meta_protocol::group_provision_model::GroupProvisionWitness;
+        use sha2::{Digest, Sha256};
+        let canonical = GroupProvisionWitness::Qualified(self.qualified.clone()).encode()
+            .map_err(|_| denied())?;
+        Ok(Sha256::digest(canonical).into())
+    }
+}
 pub struct VerifiedPendingPlacement{
  pub verified:meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,
  pub current_root:GroupDescriptor,pub root_applied:PersistedLogId,
@@ -80,6 +91,30 @@ fn observe_current(prior:&mut Option<PersistedLogId>,next:PersistedLogId)->io::R
  if prior.is_some_and(|old|!old.at_or_before(next)){return Err(unavailable())}
  *prior=Some(next);Ok(())
 }
+/// Reserve time for every remaining pinned seed, including this one.
+/// Recompute after admission and each response so an early connection
+/// refusal leaves the unused time available to later voters. The same cut
+/// governs TLS, the gRPC timeout and the request's absolute wall deadline.
+fn seed_deadline(
+    deadline: ReadDeadline,
+    now: InstantValue,
+    per_seed: Duration,
+    remaining: usize,
+) -> io::Result<ReadDeadline> {
+    let bounded = deadline.shorten_recovery_to(now, deadline.absolute_deadline())
+        .map_err(|_| unavailable())?;
+    let count = u32::try_from(remaining).map_err(|_| unavailable())?;
+    let share = bounded.remaining_monotonic().checked_div(count)
+        .ok_or_else(unavailable)?.min(per_seed);
+    let micros = u64::try_from(share.as_micros()).map_err(|_| unavailable())?
+        .checked_add(u64::from(now.nano / 1000)).ok_or_else(unavailable)?;
+    let upper = InstantValue {
+        epoch_second: now.epoch_second.checked_add((micros / 1_000_000) as i64)
+            .ok_or_else(unavailable)?,
+        nano: (micros % 1_000_000) as u32 * 1000,
+    };
+    bounded.shorten_recovery_to(now, upper).map_err(|_| unavailable())
+}
 impl RemoteDirectoryClient{
  #[allow(clippy::too_many_arguments)]
  pub fn new(seeds:Vec<RootDirectorySeed>,identity:Identity,certificate:[u8;32],process:Vec<u8>,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
@@ -105,10 +140,9 @@ impl RemoteDirectoryClient{
    let _permit=self.admission.clone().acquire_owned().await.map_err(|_|unavailable())?;
    // One bounded read-only discovery sequence over locally pinned seeds.
    // A peer-supplied endpoint is never attempted.
-   for seed in &self.seeds{
-    deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;
-    let end=tokio::time::Instant::now().checked_add(self.seed_timeout).ok_or_else(unavailable)?.min(deadline.monotonic_end());
-    match tokio::time::timeout_at(end,self.query(seed,requester,deadline)).await{
+   for (index, seed) in self.seeds.iter().enumerate() {
+    let attempt = seed_deadline(deadline, self.clock.now()?, self.seed_timeout, self.seeds.len() - index)?;
+    match tokio::time::timeout_at(attempt.monotonic_end(),self.query(seed,requester,attempt)).await{
      Ok(Ok(group))=>{
       let mut observed=self.observed.lock().map_err(|_|unavailable())?;
       observe_current(&mut observed,group.root_applied)?;
@@ -155,10 +189,9 @@ impl RemoteDirectoryClient{
     root_created.index==0||manifest_sha256==[0;32]||operator_pin==[0;32]{return Err(denied())}
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    let _permit=self.admission.clone().acquire_owned().await.map_err(|_|unavailable())?;
-   for seed in &self.seeds{
-    deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;
-    let end=tokio::time::Instant::now().checked_add(self.seed_timeout).ok_or_else(unavailable)?.min(deadline.monotonic_end());
-    match tokio::time::timeout_at(end,self.query_pending(seed,requester,root_created,manifest_sha256,operator_pin,membership,deadline)).await{
+   for (index, seed) in self.seeds.iter().enumerate() {
+    let attempt = seed_deadline(deadline, self.clock.now()?, self.seed_timeout, self.seeds.len() - index)?;
+    match tokio::time::timeout_at(attempt.monotonic_end(),self.query_pending(seed,requester,root_created,manifest_sha256,operator_pin,membership,attempt)).await{
      Ok(Ok(value))=>{let mut last=self.observed.lock().map_err(|_|unavailable())?;observe_current(&mut last,value.root_applied)?;
         deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;return Ok(value)},
      Ok(Err(e)) if e.kind()==io::ErrorKind::PermissionDenied=>return Err(e),_=>(),
@@ -203,6 +236,28 @@ mod tests{
   peer_endpoint:format!("https://localhost:{}",9000+id),peer_certificate_sha256:[cert;32],process_incarnation:process.to_vec()}}
  fn descriptor(group:&[u8],n:ReplicaNode,member:PersistedLogId)->GroupDescriptor{GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),
   voter_configs:vec![vec![n.placement.node_id]],replica_nodes:vec![n],membership_log_id:member,minimum_distinct_voter_domains:1,capability_set:201}}
+
+    #[test]
+    fn discovery_preserves_later_seed_time_and_original_expiry() {
+        let wall = |sec, nano| InstantValue { epoch_second: sec, nano };
+        let now = wall(100, 900_000_000);
+        let original = ReadDeadline::start(now, wall(104, 900_000_000)).unwrap();
+        let long = Duration::from_secs(10);
+        let first = seed_deadline(original, now, long, 2).unwrap();
+        assert!(first.absolute_deadline() <= wall(102, 900_000_000));
+        assert!(first.monotonic_end() < original.monotonic_end());
+        let next = seed_deadline(original, now, long, 1).unwrap();
+        assert!(next.absolute_deadline() > first.absolute_deadline());
+        assert!(next.monotonic_end() <= original.monotonic_end());
+        let cap = seed_deadline(original, now, Duration::from_millis(250), 2).unwrap();
+        assert!(cap.absolute_deadline() <= wall(101, 150_000_000));
+        let later = seed_deadline(original, wall(104, 0), long, 3).unwrap();
+        assert!(later.absolute_deadline() <= wall(104, 300_000_000));
+        assert!(seed_deadline(original, now, long, 0).is_err());
+        assert!(seed_deadline(original, wall(100, 0), long, 1).is_err());
+        assert!(seed_deadline(original, original.absolute_deadline(), long, 1).is_err());
+    }
+
  #[test]
  fn actual_remote_directory_reply_full_identity_and_monotonic_cut(){
   let seed=RootDirectorySeed{placement:place(b"root",1),process_incarnation:b"root-process".to_vec(),certificate_sha256:[1;32],

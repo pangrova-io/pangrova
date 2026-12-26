@@ -435,6 +435,13 @@ impl RunningGroup{
             self.placement.clone(),process,leaf,crate::state_machine::DirectoryPlacementMode::Current,deadline,clock).await
     }
 
+    /// A read-only local observation. This stream carries no quorum proof
+    /// and must never substitute for an authorized ReadIndex.
+    pub fn metrics(&self) -> openraft::type_config::alias::WatchReceiverOf<
+        MetaConfig, openraft::RaftMetrics<MetaConfig>,
+    > {
+        self.raft.metrics()
+    }
     pub fn placement(&self)->&GroupPlacementIdentity{&self.placement}
     pub async fn root_genesis_local_ack(&self,signed:[u8;32],genesis:[u8;32],membership:[u8;32],id:meta_protocol::storage_model::PersistedLogId)
         ->io::Result<meta_protocol::root_genesis::RootGenesisAppliedAck>{
