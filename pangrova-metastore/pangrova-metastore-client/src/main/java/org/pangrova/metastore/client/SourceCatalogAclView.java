@@ -60,6 +60,76 @@ public final class SourceCatalogAclView {
         String wire() { return wire; }
     }
 
+    /** Original FILE/Stage/storage-profile target kind. */
+    public enum FileObject {
+        VOLUME, STAGE, STORAGE_PROFILE
+    }
+
+    /** One exact FILE/Stage/storage-profile target check. */
+    public record FileCheck(String privilege, FileObject object, String catalog, String schema, String name) {
+        private static final Set<String> VOLUME_PRIVILEGES = Set.of(
+                "CREATE_VOLUME", "CREATE_EXTERNAL_VOLUME", "READ_VOLUME", "WRITE_VOLUME", "MANAGE_VOLUME");
+        private static final Set<String> STAGE_PRIVILEGES = Set.of(
+                "CREATE_STAGE", "USAGE_STAGE", "READ_STAGE", "WRITE_STAGE", "OWNER");
+        private static final Set<String> PROFILE_PRIVILEGES = Set.of(
+                "MANAGE_STORAGE_PROFILE", "VIEW_STORAGE_PROFILE", "READ_STORAGE_PROFILE");
+
+        public FileCheck {
+            requireText(privilege, "privilege", MAX_TEXT);
+            Objects.requireNonNull(object, "object");
+            switch (object) {
+                case VOLUME -> {
+                    if (!VOLUME_PRIVILEGES.contains(privilege)) {
+                        throw new IllegalArgumentException("Invalid volume privilege");
+                    }
+                    requireTarget(catalog, "catalog");
+                    requireTarget(schema, "schema");
+                    boolean create = privilege.equals("CREATE_VOLUME")
+                            || privilege.equals("CREATE_EXTERNAL_VOLUME");
+                    if (create) {
+                        if (name != null) throw new IllegalArgumentException("Volume create carries a target name");
+                    } else {
+                        requireTarget(name, "name");
+                    }
+                }
+                case STAGE -> {
+                    if (!STAGE_PRIVILEGES.contains(privilege)) {
+                        throw new IllegalArgumentException("Invalid stage privilege");
+                    }
+                    requireTarget(catalog, "catalog");
+                    requireTarget(schema, "schema");
+                    if (privilege.equals("CREATE_STAGE")) {
+                        if (name != null) throw new IllegalArgumentException("Stage create carries a target name");
+                    } else {
+                        requireTarget(name, "name");
+                    }
+                }
+                case STORAGE_PROFILE -> {
+                    if (!PROFILE_PRIVILEGES.contains(privilege)) {
+                        throw new IllegalArgumentException("Invalid storage-profile privilege");
+                    }
+                    if (catalog != null || schema != null) {
+                        throw new IllegalArgumentException("Storage-profile check carries a namespace target");
+                    }
+                    requireTarget(name, "name");
+                }
+                default -> throw new IllegalArgumentException("Unsupported file ACL object");
+            }
+        }
+
+        public static FileCheck volume(String privilege, String catalog, String schema, String name) {
+            return new FileCheck(privilege, FileObject.VOLUME, catalog, schema, name);
+        }
+
+        public static FileCheck stage(String privilege, String catalog, String schema, String name) {
+            return new FileCheck(privilege, FileObject.STAGE, catalog, schema, name);
+        }
+
+        public static FileCheck storageProfile(String privilege, String name) {
+            return new FileCheck(privilege, FileObject.STORAGE_PROFILE, null, null, name);
+        }
+    }
+
     /** One exact target check. Shape mirrors the selected privilege. */
     public record Check(Privilege privilege, String catalog, String schema, String table) {
         public Check {
@@ -104,6 +174,26 @@ public final class SourceCatalogAclView {
             return matchesScope(catalog, targetCatalog)
                     && matchesScope(schema, targetSchema)
                     && matchesScope(table, targetTable);
+        }
+
+        boolean coversFileSpace(FileObject kind, String targetCatalog, String targetSchema,
+                String targetName) {
+            if (column != null && !"*".equals(column)) return false;
+            if ("STORAGE_PROFILE".equalsIgnoreCase(objectType)) return false;
+            boolean fileSpace = kind.name().equalsIgnoreCase(objectType);
+            boolean namespace = "SCHEMA".equalsIgnoreCase(objectType)
+                    || "CATALOG".equalsIgnoreCase(objectType);
+            if (!fileSpace && !namespace) return false;
+            return matchesOrWild(catalog, targetCatalog)
+                    && matchesOrWild(schema, targetSchema)
+                    && matchesOrWild(table, targetName);
+        }
+
+        boolean coversStorageProfile(String profileName) {
+            return "STORAGE_PROFILE".equalsIgnoreCase(objectType)
+                    && catalog != null
+                    && ("*".equals(catalog) || catalog.equals(profileName))
+                    && schema == null && table == null && column == null;
         }
     }
 
@@ -222,6 +312,41 @@ public final class SourceCatalogAclView {
             return false;
         }
 
+        /** Exact FILE/Stage/storage-profile decision using the server-verified grant snapshot. */
+        public boolean authorizedFile(FileCheck check) {
+            Objects.requireNonNull(check, "check");
+            if (!tenantActive) return false;
+            if (check.object() == FileObject.STORAGE_PROFILE) {
+                return authorizedStorageProfile(check.privilege(), check.name());
+            }
+            if (!allowedCatalogs.isEmpty() && !allowedCatalogs.contains(check.catalog())) return false;
+            if (!allowedSchemas.isEmpty() && !allowedSchemas.contains(check.schema())) return false;
+            for (RoleGrants role : roleGrants) {
+                for (Grant grant : role.grants()) {
+                    if (grant.implies(check.privilege())
+                            && grant.coversFileSpace(check.object(), check.catalog(), check.schema(),
+                                    check.name())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private boolean authorizedStorageProfile(String privilege, String profileName) {
+            for (RoleGrants role : roleGrants) {
+                for (Grant grant : role.grants()) {
+                    if (grant.coversStorageProfile(profileName)
+                            && (grant.implies(privilege)
+                                || ("VIEW_STORAGE_PROFILE".equals(privilege)
+                                    && "MANAGE_STORAGE_PROFILE".equals(grant.privilege())))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         /** Catalogs visible to this tenant and authorized for catalog SELECT access. */
         public List<String> visibleCatalogNames() {
             return catalogs.stream().map(Catalog::name)
@@ -263,10 +388,32 @@ public final class SourceCatalogAclView {
             }
             if (check == null && authorized) throw new IllegalArgumentException("Unexpected unchecked grant");
         }
+
+        /** Server-side FILE/Stage/storage-profile decision must match the same verified grant snapshot. */
+        void requireConsistent(FileCheck check) {
+            if (checked != (check != null)) throw new IllegalArgumentException("Changed ACL check presence");
+            if (check != null && authorized && !authorizedFile(check)) {
+                throw new IllegalArgumentException("Server authorization contradicts effective ACL grants");
+            }
+            if (check == null && authorized) throw new IllegalArgumentException("Unexpected unchecked grant");
+        }
     }
 
     static Observation decode(SourceCatalogAclObservation value, String tenant, String principal,
                               Check check) {
+        return decode(value, tenant, principal, check, null);
+    }
+
+    static Observation decodeFile(SourceCatalogAclObservation value, String expectedTenant,
+                                  String principal, FileCheck check) {
+        return decode(value, expectedTenant, principal, null, check);
+    }
+
+    private static Observation decode(SourceCatalogAclObservation value, String expectedTenant,
+                                      String principal, Check metadataCheck, FileCheck fileCheck) {
+        if (metadataCheck != null && fileCheck != null) {
+            throw new IllegalArgumentException("Ambiguous ACL check");
+        }
         requireSortedUnique(value.getAllowedCatalogsList(), MAX_TEXT, MAX_ROSTER);
         requireSortedUnique(value.getAllowedSchemasList(), MAX_TEXT, MAX_ROSTER);
         var directRoles = List.copyOf(value.getDirectRolesList());
@@ -298,7 +445,9 @@ public final class SourceCatalogAclView {
                     catalog.getCatalogState(), catalog.getDeploymentUse(),
                     catalog.getAllowedTenantsList()));
         }
-        if (!value.getTenant().equals(tenant) || !value.getPrincipal().equals(principal)
+        if ((expectedTenant != null && !value.getTenant().equals(expectedTenant))
+                || value.getTenant().isEmpty()
+                || !value.getPrincipal().equals(principal)
                 || !value.hasObservationExpiresAt() || !value.hasObservedAt()) {
             throw new IllegalArgumentException("Changed ACL observation identity");
         }
@@ -309,7 +458,13 @@ public final class SourceCatalogAclView {
                 value.getTenantActive(), value.getAllowedCatalogsList(), value.getAllowedSchemasList(),
                 value.getMembershipRole(), directRoles, roleGrants, catalogs,
                 value.getChecked(), value.getAuthorized());
-        observation.requireConsistent(check);
+        if (metadataCheck != null) {
+            observation.requireConsistent(metadataCheck);
+        } else if (fileCheck != null) {
+            observation.requireConsistent(fileCheck);
+        } else {
+            observation.requireConsistent((Check) null);
+        }
         return observation;
     }
 
@@ -345,6 +500,11 @@ public final class SourceCatalogAclView {
     }
 
     private static boolean matchesScope(String pattern, String value) {
+        if (pattern == null || pattern.equals("*")) return true;
+        return pattern.equals(value);
+    }
+
+    private static boolean matchesOrWild(String pattern, String value) {
         if (pattern == null || pattern.equals("*")) return true;
         return pattern.equals(value);
     }

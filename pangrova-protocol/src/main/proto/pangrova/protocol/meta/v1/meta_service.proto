@@ -2438,16 +2438,33 @@ message ReadSourceSqlSessionResponse {
   }
 }
 
-// Current catalog/ACL observation for SQL metadata queries. The server selects
-// the exact committed source generation, active tenant membership, complete
-// direct-role grants and authorization revision; the caller supplies no actor,
-// observed clock, activation, role or grant.
+// Current catalog/ACL observation for SQL metadata queries and FILE/Stage/
+// storage-profile authorization. The server selects the exact committed source
+// generation, active tenant membership, complete direct-role grants and
+// authorization revision; the caller supplies no actor, observed clock,
+// activation, role or grant.
 enum SourceMetadataPrivilege {
   SOURCE_METADATA_PRIVILEGE_UNSPECIFIED = 0; // no single target check; effective ACL/list view only
   SOURCE_METADATA_PRIVILEGE_SELECT = 1;
   SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS = 2;
   SOURCE_METADATA_PRIVILEGE_SHOW_TABLES = 3;
   SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS = 4;
+}
+// Exact FILE/Stage/storage-profile privilege target. The privilege vocabulary
+// is the original grant privilege name; the server evaluates the same original
+// namespace/storage-profile scope rules as the SQL FILE plane.
+enum SourceFileAclObject {
+  SOURCE_FILE_ACL_OBJECT_UNSPECIFIED = 0;
+  SOURCE_FILE_ACL_OBJECT_VOLUME = 1;
+  SOURCE_FILE_ACL_OBJECT_STAGE = 2;
+  SOURCE_FILE_ACL_OBJECT_STORAGE_PROFILE = 3;
+}
+message SourceFileAclCheck {
+  string privilege = 1; // exact original privilege name
+  SourceFileAclObject object = 2;
+  optional string catalog = 3; // volume/stage catalog
+  optional string schema = 4; // volume/stage schema
+  optional string name = 5; // volume/stage name when required; storage profile name
 }
 message ReadSourceCatalogAclRequest {
   ReadRoute route = 1;
@@ -2459,6 +2476,13 @@ message ReadSourceCatalogAclRequest {
   string schema = 7;
   string table = 8;
   optional uint64 expected_authorization_revision = 9;
+  // Optional exact FILE/Stage/storage-profile target check. Mutually exclusive
+  // with the SQL metadata target fields above.
+  SourceFileAclCheck file_check = 10;
+  // When true, tenant must be empty and the server resolves the exact current
+  // active tenant membership by principal inside the pinned selected view.
+  // No metadata target fields may accompany this mode.
+  bool resolve_tenant_from_principal = 11;
 }
 message SourceCatalogAclGrant {
   uint64 id = 1;

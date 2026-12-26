@@ -449,3 +449,137 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     drop(sm);
     drop(db);
 }
+
+#[tokio::test]
+async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_resolution() {
+    let fixture = Fixture::new();
+    let (db, sm, f) = fixture.qualified().await;
+    let g = generation(&db);
+    let (source, _) = source_route(&db);
+    let applied = PersistedLogId::decode(&value(&db, Family::HardState, state_model::LAST_APPLIED_KEY)).unwrap();
+    let membership = PersistedStoredMembership::decode(
+        &value(&db, Family::HardState, state_model::APPLIED_MEMBERSHIP_KEY),
+        fixture.entry.membership,
+    )
+    .unwrap();
+    let now = InstantValue { epoch_second: f.root.base.epoch_second + 5, nano: f.root.base.nano };
+    let transport = coordinator_transport(&db, &f, &source);
+    let read = |view: &meta_storage::ReadView<'_>,
+                tenant: Option<&str>,
+                check: Option<meta_state_machine::FileAclCheck>| {
+        meta_state_machine::read_file_acl(
+            view,
+            g,
+            applied,
+            &source,
+            tenant,
+            "alice",
+            check.as_ref(),
+            None,
+            &transport,
+            now,
+            membership.clone(),
+            fixture.apply,
+        )
+        .unwrap()
+    };
+    let stage = |privilege: &str, catalog: &str, schema: &str, name: Option<&str>| {
+        meta_state_machine::FileAclCheck {
+            privilege: privilege.into(),
+            object: meta_state_machine::FileAclObject::Stage,
+            catalog: Some(catalog.into()),
+            schema: Some(schema.into()),
+            name: name.map(str::to_owned),
+        }
+    };
+    let volume = |privilege: &str, catalog: &str, schema: &str, name: Option<&str>| {
+        meta_state_machine::FileAclCheck {
+            privilege: privilege.into(),
+            object: meta_state_machine::FileAclObject::Volume,
+            catalog: Some(catalog.into()),
+            schema: Some(schema.into()),
+            name: name.map(str::to_owned),
+        }
+    };
+    let profile = |privilege: &str, name: &str| meta_state_machine::FileAclCheck {
+        privilege: privilege.into(),
+        object: meta_state_machine::FileAclObject::StorageProfile,
+        catalog: None,
+        schema: None,
+        name: Some(name.into()),
+    };
+
+    // Initial signed roster has tenant-a/alice with INSERT-only privileges.
+    let view = db.read_view().unwrap();
+    let resolved = read(&view, None, None).expect("claimless active membership resolves");
+    assert_eq!(resolved.tenant.tenant, "tenant-a");
+    assert!(resolved.tenant.active);
+    assert_eq!(resolved.membership.principal, "alice");
+    assert!(!resolved.checked && !resolved.authorized);
+    let denied = read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap();
+    assert!(denied.checked && !denied.authorized, "INSERT never satisfies FILE ACL");
+    let unknown = meta_state_machine::read_file_acl(
+        &view, g, applied, &source, None, "bob", None, None, &transport, now,
+        membership.clone(), fixture.apply,
+    ).unwrap();
+    assert!(unknown.is_none(), "missing principal membership is denied");
+    drop(view);
+
+    let grants = RoleGrants {
+        role: "writer".into(),
+        grants: vec![
+            original_grant(21, "USAGE_STAGE", "STAGE", "lake", Some("raw"), Some("events")),
+            original_grant(22, "READ_STAGE", "SCHEMA", "lake", Some("raw"), None),
+            original_grant(23, "CREATE_STAGE", "SCHEMA", "lake", Some("raw"), None),
+            original_grant(24, "READ_VOLUME", "VOLUME", "lake", Some("raw"), Some("vol")),
+            original_grant(25, "OWNER", "STAGE", "lake", Some("raw"), Some("owned")),
+            original_grant(26, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", None, None),
+            original_grant(27, "MANAGE_STORAGE_PROFILE", "STORAGE_PROFILE", "*", None, None),
+        ],
+    };
+    put_cell(&db, &fixture, &AclCell::RoleGrants(grants), applied.index);
+    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(2), applied.index);
+    let view = db.read_view().unwrap();
+    let allowed = read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap();
+    assert!(allowed.checked && allowed.authorized);
+    assert_eq!(allowed.authorization_revision, 2);
+    assert_eq!(allowed.tenant.tenant, "tenant-a");
+    assert!(read(&view, Some("tenant-a"), Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
+    // SCHEMA namespace grants cascade to any Stage in that schema.
+    assert!(read(&view, None, Some(stage("READ_STAGE", "lake", "raw", Some("other")))).unwrap().authorized);
+    assert!(read(&view, None, Some(stage("CREATE_STAGE", "lake", "raw", None))).unwrap().authorized);
+    assert!(read(&view, None, Some(volume("READ_VOLUME", "lake", "raw", Some("vol")))).unwrap().authorized);
+    assert!(read(&view, None, Some(stage("OWNER", "lake", "raw", Some("owned")))).unwrap().authorized);
+    // Space kinds, schema boundaries and explicit non-owner stage grants stay isolated.
+    assert!(!read(&view, None, Some(volume("READ_VOLUME", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(!read(&view, None, Some(stage("WRITE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(!read(&view, None, Some(stage("USAGE_STAGE", "lake", "hidden", Some("events")))).unwrap().authorized);
+    assert!(!read(&view, None, Some(stage("OWNER", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(meta_state_machine::read_file_acl(
+        &view, g, applied, &source, Some("tenant-b"), "alice", None, None, &transport, now,
+        membership.clone(), fixture.apply,
+    ).unwrap().is_none());
+    // Storage-profile coverage is exact object type, wildcard or explicit name, and the
+    // original VIEW rule admits MANAGE_STORAGE_PROFILE explicitly.
+    assert!(read(&view, None, Some(profile("READ_STORAGE_PROFILE", "media"))).unwrap().authorized);
+    assert!(read(&view, None, Some(profile("VIEW_STORAGE_PROFILE", "other"))).unwrap().authorized);
+    assert!(!read(&view, None, Some(profile("READ_STORAGE_PROFILE", "other"))).unwrap().authorized);
+    assert!(meta_state_machine::read_file_acl(
+        &view, g, applied, &source, Some("tenant-b"), "alice",
+        Some(&stage("USAGE_STAGE", "lake", "raw", Some("events"))), None, &transport, now,
+        membership.clone(), fixture.apply,
+    ).unwrap().is_none());
+    drop(view);
+
+    // Revocation immediately removes the effective FILE grants.
+    let revoked = RoleGrants { role: "writer".into(), grants: vec![original_grant(
+        21, "INSERT", "TABLE", "lake", Some("raw"), Some("events"),
+    )] };
+    put_cell(&db, &fixture, &AclCell::RoleGrants(revoked), applied.index);
+    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(3), applied.index);
+    let view = db.read_view().unwrap();
+    assert!(!read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
+    drop(view);
+    drop(sm);
+    drop(db);
+}

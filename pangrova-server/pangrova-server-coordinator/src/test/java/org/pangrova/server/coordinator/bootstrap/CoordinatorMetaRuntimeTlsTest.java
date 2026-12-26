@@ -692,7 +692,9 @@ final class CoordinatorMetaRuntimeTlsTest {
                 out.onCompleted();
                 return;
             }
-            if (!request.getTenant().equals(catalogAclTenant)
+            String requestTenant = request.getResolveTenantFromPrincipal()
+                    ? catalogAclTenant : request.getTenant();
+            if (!requestTenant.equals(catalogAclTenant)
                     || !request.getPrincipal().equals(catalogAclPrincipal)) {
                 out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
                         SourceAuthorityUnavailable.newBuilder()
@@ -702,12 +704,13 @@ final class CoordinatorMetaRuntimeTlsTest {
             }
             Instant now = Instant.now().minusMillis(10);
             boolean checked = request.getPrivilege()
-                    != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED;
+                    != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED
+                    || request.hasFileCheck();
             var observation = SourceCatalogAclObservation.newBuilder()
                     .setRoute(request.getRoute()).setApplied(log(100))
                     .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
                     .setAuthorizationRevision(catalogAclRevision)
-                    .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                    .setTenant(requestTenant).setPrincipal(request.getPrincipal())
                     .setTenantActive(true).addAllowedCatalogs("lake")
                     .addAllowedSchemas("mixed").addAllowedSchemas("raw")
                     .setMembershipRole("member").addDirectRoles("reader")
@@ -1187,6 +1190,112 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(profiles.get("media")).contains(profile);
             assertThat(profiles.list()).containsExactly(profile);
             assertThat(profiles.resolveByUrl("s3://bucket/prefix/object.parquet")).contains(profile);
+        }
+    }
+
+    @Test
+    void metaFileAuthorityDrivesFileAclTenantAndReadWriteGrantLifecycle() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            fixture.sourceAuthority.catalogAclCatalog = fixture.sourceAuthority.catalogAclCatalog.toBuilder()
+                    .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
+            fixture.sourceAuthority.catalogAclGrants = List.of(
+                    catalogGrant(1, "USAGE_STAGE", "STAGE", "lake", "raw", "events", now),
+                    catalogGrant(2, "READ_STAGE", "STAGE", "lake", "raw", "events", now),
+                    catalogGrant(3, "CREATE_STAGE", "SCHEMA", "lake", "raw", null, now));
+            var authority = new CoordinatorMetaFileAuthority(fixture.runtime);
+            org.pangrova.security.api.authorization.AccessControl delegate =
+                    (org.pangrova.security.api.authorization.AccessControl) Proxy.newProxyInstance(
+                            getClass().getClassLoader(),
+                            new Class<?>[]{org.pangrova.security.api.authorization.AccessControl.class},
+                            (proxy, method, args) -> {
+                                throw new AssertionError("Unexpected non-FILE ACL delegation: "
+                                        + method.getName());
+                            });
+            var accessControl = new CoordinatorMetaFileAccessControl(authority, delegate);
+            var spaces = new MetaFileSpaceRegistry(fixture.runtime);
+            var profiles = new MetaStorageProfileRegistry(fixture.runtime);
+            var stage = spaces.create(new org.pangrova.file.api.space.FileSpaceDefinition(
+                    org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw", "events",
+                    false, "", "", true, "first", "writer"), false);
+            assertThat(profiles.createIfAbsent(new org.pangrova.filesystem.api.profile.StorageProfile(
+                    "media", StorageType.S3, "bucket", "prefix", "https://s3.example", "us-east-1",
+                    Map.of(), Map.of()))).isTrue();
+            var events = new ArrayList<org.pangrova.security.api.audit.AuditEvent>();
+            var context = new org.pangrova.file.access.FileSpaceAccessService.FileSpaceAccessContext(
+                    "media", Duration.ofMinutes(5), () -> 1_000_000L,
+                    () -> List.of("http://worker:8080"),
+                    new org.pangrova.file.access.FileGrantAudit(events::add),
+                    "file-access-secret", authority);
+            var service = new org.pangrova.file.access.FileSpaceAccessService(
+                    spaces, profiles, accessControl, context);
+            var claimless = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+
+            var read = service.grant(claimless, "stages", "lake", "raw", "events", "dir/file.txt", "read");
+            assertThat(read.operation()).isEqualTo("read");
+            assertThat(read.path()).isEqualTo("dir/file.txt");
+            assertThat(read.workerUrl()).isEqualTo("http://worker:8080");
+            var descriptor = org.pangrova.common.json.JsonMapperFactory.create().readTree(
+                    java.util.Base64.getUrlDecoder().decode(read.descriptor()));
+            assertThat(descriptor.path("tenantId").textValue()).isEqualTo("tenant-a");
+            assertThat(descriptor.path("subject").textValue()).isEqualTo("alice");
+            assertThat(descriptor.path("path").textValue()).isEqualTo("dir/file.txt");
+            assertThat(events).hasSize(1);
+            assertThat(events.get(0).properties()).containsEntry("tenant_id", "tenant-a");
+            assertThat(authority.resolve(claimless, stage).attributes()).containsEntry("tenant_id", "tenant-a");
+
+            assertThatThrownBy(() -> service.grant(
+                    new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-b"),
+                            Instant.EPOCH), "stages", "lake", "raw", "events", "dir/file.txt", "read"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            assertThatThrownBy(() -> service.grant(claimless, "stages", "lake", "raw", "events",
+                    "dir/file.txt", "write"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> accessControl.checkCanReadStage(claimless, "lake", "hidden", "events"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> accessControl.checkCanReadVolume(
+                    claimless, "lake", "raw", "events"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+
+            fixture.sourceAuthority.catalogAclRevision = 2;
+            fixture.sourceAuthority.catalogAclGrants = List.of(
+                    catalogGrant(1, "USAGE_STAGE", "STAGE", "lake", "raw", "events", now),
+                    catalogGrant(2, "READ_STAGE", "STAGE", "lake", "raw", "events", now),
+                    catalogGrant(4, "WRITE_STAGE", "STAGE", "lake", "raw", "events", now));
+            assertThat(service.grant(claimless, "stages", "lake", "raw", "events", "dir/file.txt",
+                    "write").operation()).isEqualTo("write");
+            var selected = service.selectStage(claimless, "lake", "raw", "events", "dir/file.txt", false);
+            assertThat(service.stageDelete(claimless, "lake", "raw", "events", selected, "dir/file.txt")
+                    .operation()).isEqualTo("delete");
+
+            // Revocation is observed on the next read boundary; no local ACL copy survives.
+            fixture.sourceAuthority.catalogAclRevision = 3;
+            fixture.sourceAuthority.catalogAclGrants = List.of();
+            assertThatThrownBy(() -> service.grant(claimless, "stages", "lake", "raw", "events",
+                    "dir/file.txt", "read"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+
+            fixture.sourceAuthority.catalogAclRevision = 4;
+            fixture.sourceAuthority.catalogAclGrants = List.of(
+                    catalogGrant(5, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, null, now),
+                    catalogGrant(6, "CREATE_STAGE", "SCHEMA", "lake", "raw", null, now));
+            accessControl.checkCanReadStorageProfile(claimless, "media");
+            assertThatThrownBy(() -> accessControl.checkCanManageStorageProfile(claimless, "media"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            accessControl.checkCanCreateStage(claimless, "lake", "raw", "other");
+            var createStage = new org.pangrova.parser.syntax.AntlrSqlParser()
+                    .parse("CREATE STAGE lake.raw.other");
+            org.pangrova.coordinator.query.execution.dispatch.PermissionChecker.check(
+                    createStage, metadataSession("tenant-a"), accessControl);
+
+            fixture.sourceAuthority.catalogAclUnavailable = true;
+            fixture.sourceAuthority.catalogAclUnavailableReason =
+                    SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+            assertThatThrownBy(() -> service.grant(claimless, "stages", "lake", "raw", "events",
+                    "dir/file.txt", "read"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class);
+            fixture.sourceAuthority.catalogAclUnavailable = false;
         }
     }
 

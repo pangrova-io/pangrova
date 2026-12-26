@@ -33,6 +33,8 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceCatalogOperationIntent;
+import org.pangrova.protocol.meta.v1.SourceFileAclCheck;
+import org.pangrova.protocol.meta.v1.SourceFileAclObject;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -300,6 +302,86 @@ public final class SourceCatalogAuthorityClient {
             throw Status.DATA_LOSS.withDescription("Malformed effective catalog ACL observation")
                     .withCause(malformed).asRuntimeException();
         }
+    }
+
+    /**
+     * Read the exact current effective ACL view for one tenant/principal and
+     * an optional FILE/Stage/storage-profile target. When {@code tenant} is
+     * empty, the server resolves the unique current active membership for the
+     * principal inside the same pinned selected snapshot. The selected mTLS
+     * actor remains the only caller identity.
+     */
+    public CatalogAclResult readFileAcl(java.util.Optional<String> tenant, String principal,
+            java.util.Optional<SourceCatalogAclView.FileCheck> check,
+            OptionalLong expectedAuthorizationRevision, Instant absoluteDeadline, MetaCallDeadline workflow) {
+        Objects.requireNonNull(tenant, "tenant");
+        Objects.requireNonNull(check, "check");
+        Objects.requireNonNull(expectedAuthorizationRevision, "expectedAuthorizationRevision");
+        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
+        Objects.requireNonNull(workflow, "workflow");
+        if (tenant.isPresent()) {
+            SourceCatalogAclView.requireText(tenant.orElseThrow(), "tenant", 1024);
+        }
+        SourceCatalogAclView.requireText(principal, "principal", 1024);
+        if (expectedAuthorizationRevision.isPresent() && expectedAuthorizationRevision.getAsLong() <= 0) {
+            throw new IllegalArgumentException("Invalid expected authorization revision");
+        }
+        workflow.limit(absoluteDeadline);
+        var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setPrincipal(principal)
+                .setAbsoluteDeadline(instant(absoluteDeadline));
+        if (tenant.isPresent()) {
+            builder.setTenant(tenant.orElseThrow());
+        } else {
+            builder.setResolveTenantFromPrincipal(true);
+        }
+        if (check.isPresent()) {
+            var selected = check.orElseThrow();
+            var file = SourceFileAclCheck.newBuilder().setPrivilege(selected.privilege())
+                    .setObject(protoFileObject(selected.object()));
+            if (selected.catalog() != null) file.setCatalog(selected.catalog());
+            if (selected.schema() != null) file.setSchema(selected.schema());
+            if (selected.name() != null) file.setName(selected.name());
+            builder.setFileCheck(file);
+        }
+        if (expectedAuthorizationRevision.isPresent()) {
+            builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
+        }
+        var request = builder.build();
+        if (request.getSerializedSize() > MAX_CATALOG_ACL_REQUEST) {
+            throw new IllegalArgumentException("Effective catalog ACL request exceeds bounded frame");
+        }
+        var response = unary(READ_CATALOG_ACL, request, workflow);
+        if (response.hasUnavailable()) return unavailable(response.getUnavailable());
+        if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
+                || !value.hasObservationExpiresAt()) {
+            throw invalid("Incomplete effective catalog ACL observation");
+        }
+        Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
+                value.getApplied(), value.getObservedAt(), absoluteDeadline);
+        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
+                || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
+            throw invalid("Invalid effective catalog ACL observation lifetime");
+        }
+        try {
+            var observation = SourceCatalogAclView.decodeFile(value, tenant.orElse(null), principal,
+                    check.orElse(null));
+            workflow.limit(expires);
+            return new VerifiedCatalogAcl(observation, workflow);
+        } catch (IllegalArgumentException malformed) {
+            throw Status.DATA_LOSS.withDescription("Malformed effective catalog ACL observation")
+                    .withCause(malformed).asRuntimeException();
+        }
+    }
+
+    private static SourceFileAclObject protoFileObject(SourceCatalogAclView.FileObject object) {
+        return switch (object) {
+            case VOLUME -> SourceFileAclObject.SOURCE_FILE_ACL_OBJECT_VOLUME;
+            case STAGE -> SourceFileAclObject.SOURCE_FILE_ACL_OBJECT_STAGE;
+            case STORAGE_PROFILE -> SourceFileAclObject.SOURCE_FILE_ACL_OBJECT_STORAGE_PROFILE;
+        };
     }
 
     private static SourceMetadataPrivilege protoPrivilege(SourceCatalogAclView.Privilege privilege) {

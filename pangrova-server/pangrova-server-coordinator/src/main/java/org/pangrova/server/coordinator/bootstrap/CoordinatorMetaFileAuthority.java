@@ -1,0 +1,173 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import io.grpc.StatusRuntimeException;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SourceCatalogAclView;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Supplier;
+
+/**
+ * Authoritative Meta FILE/Stage tenant resolution and ACL evaluation. Every
+ * subject view comes from one fresh typed SourceAuthority ACL observation on
+ * the selected mTLS channel; no PostgreSQL tenant, role or grant lookup is a
+ * fallback in Meta mode.
+ *
+ * <p>One {@link #read(Supplier)} boundary pins the same verified ACL
+ * observation for every check in the issuance operation. Outside that
+ * boundary each call reads a fresh current observation.</p>
+ */
+final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
+    private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
+
+    private final CoordinatorMetaRuntime runtime;
+    private final ThreadLocal<Scope> activeScope = new ThreadLocal<>();
+
+    CoordinatorMetaFileAuthority(CoordinatorMetaRuntime runtime) {
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    }
+
+    @Override
+    public <T> T read(Supplier<T> operation) {
+        Objects.requireNonNull(operation, "operation");
+        Scope previous = activeScope.get();
+        Scope current = new Scope();
+        activeScope.set(current);
+        try {
+            return operation.get();
+        } finally {
+            if (previous == null) {
+                activeScope.remove();
+            } else {
+                activeScope.set(previous);
+            }
+        }
+    }
+
+    @Override
+    public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
+        Objects.requireNonNull(space, "space");
+        if (authenticated == null || authenticated.principal() == null
+                || authenticated.principal().isBlank()) {
+            throw new AccessDeniedException("Authenticated principal is required for file access");
+        }
+        String claimed = authenticated.attributes().get("tenant_id");
+        SourceCatalogAclView.Observation observation = observation(claimed, authenticated.principal());
+        if (claimed != null && !claimed.equals(observation.tenant())) {
+            throw new AccessDeniedException("File tenant claim no longer matches current membership");
+        }
+        if ((!observation.allowedCatalogs().isEmpty()
+                    && !observation.allowedCatalogs().contains(space.catalog()))
+                || (!observation.allowedSchemas().isEmpty()
+                    && !observation.allowedSchemas().contains(space.schema()))) {
+            throw new AccessDeniedException("File space is outside the current tenant namespace");
+        }
+        Map<String, String> attributes = new HashMap<>(authenticated.attributes());
+        attributes.put("tenant_id", observation.tenant());
+        return new UserIdentity(authenticated.principal(), authenticated.groups(),
+                Map.copyOf(attributes), authenticated.authenticatedAt());
+    }
+
+    /** Requires one exact FILE/Stage/storage-profile privilege for the authenticated subject. */
+    void require(UserIdentity user, SourceCatalogAclView.FileCheck check) {
+        Objects.requireNonNull(check, "check");
+        if (user == null || user.principal() == null || user.principal().isBlank()) {
+            throw new AccessDeniedException("Authenticated principal is required for file access");
+        }
+        String claimed = user.attributes().get("tenant_id");
+        SourceCatalogAclView.Observation observation = observation(claimed, user.principal());
+        if (claimed != null && !claimed.equals(observation.tenant())) {
+            throw new AccessDeniedException("File tenant claim no longer matches current membership");
+        }
+        if (!observation.authorizedFile(check)) {
+            throw new AuthorizationDeniedException(message(user, check));
+        }
+    }
+
+    private SourceCatalogAclView.Observation observation(String claimedTenant, String principal) {
+        String claimed = claimedTenant == null ? "" : claimedTenant;
+        String key = claimed + "\0" + principal;
+        Scope scope = activeScope.get();
+        if (scope != null) {
+            Cached cached = scope.observations.get(key);
+            if (cached != null && Instant.now().isBefore(cached.expiresAt())) {
+                return cached.observation();
+            }
+        }
+        SourceCatalogAuthorityClient client = client();
+        Instant deadline = Instant.now().plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
+        MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        try {
+            var result = client.readFileAcl(Optional.ofNullable(claimedTenant), principal,
+                    Optional.empty(), OptionalLong.empty(), deadline, workflow);
+            if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
+                verified.requireLive();
+                var observation = verified.observation();
+                if (scope != null) {
+                    Instant expiresAt = observation.expiresAt();
+                    scope.observations.put(key, new Cached(observation, expiresAt));
+                    if (claimedTenant == null) {
+                        scope.observations.put(observation.tenant() + "\0" + principal,
+                                new Cached(observation, expiresAt));
+                    }
+                }
+                return observation;
+            }
+            var unavailable = (SourceCatalogAuthorityClient.Unavailable) result;
+            if (unavailable.reason() == SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
+                throw new AccessDeniedException("File subject has no current active tenant membership");
+            }
+            throw new FileStorageException("Meta file authority is unavailable: " + unavailable.reason());
+        } catch (StatusRuntimeException rpc) {
+            io.grpc.Status.Code code = rpc.getStatus().getCode();
+            if (code == io.grpc.Status.Code.PERMISSION_DENIED
+                    || code == io.grpc.Status.Code.UNAUTHENTICATED) {
+                throw new AccessDeniedException("Meta file authority denied this identity");
+            }
+            throw new FileStorageException("Meta file authority is unavailable", rpc);
+        } catch (IllegalStateException failure) {
+            throw new FileStorageException("Meta file authority is unavailable", failure);
+        }
+    }
+
+    private SourceCatalogAuthorityClient client() {
+        try {
+            return runtime.sourceCatalogAuthority();
+        } catch (RuntimeException unavailable) {
+            throw new FileStorageException("Meta file authority is unavailable", unavailable);
+        }
+    }
+
+    private static String message(UserIdentity user, SourceCatalogAclView.FileCheck check) {
+        if (check.object() == SourceCatalogAclView.FileObject.STORAGE_PROFILE) {
+            return "User '%s' lacks %s on storage profile '%s'".formatted(
+                    user.principal(), check.privilege(), check.name());
+        }
+        String kind = check.object().name().toLowerCase(java.util.Locale.ROOT);
+        return "User '%s' lacks %s on %s %s.%s.%s".formatted(
+                user.principal(), check.privilege(), kind, check.catalog(), check.schema(),
+                check.name() == null ? "*" : check.name());
+    }
+
+    private static final class Scope {
+        private final Map<String, Cached> observations = new HashMap<>();
+    }
+
+    private record Cached(SourceCatalogAclView.Observation observation, Instant expiresAt) {}
+}

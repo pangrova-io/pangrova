@@ -136,6 +136,7 @@ final class QueryBootstrap {
     private SqlSessionStore metaSqlSessionStore;
     private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
     private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
+    private org.pangrova.file.api.authority.FileSpaceAuthority metaFileAuthority;
     private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
@@ -163,6 +164,14 @@ final class QueryBootstrap {
         }
         metaFileSpaceRegistry = java.util.Objects.requireNonNull(spaces, "metaFileSpaceRegistry");
         metaStorageProfileRegistry = java.util.Objects.requireNonNull(profiles, "metaStorageProfileRegistry");
+    }
+
+    /** Binds the authoritative Meta FILE/Stage subject/ACL authority before query startup. */
+    void configureMetaFileAuthority(org.pangrova.file.api.authority.FileSpaceAuthority authority) {
+        if (metaFileAuthority != null || queryManager != null) {
+            throw new IllegalStateException("Meta FILE authority must be bound before query startup");
+        }
+        metaFileAuthority = java.util.Objects.requireNonNull(authority, "metaFileAuthority");
     }
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
@@ -690,7 +699,7 @@ final class QueryBootstrap {
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
                 moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService,
-                metaFileSpaceRegistry, metaStorageProfileRegistry),
+                metaFileSpaceRegistry, metaStorageProfileRegistry, metaFileAuthority),
                 releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
@@ -823,6 +832,9 @@ final class QueryBootstrap {
         if (metaFileSpaceRegistry != null) {
             queryExecutionBootstrap.configureMetaFileRegistry(metaFileSpaceRegistry,
                     metaStorageProfileRegistry);
+        }
+        if (metaFileAuthority != null) {
+            queryExecutionBootstrap.configureMetaFileAuthority(metaFileAuthority);
         }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);

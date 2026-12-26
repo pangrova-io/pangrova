@@ -45,6 +45,20 @@ fn wire_storage_profile(v:&StorageProfileState)->wire::FileRegistryStorageProfil
 fn wire_cut(applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue)->wire::FileRegistryCut{
  wire::FileRegistryCut{applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)}),observed_at:Some(wire_time(observed))}
 }
+fn file_acl_check(value:&wire::SourceFileAclCheck)->Result<meta_raft::state_machine::FileAclCheck,Status>{
+ let privilege=value.privilege.clone();
+ if privilege.is_empty()||privilege.len()>1024||privilege.contains('\0'){
+  return Err(invalid("exact file ACL privilege"));
+ }
+ let object=match value.object{
+  1=>meta_raft::state_machine::FileAclObject::Volume,2=>meta_raft::state_machine::FileAclObject::Stage,
+  3=>meta_raft::state_machine::FileAclObject::StorageProfile,
+  _=>return Err(invalid("exact file ACL object kind")),
+ };
+ let check=meta_raft::state_machine::FileAclCheck{privilege,object,catalog:value.catalog.clone(),
+  schema:value.schema.clone(),name:value.name.clone()};
+ check.validate().map_err(|_|invalid("exact file ACL target"))?;Ok(check)
+}
 fn decode_file_query(query:wire::read_file_registry_request::Query)->Result<FileRegistryQuery,Status>{
  use wire::read_file_registry_request::Query as Q;
  let space_type=|value:u32|match value{1=>Ok(FileSpaceType::Volume),2=>Ok(FileSpaceType::Stage),_=>Err(invalid("exact file space type"))};
@@ -207,17 +221,26 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
   let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"exact catalog ACL deadline")?)?;
   let target=route(required(w.route,"exact source route")?)?;
-  if w.tenant.is_empty()||w.tenant.len()>1024||w.tenant.contains('\0')||w.principal.is_empty()||w.principal.len()>1024||w.principal.contains('\0'){
+  let resolve_tenant=w.resolve_tenant_from_principal;
+  if (resolve_tenant&&!w.tenant.is_empty())
+    ||(!resolve_tenant&&(w.tenant.is_empty()||w.tenant.len()>1024||w.tenant.contains('\0')))
+    ||w.principal.is_empty()||w.principal.len()>1024||w.principal.contains('\0'){
    return Err(invalid("exact catalog ACL tenant/principal identity"));
   }
   if w.expected_authorization_revision==Some(0){return Err(invalid("exact catalog ACL authorization revision"));}
+  let has_metadata_target=w.privilege!=0||!w.catalog.is_empty()||!w.schema.is_empty()||!w.table.is_empty();
+  if resolve_tenant&&has_metadata_target{return Err(invalid("resolved tenant ACL read carries metadata target"));}
+  let file_check=if let Some(value)=w.file_check.as_ref(){
+   if has_metadata_target{return Err(invalid("file ACL check cannot carry metadata target"));}
+   Some(file_acl_check(value)?)
+  }else{None};
   let privilege=match w.privilege{
    0=>None,1=>Some("SELECT"),2=>Some("SHOW_SCHEMAS"),3=>Some("SHOW_TABLES"),4=>Some("SHOW_COLUMNS"),
    _=>return Err(invalid("exact catalog ACL privilege")),
   };
-  let check=match privilege{
+  let metadata_check=match privilege{
    None=>{
-    if !w.catalog.is_empty()||!w.schema.is_empty()||!w.table.is_empty(){return Err(invalid("catalog ACL list request carries target"));}
+    if file_check.is_none()&&has_metadata_target{return Err(invalid("catalog ACL list request carries target"));}
     None
    },
    Some(privilege)=>{
@@ -241,7 +264,12 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let expected=w.expected_authorization_revision;
   let result=async{
    let d=self.deadline(absolute)?;
-   let v=self.root.read_catalog_acl(target,w.tenant,w.principal,check,expected,certificate,d,self.clock.clone()).await?;
+   let v=if file_check.is_some()||resolve_tenant{
+    let tenant=if resolve_tenant{None}else{Some(w.tenant.clone())};
+    self.root.read_file_acl(target.clone(),tenant,w.principal.clone(),file_check,expected,certificate,d,self.clock.clone()).await?
+   }else{
+    self.root.read_catalog_acl(target.clone(),w.tenant.clone(),w.principal.clone(),metadata_check,expected,certificate,d,self.clock.clone()).await?
+   };
    let value=&v.value;
    let role_grants=value.role_grants.iter().map(|r|wire::SourceCatalogAclRole{
     role:r.role.clone(),
@@ -430,5 +458,27 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   let oversized=wire::RegisterOriginalSourceTaskRequest{task_request:vec![1;MAX_REGISTER_ORIGINAL_TASK_BYTES],..Default::default()};
   let status=client.register_original_source_task(oversized).await.unwrap_err();assert_ne!(status.code(),tonic::Code::Ok);assert_eq!(entered.load(Ordering::SeqCst),1,"oversize register body never enters handler");
   drop(client);let _=stop.send(());task.await.unwrap().unwrap();
+ }
+
+ #[test]fn file_acl_check_requires_exact_original_target_shapes(){
+  let stage=file_acl_check(&wire::SourceFileAclCheck{privilege:"READ_STAGE".into(),object:2,
+   catalog:Some("lake".into()),schema:Some("raw".into()),name:Some("events".into())}).unwrap();
+  assert_eq!(stage.privilege,"READ_STAGE");assert_eq!(stage.object,meta_raft::state_machine::FileAclObject::Stage);
+  let create=file_acl_check(&wire::SourceFileAclCheck{privilege:"CREATE_STAGE".into(),object:2,
+   catalog:Some("lake".into()),schema:Some("raw".into()),name:None}).unwrap();
+  assert!(create.name.is_none());
+  let profile=file_acl_check(&wire::SourceFileAclCheck{privilege:"VIEW_STORAGE_PROFILE".into(),object:3,
+   catalog:None,schema:None,name:Some("media".into())}).unwrap();
+  assert_eq!(profile.object,meta_raft::state_machine::FileAclObject::StorageProfile);
+  for bad in [
+   wire::SourceFileAclCheck{privilege:"READ_STAGE".into(),object:2,catalog:Some("lake".into()),schema:Some("raw".into()),name:None},
+   wire::SourceFileAclCheck{privilege:"CREATE_STAGE".into(),object:2,catalog:Some("lake".into()),schema:Some("raw".into()),name:Some("events".into())},
+   wire::SourceFileAclCheck{privilege:"READ_VOLUME".into(),object:1,catalog:Some("lake".into()),schema:Some("raw".into()),name:Some("*".into())},
+   wire::SourceFileAclCheck{privilege:"SELECT".into(),object:2,catalog:Some("lake".into()),schema:Some("raw".into()),name:Some("events".into())},
+   wire::SourceFileAclCheck{privilege:"READ_STORAGE_PROFILE".into(),object:3,catalog:Some("media".into()),schema:None,name:Some("media".into())},
+   wire::SourceFileAclCheck{privilege:"READ_STORAGE_PROFILE".into(),object:9,catalog:None,schema:None,name:Some("media".into())},
+  ]{
+   assert!(file_acl_check(&bad).is_err(),"unexpected accepted file ACL check: {bad:?}");
+  }
  }
 }

@@ -351,6 +351,24 @@ pub(crate) async fn read_catalog_acl(root:&ActualRaft,route:MetaScopeRoute,tenan
  }).await?;
  Ok(cut.value)
 }
+/// Exact current FILE/Stage/storage-profile ACL observation for one authenticated
+/// Coordinator actor and selected source snapshot. When tenant is absent, the
+/// server resolves exactly one current membership for principal in that same
+/// pinned snapshot; no caller-supplied tenant or role is trusted.
+pub(crate) async fn read_file_acl(root:&ActualRaft,route:MetaScopeRoute,tenant:Option<String>,principal:String,
+ check:Option<meta_state_machine::FileAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],
+ deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+  let(target,_,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let Some(value)=meta_state_machine::read_file_acl(view,selected.generation,applied,&target,tenant.as_deref(),&principal,check.as_ref(),expected_authorization_revision,&transport_actor,observed,membership,inner.apply_limits)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
+  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
+  Ok(Ok(CatalogAclReadObservation{route:target,applied,observed,expires_at,value}))
+ }).await?;
+ Ok(cut.value)
+}
 pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSqlSessionReadOutcome,ReadFailure>{
  use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{

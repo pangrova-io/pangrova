@@ -81,11 +81,29 @@ same bytes and receipt/cut checks. In Coordinator Meta mode,
 `MetaFileSpaceRegistry` and `MetaStorageProfileRegistry` replace the JDBC
 Volume/Stage and storage-profile lookups used by SQL DDL tasks,
 `FileSpaceAccessService`, `FileSpaceFilesResource` and
-`StageImportCurrentAuthority`. SQL authorization/tenant checks,
-`FileSpaceAuthority`, directory index/refresh, Stage import jobs, multipart
-`FILE` ingress and retention/cleanup ownership are still supplied by the
-existing legacy Java/PostgreSQL components in that mode; those S29 features
-and a live Java-to-Rust production Server end-to-end qualification remain open.
+`StageImportCurrentAuthority`.
+
+`SourceAuthorityService.ReadSourceCatalogAcl` additionally accepts an optional exact
+`SourceFileAclCheck` target (Volume/Stage/storage-profile privilege, object
+kind, namespace and optional space/profile name) and
+`resolve_tenant_from_principal`, which resolves one current active membership
+inside the same pinned snapshot when no tenant claim is supplied. The Rust
+state-machine read path and Java `SourceCatalogAclView` enforce the original
+FILE privilege hierarchy, SCHEMA/CATALOG namespace cascade, space-kind
+isolation, column-scope exclusion, storage-profile coverage and tenant
+namespace allowlists; checks and observations remain exact-cut, revocable and
+bounded. Coordinator Meta mode wires `CoordinatorMetaFileAuthority` and
+`CoordinatorMetaFileAccessControl` into SQL DDL permission checks,
+`FileSpaceAccessService`, `FileSpaceFilesResource`, Volume/Stage/storage-profile
+tasks and `StageImportCurrentAuthority`, so those FILE decisions and subject
+tenant resolution no longer consult PostgreSQL grants or tenants. Other domains
+continue through their existing authorization provider until their own Meta
+cutover.
+
+Directory index/refresh, Stage import jobs, multipart `FILE` ingress, original
+physical grants/receipts, exact retention/cleanup, the public Stage-import
+tenant resolver and a live Java-to-Rust production Server end-to-end
+qualification remain open S29 work; no phase-1 namespace behavior is weakened.
 
 The Rust MetaServer's S19 terminal receipt archive also admits the Source
 publication scope. Only completed single-Raft-apply Source outcomes are

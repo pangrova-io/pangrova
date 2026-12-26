@@ -109,6 +109,8 @@ public final class CoordinatorBootstrap {
     private ObjectLocation metaQueryJournalLocation;
     private ObjectStoreAccessorProvider metaQueryJournalAccessor;
     private CoordinatorMetaRuntime metaRuntime;
+    private CoordinatorMetaFileAuthority metaFileAuthority;
+    private CoordinatorMetaFileAccessControl metaFileAccessControl;
     private SecretResolver secretResolver;
     private ObservabilityBootstrap observability;
     private MetadataBootstrap metadataBootstrap;
@@ -450,6 +452,13 @@ public final class CoordinatorBootstrap {
         if (metaDeployment != null && metaRuntime == null) {
             metaRuntime = openMetaRuntime();
         }
+        if (metaRuntime != null) {
+            metaFileAuthority = new CoordinatorMetaFileAuthority(metaRuntime);
+            if (security.accessControl() != null) {
+                metaFileAccessControl = new CoordinatorMetaFileAccessControl(
+                        metaFileAuthority, security.accessControl());
+            }
+        }
         // Meta mode owns Coordinator membership; legacy PostgreSQL registry registration is not installed.
         ha = new HighAvailabilityBootstrap(config, ensureDistributedLease(),
                 metaDeployment == null ? coordinatorRegistry : null,
@@ -470,6 +479,7 @@ public final class CoordinatorBootstrap {
                             query.taskTracker(), query.writeCommitTracker()));
             query.configureMetaFileRegistry(new MetaFileSpaceRegistry(metaRuntime),
                     new MetaStorageProfileRegistry(metaRuntime));
+            query.configureMetaFileAuthority(metaFileAuthority);
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -583,9 +593,11 @@ public final class CoordinatorBootstrap {
             }
         }
         var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
+        org.pangrova.security.api.authorization.AccessControl queryAccessControl =
+                metaFileAccessControl != null ? metaFileAccessControl : security.accessControl();
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
-                security.accessControl(),
+                queryAccessControl,
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority,
@@ -669,10 +681,14 @@ public final class CoordinatorBootstrap {
      * the shared secret that binds a descriptor to this cluster.
      */
     org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource() {
-        if (metadataDataSource == null || security.accessControl() == null
+        if ((metaRuntime == null && metadataDataSource == null) || security.accessControl() == null
                 || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
             return null;
         }
+        org.pangrova.file.api.authority.FileSpaceAuthority subjectAuthority = metaRuntime != null
+                ? requireMetaFileAuthority()
+                : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(metadataDataSource,
+                        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(metadataDataSource));
         var context = org.pangrova.file.access.FileSpaceAccessService.FileSpaceAccessContext.of(
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> getWorkerManager() == null ? java.util.List.of()
@@ -682,22 +698,30 @@ public final class CoordinatorBootstrap {
                                 .toList(),
                 new org.pangrova.file.access.FileGrantAudit(query.auditEmitter()::emit),
                 config.internalAuthSecret(),
-                new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(metadataDataSource,
-                        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(metadataDataSource)));
+                subjectAuthority);
         org.pangrova.file.api.space.FileSpaceLookup spaces = metaRuntime != null
                 ? new MetaFileSpaceRegistry(metaRuntime)
                 : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(metadataDataSource);
         org.pangrova.file.api.profile.CurrentStorageProfile profiles = metaRuntime != null
                 ? new MetaStorageProfileRegistry(metaRuntime)
                 : new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(metadataDataSource);
+        var fileAccessControl = metaFileAccessControl != null
+                ? metaFileAccessControl : security.accessControl();
         var access = new org.pangrova.file.access.FileSpaceAccessService(
-                spaces, profiles, security.accessControl(), context);
+                spaces, profiles, fileAccessControl, context);
         return new org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource(
                 access,
                 new org.pangrova.file.access.FileUrlService(access,
                         org.pangrova.file.worker.WorkerFileClient.create(
                                 config.internalAuthSecret())),
                 new org.pangrova.server.coordinator.http.endpoint.file.StageFileUrlService(access));
+    }
+
+    private CoordinatorMetaFileAuthority requireMetaFileAuthority() {
+        if (metaFileAuthority == null) {
+            throw new IllegalStateException("Meta FILE authority is not initialized");
+        }
+        return metaFileAuthority;
     }
 
     /** Current HA epoch published through Worker registration and heartbeat acknowledgements. */

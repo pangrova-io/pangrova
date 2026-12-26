@@ -9,7 +9,7 @@ pub(crate) mod worker_execution_authority_read;
 use meta_protocol::{
  command_model::{TypedResponse,MetaScopeRoute},
  root_directory_model::{self,ScopeRoute,RouteState,RootActorEnrollment,RootActorProcess,RootActorRole,GroupDescriptor,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},
- source_acl_model::{AclCell,AclIdentity,CurrentAcl,TenantAuthority,TenantMembership,DirectRoleAssignments,RoleGrants},
+ source_acl_model::{AclCell,AclIdentity,CurrentAcl,TenantAuthority,TenantMembership,DirectRoleAssignments,RoleGrants,FileAclCheck,source_acl_prefix},
  source_publication_model::{self,SourceAuthorityCommand,SourceIntent,SourceAuthorityReceipt,SourceAuthorityRejection,SourceOutcome,SourceCell,
    CurrentSourceAccept,CurrentSourceRevoke,CurrentSqlMutation,CurrentQueryFreeze},
  source_subject_model::{self,SourceSubjectAttestation,CurrentSubjectIssuer},
@@ -26,7 +26,7 @@ use meta_protocol::{
  coordinator_model::{self,CoordinatorMembershipCell,CoordinatorCredentialIndex,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},
  receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},
 };
-use meta_storage::{ReadView,AtomicBatch,Family};
+use meta_storage::{ReadView,AtomicBatch,Family,ScanStart,StateFamily};
 use std::{io,collections::{BTreeMap,BTreeSet}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev==0||rev>previous{return Err(err("source authority record revision outside pinned boundary"))}Ok(())}
@@ -483,17 +483,52 @@ pub struct EffectiveCatalogAcl{
  pub role_grants:Vec<RoleGrants>,pub authorization_revision:u64,pub catalogs:Vec<catalog::CatalogDescriptor>,
  pub checked:bool,pub authorized:bool,
 }
-/// Exact current tenant ACL view on one pinned selected source snapshot.
-/// A missing/inactive tenant or membership, absent direct roles/role grants,
-/// missing authorization revision or stale expected revision is denied (None).
-/// Catalog rows are tenant-filtered only when the complete canonical roster
-/// validates through the committed source domain budget.
-pub fn read_catalog_acl(
+fn acl_scan_upper(mut key:Vec<u8>)->io::Result<Vec<u8>>{
+ while let Some(last)=key.pop(){if last!=u8::MAX{key.push(last+1);return Ok(key)}}
+ Err(err("ACL key prefix has no finite bound"))
+}
+/// Resolve exactly one current membership by principal inside the same pinned
+/// selected view. The ACL roster is bounded by the configured selected scan
+/// capacity; duplicate memberships fail closed rather than selecting one.
+fn resolve_principal_tenant(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,
+ principal:&str,limits:super::typed_apply::ApplyLimits)->io::Result<Option<String>>{
+ let prefix=source_acl_prefix(g).map_err(err)?;let end=acl_scan_upper(prefix.clone())?;
+ let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&prefix),Some(&end)).map_err(err)?;
+ let max_records=MAX_SOURCE_SELECTED_RECORDS;
+ let max_bytes=limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES);
+ let(mut records,mut bytes,mut found)=(0usize,0usize,None::<String>);
+ loop{
+  let page=cursor.next_page(32,max_bytes.max(1)).map_err(err)?;
+  if page.has_more&&page.records.is_empty(){return Err(err("ACL membership scan made no progress"))}
+  for record in &page.records{
+   if !record.key.starts_with(&prefix){return Ok(found)}
+   records=records.checked_add(1).ok_or_else(||err("ACL membership scan record overflow"))?;
+   bytes=bytes.checked_add(record.key.len()).and_then(|n|n.checked_add(record.value.len()))
+    .ok_or_else(||err("ACL membership scan byte overflow"))?;
+   if records>max_records||bytes>max_bytes{return Err(err("ACL membership scan exceeds selected bound"))}
+   let(rev,cell)=AclCell::decode(&record.value).map_err(err)?;prior(rev,applied.index)?;
+   if cell.identity().key(g).map_err(err)?!=record.key{return Err(err("ACL membership scan key/body mismatch"))}
+   if let AclCell::Membership(m)=cell{
+    if m.principal==principal&&found.replace(m.tenant).is_some(){
+     return Err(err("duplicate principal tenant membership"))
+    }
+   }
+  }
+  if !page.has_more{return Ok(found)}
+ }
+}
+/// Shared exact selected ACL read for SQL metadata and FILE/Stage checks.
+/// Tenant resolution, membership validation, complete direct-role grants,
+/// authorization revision and catalog roster come from one pinned snapshot.
+#[allow(clippy::too_many_arguments)]
+fn read_effective_acl(
  view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,
- tenant:&str,principal:&str,check:Option<&CatalogAclCheck>,expected_authorization_revision:Option<u64>,
+ tenant:Option<&str>,principal:&str,metadata_check:Option<&CatalogAclCheck>,file_check:Option<&FileAclCheck>,
+ expected_authorization_revision:Option<u64>,
  transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
  membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,
 )->io::Result<Option<EffectiveCatalogAcl>>{
+ if metadata_check.is_some()&&file_check.is_some(){return Err(err("ambiguous selected ACL check"))}
  let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,
   max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
   exhausted:false,membership,applied};
@@ -505,6 +540,15 @@ pub fn read_catalog_acl(
  let Some(raw)=selected.get(state_model::clock_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
  let(rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,selected.previous)?;
  if now<floor{return Ok(None)}
+ let tenant_owned=match tenant{
+  Some(t)=>{if t.is_empty(){return Ok(None)}t.to_owned()},
+  None=>{
+   if metadata_check.is_some(){return Ok(None)}
+   let Some(resolved)=resolve_principal_tenant(view,g,applied,principal,limits)?else{return Ok(None)};
+   resolved
+  },
+ };
+ let tenant=tenant_owned.as_str();
  let Some(AclCell::Tenant(t))=selected.acl(AclIdentity::Tenant(tenant.to_owned()))?else{return Ok(None)};
  if t.tenant!=tenant||!t.active{return Ok(None)}
  let Some(AclCell::Membership(m))=selected.acl(AclIdentity::Membership(tenant.to_owned(),principal.to_owned()))?else{return Ok(None)};
@@ -530,16 +574,44 @@ pub fn read_catalog_acl(
   Ok(())
  });
  match scan{Ok(_)=>{},Err(failure)=>{return Err(failure)}}
- let checked=check.is_some();
- let authorized=match check{
-  None=>false,
-  Some(c)=>{
-   let target_present=catalogs.iter().any(|d|d.name==c.catalog);
-   target_present&&acl.require_metadata(principal,tenant,&c.catalog,c.schema.as_deref(),c.table.as_deref(),&c.privilege).is_ok()
-  },
- };
+ let checked=metadata_check.is_some()||file_check.is_some();
+ let authorized=if let Some(c)=file_check{
+  acl.require_file_acl(principal,tenant,c).is_ok()
+ }else if let Some(c)=metadata_check{
+  let target_present=catalogs.iter().any(|d|d.name==c.catalog);
+  target_present&&acl.require_metadata(principal,tenant,&c.catalog,c.schema.as_deref(),c.table.as_deref(),&c.privilege).is_ok()
+ }else{false};
  Ok(Some(EffectiveCatalogAcl{tenant:t,membership:m,direct_roles:d,role_grants,
   authorization_revision,catalogs,checked,authorized}))
+}
+/// Exact current tenant ACL view on one pinned selected source snapshot.
+/// A missing/inactive tenant or membership, absent direct roles/role grants,
+/// missing authorization revision or stale expected revision is denied (None).
+/// Catalog rows are tenant-filtered only when the complete canonical roster
+/// validates through the committed source domain budget.
+#[allow(clippy::too_many_arguments)]
+pub fn read_catalog_acl(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,
+ tenant:&str,principal:&str,check:Option<&CatalogAclCheck>,expected_authorization_revision:Option<u64>,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,
+)->io::Result<Option<EffectiveCatalogAcl>>{
+ read_effective_acl(view,g,applied,target,Some(tenant),principal,check,None,expected_authorization_revision,
+  transport,now,membership,limits)
+}
+/// Exact current FILE/Stage/storage-profile ACL view on one pinned selected
+/// source snapshot. When tenant is absent, exactly one current membership for
+/// principal is resolved inside that same selected snapshot; no copied ACL or
+/// client-supplied tenant/role is trusted.
+#[allow(clippy::too_many_arguments)]
+pub fn read_file_acl(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,
+ tenant:Option<&str>,principal:&str,check:Option<&FileAclCheck>,expected_authorization_revision:Option<u64>,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,
+)->io::Result<Option<EffectiveCatalogAcl>>{
+ read_effective_acl(view,g,applied,target,tenant,principal,None,check,expected_authorization_revision,
+  transport,now,membership,limits)
 }
 /// Original keyed OPEN lookup. The caller supplies no candidate session UUID
 /// or prior transport deadline. Only an exact original committed receipt

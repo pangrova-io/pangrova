@@ -405,6 +405,53 @@ final class SourceSelectedReadsTlsTest {
         }
     }
 
+    @Test
+    void exactFileAclReadResolvesPrincipalTenantAndValidatesFileGrants() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            var check = SourceCatalogAclView.FileCheck.stage("READ_STAGE", "lake", "raw", "events");
+            var verified = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readFileAcl(Optional.empty(), "alice", Optional.of(check), OptionalLong.of(2),
+                            deadline, workflow(deadline)));
+            var observation = verified.observation();
+            assertEquals("tenant-a", observation.tenant());
+            assertEquals("alice", observation.principal());
+            assertTrue(f.service.lastCatalogAcl.getResolveTenantFromPrincipal());
+            assertTrue(f.service.lastCatalogAcl.getTenant().isEmpty());
+            assertTrue(f.service.lastCatalogAcl.hasFileCheck());
+            assertEquals("READ_STAGE", f.service.lastCatalogAcl.getFileCheck().getPrivilege());
+            assertTrue(observation.checked() && observation.authorized());
+            assertTrue(observation.authorizedFile(check));
+            assertFalse(observation.authorizedFile(
+                    SourceCatalogAclView.FileCheck.stage("WRITE_STAGE", "lake", "raw", "events")));
+
+            var explicit = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readFileAcl(Optional.of("tenant-a"), "alice", Optional.of(check),
+                            OptionalLong.empty(), deadline, workflow(deadline)));
+            assertEquals("tenant-a", explicit.observation().tenant());
+            assertFalse(f.service.lastCatalogAcl.getResolveTenantFromPrincipal());
+            assertEquals("tenant-a", f.service.lastCatalogAcl.getTenant());
+
+            var view = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readFileAcl(Optional.empty(), "alice", Optional.empty(), OptionalLong.empty(),
+                            deadline, workflow(deadline)));
+            assertFalse(view.observation().checked());
+            assertFalse(view.observation().authorized());
+            assertTrue(view.observation().authorizedFile(check));
+
+            f.service.mode = 40;
+            var denied = assertInstanceOf(SourceCatalogAuthorityClient.Unavailable.class,
+                    client.readFileAcl(Optional.empty(), "alice", Optional.of(check),
+                            OptionalLong.empty(), deadline, workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+            f.service.mode = 41;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> client.readFileAcl(Optional.empty(), "alice", Optional.of(check),
+                            OptionalLong.empty(), deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile int mode;
         volatile int subjectMode, subjectWrites, subjectReads;
@@ -428,9 +475,13 @@ final class SourceSelectedReadsTlsTest {
                 return;
             }
             Instant now = Instant.now().minusMillis(10);
-            boolean checked = request.getPrivilege() != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED;
+            boolean checked = request.getPrivilege() != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED
+                    || request.hasFileCheck();
             var grant = SourceCatalogAclGrant.newBuilder().setId(11).setPrivilege("SELECT").setObjectType("TABLE")
                     .setCatalog("lake").setSchema("raw").setTable("events").setGrantedAt(at(now));
+            var fileGrant = SourceCatalogAclGrant.newBuilder().setId(12).setPrivilege("READ_STAGE")
+                    .setObjectType("STAGE").setCatalog("lake").setSchema("raw").setTable("events")
+                    .setGrantedAt(at(now));
             if (mode == 47) {
                 var duplicate = grant.clone();
                 var role = SourceCatalogAclRole.newBuilder().setRole("reader")
@@ -440,7 +491,8 @@ final class SourceSelectedReadsTlsTest {
                 out.onCompleted();
                 return;
             }
-            var role = SourceCatalogAclRole.newBuilder().setRole("reader").addGrants(grant);
+            var role = SourceCatalogAclRole.newBuilder().setRole("reader").addGrants(grant)
+                    .addGrants(fileGrant);
             var roleList = List.of(role.build());
             var observation = catalogAclObservation(request, now, checked,
                     mode == 48 ? "other" : "reader", roleList);
@@ -464,11 +516,20 @@ final class SourceSelectedReadsTlsTest {
 
         private SourceCatalogAclObservation.Builder catalogAclObservation(ReadSourceCatalogAclRequest request,
                 Instant now, boolean checked, String roleName, List<SourceCatalogAclRole> roles) {
-            boolean authorized = checked && request.getCatalog().equals("lake")
-                    && request.getSchema().equals("raw") && request.getTable().equals("events");
+            boolean authorized;
+            if (request.hasFileCheck()) {
+                var file = request.getFileCheck();
+                authorized = checked && file.getPrivilege().equals("READ_STAGE")
+                        && file.getObject().getNumber() == 2 && file.getCatalog().equals("lake")
+                        && file.getSchema().equals("raw") && file.getName().equals("events");
+            } else {
+                authorized = checked && request.getCatalog().equals("lake")
+                        && request.getSchema().equals("raw") && request.getTable().equals("events");
+            }
+            String tenant = request.getResolveTenantFromPrincipal() ? "tenant-a" : request.getTenant();
             return SourceCatalogAclObservation.newBuilder().setRoute(request.getRoute()).setApplied(log())
                     .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
-                    .setAuthorizationRevision(2).setTenant(request.getTenant())
+                    .setAuthorizationRevision(2).setTenant(tenant)
                     .setPrincipal(request.getPrincipal()).setTenantActive(true)
                     .addAllowedCatalogs("lake").addAllowedSchemas("raw")
                     .setMembershipRole("member").addDirectRoles(roleName)

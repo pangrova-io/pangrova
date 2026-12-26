@@ -97,12 +97,22 @@ final class StageImportRuntime implements AutoCloseable {
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                         TenantResolver tenants, HighAvailabilityCoordinationService coordination,
                         org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
-                        org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles) {
+                        org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles,
+                        org.pangrova.file.api.authority.FileSpaceAuthority metaAuthority) {
         Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                 CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                 TenantResolver tenants, HighAvailabilityCoordinationService coordination) {
             this(source, catalogs, accessControl, config, workers, audit, tenants, coordination,
-                    null, null);
+                    null, null, null);
+        }
+
+        Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
+                CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
+                TenantResolver tenants, HighAvailabilityCoordinationService coordination,
+                org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
+                org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles) {
+            this(source, catalogs, accessControl, config, workers, audit, tenants, coordination,
+                    metaSpaces, metaProfiles, null);
         }
     }
 
@@ -196,7 +206,8 @@ final class StageImportRuntime implements AutoCloseable {
         org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles =
                 deps.metaProfiles() != null ? deps.metaProfiles()
                         : new JdbcStorageProfileRegistry(source);
-        var subjects = new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
+        var subjects = deps.metaAuthority() != null
+                ? deps.metaAuthority() : new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
                 spaces, profiles, subjects, access, access, tables::findById, access);

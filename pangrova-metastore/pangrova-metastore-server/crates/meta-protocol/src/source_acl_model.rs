@@ -105,6 +105,20 @@ impl OriginalGrant{
         !self.column_scoped()&&matches!(self.object_type.as_str(),"CATALOG"|"SCHEMA"|"TABLE")
             &&matches_scope(&self.catalog,catalog)&&matches_scope(&self.schema,schema)&&matches_scope(&self.table,table)
     }
+    fn covers_file_space(&self,object:FileAclObject,catalog:&str,schema:&str,name:Option<&str>)->bool{
+        if self.column_scoped()||self.object_type=="STORAGE_PROFILE"{return false;}
+        let is_file_space=self.object_type==object.name();
+        let is_namespace=matches!(self.object_type.as_str(),"CATALOG"|"SCHEMA");
+        if !is_file_space&&!is_namespace{return false;}
+        matches_scope(&self.catalog,Some(catalog))
+            &&matches_scope(&self.schema,Some(schema))
+            &&matches_scope(&self.table,name)
+    }
+    fn covers_storage_profile(&self,name:&str)->bool{
+        self.object_type=="STORAGE_PROFILE"&&!self.column_scoped()
+            &&self.catalog.as_deref().is_some_and(|p|p=="*"||p==name)
+            &&self.schema.is_none()&&self.table.is_none()&&self.column.is_none()
+    }
     fn covers_table(&self,t:&TableIdentity)->bool{
         self.covers_scope(Some(&t.catalog),Some(&t.schema),Some(&t.table))
     }
@@ -192,6 +206,73 @@ impl AclCell{
 
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum AclIdentity{Tenant(String),Membership(String,String),DirectRoles(String),RoleGrants(String),GrantChildren(u64),AuthorizationRevision}
+/// Shared exact prefix for every ACL cell in the selected source generation.
+/// No caller may scan another scope through this helper.
+pub fn source_acl_prefix(generation:u64)->Result<Vec<u8>,CodecError>{
+    let mut p=crate::state_model::generation_prefix(generation)?;p.extend([30,1]);
+    framed(&mut p,crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE)?;Ok(p)
+}
+/// Original FILE/Stage/storage-profile target kinds. The names match the
+/// original grant object types; no new object kind is introduced.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[repr(u8)]
+pub enum FileAclObject{Volume=1,Stage=2,StorageProfile=3}
+impl FileAclObject{
+    fn name(self)->&'static str{match self{Self::Volume=>"VOLUME",Self::Stage=>"STAGE",Self::StorageProfile=>"STORAGE_PROFILE"}}
+}
+/// Exact FILE/Stage/storage-profile ACL check. The original grant vocabulary
+/// and scope shapes are enforced here; no wildcard target is admitted.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct FileAclCheck{
+    pub privilege:String,pub object:FileAclObject,
+    pub catalog:Option<String>,pub schema:Option<String>,pub name:Option<String>,
+}
+impl FileAclCheck{
+    fn require_object_text(value:&str)->Result<(),CodecError>{
+        if value.is_empty()||value=="*"||value.contains('\0')||value.len()>MAX_TEXT{return Err(CodecError::Bounds);}
+        Ok(())
+    }
+    pub fn validate(&self)->Result<(),CodecError>{
+        if !PRIVILEGES.contains(&self.privilege.as_str()){return Err(CodecError::Kind);}
+        match self.object{
+            FileAclObject::Volume=>{
+                if !matches!(self.privilege.as_str(),
+                    "CREATE_VOLUME"|"CREATE_EXTERNAL_VOLUME"|"READ_VOLUME"|"WRITE_VOLUME"|"MANAGE_VOLUME"){return Err(CodecError::Kind);}
+                let catalog=self.catalog.as_deref().ok_or(CodecError::Inconsistent)?;
+                let schema=self.schema.as_deref().ok_or(CodecError::Inconsistent)?;
+                Self::require_object_text(catalog)?;Self::require_object_text(schema)?;
+                let create=matches!(self.privilege.as_str(),"CREATE_VOLUME"|"CREATE_EXTERNAL_VOLUME");
+                match (create,&self.name){
+                    (true,None)=>{},
+                    (false,Some(name))=>Self::require_object_text(name)?,
+                    _=>return Err(CodecError::Inconsistent),
+                }
+            },
+            FileAclObject::Stage=>{
+                if !matches!(self.privilege.as_str(),"CREATE_STAGE"|"USAGE_STAGE"|"READ_STAGE"|"WRITE_STAGE"|"OWNER"){
+                    return Err(CodecError::Kind);
+                }
+                let catalog=self.catalog.as_deref().ok_or(CodecError::Inconsistent)?;
+                let schema=self.schema.as_deref().ok_or(CodecError::Inconsistent)?;
+                Self::require_object_text(catalog)?;Self::require_object_text(schema)?;
+                match (self.privilege=="CREATE_STAGE",&self.name){
+                    (true,None)=>{},
+                    (false,Some(name))=>Self::require_object_text(name)?,
+                    _=>return Err(CodecError::Inconsistent),
+                }
+            },
+            FileAclObject::StorageProfile=>{
+                if !matches!(self.privilege.as_str(),"MANAGE_STORAGE_PROFILE"|"VIEW_STORAGE_PROFILE"|"READ_STORAGE_PROFILE"){
+                    return Err(CodecError::Kind);
+                }
+                if self.catalog.is_some()||self.schema.is_some(){return Err(CodecError::Inconsistent);}
+                let name=self.name.as_deref().ok_or(CodecError::Inconsistent)?;
+                Self::require_object_text(name)?;
+            },
+        }
+        Ok(())
+    }
+}
 impl AclIdentity{
     fn canonical(&self)->Result<Vec<u8>,CodecError>{
         let mut p=Vec::new();match self{
@@ -204,8 +285,7 @@ impl AclIdentity{
         }Ok(p)
     }
     pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{
-        let mut p=crate::state_model::generation_prefix(generation)?;p.extend([30,1]);
-        framed(&mut p,crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE)?;framed(&mut p,&self.canonical()?)?;Ok(p)
+        let mut p=source_acl_prefix(generation)?;framed(&mut p,&self.canonical()?)?;Ok(p)
     }
 }
 
@@ -288,6 +368,37 @@ impl CurrentAcl<'_>{
             &&(matches!(g.privilege.as_str(),"OWNER"|"ALL")||g.privilege==privilege)){return Err(CodecError::Inconsistent);}
         Ok(())
     }
+    /// Exact original FILE/Stage/storage-profile authorization. Uses the same
+    /// tenant membership/namespace allowlists and privilege hierarchy as the
+    /// original Java FILE plane. No grant on another space kind, storage
+    /// profile or column scope may satisfy the target check.
+    pub fn require_file_acl(&self,principal:&str,tenant:&str,check:&FileAclCheck)->Result<(),CodecError>{
+        check.validate()?;
+        self.require_active(principal,tenant)?;
+        match check.object{
+            FileAclObject::Volume|FileAclObject::Stage=>{
+                let catalog=check.catalog.as_deref().ok_or(CodecError::Inconsistent)?;
+                let schema=check.schema.as_deref().ok_or(CodecError::Inconsistent)?;
+                if (!self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.iter().any(|v|v==catalog))
+                    ||(!self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.iter().any(|v|v==schema)){
+                    return Err(CodecError::Inconsistent);
+                }
+                if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies(&check.privilege)
+                    &&g.covers_file_space(check.object,catalog,schema,check.name.as_deref())){
+                    return Err(CodecError::Inconsistent);
+                }
+            },
+            FileAclObject::StorageProfile=>{
+                let name=check.name.as_deref().ok_or(CodecError::Inconsistent)?;
+                if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.covers_storage_profile(name)
+                    &&(g.implies(&check.privilege)
+                        ||check.privilege=="VIEW_STORAGE_PROFILE"&&g.privilege=="MANAGE_STORAGE_PROFILE")){
+                    return Err(CodecError::Inconsistent);
+                }
+            },
+        }
+        Ok(())
+    }
     pub fn require_insert(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
         self.require_roles(principal,t)?;
         if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies_insert()&&g.covers_table(t)){
@@ -356,5 +467,7 @@ impl CurrentAcl<'_>{
     }
 }
 
+#[cfg(test)]
+mod file_acl_tests;
 #[cfg(test)]
 mod revoke_tests;

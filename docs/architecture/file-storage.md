@@ -443,18 +443,36 @@ in PostgreSQL. No new attempt may infer success or delete that evidence.
 The generic multipart transfer SPI
 does not by itself supply this durable Native publication authority.
 
-## Meta-backed FILE/Stage namespace slice
+## Meta-backed FILE/Stage namespace and authority slice
 
 In Meta deployment mode, the shared `FileSpaceRegistry` and
 `StorageProfileRegistry` namespace/profile lookups are backed by the Rust
 MetaServer's SourceAuthority scope through the typed mTLS
 `FileRegistryAuthorityClient`: volume/stage definitions, renames, drops and
 immutable storage-profile revisions are recorded as bounded Meta cells, while
-provider credentials stay Worker-local. The Coordinator still composes the
-legacy security authority, tenant checks, directory index/refresh,
-`StageImportJob`/multipart FILE ingress, Worker grants and retention/cleanup
-owners from the existing File Server components; only the authoritative
-namespace/profile registry slice is moved. File bytes, part receipts, versions
+provider credentials stay Worker-local.
+
+`SourceAuthorityService.ReadSourceCatalogAcl` also serves FILE/Stage/storage
+profile authorization from the same pinned source snapshot. Its
+`resolve_tenant_from_principal` mode resolves exactly one current principal
+membership when the caller has no tenant claim, and its `file_check` target
+evaluates the original privilege hierarchy, namespace cascade, space-kind and
+storage-profile scope rules in both the Rust read path and the Java
+`SourceCatalogAclView`. Coordinator Meta mode composes
+`CoordinatorMetaFileAuthority` (subject tenant resolution and pinned
+observation scope) and `CoordinatorMetaFileAccessControl` (FILE/Stage and
+storage-profile checks, delegating other domains to the injected authorization
+provider) into SQL DDL permission checks, `FileSpaceAccessService`,
+`FileSpaceFilesResource`, Volume/Stage/storage-profile tasks and
+`StageImportCurrentAuthority`. A revocation is visible on the next authority
+read; no PostgreSQL tenant/role/grant lookup is used for those FILE decisions in
+Meta mode.
+
+The Coordinator still composes directory index/refresh, `StageImportJob`/
+multipart FILE ingress, original physical grants/receipts, exact
+retention/cleanup and the public Stage-import tenant resolver from the existing
+File Server components in Meta mode; a file-authority or ACL read does not
+claim those lifecycle owners are migrated. File bytes, part receipts, versions
 and directory pages are never stored in Meta Raft.
 
 ## Stage import retention foundation

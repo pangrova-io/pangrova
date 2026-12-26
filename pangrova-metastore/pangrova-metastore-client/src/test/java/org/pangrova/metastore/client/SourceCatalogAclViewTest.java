@@ -97,6 +97,58 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void fileSpaceAndStorageProfileAclUseOriginalNamespaceAndObjectRules() {
+        var grants = List.of(
+                grant(1, "READ_STAGE", "STAGE", "lake", "raw", "events", null),
+                grant(2, "USAGE_STAGE", "SCHEMA", "lake", "raw", null, null),
+                grant(3, "CREATE_STAGE", "SCHEMA", "lake", "raw", null, null),
+                grant(4, "READ_VOLUME", "VOLUME", "lake", "raw", "vol", null),
+                grant(5, "OWNER", "STAGE", "lake", "raw", "owned", null),
+                grant(6, "READ_STAGE", "STAGE", "lake", "raw", "events", "column"),
+                grant(7, "READ_STAGE", "STORAGE_PROFILE", "lake", "raw", "events", null),
+                grant(8, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, null, null),
+                grant(9, "MANAGE_STORAGE_PROFILE", "STORAGE_PROFILE", "*", null, null, null),
+                grant(10, "VIEW_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, "bad", null));
+        var acl = observation(List.of("lake"), List.of("raw"), grants,
+                List.of(catalog("lake", List.of("tenant-a"))));
+        var readStage = new SourceCatalogAclView.FileCheck("READ_STAGE",
+                SourceCatalogAclView.FileObject.STAGE, "lake", "raw", "events");
+        assertTrue(acl.authorizedFile(readStage));
+        // SCHEMA namespace grants cascade to every matching Stage inside the schema.
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "USAGE_STAGE", "lake", "raw", "other")));
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "CREATE_STAGE", "lake", "raw", null)));
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.volume(
+                "READ_VOLUME", "lake", "raw", "vol")));
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "OWNER", "lake", "raw", "owned")));
+        // Space kinds, target names, column-scoped and storage-profile grants stay isolated.
+        assertFalse(acl.authorizedFile(SourceCatalogAclView.FileCheck.volume(
+                "READ_VOLUME", "lake", "raw", "events")));
+        assertFalse(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "WRITE_STAGE", "lake", "raw", "events")));
+        assertFalse(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "OWNER", "lake", "raw", "events")));
+        assertFalse(acl.authorizedFile(SourceCatalogAclView.FileCheck.stage(
+                "READ_STAGE", "lake", "hidden", "events")));
+        var malformed = observation(List.of("lake"), List.of("raw"),
+                List.of(grant(20, "VIEW_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, "bad", null)),
+                List.of(catalog("lake", List.of("tenant-a"))));
+        assertFalse(malformed.authorizedFile(SourceCatalogAclView.FileCheck.storageProfile(
+                "VIEW_STORAGE_PROFILE", "media")), "malformed profile grant must not cover");
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.storageProfile(
+                "READ_STORAGE_PROFILE", "media")));
+        assertTrue(acl.authorizedFile(SourceCatalogAclView.FileCheck.storageProfile(
+                "VIEW_STORAGE_PROFILE", "other")), "MANAGE explicitly permits profile visibility");
+        assertFalse(acl.authorizedFile(SourceCatalogAclView.FileCheck.storageProfile(
+                "READ_STORAGE_PROFILE", "other")));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SourceCatalogAclView.FileCheck("READ_STORAGE_PROFILE",
+                        SourceCatalogAclView.FileObject.STORAGE_PROFILE, "media", null, "media"));
+    }
+
+    @Test
     void tenantAllowedListsCatalogRosterAndMissingGrantsNeverDefaultAllow() {
         var grants = List.of(grant(1, "SELECT", "CATALOG", "lake", null, null, null));
         var allowed = observation(List.of("lake"), List.of("raw"), grants,

@@ -2913,6 +2913,17 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "SourceFileAclCheck"
+    field { name: "privilege" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privilege" }
+    field { name: "object" number: 2 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceFileAclObject" json_name: "object" }
+    field { name: "catalog" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "catalog" proto3_optional: true }
+    field { name: "schema" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "schema" proto3_optional: true }
+    field { name: "name" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "name" proto3_optional: true }
+    oneof_decl { name: "_catalog" }
+    oneof_decl { name: "_schema" }
+    oneof_decl { name: "_name" }
+  }
+  message_type {
     name: "ReadSourceCatalogAclRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
@@ -2923,6 +2934,8 @@ file {
     field { name: "schema" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
     field { name: "table" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
     field { name: "expected_authorization_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "expectedAuthorizationRevision" proto3_optional: true }
+    field { name: "file_check" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileAclCheck" json_name: "fileCheck" }
+    field { name: "resolve_tenant_from_principal" number: 11 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "resolveTenantFromPrincipal" }
     oneof_decl { name: "_expected_authorization_revision" }
   }
   message_type {
@@ -3853,6 +3866,13 @@ file {
     value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS" number: 2 }
     value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_TABLES" number: 3 }
     value { name: "SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS" number: 4 }
+  }
+  enum_type {
+    name: "SourceFileAclObject"
+    value { name: "SOURCE_FILE_ACL_OBJECT_UNSPECIFIED" number: 0 }
+    value { name: "SOURCE_FILE_ACL_OBJECT_VOLUME" number: 1 }
+    value { name: "SOURCE_FILE_ACL_OBJECT_STAGE" number: 2 }
+    value { name: "SOURCE_FILE_ACL_OBJECT_STORAGE_PROFILE" number: 3 }
   }
   enum_type {
     name: "QueryJournalAction"

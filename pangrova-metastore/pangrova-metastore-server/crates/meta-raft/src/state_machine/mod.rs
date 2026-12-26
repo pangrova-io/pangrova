@@ -98,7 +98,7 @@ pub(crate) mod source_authority_read;
 pub(crate) mod source_file_read;
 pub use source_file_read::SelectedFileRegistryObservation;
 pub use source_authority_read::worker_execution_authority_raft::WorkerExecutionAuthorityObservation;
-pub use meta_state_machine::{WorkerExecutionProofIntent,CatalogAclCheck,EffectiveCatalogAcl};
+pub use meta_state_machine::{WorkerExecutionProofIntent,CatalogAclCheck,EffectiveCatalogAcl,FileAclCheck,FileAclObject};
 pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,OriginalSqlSessionRead,SelectedSqlSessionObservation,CatalogAclReadObservation};
 
 pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};
