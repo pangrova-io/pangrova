@@ -108,19 +108,27 @@ pub(super) fn decode_scope(inner:&Inner,view:&ReadView<'_>,selected:&Selected,sc
  Ok(Some(route))
 }
 pub(super) fn decode_group(inner:&Inner,view:&ReadView<'_>,selected:&Selected,group:&[u8],cluster:&[u8],applied:PersistedLogId)->io::Result<Option<GroupDescriptor>>{
+ Ok(group_record(inner,view,selected,group,cluster,applied)?.map(|(descriptor,_)|descriptor))
+}
+/// Keep the exact committed envelope when the signed operation binds its
+/// revision as well as its decoded descriptor and membership.
+pub(super) fn group_record(
+    inner: &Inner, view: &ReadView<'_>, selected: &Selected,
+    group: &[u8], cluster: &[u8], applied: PersistedLogId,
+) -> io::Result<Option<(GroupDescriptor, Vec<u8>)>> {
  let Some(raw)=view.read(Family::State,&root_directory_model::group_key(selected.generation,group).map_err(err)?).map_err(err)?else{return Ok(None)};
  let(rev,descriptor)=GroupDescriptor::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
  if descriptor.group_id!=group||descriptor.cluster_incarnation!=cluster||rev>applied.index{return inner.corrupt("directory group identity/revision invalid")}
- Ok(Some(descriptor))
+ Ok(Some((descriptor,raw)))
 }
-pub(super) fn require_ready_root(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<Result<(),ReadFailure>>{
+pub(super) fn require_ready_root(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<Result<meta_protocol::root_genesis::RootGenesisCommitment,ReadFailure>>{
  let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return Ok(Err(ReadFailure::Unavailable))};
  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
  if marker.ready.as_ref().is_none_or(|r|!r.ready_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
  let Some(raw)=view.read(Family::State,&meta_protocol::root_genesis::root_genesis_history_key(selected.generation).map_err(err)?).map_err(err)?else{return inner.corrupt("ready signed root lacks exact original history")};
  let history=meta_protocol::root_genesis::RootGenesisHistory::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
  if history.marker!=marker||history.require_applied(applied).is_err(){return inner.corrupt("root current history and committed physical marker differ")}
- Ok(Ok(()))
+ Ok(Ok(marker))
 }
 /// Active directory scope must carry its exact original committed recovery
 /// qualification. Not used by explicitly pending recovery or root bootstrap.

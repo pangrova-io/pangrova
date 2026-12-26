@@ -244,6 +244,66 @@ async fn verify_snapshot_preflight(
     }
 }
 
+/// Use the same three physical voters as the admin control cases. Only the
+/// qualification reads raw rows again to compare the exact committed bytes.
+async fn verify_group_selection(
+    group: &crate::node::RunningGroup,
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    admin: [u8; 32],
+) {
+    use super::{read::{with_verified_view, BARRIER_ATTEMPTS}, root_control_read::select_root_actor};
+    use meta_protocol::root_genesis::ROOT_GENESIS_KEY;
+    use meta_storage::Family;
+
+    let deadline = || {
+        let now = now().unwrap();
+        ReadDeadline::start(now, shift(now, 5)).unwrap()
+    };
+    let expected = route.clone();
+    with_verified_view(
+        &group.qualification_raft(), deadline(), Arc::new(FixtureClock),
+        move |inner, view, selected, cluster, root, applied, observed| {
+            let cut = select_root_actor(
+                inner, view, selected, cluster, root, applied, observed, &expected, admin,
+                RootActorRole::Administrator,
+            )?.unwrap();
+            assert_eq!(cut.actor.applied, applied);
+            assert_eq!(cut.actor.observed, observed);
+            assert_eq!(cut.actor.route, expected);
+            assert!(cut.marker.retention_released.as_ref().unwrap().released_at.at_or_before(applied));
+            assert_eq!(
+                cut.marker.encode().unwrap(),
+                view.read(Family::HardState, ROOT_GENESIS_KEY).unwrap().unwrap(),
+            );
+            let key = root_directory_model::group_key(selected.generation, root).unwrap();
+            assert_eq!(cut.descriptor_raw, view.read(Family::State, &key).unwrap().unwrap());
+            let (revision, descriptor) = root_directory_model::GroupDescriptor::decode(&cut.descriptor_raw).unwrap();
+            assert!(revision <= applied.index);
+            assert_eq!(cut.membership, descriptor.membership_log_id);
+            Ok(Ok(()))
+        },
+    ).await.unwrap();
+
+    let mut stale = route.clone();
+    stale.owner_epoch += 1;
+    for (requested, caller, failure) in [
+        (route.clone(), admin, None),
+        (route.clone(), [12; 32], Some(ReadFailure::PermissionDenied)),
+        (stale, admin, Some(ReadFailure::StaleRoute)),
+    ] {
+        BARRIER_ATTEMPTS.scope(std::cell::Cell::new(0), async {
+            let result = group.read_root_group_status(
+                requested, b"unregistered-group".to_vec(), caller, deadline(), Arc::new(FixtureClock),
+            ).await;
+            assert_eq!(BARRIER_ATTEMPTS.with(std::cell::Cell::get), 1);
+            match failure {
+                Some(expected) => assert_eq!(result, Err(expected)),
+                None => assert!(result.unwrap().witness.is_none()),
+            }
+        }).await;
+    }
+}
+
 async fn verify_root_status(
     group: Arc<crate::node::RunningGroup>,
     route: meta_protocol::command_model::MetaScopeRoute,
@@ -255,6 +315,7 @@ async fn verify_root_status(
 
     let admin = [7; 32];
     verify_snapshot_preflight(&group, &route, admin).await;
+    verify_group_selection(&group, &route, admin).await;
     let original = RootRecoveryControlRequest {
         route,
         original_admin: Some(OriginalRootAdministrator { certificate_sha256: admin, enrollment_revision: 1 }),

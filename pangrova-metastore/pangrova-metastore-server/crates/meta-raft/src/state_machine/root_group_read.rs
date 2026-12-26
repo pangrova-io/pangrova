@@ -3,9 +3,9 @@
 //! directory route or general peer authorization.
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt::archive::retention::ArchiveAdmissionEvidence};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt::archive::retention::ArchiveAdmissionEvidence};
 use meta_storage::{ReadView,Family,ScanStart,StateFamily};
-use super::{apply_core::{Inner,Selected},root_control_read::{load_root_actor,archive_cut,CurrentRootActor},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
+use super::{apply_core::{Inner,Selected},root_control_read::{select_root_actor,archive_cut,RootActorSelection},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn selected_administrator(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],applied:PersistedLogId,route:&MetaScopeRoute)->io::Result<Result<([u8;32],u64),ReadFailure>>{
  let(lo,hi)=root_directory_model::actor_enrollment_range(selected.generation).map_err(err)?;
@@ -36,7 +36,9 @@ fn selected_administrator(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clu
 pub struct PendingRootGroupActivation{pub route:MetaScopeRoute,pub root_descriptor:GroupDescriptor,pub root_membership:PersistedLogId,pub root_applied:PersistedLogId,pub observed:InstantValue,pub pending:PendingGroupProvision,pub administrator_certificate:[u8;32],pub administrator_revision:u64}
 pub(crate) async fn pending_activations(root:&ActualRaft,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Vec<PendingRootGroupActivation>,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if let Err(e)=super::authority_read::require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  let marker=match super::authority_read::require_ready_root(inner,view,selected,applied)?{
+   Ok(marker)=>marker,Err(e)=>return Ok(Err(e)),
+  };
   let Some(root_scope)=super::authority_read::decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
   let root_route=root_scope.binding().map_err(err)?;
   if root_scope.state!=meta_protocol::root_directory_model::RouteState::Active||root_scope.transfer_id.is_some(){return Ok(Err(ReadFailure::Unavailable))}
@@ -45,8 +47,6 @@ pub(crate) async fn pending_activations(root:&ActualRaft,deadline:ReadDeadline,c
   let(revision,root_descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;
   if revision>applied.index||root_descriptor.cluster_incarnation!=cluster||root_descriptor.group_id!=group{return inner.corrupt("root group current descriptor identity mismatch")}
   if let Err(e)=super::authority_read::exact_membership(selected,&root_descriptor,cluster,group,applied){return Ok(Err(e))}
-  let Some(marker_raw)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("root group current genesis marker missing")};
-  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
   let(lo,hi)=group_provision_range(selected.generation).map_err(err)?;
   let max=GroupProvisionWitness::max_encoded_bytes().map_err(err)?.checked_add(state_model::max_state_key_bytes()).ok_or_else(||err("group witness scan bound overflow"))?;
   let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
@@ -72,15 +72,21 @@ pub(crate) async fn pending_activations(root:&ActualRaft,deadline:ReadDeadline,c
   Ok(Ok(pending.into_iter().map(|pending|PendingRootGroupActivation{route:root_route.clone(),root_descriptor:root_descriptor.clone(),root_membership,root_applied:applied,observed,pending,administrator_certificate,administrator_revision}).collect()))
  }).await?;Ok(cut.value)
 }
-fn selected_root(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32])->io::Result<Result<(CurrentRootActor,meta_protocol::root_genesis::RootGenesisCommitment,GroupDescriptor,Vec<u8>),ReadFailure>>{
- let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
- let Some(raw)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("root group current genesis marker missing")};
- let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
- if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
- let Some(raw)=view.read(Family::State,&root_directory_model::group_key(selected.generation,group).map_err(err)?).map_err(err)?else{return inner.corrupt("root group current descriptor missing")};
- let(revision,descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;
- if revision>applied.index||descriptor.group_id!=group||descriptor.cluster_incarnation!=cluster{return inner.corrupt("root group current descriptor identity mismatch")}
- Ok(Ok((actor,marker,descriptor,raw)))
+fn selected_root(
+    inner: &Inner, view: &ReadView<'_>, selected: &Selected, cluster: &[u8], group: &[u8],
+    applied: PersistedLogId, observed: InstantValue, route: &MetaScopeRoute, certificate: [u8; 32],
+) -> io::Result<Result<RootActorSelection, ReadFailure>> {
+    let root = match select_root_actor(
+        inner, view, selected, cluster, group, applied, observed, route, certificate,
+        RootActorRole::Administrator,
+    )? {
+        Ok(root) => root,
+        Err(e) => return Ok(Err(e)),
+    };
+    if root.marker.retention_released.as_ref().is_none_or(|r| !r.released_at.at_or_before(applied)) {
+        return Ok(Err(ReadFailure::Unavailable));
+    }
+    Ok(Ok(root))
 }
 fn selected_witness(inner:&Inner,view:&ReadView<'_>,selected:&Selected,group:&[u8],applied:PersistedLogId)->io::Result<Option<GroupProvisionWitness>>{
  let g=selected.generation;let raw=view.read(Family::State,&group_provision_key(g,group).map_err(err)?).map_err(err)?;
@@ -121,7 +127,7 @@ fn selected_receipt(
 pub(crate) enum PreparedRootGroup{Known(RootGroupReceipt),New{activation:u64,observed:InstantValue,proof:ArchiveAdmissionEvidence}}
 pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PreparedRootGroup,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let(actor,marker,descriptor,root_raw)=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let RootActorSelection{actor,marker,membership,descriptor_raw:root_raw}=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if intent.administrator_certificate!=certificate||intent.administrator_revision!=actor.enrollment_revision||intent.group_id()==group{return Ok(Err(ReadFailure::PermissionDenied))}
   let(archive,limits)=archive_cut(inner,view,selected,applied)?;
   let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&intent.operation_id).map_err(err)?;
@@ -132,12 +138,12 @@ pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGro
   let witness=selected_witness(inner,view,selected,intent.group_id(),applied)?;
   let provider=inner.crypto_provider()?;
   let valid=match(&intent.action,witness){
-   (RootGroupAction::Provision(signed),None)=>signed.verify(marker.operator_signer_sha256,provider).is_ok()&&signed.manifest.require_current_root(&route,descriptor.membership_log_id,&root_raw,observed).is_ok()&&signed.manifest.expected_membership(inner.entry_limits.membership).is_ok(),
+   (RootGroupAction::Provision(signed),None)=>signed.verify(marker.operator_signer_sha256,provider).is_ok()&&signed.manifest.require_current_root(&route,membership,&root_raw,observed).is_ok()&&signed.manifest.expected_membership(inner.entry_limits.membership).is_ok(),
    (RootGroupAction::Refresh{authorization,..},Some(GroupProvisionWitness::Pending(p)))=>{
        authorization.verify(marker.operator_signer_sha256,provider).is_ok()
-           && p.require_refresh(authorization,&route,descriptor.membership_log_id,&root_raw,observed).is_ok()
+           && p.require_refresh(authorization,&route,membership,&root_raw,observed).is_ok()
    },
-   (RootGroupAction::Activate{proof,..},Some(GroupProvisionWitness::Pending(p)))=>p.require_current_root(&route,descriptor.membership_log_id,&root_raw,observed).is_ok()&&proof.require(&p).is_ok(),
+   (RootGroupAction::Activate{proof,..},Some(GroupProvisionWitness::Pending(p)))=>p.require_current_root(&route,membership,&root_raw,observed).is_ok()&&proof.require(&p).is_ok(),
    _=>false};
   if !valid{return Ok(Err(ReadFailure::PermissionDenied))}
   let bound=meta_protocol::group_provision_model::root_group_command_required_bytes(limits.max_receipt_payload,limits.max_leaf_bytes).map_err(err)?;
@@ -148,7 +154,7 @@ pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGro
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum RootGroupStatus{Receipt(RootGroupReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
 pub(crate) async fn resolve(root:&ActualRaft,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootGroupStatus,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let(actor,_,_,_)=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let RootActorSelection{actor,..}=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if intent.administrator_certificate!=certificate||intent.administrator_revision!=actor.enrollment_revision||intent.group_id()==group{return Ok(Err(ReadFailure::PermissionDenied))}
   let(archive,limits)=archive_cut(inner,view,selected,applied)?;let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&intent.operation_id).map_err(err)?;
   let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if archive.count==0{RootGroupStatus::KnownMissing{applied}}else{RootGroupStatus::Unavailable}))};

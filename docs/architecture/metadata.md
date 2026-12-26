@@ -70,7 +70,10 @@ Root group administration uses a single signed intent for provisioning or
 refresh and exact receipt resolution. The host owns file and TLS handling.
 The Rust group client and service map the three existing RPCs to the
 protocol model. The Raft owner verifies the current administrator and
-selected root view before admitting an operation. Refresh checks bind both
+selected root view before admitting an operation. A single ReadIndex
+selection retains the verified genesis marker, membership and the original
+descriptor bytes including their committed revision. The same selection
+checks that retention was released within the applied log. Refresh checks bind both
 the original manifest and the previous authorization at admission and
 again on apply. A known receipt must match the operation, creation position
 and signed commitment. Current group status is a separate linearizable read.

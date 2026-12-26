@@ -4,7 +4,7 @@
 //! rechecks the exact original root actor/role/process and current route.
 use super::{
     apply_core::{Inner, Selected},
-    authority_read::{decode_group, decode_scope, exact_membership, require_ready_root},
+    authority_read::{group_record, decode_scope, exact_membership, require_ready_root},
     read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
     read_deadline::ReadDeadline,
 };
@@ -51,12 +51,39 @@ pub(super) fn load_root_actor(
     certificate: [u8; 32],
     role: RootActorRole,
 ) -> io::Result<Result<CurrentRootActor, ReadFailure>> {
+    Ok(select_root_actor(
+        inner, view, selected, cluster, group, applied, observed, route, certificate, role,
+    )?.map(|selection| selection.actor))
+}
+
+/// Authentication and its supporting records belong to the same pinned
+/// view. Ordinary actor reads release the record bytes before publication.
+pub(super) struct RootActorSelection {
+    pub(super) actor: CurrentRootActor,
+    pub(super) marker: meta_protocol::root_genesis::RootGenesisCommitment,
+    pub(super) membership: PersistedLogId,
+    pub(super) descriptor_raw: Vec<u8>,
+}
+
+pub(super) fn select_root_actor(
+    inner: &Inner,
+    view: &ReadView<'_>,
+    selected: &Selected,
+    cluster: &[u8],
+    group: &[u8],
+    applied: PersistedLogId,
+    observed: InstantValue,
+    route: &MetaScopeRoute,
+    certificate: [u8; 32],
+    role: RootActorRole,
+) -> io::Result<Result<RootActorSelection, ReadFailure>> {
     if certificate == [0; 32] {
         return Ok(Err(ReadFailure::PermissionDenied));
     }
-    if let Err(e) = require_ready_root(inner, view, selected, applied)? {
-        return Ok(Err(e));
-    }
+    let marker = match require_ready_root(inner, view, selected, applied)? {
+        Ok(marker) => marker,
+        Err(e) => return Ok(Err(e)),
+    };
     let Some(directory) = decode_scope(
         inner,
         view,
@@ -80,7 +107,9 @@ pub(super) fn load_root_actor(
         Ok(activation) => activation,
         Err(denied) => return Ok(Err(denied)),
     };
-    let Some(descriptor) = decode_group(inner, view, selected, group, cluster, applied)? else {
+    let Some((descriptor, descriptor_raw)) =
+        group_record(inner, view, selected, group, cluster, applied)?
+    else {
         return Ok(Err(ReadFailure::Unavailable));
     };
     if let Err(e) = exact_membership(selected, &descriptor, cluster, group, applied) {
@@ -127,7 +156,7 @@ pub(super) fn load_root_actor(
     {
         return Ok(Err(ReadFailure::PermissionDenied));
     }
-    Ok(Ok(CurrentRootActor {
+    let actor = CurrentRootActor {
         route: route.clone(),
         activation_version,
         enrollment,
@@ -136,6 +165,12 @@ pub(super) fn load_root_actor(
         permanent_process_sha256: Sha256::digest(&process_raw).into(),
         applied,
         observed,
+    };
+    Ok(Ok(RootActorSelection {
+        actor,
+        marker,
+        membership: descriptor.membership_log_id,
+        descriptor_raw,
     }))
 }
 pub(super) fn archive_cut(
