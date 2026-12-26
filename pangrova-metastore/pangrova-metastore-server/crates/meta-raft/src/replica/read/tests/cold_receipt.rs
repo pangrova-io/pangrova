@@ -644,13 +644,15 @@ fn boxed(first_retirement: bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + 
 #[inline(never)]
 async fn body(first_retirement: bool) {
     let wall = now().unwrap();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "pangrova-cold-admission-{}-{}",
+        "pangrova-cold-admission-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     private(&path);
     let root_dir = Root(std::fs::canonicalize(path).unwrap());

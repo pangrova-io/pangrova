@@ -1068,13 +1068,15 @@ async fn actual_three_replica_readindex_same_state_and_partition() {
 async fn readindex_case() {
     eprintln!("actual ReadIndex fixture entered");
     let t = now().unwrap();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "pangrova-readindex-{}-{}",
+        "pangrova-readindex-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     private(&path);
     let root = Root(std::fs::canonicalize(path).unwrap());
@@ -1516,13 +1518,15 @@ async fn receipt_reserve_case() {
     use sha2::{Digest, Sha256};
     let sha = |b: &[u8]| <[u8; 32]>::from(Sha256::digest(b));
     let wall = now().unwrap();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "pangrova-receipt-reserve-{}-{}",
+        "pangrova-receipt-reserve-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     private(&path);
     let root = Root(std::fs::canonicalize(path).unwrap());

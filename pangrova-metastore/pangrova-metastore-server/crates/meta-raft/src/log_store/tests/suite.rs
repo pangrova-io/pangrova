@@ -50,13 +50,15 @@ fn private_directory(path: &PathBuf) -> io::Result<()> {
 pub struct SuiteDirectory(PathBuf);
 impl SuiteDirectory {
     fn fresh() -> io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = fs::canonicalize(std::env::temp_dir())?.join(format!(
-            "pangrova-official-storage-{}-{}",
+            "pangrova-official-storage-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(ioerr)?
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         private_directory(&root)?;
         Ok(Self(root))
