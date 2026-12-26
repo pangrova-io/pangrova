@@ -1,16 +1,16 @@
 //! The root activation collector starts only after committed readiness.
 //! It uses the same provider, local enrollment and trusted clock as root recovery.
 use super::{absolute_after, fail, report_held, RunningHost, Tls};
-use crate::root_provider_assembly::RootProviderAssembly;
+use super::provider::RootProviderAssembly;
 use meta_protocol::{
-    command_model::TypedResponse,
-    group_provision_model::{
+    command::TypedResponse,
+    group::provision::{
         GroupActivationProof, RootGroupAction, RootGroupIntent, RootGroupOutcome,
     },
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, RunningGroup},
-    state_machine::read_deadline::ReadDeadline,
+    state_machine::read::deadline::ReadDeadline,
 };
 use meta_service::peer::bootstrap::GroupBootstrapClient;
 use rustls::{crypto::CryptoProvider, RootCertStore};

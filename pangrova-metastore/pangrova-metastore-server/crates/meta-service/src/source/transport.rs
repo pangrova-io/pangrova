@@ -1,5 +1,5 @@
 //! Apply each exact method's request and reply bounds before entering the service.
-use meta_protocol::{rpc as wire, source_publication_model::MAX_SOURCE_COMMAND_BYTES};
+use meta_protocol::{rpc as wire, source::publication::MAX_SOURCE_COMMAND_BYTES};
 use std::sync::Arc;
 pub const MAX_CATALOG_ACL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_REGISTER_ORIGINAL_TASK_BYTES: usize =
@@ -30,7 +30,7 @@ const CATALOG_ACL_READ_PATH: &str =
 const MANAGED_ICEBERG_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadManagedIcebergCatalog";
 pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
-    meta_protocol::managed_iceberg_catalog::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
+    meta_protocol::managed::iceberg::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
 const REGISTER_TASK_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES: usize = 16 * 1024;

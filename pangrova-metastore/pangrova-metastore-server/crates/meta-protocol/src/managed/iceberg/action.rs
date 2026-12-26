@@ -1,0 +1,245 @@
+//! Typed operations share catalog name and revision checks with stored records.
+use super::{
+    binding::{append_location, checked_format, read_location, require_advance, uuid_bytes},
+    catalog::{append_name, read_name, revision},
+    namespace::{append_properties, append_removals, read_properties, read_removals},
+};
+use crate::storage::{CodecError, Cursor};
+
+/// Raw user-visible catalog action. The server validates target state and
+/// authorization; this value alone is never an authority grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedIcebergCatalogAction {
+    CreateNamespace {
+        namespace: String,
+        properties: Vec<(String, String)>,
+    },
+    AlterNamespace {
+        namespace: String,
+        expected_revision: u64,
+        updates: Vec<(String, String)>,
+        removals: Vec<String>,
+    },
+    DropNamespace {
+        namespace: String,
+        expected_revision: u64,
+    },
+    CreateTable {
+        namespace: String,
+        table: String,
+        table_uuid: [u8; 16],
+        location: String,
+        metadata_location: String,
+        format_version: u8,
+    },
+    CommitTable {
+        namespace: String,
+        table: String,
+        table_uuid: [u8; 16],
+        expected_head_revision: u64,
+        expected_metadata_location: String,
+        format_version: u8,
+        next_metadata_location: String,
+    },
+    RenameTable {
+        namespace: String,
+        table: String,
+        expected_head_revision: u64,
+        expected_metadata_location: String,
+        new_namespace: String,
+        new_table: String,
+    },
+    DropTable {
+        namespace: String,
+        table: String,
+        expected_head_revision: u64,
+        expected_metadata_location: String,
+    },
+}
+
+impl ManagedIcebergCatalogAction {
+    pub fn tag(&self) -> u8 {
+        match self {
+            Self::CreateNamespace { .. } => 1,
+            Self::AlterNamespace { .. } => 2,
+            Self::DropNamespace { .. } => 3,
+            Self::CreateTable { .. } => 4,
+            Self::CommitTable { .. } => 5,
+            Self::RenameTable { .. } => 6,
+            Self::DropTable { .. } => 7,
+        }
+    }
+
+    pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        out.push(self.tag());
+        match self {
+            Self::CreateNamespace {
+                namespace,
+                properties: entries,
+            } => {
+                append_name(out, namespace)?;
+                append_properties(out, entries)?;
+            }
+            Self::AlterNamespace {
+                namespace,
+                expected_revision,
+                updates,
+                removals,
+            } => {
+                append_name(out, namespace)?;
+                out.extend(revision(*expected_revision)?.to_be_bytes());
+                append_properties(out, updates)?;
+                append_removals(out, removals)?;
+            }
+            Self::DropNamespace {
+                namespace,
+                expected_revision,
+            } => {
+                append_name(out, namespace)?;
+                out.extend(revision(*expected_revision)?.to_be_bytes());
+            }
+            Self::CreateTable {
+                namespace,
+                table,
+                table_uuid,
+                location: root,
+                metadata_location,
+                format_version,
+            } => {
+                append_name(out, namespace)?;
+                append_name(out, table)?;
+                out.extend(uuid_bytes(*table_uuid)?);
+                append_location(out, root)?;
+                append_location(out, metadata_location)?;
+                out.push(checked_format(*format_version)?);
+            }
+            Self::CommitTable {
+                namespace,
+                table,
+                table_uuid,
+                expected_head_revision,
+                expected_metadata_location,
+                format_version,
+                next_metadata_location,
+            } => {
+                append_name(out, namespace)?;
+                append_name(out, table)?;
+                out.extend(uuid_bytes(*table_uuid)?);
+                out.extend(revision(*expected_head_revision)?.to_be_bytes());
+                append_location(out, expected_metadata_location)?;
+                out.push(checked_format(*format_version)?);
+                append_location(out, next_metadata_location)?;
+                require_advance(expected_metadata_location, next_metadata_location)?;
+            }
+            Self::RenameTable {
+                namespace,
+                table,
+                expected_head_revision,
+                expected_metadata_location,
+                new_namespace,
+                new_table,
+            } => {
+                append_name(out, namespace)?;
+                append_name(out, table)?;
+                out.extend(revision(*expected_head_revision)?.to_be_bytes());
+                append_location(out, expected_metadata_location)?;
+                append_name(out, new_namespace)?;
+                append_name(out, new_table)?;
+                if new_namespace == namespace && new_table == table {
+                    return Err(CodecError::Inconsistent);
+                }
+            }
+            Self::DropTable {
+                namespace,
+                table,
+                expected_head_revision,
+                expected_metadata_location,
+            } => {
+                append_name(out, namespace)?;
+                append_name(out, table)?;
+                out.extend(revision(*expected_head_revision)?.to_be_bytes());
+                append_location(out, expected_metadata_location)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let action = match r.u8()? {
+            1 => Self::CreateNamespace {
+                namespace: read_name(r)?,
+                properties: read_properties(r)?,
+            },
+            2 => {
+                let namespace = read_name(r)?;
+                let expected_revision = r.u64()?;
+                let updates = read_properties(r)?;
+                let removals = read_removals(r)?;
+                Self::AlterNamespace {
+                    namespace,
+                    expected_revision,
+                    updates,
+                    removals,
+                }
+            }
+            3 => Self::DropNamespace {
+                namespace: read_name(r)?,
+                expected_revision: r.u64()?,
+            },
+            4 => {
+                let namespace = read_name(r)?;
+                let table = read_name(r)?;
+                let table_uuid: [u8; 16] =
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+                let root = read_location(r)?;
+                let metadata_location = read_location(r)?;
+                let format_version = r.u8()?;
+                Self::CreateTable {
+                    namespace,
+                    table,
+                    table_uuid,
+                    location: root,
+                    metadata_location,
+                    format_version,
+                }
+            }
+            5 => {
+                let namespace = read_name(r)?;
+                let table = read_name(r)?;
+                let table_uuid: [u8; 16] =
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+                let expected_head_revision = r.u64()?;
+                let expected_metadata_location = read_location(r)?;
+                let format_version = r.u8()?;
+                let next_metadata_location = read_location(r)?;
+                Self::CommitTable {
+                    namespace,
+                    table,
+                    table_uuid,
+                    expected_head_revision,
+                    expected_metadata_location,
+                    format_version,
+                    next_metadata_location,
+                }
+            }
+            6 => Self::RenameTable {
+                namespace: read_name(r)?,
+                table: read_name(r)?,
+                expected_head_revision: r.u64()?,
+                expected_metadata_location: read_location(r)?,
+                new_namespace: read_name(r)?,
+                new_table: read_name(r)?,
+            },
+            7 => Self::DropTable {
+                namespace: read_name(r)?,
+                table: read_name(r)?,
+                expected_head_revision: r.u64()?,
+                expected_metadata_location: read_location(r)?,
+            },
+            _ => return Err(CodecError::Kind),
+        };
+        // Round-trip canonicalizes sorted property/removal sets and checks bounds.
+        action.append(&mut Vec::new())?;
+        Ok(action)
+    }
+}

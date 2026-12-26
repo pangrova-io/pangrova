@@ -1,0 +1,18 @@
+//! Window selection and transitions use the same rejection and storage semantics.
+use meta_protocol::task::window::TaskWindowRejection;
+use std::io;
+
+mod apply;
+mod attempt;
+mod custody;
+mod selection;
+mod transition;
+
+pub(crate) use apply::stage;
+pub use selection::read_window;
+
+// Invalid selected state aborts apply. A rejected operation returns a typed result.
+type Plan<T> = io::Result<Result<T, TaskWindowRejection>>;
+
+#[cfg(test)]
+mod tests;

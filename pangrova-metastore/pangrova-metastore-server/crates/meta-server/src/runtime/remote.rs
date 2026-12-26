@@ -2,21 +2,21 @@
 //! Readiness requires a fresh qualified root cut and local durable evidence.
 use super::{
     absolute_after, end_after, fail,
-    placement::{expected_membership, require_placement},
     remaining, startup_error, trust, HostMonitor, RunningHost, Tls,
 };
 use crate::{
-    bootstrap_input::PendingTargetBootstrapInput,
+    authority::{expected_membership, require_placement},
+    bootstrap::PendingTargetBootstrapInput,
     config::{ValidatedGroup, ValidatedHost},
-    remote_root_authority::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
+    authority::remote::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
 };
 use meta_protocol::{
-    command_model::TypedResponse, state_model::GroupPlacementIdentity,
-    storage_model::PersistedLogId,
+    command::TypedResponse, state::GroupPlacementIdentity,
+    storage::PersistedLogId,
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, PreparedGroup, RunningGroup},
-    state_machine::{read_deadline::ReadDeadline, LocalRootRecoveryIdentity},
+    state_machine::{read::deadline::ReadDeadline, LocalRootRecoveryIdentity},
 };
 use meta_service::peer::{directory::RemoteDirectoryClient, service::PeerService};
 use rustls::crypto::CryptoProvider;
@@ -56,7 +56,7 @@ impl meta_raft::state_machine::SnapshotInstallAuthority for RemoteNoArchiveAutho
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::peer::VerifiedPeer,
-        _: &meta_protocol::snapshot_model::SnapshotManifest,
+        _: &meta_protocol::snapshot::SnapshotManifest,
         _: ReadDeadline,
     ) -> io::Result<Box<dyn meta_raft::state_machine::SnapshotArchiveSession>> {
         Err(remote_no_archive())
@@ -67,7 +67,7 @@ impl meta_raft::state_machine::RootRecoveryAuthority for RemoteNoArchiveAuthorit
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::peer::VerifiedPeer,
-        _: &meta_protocol::snapshot_model::SnapshotManifest,
+        _: &meta_protocol::snapshot::SnapshotManifest,
         _: ReadDeadline,
     ) -> io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>> {
         Err(remote_no_archive())
@@ -76,7 +76,7 @@ impl meta_raft::state_machine::RootRecoveryAuthority for RemoteNoArchiveAuthorit
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::state_machine::LocalRootRecoveryIdentity,
-        _: &meta_protocol::group_recovery_floor::GroupRecoveryFloor,
+        _: &meta_protocol::group::floor::GroupRecoveryFloor,
         _: ReadDeadline,
     ) -> io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>> {
         Err(remote_no_archive())
@@ -409,7 +409,7 @@ impl PendingTargetHost {
             // window and the ordinary five-second observation limit.
             let now = self.clock.now()?;
             let millis = deadline.remaining_monotonic().as_millis().min(5000);
-            let cap = meta_protocol::state_model::plus_millis(now, millis as i64)
+            let cap = meta_protocol::state::plus_millis(now, millis as i64)
                 .map_err(|_| activation_timeout())?;
             let read = deadline
                 .shorten_recovery_to(now, cap)
@@ -760,5 +760,4 @@ pub async fn start_pending_target(
 }
 
 #[cfg(test)]
-#[path = "remote_authority_tests.rs"]
 mod tests;

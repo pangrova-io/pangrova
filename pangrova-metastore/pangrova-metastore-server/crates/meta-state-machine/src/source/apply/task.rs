@@ -4,7 +4,7 @@ impl Transition<'_> {
     pub(super) fn task(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &meta_protocol::source_task_model::SourceTaskIntent,
+        i: &meta_protocol::source::task::SourceTaskIntent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let route = &self.cmd.route;
@@ -14,7 +14,7 @@ impl Transition<'_> {
         let clock = self.cmd.observed_at;
         let provider = self.provider;
         Ok({
-            use meta_protocol::source_task_model::{
+            use meta_protocol::source::task::{
                 CurrentSourceTask, CurrentTaskCommand, CurrentTaskRegistration, SourceTaskAction,
                 TaskFrameRole,
             };
@@ -56,7 +56,7 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             };
             let Some(SourceCell::Head(head)) = selected
-                .source(source_publication_model::source_head_key(g, lance).map_err(err)?)?
+                .source(published::source_head_key(g, lance).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -91,7 +91,7 @@ impl Transition<'_> {
                     return Err(PlanError::Denied);
                 };
                 let existing_plan = match selected.source(
-                    source_publication_model::original_task_plan_key(g, &p.execution)
+                    published::original_task_plan_key(g, &p.execution)
                         .map_err(err)?,
                 )? {
                     None => None,
@@ -99,7 +99,7 @@ impl Transition<'_> {
                     _ => return Err(err("source original task plan wrong kind").into()),
                 };
                 let existing_task = match selected.source(
-                    source_publication_model::original_task_key(
+                    published::original_task_key(
                         g,
                         &p.execution,
                         &registered.task_id,
@@ -111,7 +111,7 @@ impl Transition<'_> {
                     _ => return Err(err("original source issued task wrong kind").into()),
                 };
                 let existing_partition = match selected.source(
-                    source_publication_model::original_task_partition_key(
+                    published::original_task_partition_key(
                         g,
                         &p.execution,
                         registered.stage,
@@ -125,7 +125,7 @@ impl Transition<'_> {
                 };
                 let logical_role = TaskFrameRole::Logical;
                 let logical_frame = match selected.source(
-                    source_publication_model::original_task_frame_key(
+                    published::original_task_frame_key(
                         g,
                         &p.execution,
                         &logical_role,
@@ -142,7 +142,7 @@ impl Transition<'_> {
                     task: registered.task_id.clone(),
                 };
                 let request_frame = match selected.source(
-                    source_publication_model::original_task_frame_key(
+                    published::original_task_frame_key(
                         g,
                         &p.execution,
                         &request_role,
@@ -154,7 +154,7 @@ impl Transition<'_> {
                     _ => return Err(err("original task immutable frame wrong kind").into()),
                 };
                 let journal = match selected.source(
-                    source_publication_model::original_journal_key(g, &p.execution).map_err(err)?,
+                    published::original_journal_key(g, &p.execution).map_err(err)?,
                 )? {
                     None => None,
                     Some(SourceCell::Journal(v)) => Some(v),
@@ -197,7 +197,7 @@ impl Transition<'_> {
                 }
             } else {
                 let plan = match selected.source(
-                    source_publication_model::original_task_plan_key(g, &p.execution)
+                    published::original_task_plan_key(g, &p.execution)
                         .map_err(err)?,
                 )? {
                     None => None,
@@ -205,7 +205,7 @@ impl Transition<'_> {
                     _ => return Err(err("source original task plan wrong kind").into()),
                 };
                 let journal = match selected.source(
-                    source_publication_model::original_journal_key(g, &p.execution).map_err(err)?,
+                    published::original_journal_key(g, &p.execution).map_err(err)?,
                 )? {
                     None => None,
                     Some(SourceCell::Journal(journal)) => Some(journal),
@@ -218,7 +218,7 @@ impl Transition<'_> {
                     SourceTaskAction::FreezePlan => {}
                     SourceTaskAction::Issue { task: t } => {
                         task = match selected.source(
-                            source_publication_model::original_task_key(
+                            published::original_task_key(
                                 g,
                                 &p.execution,
                                 &t.task_id,
@@ -230,7 +230,7 @@ impl Transition<'_> {
                             _ => return Err(err("original source issued task wrong kind").into()),
                         };
                         partition = match selected.source(
-                            source_publication_model::original_task_partition_key(
+                            published::original_task_partition_key(
                                 g,
                                 &p.execution,
                                 t.stage,
@@ -249,14 +249,14 @@ impl Transition<'_> {
                     }
                     SourceTaskAction::Finish { task_id, .. } => {
                         let Some(SourceCell::Task(t)) = selected.source(
-                            source_publication_model::original_task_key(g, &p.execution, task_id)
+                            published::original_task_key(g, &p.execution, task_id)
                                 .map_err(err)?,
                         )?
                         else {
                             return Err(PlanError::Denied);
                         };
                         let Some(SourceCell::TaskPartition(index)) = selected.source(
-                            source_publication_model::original_task_partition_key(
+                            published::original_task_partition_key(
                                 g,
                                 &p.execution,
                                 t.stage,
@@ -275,7 +275,7 @@ impl Transition<'_> {
                     SourceTaskAction::Elect { .. } => {
                         for &(stage, partition_id) in &p.partitions {
                             let Some(SourceCell::TaskPartition(index)) = selected.source(
-                                source_publication_model::original_task_partition_key(
+                                published::original_task_partition_key(
                                     g,
                                     &p.execution,
                                     stage,
@@ -287,7 +287,7 @@ impl Transition<'_> {
                                 return Err(PlanError::Denied);
                             };
                             let Some(SourceCell::Task(t)) = selected.source(
-                                source_publication_model::original_task_key(
+                                published::original_task_key(
                                     g,
                                     &p.execution,
                                     &index.task_id,
@@ -334,7 +334,7 @@ impl Transition<'_> {
                 };
                 let frame = if let Some(role) = &frame_role {
                     match selected.source(
-                        source_publication_model::original_task_frame_key(g, &p.execution, role)
+                        published::original_task_frame_key(g, &p.execution, role)
                             .map_err(err)?,
                     )? {
                         None => None,
@@ -387,7 +387,7 @@ impl Transition<'_> {
     pub(super) fn task_frame(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &meta_protocol::source_task_model::SourceTaskFrameIntent,
+        i: &meta_protocol::source::task::SourceTaskFrameIntent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let route = &self.cmd.route;
@@ -397,7 +397,7 @@ impl Transition<'_> {
         let clock = self.cmd.observed_at;
         let provider = self.provider;
         Ok({
-            use meta_protocol::source_task_model::CurrentTaskFrame;
+            use meta_protocol::source::task::CurrentTaskFrame;
             let p = &i.owner;
             let Ok(lance) = p.source.lance() else {
                 return Err(PlanError::Denied);
@@ -436,7 +436,7 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             };
             let Some(SourceCell::Head(head)) = selected
-                .source(source_publication_model::source_head_key(g, lance).map_err(err)?)?
+                .source(published::source_head_key(g, lance).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -463,21 +463,21 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             };
             let plan = match selected.source(
-                source_publication_model::original_task_plan_key(g, &p.execution).map_err(err)?,
+                published::original_task_plan_key(g, &p.execution).map_err(err)?,
             )? {
                 None => None,
                 Some(SourceCell::TaskPlan(plan)) => Some(plan),
                 _ => return Err(err("source original task plan wrong kind").into()),
             };
             let journal = match selected.source(
-                source_publication_model::original_journal_key(g, &p.execution).map_err(err)?,
+                published::original_journal_key(g, &p.execution).map_err(err)?,
             )? {
                 None => None,
                 Some(SourceCell::Journal(journal)) => Some(journal),
                 _ => return Err(err("source original elected journal wrong kind").into()),
             };
             let frame = match selected.source(
-                source_publication_model::original_task_frame_key(g, &p.execution, &i.role)
+                published::original_task_frame_key(g, &p.execution, &i.role)
                     .map_err(err)?,
             )? {
                 None => None,
@@ -487,7 +487,7 @@ impl Transition<'_> {
             let (mut partition, mut task) = (None, None);
             if let Some((stage, partition_id, task_id)) = i.role.task() {
                 partition = match selected.source(
-                    source_publication_model::original_task_partition_key(
+                    published::original_task_partition_key(
                         g,
                         &p.execution,
                         stage,
@@ -500,7 +500,7 @@ impl Transition<'_> {
                     _ => return Err(err("original source task partition wrong kind").into()),
                 };
                 task = match selected.source(
-                    source_publication_model::original_task_key(g, &p.execution, task_id)
+                    published::original_task_key(g, &p.execution, task_id)
                         .map_err(err)?,
                 )? {
                     None => None,
@@ -508,7 +508,7 @@ impl Transition<'_> {
                     _ => return Err(err("original source issued task wrong kind").into()),
                 };
             }
-            let current = meta_protocol::source_task_model::CurrentSourceTask {
+            let current = meta_protocol::source::task::CurrentSourceTask {
                 head: &head,
                 route: route,
                 execution_route: &execution_route,

@@ -3,9 +3,9 @@ use super::codec::{failure, receipt, rejected, unavailable};
 use super::transport::MAX_REGISTER_ORIGINAL_TASK_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time};
-use meta_protocol::command_model::TypedResponse;
+use meta_protocol::command::TypedResponse;
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::state_machine::ReadFailure;
 use sha2::{Digest, Sha256};
 use tonic::{Response, Status};
@@ -21,8 +21,8 @@ pub(super) fn registration_operation_id(
 }
 fn task_frame_reference(
     w: wire::OriginalTaskFrameReference,
-) -> Result<meta_protocol::immutable_root_ref::ImmutableObjectRef, Status> {
-    use meta_protocol::immutable_root_ref::{ImmutableObjectRef, ObjectProvider};
+) -> Result<meta_protocol::object::ImmutableObjectRef, Status> {
+    use meta_protocol::object::{ImmutableObjectRef, ObjectProvider};
     let provider = match w.provider {
         1 => ObjectProvider::S3,
         2 => ObjectProvider::Oss,
@@ -31,7 +31,7 @@ fn task_frame_reference(
     if w.scope_sha256.len() != 32
         || w.content_sha256.len() != 32
         || w.size_bytes == 0
-        || w.size_bytes > meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES
+        || w.size_bytes > meta_protocol::source::input::MAX_INPUT_FRAME_BYTES
     {
         return Err(invalid("original task frame reference bound"));
     }
@@ -53,7 +53,7 @@ fn task_frame_reference(
         content_sha256: content,
     };
     reference
-        .validate(meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES)
+        .validate(meta_protocol::source::input::MAX_INPUT_FRAME_BYTES)
         .map_err(|_| invalid("original task frame reference"))?;
     Ok(reference)
 }
@@ -67,7 +67,7 @@ pub(super) async fn register(
         original_v2::pangrova::protocol::v2::{
             TaskAdmissionSealRequest, TaskRequest, WriteOutputBinding,
         },
-        source_task_model::OriginalTaskSelectionRequest,
+        source::task::OriginalTaskSelectionRequest,
     };
     use prost::Message;
     use wire::source_authority_mutation_response::Result as R;
@@ -91,7 +91,7 @@ pub(super) async fn register(
     {
         return Err(invalid("original task selection selector"));
     }
-    let max_frame = meta_protocol::source_input_frame::MAX_INPUT_FRAME_BYTES;
+    let max_frame = meta_protocol::source::input::MAX_INPUT_FRAME_BYTES;
     if w.task_request.is_empty()
         || w.task_request.len() as u64 > max_frame
         || w.admission_seal.is_empty()

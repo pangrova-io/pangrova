@@ -4,30 +4,30 @@ use super::transport::MAX_CATALOG_ACL_RESPONSE_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::state_machine::ReadFailure;
 use tonic::{Response, Status};
 
-fn catalog_type_name(v: meta_protocol::source_catalog_model::CatalogType) -> &'static str {
+fn catalog_type_name(v: meta_protocol::source::catalog::CatalogType) -> &'static str {
     match v {
-        meta_protocol::source_catalog_model::CatalogType::Internal => "INTERNAL",
-        meta_protocol::source_catalog_model::CatalogType::Connector => "CONNECTOR",
-        meta_protocol::source_catalog_model::CatalogType::Federation => "FEDERATION",
+        meta_protocol::source::catalog::CatalogType::Internal => "INTERNAL",
+        meta_protocol::source::catalog::CatalogType::Connector => "CONNECTOR",
+        meta_protocol::source::catalog::CatalogType::Federation => "FEDERATION",
     }
 }
-fn catalog_state_name(v: meta_protocol::source_catalog_model::CatalogState) -> &'static str {
+fn catalog_state_name(v: meta_protocol::source::catalog::CatalogState) -> &'static str {
     match v {
-        meta_protocol::source_catalog_model::CatalogState::Creating => "CREATING",
-        meta_protocol::source_catalog_model::CatalogState::Active => "ACTIVE",
-        meta_protocol::source_catalog_model::CatalogState::Degraded => "DEGRADED",
-        meta_protocol::source_catalog_model::CatalogState::Suspended => "SUSPENDED",
-        meta_protocol::source_catalog_model::CatalogState::Dropping => "DROPPING",
+        meta_protocol::source::catalog::CatalogState::Creating => "CREATING",
+        meta_protocol::source::catalog::CatalogState::Active => "ACTIVE",
+        meta_protocol::source::catalog::CatalogState::Degraded => "DEGRADED",
+        meta_protocol::source::catalog::CatalogState::Suspended => "SUSPENDED",
+        meta_protocol::source::catalog::CatalogState::Dropping => "DROPPING",
     }
 }
-fn deployment_use_name(v: meta_protocol::source_catalog_model::DeploymentUse) -> &'static str {
+fn deployment_use_name(v: meta_protocol::source::catalog::DeploymentUse) -> &'static str {
     match v {
-        meta_protocol::source_catalog_model::DeploymentUse::Serving => "SERVING",
-        meta_protocol::source_catalog_model::DeploymentUse::PrivateRetainedMetadata => {
+        meta_protocol::source::catalog::DeploymentUse::Serving => "SERVING",
+        meta_protocol::source::catalog::DeploymentUse::PrivateRetainedMetadata => {
             "PRIVATE_RETAINED_METADATA"
         }
     }

@@ -156,7 +156,7 @@ pub fn flush_diagnostics() {
 }
 
 fn public_group(group: &str) -> Option<&str> {
-    crate::config_model::hex(group).ok().map(|_| group)
+    crate::config::input::hex(group).ok().map(|_| group)
 }
 
 pub fn emit(
@@ -210,7 +210,7 @@ pub(crate) fn report_metrics(
         return;
     };
     output.sample(|| {
-        let selected = crate::config_model::hex(group_hex).ok();
+        let selected = crate::config::input::hex(group_hex).ok();
         let mut live = 0usize;
         let mut leaders = 0usize;
         let mut without_leader = 0usize;

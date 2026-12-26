@@ -8,11 +8,11 @@ use crate::{
     transport::tls::certificate,
 };
 use meta_protocol::{
-    command_model::InstantValue, receipt::archive::transfer::ProviderIdentity, rpc as wire,
+    command::InstantValue, receipt::archive::transfer::ProviderIdentity, rpc as wire,
 };
 use meta_raft::{
     node::{BackupAuthorityClaim, BackupAuthorityObservation, BackupRangeSelection, RunningGroup},
-    state_machine::{read_deadline::ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock},
+    state_machine::{read::deadline::ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;

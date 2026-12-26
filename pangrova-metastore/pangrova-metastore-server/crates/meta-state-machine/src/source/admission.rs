@@ -7,13 +7,13 @@ use super::*;
 pub fn qualify_source_transport(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     intent: &SourceIntent,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<bool> {
     let mut selected = Selected {
@@ -47,8 +47,8 @@ pub fn qualify_source_transport(
         fence: i64,
         cert: [u8; 32],
         rev: u64,
-    ) -> source_publication_model::DdlExecutionOwner {
-        source_publication_model::DdlExecutionOwner {
+    ) -> published::DdlExecutionOwner {
+        published::DdlExecutionOwner {
             execution_id: execution.into(),
             owner_id: id.into(),
             owner_incarnation: inc.into(),
@@ -59,11 +59,11 @@ pub fn qualify_source_transport(
     }
     fn require_write(
         s: &mut Selected<'_, '_>,
-        source: &source_publication_model::SourceIdentity,
+        source: &published::SourceIdentity,
         principal: &str,
-        owner: &source_publication_model::DdlExecutionOwner,
+        owner: &published::DdlExecutionOwner,
         target: &MetaScopeRoute,
-        now: meta_protocol::command_model::InstantValue,
+        now: meta_protocol::command::InstantValue,
     ) -> io::Result<bool> {
         if s.ddl_owner(owner, target, now)?.is_none() {
             return Ok(false);
@@ -96,7 +96,7 @@ pub fn qualify_source_transport(
             return Ok(false);
         }
         let Some(SourceCell::Head(h)) = s.source(
-            source_publication_model::source_head_key(s.generation, source).map_err(err)?,
+            published::source_head_key(s.generation, source).map_err(err)?,
         )?
         else {
             return Ok(false);
@@ -105,9 +105,9 @@ pub fn qualify_source_transport(
     }
     fn require_task_subject(
         s: &mut Selected<'_, '_>,
-        p: &meta_protocol::source_task_model::OriginalTaskOwner,
+        p: &meta_protocol::source::task::OriginalTaskOwner,
         target: &MetaScopeRoute,
-        now: meta_protocol::command_model::InstantValue,
+        now: meta_protocol::command::InstantValue,
     ) -> io::Result<bool> {
         let Ok(lance) = p.source.lance() else {
             return Ok(false);
@@ -179,16 +179,16 @@ pub fn qualify_source_transport(
                 no!()
             }
             let Some(SourceCell::Head(h)) = selected
-                .source(source_publication_model::source_head_key(g, &w.source).map_err(err)?)?
+                .source(published::source_head_key(g, &w.source).map_err(err)?)?
             else {
                 no!()
             };
             let stable = w.source.stable_scope(&h.schema_sha256).map_err(err)?;
             let stage = selected.source(
-                source_publication_model::original_stage_key(g, &w.fingerprint).map_err(err)?,
+                published::original_stage_key(g, &w.fingerprint).map_err(err)?,
             )?;
             let transfer = selected.source(
-                source_publication_model::original_frame_transfer_key(g, &w.fingerprint)
+                published::original_frame_transfer_key(g, &w.fingerprint)
                     .map_err(err)?,
             )?;
             let worker = match &i.action {
@@ -234,7 +234,7 @@ pub fn qualify_source_transport(
             }
         }
         SourceIntent::Task(i) => {
-            use meta_protocol::source_task_model::SourceTaskAction;
+            use meta_protocol::source::task::SourceTaskAction;
             let p = &i.plan.authority;
             let Ok(lance) = p.source.lance() else { no!() };
             if !require_write(
@@ -265,7 +265,7 @@ pub fn qualify_source_transport(
                 }
                 SourceTaskAction::Finish { task_id, .. } => {
                     let Some(SourceCell::Task(t)) = selected.source(
-                        source_publication_model::original_task_key(g, &p.execution, task_id)
+                        published::original_task_key(g, &p.execution, task_id)
                             .map_err(err)?,
                     )?
                     else {
@@ -364,7 +364,7 @@ pub fn qualify_source_transport(
                 else {
                     no!()
                 };
-                use meta_protocol::source_input_frame::FrameTransferPhase;
+                use meta_protocol::source::input::FrameTransferPhase;
                 if !exact_catalog_slot(i, &t, &policy, &config)?
                     || t.start_actor.as_ref() != Some(actor)
                     || draft
@@ -442,7 +442,7 @@ pub fn qualify_source_transport(
         }
         SourceIntent::Qualify(i) => {
             let Some(SourceCell::Head(h)) = selected
-                .source(source_publication_model::source_head_key(g, &i.source).map_err(err)?)?
+                .source(published::source_head_key(g, &i.source).map_err(err)?)?
             else {
                 no!()
             };
@@ -502,28 +502,28 @@ pub fn qualify_source_transport(
 pub fn prepare_original_task_selection(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     route: &MetaScopeRoute,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    request: &meta_protocol::source_task_model::OriginalTaskSelectionRequest,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    request: &meta_protocol::source::task::OriginalTaskSelectionRequest,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<
     Option<(
-        meta_protocol::source_task_model::OriginalSourceTaskPlan,
-        meta_protocol::source_task_model::OriginalSourceTask,
+        meta_protocol::source::task::OriginalSourceTaskPlan,
+        meta_protocol::source::task::OriginalSourceTask,
     )>,
 > {
     use meta_protocol::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
-    use meta_protocol::source_acl_model::TableIdentity;
-    use meta_protocol::source_publication_model::SourceIdentity;
-    use meta_protocol::source_task_model::{
+    use meta_protocol::source::acl::TableIdentity;
+    use meta_protocol::source::publication::SourceIdentity;
+    use meta_protocol::source::task::{
         CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
         TaskFrameRole, frames,
     };
-    use meta_protocol::worker_model::{
+    use meta_protocol::worker::{
         WorkerIdentity, WorkerLeaseRecord, WorkerRegistrationRecord,
     };
     use sha2::Digest;
@@ -678,7 +678,7 @@ pub fn prepare_original_task_selection(
         applied,
     };
     let Some(SourceCell::Head(head)) =
-        selected.source(source_publication_model::source_head_key(g, &source).map_err(err)?)?
+        selected.source(published::source_head_key(g, &source).map_err(err)?)?
     else {
         no!()
     };
@@ -686,7 +686,7 @@ pub fn prepare_original_task_selection(
         no!()
     }
     let Some((execution_route, _)) =
-        selected.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)?
+        selected.active_route(meta_protocol::root::directory::EXECUTION_OWNER_SCOPE)?
     else {
         no!()
     };
@@ -751,14 +751,14 @@ pub fn prepare_original_task_selection(
         no!()
     }
     let Some(registration_raw) = selected.get(
-        worker_model::registration_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?,
+        registry::registration_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?,
     )?
     else {
         no!()
     };
     let registration = WorkerRegistrationRecord::decode(&registration_raw).map_err(err)?;
     let Some(lease_raw) = selected
-        .get(worker_model::lease_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?)?
+        .get(registry::lease_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?)?
     else {
         no!()
     };
@@ -768,7 +768,7 @@ pub fn prepare_original_task_selection(
         no!()
     }
     let Some(process_raw) = selected.get(
-        root_directory_model::RootActorProcess::worker_identity_key(g, &worker_identity)
+        directory::RootActorProcess::worker_identity_key(g, &worker_identity)
             .map_err(err)?,
     )?
     else {
@@ -777,7 +777,7 @@ pub fn prepare_original_task_selection(
     let (process_revision, process) = RootActorProcess::decode(&process_raw).map_err(err)?;
     prior(process_revision, selected.previous)?;
     let Some(actor_raw) = selected.get(
-        root_directory_model::actor_enrollment_key(g, process.certificate_sha256).map_err(err)?,
+        directory::actor_enrollment_key(g, process.certificate_sha256).map_err(err)?,
     )?
     else {
         no!()
@@ -797,7 +797,7 @@ pub fn prepare_original_task_selection(
         no!()
     };
     let qualification = selected_worker.qualification.clone();
-    let logical_target = meta_protocol::immutable_root_ref::ImmutableObjectTarget {
+    let logical_target = meta_protocol::object::ImmutableObjectTarget {
         provider: request.write_binding_frame.provider,
         scope_sha256: request.write_binding_frame.scope_sha256,
         object_key: request.write_binding_frame.object_key.clone(),
@@ -809,7 +809,7 @@ pub fn prepare_original_task_selection(
         .require_task_target(
             &OriginalTaskOwner {
                 source: OriginalTaskSource::Lance(source.clone()),
-                execution_scope: meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
+                execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE
                     .to_vec(),
                 execution: request.execution_id.clone(),
                 principal: sec.principal.clone(),
@@ -833,7 +833,7 @@ pub fn prepare_original_task_selection(
         partition: attempt.partition_id,
         task: attempt.task_id.clone(),
     };
-    let request_target = meta_protocol::immutable_root_ref::ImmutableObjectTarget {
+    let request_target = meta_protocol::object::ImmutableObjectTarget {
         provider: request.request_frame.provider,
         scope_sha256: request.request_frame.scope_sha256,
         object_key: request.request_frame.object_key.clone(),
@@ -842,7 +842,7 @@ pub fn prepare_original_task_selection(
     };
     let authority = OriginalTaskOwner {
         source: OriginalTaskSource::Lance(source.clone()),
-        execution_scope: meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         execution: request.execution_id.clone(),
         principal: sec.principal.clone(),
         owner: owner.owner_id.clone(),
@@ -889,7 +889,7 @@ pub fn prepare_original_task_selection(
         coordinator_enrollment_revision: transport.enrollment_revision,
     };
     let selected_worker_view = selected_worker.current(route, now);
-    let task = meta_protocol::source_task_model::verify_original_task_issue(
+    let task = meta_protocol::source::task::verify_original_task_issue(
         &plan,
         &current,
         &selected_worker_view,

@@ -5,12 +5,12 @@ use super::{
     MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX, MAX_ROWS,
 };
 #[cfg(feature = "capability-ingress")]
-use crate::source_publication_model as source;
+use crate::source::publication as source;
 use crate::{
-    authenticated_index::Hash,
-    immutable_root_ref::{ImmutableObjectRef, ImmutableObjectTarget},
-    source_prepare_model::OriginalPublicationAllocation,
-    storage_model::CodecError,
+    index::Hash,
+    object::{ImmutableObjectRef, ImmutableObjectTarget},
+    source::prepare::OriginalPublicationAllocation,
+    storage::CodecError,
 };
 #[cfg(feature = "capability-ingress")]
 use prost::Message;

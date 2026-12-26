@@ -6,14 +6,14 @@ use super::*;
 pub fn read_catalog_config_transfer(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     intent: &SourceIntent,
     purpose: catalog::CatalogConfigReadPurpose,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(u64, catalog::CatalogConfigTransfer)>> {
     let SourceIntent::Catalog(i) = intent else {
@@ -70,11 +70,11 @@ pub fn read_catalog_config_transfer(
             return Ok(None);
         }
         let Some(raw) = selected
-            .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
+            .get(meta_protocol::group::floor::group_recovery_floor_key(g).map_err(err)?)?
         else {
             return Ok(None);
         };
-        if !crate::recovery_horizon::require_current_read(
+        if !crate::recovery::horizon::require_current_read(
             &raw,
             applied,
             target,
@@ -93,7 +93,7 @@ pub(super) fn live_query_issuer(
     selected: &mut Selected<'_, '_>,
     i: &sql::FreezeQueryIntent,
     target: &MetaScopeRoute,
-    now: meta_protocol::command_model::InstantValue,
+    now: meta_protocol::command::InstantValue,
 ) -> io::Result<bool> {
     let Some((enrollment, enrollment_revision, root)) =
         selected.issuer(i.actor.issuer_certificate_sha256)?
@@ -124,10 +124,10 @@ pub(super) fn live_query_issuer(
 pub(super) fn selected_floor_deadline(
     selected: &mut Selected<'_, '_>,
     route: &MetaScopeRoute,
-    now: meta_protocol::command_model::InstantValue,
-    prior: meta_protocol::storage_model::PersistedLogId,
-) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
-    use meta_protocol::group_recovery_floor::{group_recovery_floor_key, GroupRecoveryFloor};
+    now: meta_protocol::command::InstantValue,
+    prior: meta_protocol::storage::PersistedLogId,
+) -> io::Result<Option<meta_protocol::command::InstantValue>> {
+    use meta_protocol::group::floor::{group_recovery_floor_key, GroupRecoveryFloor};
     let Some(raw) = selected.get(group_recovery_floor_key(selected.generation).map_err(err)?)?
     else {
         return Ok(None);
@@ -145,19 +145,19 @@ pub(super) fn selected_floor_deadline(
 pub fn read_source_query_admission(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     intent: &SourceIntent,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<
     Option<(
         u64,
         OriginalQueryAdmission,
-        meta_protocol::command_model::InstantValue,
+        meta_protocol::command::InstantValue,
     )>,
 > {
     let SourceIntent::FreezeQuery(i) = intent else {
@@ -198,10 +198,10 @@ fn selected_session_reader(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
     owner: &sql::SqlOwner,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
+) -> io::Result<Option<meta_protocol::command::InstantValue>> {
     let applied = selected.applied;
     let cert = transport.certificate_sha256;
     if !selected.require_transport_subject(
@@ -245,7 +245,7 @@ pub enum SourceSqlSessionRead {
     Observed(sql::SqlSessionReadObservation),
     Rejected {
         reason: sql::SqlSessionRejection,
-        valid_through: meta_protocol::command_model::InstantValue,
+        valid_through: meta_protocol::command::InstantValue,
     },
     Unavailable,
     ArchiveRequired(Vec<u8>),
@@ -254,7 +254,7 @@ pub enum SourceSqlSessionRead {
 fn bounded_session_read(
     result: sql::SelectedSqlSessionRead,
     head: &sql::SqlSessionHead,
-    floor: meta_protocol::command_model::InstantValue,
+    floor: meta_protocol::command::InstantValue,
 ) -> io::Result<SourceSqlSessionRead> {
     use sql::SelectedSqlSessionRead as Domain;
     Ok(match result {
@@ -303,7 +303,7 @@ fn archived_sql_receipt(
     let g = selected.generation;
     let scope = SECURITY_SOURCE_PUBLICATION_SCOPE;
     let Some(policy_raw) =
-        selected.get(state_model::archive_retention_key(g, scope).map_err(err)?)?
+        selected.get(state::archive_retention_key(g, scope).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
@@ -313,7 +313,7 @@ fn archived_sql_receipt(
         return Err(err("source archive policy scope mismatch"));
     }
     let limits = policy.limits(budget).map_err(err)?;
-    let Some(root_raw) = selected.get(state_model::archive_root_key(g, scope).map_err(err)?)?
+    let Some(root_raw) = selected.get(state::archive_root_key(g, scope).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
@@ -326,7 +326,7 @@ fn archived_sql_receipt(
         return Ok(SqlReceiptLookup::Missing);
     }
     let Some(transfer_raw) =
-        selected.get(state_model::archive_transfer_key(g, scope).map_err(err)?)?
+        selected.get(state::archive_transfer_key(g, scope).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
@@ -393,18 +393,18 @@ fn original_sql_receipt(
 ) -> io::Result<SqlReceiptLookup> {
     let g = selected.generation;
     let Some(raw) = selected
-        .get(state_model::receipt_budget_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
+        .get(state::receipt_budget_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
     let (rev, budget) = ReceiptBudget::decode(&raw).map_err(err)?;
     prior(rev, selected.previous)?;
     let key =
-        state_model::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, operation).map_err(err)?;
+        state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, operation).map_err(err)?;
     let Some(raw) = selected.get_family(Family::Auxiliary, key)? else {
         return archived_sql_receipt(selected, target, operation, &budget, archive_evidence);
     };
-    let OperationReceipt::SourceAuthority(receipt) = state_model::decode_operation_receipt(
+    let OperationReceipt::SourceAuthority(receipt) = state::decode_operation_receipt(
         &raw,
         budget.max_receipt_payload as usize,
         budget.max_roster_anchors as usize,
@@ -424,13 +424,13 @@ fn original_sql_receipt(
 pub fn read_source_sql_session(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     intent: &sql::SqlSessionReadIntent,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
     archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
 ) -> io::Result<SourceSqlSessionRead> {
@@ -546,12 +546,12 @@ pub struct EffectiveCatalogAcl {
 fn resolve_principal_tenant(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     principal: &str,
-    limits: crate::typed_apply::ApplyLimits,
+    limits: crate::ApplyLimits,
 ) -> io::Result<Option<String>> {
     let prefix = source_acl_prefix(g).map_err(err)?;
-    let end = meta_protocol::state_model::prefix_upper_bound(&prefix).map_err(err)?;
+    let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = view
         .state_cursor(
             StateFamily::State,
@@ -606,17 +606,17 @@ fn resolve_principal_tenant(
 fn read_effective_acl(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     tenant: Option<&str>,
     principal: &str,
     metadata_check: Option<&CatalogAclCheck>,
     file_check: Option<&FileAclCheck>,
     expected_authorization_revision: Option<u64>,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
 ) -> io::Result<Option<EffectiveCatalogAcl>> {
     if metadata_check.is_some() && file_check.is_some() {
         return Err(err("ambiguous selected ACL check"));
@@ -650,11 +650,11 @@ fn read_effective_acl(
         return Ok(None);
     }
     let Some(raw) =
-        selected.get(state_model::clock_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
+        selected.get(state::clock_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
     else {
         return Ok(None);
     };
-    let (rev, floor) = state_model::decode_clock(&raw).map_err(err)?;
+    let (rev, floor) = state::decode_clock(&raw).map_err(err)?;
     prior(rev, selected.previous)?;
     if now < floor {
         return Ok(None);
@@ -727,7 +727,7 @@ fn read_effective_acl(
         return Ok(None);
     }
     let mut catalogs = Vec::new();
-    let scan = crate::catalog_baseline_scan::scan_current_catalogs(
+    let scan = crate::catalog::baseline::scan::scan_current_catalogs(
         view,
         g,
         applied,
@@ -786,16 +786,16 @@ fn read_effective_acl(
 pub fn read_catalog_acl(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     tenant: &str,
     principal: &str,
     check: Option<&CatalogAclCheck>,
     expected_authorization_revision: Option<u64>,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
 ) -> io::Result<Option<EffectiveCatalogAcl>> {
     read_effective_acl(
         view,
@@ -821,16 +821,16 @@ pub fn read_catalog_acl(
 pub fn read_file_acl(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     tenant: Option<&str>,
     principal: &str,
     check: Option<&FileAclCheck>,
     expected_authorization_revision: Option<u64>,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
 ) -> io::Result<Option<EffectiveCatalogAcl>> {
     read_effective_acl(
         view,
@@ -853,17 +853,17 @@ pub fn read_file_acl(
 pub fn read_managed_iceberg_catalog(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     tenant: &str,
     principal: &str,
     catalog: &str,
-    query: &meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
-) -> io::Result<Option<meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead>> {
+    query: &meta_protocol::managed::iceberg::ManagedIcebergCatalogQuery,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+) -> io::Result<Option<meta_protocol::managed::iceberg::ManagedIcebergCatalogRead>> {
     iceberg::read(
         view, g, applied, target, tenant, principal, catalog, query, transport, now, membership,
         limits,
@@ -875,13 +875,13 @@ pub fn read_managed_iceberg_catalog(
 pub fn read_source_sql_open_receipt(
     view: &ReadView<'_>,
     g: u64,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     intent: &sql::SqlSessionOpenReadIntent,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor,
-    now: meta_protocol::command_model::InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: crate::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
     archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
 ) -> io::Result<SourceSqlSessionRead> {

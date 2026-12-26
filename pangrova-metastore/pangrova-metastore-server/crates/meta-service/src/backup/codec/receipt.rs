@@ -2,7 +2,7 @@
 //! Persistence tags are independent of the generated transport enums.
 use super::*;
 use meta_protocol::receipt::{admission::ReceiptAdmissionPurpose as P, archive::ReceiptKind};
-use meta_protocol::storage_model::CodecError;
+use meta_protocol::storage::CodecError;
 use wire::{MetaReceiptAdmissionKind as Kind, MetaReceiptAdmissionPurpose as Purpose};
 
 const PURPOSES: [(P, Purpose); 13] = [
@@ -106,7 +106,7 @@ pub(in crate::backup) fn receipt_admission_claim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meta_protocol::command_model::InstantValue;
+    use meta_protocol::command::InstantValue;
 
     fn route(scope: &[u8]) -> wire::ReadRoute {
         wire::ReadRoute {
@@ -125,7 +125,7 @@ mod tests {
     ) -> wire::MetaBackupReadClaim {
         wire::MetaBackupReadClaim {
             route: Some(route(
-                meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE,
+                meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE,
             )),
             canonical_snapshot_manifest_sha256: Vec::new(),
             original: Some(wire::MetaBackupObjectRevision {
@@ -152,7 +152,7 @@ mod tests {
                 wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(
                     wire::MetaReceiptAdmissionWitness {
                         scope_route: Some(route(
-                            meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,
+                            meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
                         )),
                         purpose,
                         receipt_kind: kind,
@@ -213,7 +213,7 @@ mod tests {
             assert_eq!(parsed.witness_length, 64);
             assert_eq!(
                 parsed.scope_route.scope_id,
-                meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE
+                meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
             );
             assert_eq!(
                 parsed.original_deadline,

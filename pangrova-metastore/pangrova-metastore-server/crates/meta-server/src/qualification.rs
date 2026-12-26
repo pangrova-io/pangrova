@@ -1,8 +1,19 @@
 //! Test-only host resources. Each scenario owns its files, time, signed
 //! inputs and fault injection, including all provider state.
+mod admission;
+mod backup;
+mod clock;
+mod cluster;
+mod coordinator;
+mod recovery;
+mod registry;
+mod remote;
+mod source;
+mod window;
 pub(super) mod wire;
+mod worker;
 
-use meta_protocol::command_model::InstantValue;
+use meta_protocol::command::InstantValue;
 use meta_raft::state_machine::TrustedReadClock;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use sha2::{Digest, Sha256};
@@ -85,12 +96,12 @@ pub(super) async fn mtls_channel(root: &Path, address: SocketAddr, cert_name: &s
 }
 
 pub(super) fn storage_limits(st: &mut serde_json::Value, features: u64) {
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
+    let value = meta_protocol::receipt::archive::backup::max_encoded_bytes()
         .unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
+        .max(meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
+        .max(meta_protocol::state::max_state_value_bytes().unwrap())
         .max(5 * 1024 * 1024);
-    let key = meta_protocol::state_model::max_state_key_bytes();
+    let key = meta_protocol::state::max_state_key_bytes();
     let record = key.checked_add(value).unwrap();
     let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
     st["supported_features"] = serde_json::json!(features);
@@ -131,7 +142,7 @@ pub(super) fn storage_limits(st: &mut serde_json::Value, features: u64) {
 
 pub(super) fn shift(t: InstantValue, seconds: i64) -> InstantValue {
     InstantValue {
-        epoch_second: t.epoch_second + seconds,
+        epoch_second: t.epoch_second.checked_add(seconds).unwrap(),
         nano: t.nano,
     }
 }

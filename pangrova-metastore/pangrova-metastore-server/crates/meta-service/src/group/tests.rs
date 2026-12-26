@@ -1,10 +1,10 @@
 use super::reply::{Expected, State, observation};
 use crate::codec::{wire_log, wire_time};
 use meta_protocol::{
-    command_model::InstantValue,
-    group_provision_model::{RootGroupOutcome, RootGroupReceipt, RootGroupReceiptBinding},
+    command::InstantValue,
+    group::provision::{RootGroupOutcome, RootGroupReceipt, RootGroupReceiptBinding},
     rpc as wire,
-    storage_model::PersistedLogId,
+    storage::PersistedLogId,
 };
 use std::io::ErrorKind;
 

@@ -1,11 +1,11 @@
 //! Provision or refresh a group, resolve its original receipt or inspect current state.
 use super::transport::{endpoint, parse_timeout};
 use crate::{
-    config_model::{invalid, read_local},
-    system_clock::SystemReadClock,
+    config::input::{invalid, read_local},
+    clock::SystemReadClock,
 };
 use meta_common::hex::encode_lower;
-use meta_protocol::group_provision_model::MAX_ROOT_GROUP_RPC_BYTES;
+use meta_protocol::group::provision::MAX_ROOT_GROUP_RPC_BYTES;
 use meta_service::group::{GroupCommand, GroupOperation, GroupReply, GroupState, GroupStatus};
 use serde_json::{Value, json};
 use std::{io, path::Path};

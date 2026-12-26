@@ -401,8 +401,9 @@ layout, `fresh-target`/`resume-target` signed-target bootstrap input layout and 
 root-peer network allowlist, while keeping root and remote profiles in separate
 releases.
 
-The existing [server workspace](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/Cargo.toml)
-defines the release target. The [operator configuration model](https://github.com/pangrova-io/pangrova/blob/c526a83260391657905b23d580c587c66599c7b6/pangrova-metastore/pangrova-metastore-server/crates/meta-server/src/config_model.rs)
+Use the `pangrova-metastore/pangrova-metastore-server` workspace in the
+source revision of your release. Its `Cargo.toml` declares the workspace
+members. The operator input model in `crates/meta-server/src/config/input.rs`
 defines the accepted fields.
 
 ### Inspect a running voter

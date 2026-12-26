@@ -5,13 +5,13 @@ use super::{
 };
 use crate::codec::{wire_route, wire_time};
 use meta_protocol::{
-    command_model::InstantValue,
-    group_provision_model::{MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction, RootGroupIntent},
+    command::InstantValue,
+    group::provision::{MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction, RootGroupIntent},
     rpc as wire,
 };
 use meta_raft::state_machine::{
     TrustedReadClock,
-    read_deadline::{DeadlineFailure, ReadDeadline},
+    read::deadline::{DeadlineFailure, ReadDeadline},
 };
 use std::{io, time::Duration};
 use tonic::{Request, transport::Channel};
@@ -170,7 +170,7 @@ impl GroupCommand {
         if cap.is_zero() || cap > Duration::from_secs(5) {
             return Err(bad_intent());
         }
-        let mut until = meta_protocol::state_model::plus_millis(now, cap.as_millis() as i64)
+        let mut until = meta_protocol::state::plus_millis(now, cap.as_millis() as i64)
             .map_err(|_| bad_intent())?;
         if let Prepared::Submit { start, end, .. } = &self.0 {
             if now < *start {

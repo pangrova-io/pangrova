@@ -40,6 +40,38 @@ names of immutable files remain with their existing owners. The gRPC
 decoder checks that a supplied SHA-256 value has exactly 32 bytes and
 preserves it verbatim.
 
+The `meta-state-machine` crate groups committed transitions by capability.
+For example, `root/actor/apply.rs` changes actor enrollment,
+`root/admin/authority.rs` verifies the current administrator and
+`scope/recovery/roster.rs` selects recovery grants. The shared
+`preimage` module checks required records and revision bounds on the
+selected view. These checks do not confer an administrator role.
+
+Raft dispatches ordinary commands through `meta_state_machine::stage`.
+Genesis and target bootstrap require the membership position held by
+the Raft adapter. Worker authorization precedes receipt lookup. A
+replayed receipt must match the original identity, deadline and worker
+pool. Only a new operation proceeds to the live recovery horizon check
+and stages changes in the caller's atomic batch. Task window writes use
+the same dispatcher. A read can select a window without gaining a
+separate write path.
+
+Within `meta-protocol`, `source::acl` defines access records and
+`source::publication` defines the request and receipt. The host loads
+configuration through `config::input`. The service authenticates the
+caller and admits a bounded request before the Raft owner selects a
+read view or proposes a change. For example, `query::journal` in the
+service handles transport while `state_machine::query::journal` in
+Raft selects the committed records. The storage group owns the pinned
+view and its WAL manifest. A snapshot artifact is opened and verified
+separately from the group's active data.
+
+Archive access is scoped to the operation. Peer listeners receive
+snapshot installation and recovery capabilities. Live groups receive
+recovery and cold receipt admission capabilities. These interfaces
+share one provider I/O budget. Every operation still has to establish
+current authority for its selected identity, log position and deadline.
+
 An outgoing Raft channel is bound to one resolved member and its pinned
 server certificate. Reuse requires the same committed endpoint. Each call
 checks both TLS chains at dispatch and again with the current route before

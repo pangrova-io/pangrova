@@ -1,8 +1,8 @@
 //! Exercise the public active-session roster, not query admission or retained operation receipts.
 use std::collections::BTreeMap;
 
-use meta_protocol::command_model::InstantValue;
-use meta_protocol::source_sql_session_model::{
+use meta_protocol::command::InstantValue;
+use meta_protocol::source::session::{
     SqlOwner, SqlProperties, SqlSessionCell, SqlSessionHead, SqlTenantRoster, plan_open,
     sql_tenant_roster_key,
 };

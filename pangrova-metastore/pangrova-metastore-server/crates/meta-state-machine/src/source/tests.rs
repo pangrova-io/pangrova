@@ -1,13 +1,13 @@
 use super::*;
 use meta_protocol::{
-    command_model::InstantValue,
-    coordinator_model::{
+    command::InstantValue,
+    coordinator::{
         CoordinatorEnrollment, CoordinatorIdentity, CoordinatorPolicy, CoordinatorRegistration,
         VerifiedInvalidationBaseline,
     },
-    root_directory_model::{CoverageRange, ReplicaNode},
-    state_model::GroupPlacementIdentity,
-    storage_model::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
+    root::directory::{CoverageRange, ReplicaNode},
+    state::GroupPlacementIdentity,
+    storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
 use meta_storage::{BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity};
 fn t(epoch_second: i64) -> InstantValue {
@@ -49,7 +49,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
         },
     };
     let anchor = AnchorState {
-        anchor: meta_protocol::command_model::AnchorReceipt {
+        anchor: meta_protocol::command::AnchorReceipt {
             execution_id: "query".into(),
             owner_id: "owner".into(),
             owner_incarnation: "inc".into(),
@@ -80,14 +80,14 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
         };
         selected.original_execution_anchor(id, owner, inc, fence)
     };
-    let mut wrong = state_model::generation_prefix(1).unwrap();
+    let mut wrong = state::generation_prefix(1).unwrap();
     wrong.extend([2, 1]);
     wrong.extend((SECURITY_SOURCE_PUBLICATION_SCOPE.len() as u16).to_be_bytes());
     wrong.extend(SECURITY_SOURCE_PUBLICATION_SCOPE);
     wrong.extend(5u16.to_be_bytes());
     wrong.extend(b"query");
-    let key = state_model::authoritative_anchor_key(1, "query").unwrap();
-    let index = state_model::authoritative_owner_index_key(1, "owner", "inc", "query").unwrap();
+    let key = state::authoritative_anchor_key(1, "query").unwrap();
+    let index = state::authoritative_owner_index_key(1, "owner", "inc", "query").unwrap();
     let mut b = AtomicBatch::new(limits);
     b.put(Family::State, &wrong, &anchor.encode(5).unwrap())
         .unwrap();
@@ -103,7 +103,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     b.put(
         Family::State,
         &index,
-        &state_model::OwnerIndex {
+        &state::OwnerIndex {
             token: 3,
             version: 4,
         }
@@ -118,7 +118,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     b.put(
         Family::Auxiliary,
         &index,
-        &state_model::OwnerIndex {
+        &state::OwnerIndex {
             token: 2,
             version: 4,
         }
@@ -132,7 +132,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     b.put(
         Family::Auxiliary,
         &index,
-        &state_model::OwnerIndex {
+        &state::OwnerIndex {
             token: 3,
             version: 4,
         }
@@ -146,7 +146,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     b.put(
         Family::Auxiliary,
         &index,
-        &state_model::OwnerIndex {
+        &state::OwnerIndex {
             token: 3,
             version: 4,
         }
@@ -160,7 +160,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     assert!(check("query", "other", "inc", 3).unwrap().is_none());
     assert!(
         check(
-            meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,
+            meta_protocol::root::anchor::ROOT_RECOVERY_EXECUTION_ID,
             "owner",
             "inc",
             3
@@ -218,7 +218,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     let root_scope = scope(ROOT_DIRECTORY_SCOPE);
     let registry_scope = scope(COORDINATOR_REGISTRY_SCOPE);
     let target_scope = scope(SECURITY_SOURCE_PUBLICATION_SCOPE);
-    let execution_scope = scope(root_directory_model::EXECUTION_OWNER_SCOPE);
+    let execution_scope = scope(directory::EXECUTION_OWNER_SCOPE);
     let execution = execution_scope.binding().unwrap();
     let registry = registry_scope.binding().unwrap();
     let target = target_scope.binding().unwrap();
@@ -241,7 +241,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         voter_configs: vec![vec![1]],
         membership_log_id: id,
         minimum_distinct_voter_domains: 1,
-        capability_set: meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES,
+        capability_set: meta_protocol::managed::format::MANAGED_SOURCE_FEATURES,
     };
     let membership = PersistedStoredMembership {
         log_id: Some(id),
@@ -269,7 +269,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         ],
     };
     let process = RootActorProcess::for_actor(&actor).unwrap();
-    let registered = coordinator_model::register(
+    let registered = coordinator::register(
         &registry,
         None,
         None,
@@ -296,8 +296,8 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         fence: registered.fence.clone(),
         registration_sha256: registered.registration.digest().unwrap(),
         registration_revision: registered.registration_revision,
-        position: coordinator_model::CoordinatorInvalidationMark::Position(
-            meta_protocol::watch_model::WatchPosition {
+        position: coordinator::CoordinatorInvalidationMark::Position(
+            meta_protocol::watch::WatchPosition {
                 sequence: 2,
                 log: PersistedLogId { index: 2, ..id },
             },
@@ -305,7 +305,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         baseline_applied_revision: 3,
     };
     let member =
-        coordinator_model::mark_ready(&registered, &registered.fence, t(2), &baseline).unwrap();
+        coordinator::mark_ready(&registered, &registered.fence, t(2), &baseline).unwrap();
     let cell = CoordinatorMembershipCell {
         member: member.clone(),
         enrollment: CoordinatorEnrollment {
@@ -320,24 +320,24 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         fence: member.fence,
         retired: false,
     };
-    let credential_key = coordinator_model::credential_key(1, cert).unwrap();
-    let clock_key = state_model::clock_key(1, COORDINATOR_REGISTRY_SCOPE).unwrap();
+    let credential_key = coordinator::credential_key(1, cert).unwrap();
+    let clock_key = state::clock_key(1, COORDINATOR_REGISTRY_SCOPE).unwrap();
     let mut b = AtomicBatch::new(limits);
     for scope in [root_scope, registry_scope, target_scope, execution_scope] {
         b.put(
             Family::State,
-            &root_directory_model::scope_key(1, &scope.stable_scope_id).unwrap(),
+            &directory::scope_key(1, &scope.stable_scope_id).unwrap(),
             &scope.encode().unwrap(),
         )
         .unwrap();
         b.put(
             Family::State,
-            &state_model::route_key(1, &scope.stable_scope_id).unwrap(),
-            &state_model::encode_route(&scope.binding().unwrap(), 1, 5).unwrap(),
+            &state::route_key(1, &scope.stable_scope_id).unwrap(),
+            &state::encode_route(&scope.binding().unwrap(), 1, 5).unwrap(),
         )
         .unwrap();
         if scope.stable_scope_id != ROOT_DIRECTORY_SCOPE {
-            use meta_protocol::scope_recovery_release::{self, ScopeRecoveryQualified};
+            use meta_protocol::scope::recovery::release::{self, ScopeRecoveryQualified};
             let q = ScopeRecoveryQualified {
                 route: scope.binding().unwrap(),
                 created: id,
@@ -351,7 +351,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             };
             b.put(
                 Family::State,
-                &scope_recovery_release::scope_recovery_qualified_key(1, &scope.stable_scope_id)
+                &release::scope_recovery_qualified_key(1, &scope.stable_scope_id)
                     .unwrap(),
                 &q.encode().unwrap(),
             )
@@ -360,13 +360,13 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     }
     b.put(
         Family::State,
-        &root_directory_model::group_key(1, b"group").unwrap(),
+        &directory::group_key(1, b"group").unwrap(),
         &group.encode(5).unwrap(),
     )
     .unwrap();
     b.put(
         Family::State,
-        &root_directory_model::actor_enrollment_key(1, cert).unwrap(),
+        &directory::actor_enrollment_key(1, cert).unwrap(),
         &actor.encode(5).unwrap(),
     )
     .unwrap();
@@ -378,7 +378,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     .unwrap();
     b.put(
         Family::State,
-        &coordinator_model::member_key(1, "owner").unwrap(),
+        &coordinator::member_key(1, "owner").unwrap(),
         &cell.encode(5).unwrap(),
     )
     .unwrap();
@@ -391,7 +391,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     b.put(
         Family::State,
         &clock_key,
-        &state_model::encode_clock(t(2), 5).unwrap(),
+        &state::encode_clock(t(2), 5).unwrap(),
     )
     .unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
@@ -434,7 +434,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         index: 10,
     };
     let qkey =
-        meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1, &target.scope_id)
+        meta_protocol::scope::recovery::release::scope_recovery_qualified_key(1, &target.scope_id)
             .unwrap();
     let genuine = db
         .read_view()
@@ -443,7 +443,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         .unwrap()
         .unwrap();
     let q =
-        meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&genuine).unwrap();
+        meta_protocol::scope::recovery::release::ScopeRecoveryQualified::decode(&genuine).unwrap();
     let mut future = q.clone();
     future.activated = PersistedLogId {
         term: incoming.term,
@@ -455,7 +455,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     let mut b = AtomicBatch::new(limits);
     b.put(Family::State, &qkey, &corrupt).unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
-    let selected_limits = super::super::typed_apply::ApplyLimits {
+    let selected_limits = crate::ApplyLimits {
         max_anchors: 10,
         max_receipt_bytes: 32768,
         scan_records: 64,
@@ -472,7 +472,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     // the enclosing test marker and confirm original rows are untouched.
     let root_route = scope(ROOT_DIRECTORY_SCOPE).binding().unwrap();
     let transport = |route: &MetaScopeRoute| {
-        meta_protocol::source_transport_model::SourceTransportActor::from_selected(
+        meta_protocol::source::transport::SourceTransportActor::from_selected(
             &RootActorRole::Coordinator,
             root_route.clone(),
             registry.clone(),
@@ -484,7 +484,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         )
         .unwrap()
     };
-    let owner = source_publication_model::DdlExecutionOwner {
+    let owner = published::DdlExecutionOwner {
         execution_id: "query".into(),
         owner_id: "owner".into(),
         owner_incarnation: "inc".into(),
@@ -496,9 +496,9 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         route: target.clone(),
         operation_id: b"query".to_vec(),
         absolute_deadline: t(15),
-        intent: SourceIntent::RevokeInsertRestrict(source_publication_model::RevokeSourceIntent {
+        intent: SourceIntent::RevokeInsertRestrict(published::RevokeSourceIntent {
             owner: owner.clone(),
-            table: meta_protocol::source_acl_model::TableIdentity {
+            table: meta_protocol::source::acl::TableIdentity {
                 tenant: "tenant".into(),
                 catalog: "lake".into(),
                 schema: "raw".into(),
@@ -527,12 +527,12 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             recorded_at: t(2),
         },
     });
-    let source_key = state_model::receipt_key(1, &target.scope_id, &command.operation_id).unwrap();
+    let source_key = state::receipt_key(1, &target.scope_id, &command.operation_id).unwrap();
     let source_raw = source_receipt.encode(32768).unwrap();
     use meta_protocol::{
-        immutable_root_ref::{ImmutableObjectTarget, ObjectProvider},
-        query_journal_acceptance::QueryJournalDraft,
-        query_journal_command::{
+        object::{ImmutableObjectTarget, ObjectProvider},
+        journal::acceptance::QueryJournalDraft,
+        journal::command::{
             QueryJournalCommand, QueryJournalIntent, QueryJournalOutcome, QueryJournalReceipt,
         },
     };
@@ -584,10 +584,10 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         },
     });
     let journal_key =
-        state_model::receipt_key(1, &execution.scope_id, &journal.operation_id).unwrap();
+        state::receipt_key(1, &execution.scope_id, &journal.operation_id).unwrap();
     let journal_raw = journal_receipt.encode(32768).unwrap();
     let jqkey =
-        meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1, &execution.scope_id)
+        meta_protocol::scope::recovery::release::scope_recovery_qualified_key(1, &execution.scope_id)
             .unwrap();
     let original_jq = db
         .read_view()
@@ -596,21 +596,21 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         .unwrap()
         .unwrap();
     let mut future_jq =
-        meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&original_jq)
+        meta_protocol::scope::recovery::release::ScopeRecoveryQualified::decode(&original_jq)
             .unwrap();
     future_jq.activated = PersistedLogId {
         term: incoming.term,
         node_id: incoming.node_id,
         ..future_jq.activated
     };
-    let membership_limits = meta_protocol::storage_model::MembershipLimits {
+    let membership_limits = meta_protocol::storage::MembershipLimits {
         max_configs: 2,
         max_voters_per_config: 8,
         max_nodes: 8,
         max_endpoint_bytes: 1024,
         max_payload_bytes: 32768,
     };
-    let snapshot_limits = meta_protocol::snapshot_model::SnapshotLimits {
+    let snapshot_limits = meta_protocol::snapshot::SnapshotLimits {
         membership: membership_limits,
         supported_features: u64::MAX,
         max_manifest_bytes: 65536,
@@ -625,7 +625,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         .unwrap();
     b.put(
         Family::HardState,
-        state_model::APPLIED_MEMBERSHIP_KEY,
+        state::APPLIED_MEMBERSHIP_KEY,
         &membership.encode(membership_limits).unwrap(),
     )
     .unwrap();
@@ -692,7 +692,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         assert!(
             view.read(
                 Family::State,
-                &meta_protocol::query_journal_acceptance::query_acceptance_key(1, "query").unwrap()
+                &meta_protocol::journal::acceptance::query_acceptance_key(1, "query").unwrap()
             )
             .unwrap()
             .is_none()
@@ -717,7 +717,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     b.put(
         Family::State,
         &clock_key,
-        &state_model::encode_clock(t(0), 6).unwrap(),
+        &state::encode_clock(t(0), 6).unwrap(),
     )
     .unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
@@ -770,7 +770,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             .unwrap()
     };
     assert!(!verify(cert, 5));
-    let key = root_directory_model::actor_enrollment_key(1, cfg_cert).unwrap();
+    let key = directory::actor_enrollment_key(1, cfg_cert).unwrap();
     let mut b = AtomicBatch::new(limits);
     b.put(Family::State, &key, &cfg_actor.encode(7).unwrap())
         .unwrap();
@@ -795,7 +795,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
 #[test]
 fn original_task_selection_preflight_fails_closed_without_exact_current_source_state() {
     use meta_protocol::{
-        immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
+        object::{ImmutableObjectRef, ObjectProvider},
         original_v2::pangrova::protocol::v2::{
             AcceptedSourceSnapshotRef, CatalogExecutionBinding, ExecutionOwnerIdentity,
             LanceWriteBinding, OriginalArrowInputAllocation, OriginalArrowInputTaskIssuance,
@@ -803,8 +803,8 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
             TaskRequest, WorkerExecutionIdentity, WriteOutputBinding, WriteTaskOptions,
             write_output_binding::Binding,
         },
-        source_task_model::{OriginalTaskSelectionRequest, frames},
-        source_transport_model::SourceTransportActor,
+        source::task::{OriginalTaskSelectionRequest, frames},
+        source::transport::SourceTransportActor,
     };
     use sha2::{Digest, Sha256};
     let root =
@@ -858,7 +858,7 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
             nodes: vec![(1, "node:1".into())],
         },
     };
-    let limits = super::super::typed_apply::ApplyLimits {
+    let limits = crate::ApplyLimits {
         max_anchors: 10,
         max_receipt_bytes: 32768,
         scan_records: 64,
@@ -974,7 +974,7 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
     };
     let preflight = |request: &OriginalTaskSelectionRequest| {
         let view = db.read_view().unwrap();
-        super::super::prepare_original_task_selection(
+        crate::source::prepare_original_task_selection(
             &view,
             1,
             applied,

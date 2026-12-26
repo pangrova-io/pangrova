@@ -1,3 +1,5 @@
+mod connection;
+
 use super::transport_fixture::{descriptor, log, node, place};
 use super::*;
 
@@ -55,7 +57,7 @@ fn actual_remote_directory_reply_full_identity_and_monotonic_cut() {
             nano: 0,
         })),
     };
-    use meta_protocol::group_provision_model::{GroupProvisionWitness, QualifiedGroupProvision};
+    use meta_protocol::group::provision::{GroupProvisionWitness, QualifiedGroupProvision};
     use sha2::{Digest, Sha256};
     let qualification = QualifiedGroupProvision {
         group_id: b"group".to_vec(),

@@ -11,31 +11,31 @@
 //! SIGTERM plus `resume-target` durable restart, active SIGTERM plus `serve`
 //! restart, and fail-closed denials.
 use meta_protocol::{
-    bootstrap_model::{RootBootstrapManifest, VerifiedRootBootstrap},
-    command_model::{InstantValue, MetaScopeRoute},
-    group_provision_model::{
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
+    command::{InstantValue, MetaScopeRoute},
+    group::provision::{
         GroupBootstrapBody, GroupBootstrapManifest, RootGroupAction, RootGroupIntent,
         SignedGroupBootstrap,
     },
-    immutable_root_ref::ObjectProvider,
+    object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
-    root_directory_model::{
+    root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
     },
-    root_genesis::{RootGenesisBody, RootGenesisCommand},
+    root::genesis::{RootGenesisBody, RootGenesisCommand},
     rpc as wire,
-    state_model::{GroupPlacementIdentity, ReceiptBudget},
-    storage_model::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
+    state::{GroupPlacementIdentity, ReceiptBudget},
+    storage::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
 use meta_raft::state_machine::{
-    read_deadline::ReadDeadline, TrustedReadClock,
+    read::deadline::ReadDeadline, TrustedReadClock,
 };
 use meta_server::{
     config::OperatorConfig,
-    current_root_authority::CurrentRootAuthority,
+    authority::current::CurrentRootAuthority,
     runtime::{self, RootStart},
-    system_clock::SystemReadClock,
+    clock::SystemReadClock,
 };
 use meta_service::peer::directory::{RemoteDirectoryClient, RootDirectorySeed};
 use rustls::{
@@ -70,8 +70,8 @@ mod backup_test;
 mod pki;
 #[path = "support/denied.rs"]
 mod denied;
-#[path = "remote_target_process_qualification/root_group.rs"]
-mod root_group;
+#[path = "support/group.rs"]
+mod group;
 use denied::run_expect_denied;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
@@ -269,12 +269,12 @@ fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
 }
 
 fn storage_json() -> serde_json::Value {
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
+    let value = meta_protocol::receipt::archive::backup::max_encoded_bytes()
         .unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
+        .max(meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
+        .max(meta_protocol::state::max_state_value_bytes().unwrap())
         .max(5 * 1024 * 1024);
-    let key = meta_protocol::state_model::max_state_key_bytes();
+    let key = meta_protocol::state::max_state_key_bytes();
     let record = key.checked_add(value).unwrap();
     let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
     serde_json::json!({
@@ -1804,7 +1804,7 @@ async fn three_voter_remote_target_scenario() {
             admin_connection.clone(),
         );
     let operator =
-        root_group::Operator::new(&dir, root_user, root_user_leaf, "admin", &provision_intent);
+        group::Operator::new(&dir, root_user, root_user_leaf, "admin", &provision_intent);
     // A valid, enrolled provider presents its own real credentials and
     // enrollment revision. Its role cannot provision or inspect groups.
     let provider_intent = RootGroupIntent {
@@ -1813,7 +1813,7 @@ async fn three_voter_remote_target_scenario() {
         ..provision_intent.clone()
     };
     let non_admin =
-        root_group::Operator::new(&dir, root_user, root_user_leaf, "provider", &provider_intent);
+        group::Operator::new(&dir, root_user, root_user_leaf, "provider", &provider_intent);
     non_admin.reject("submit-root-group");
     let absent = read_group_status(&mut groups_client, &root_route, TARGET_GROUP, &clock).await;
     assert!(matches!(
@@ -1851,7 +1851,7 @@ async fn three_voter_remote_target_scenario() {
     let root_created = match reply.result {
         Some(wire::resolve_root_group_response::Result::Receipt(receipt)) => {
             assert_eq!(receipt.outcome, 1);
-            root_group::check_receipt(&submitted, &receipt, &provision_intent);
+            group::check_receipt(&submitted, &receipt, &provision_intent);
             from_wire_log(receipt.created.as_ref().expect("created log id"))
         }
         other => panic!("root group provision failed: {other:?}"),

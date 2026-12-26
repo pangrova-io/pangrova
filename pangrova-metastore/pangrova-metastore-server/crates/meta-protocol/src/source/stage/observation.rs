@@ -8,12 +8,12 @@ use super::{
     },
     nonzero, CurrentStageWorker, OriginalStageIssue, MAX_OBJECT_BYTES,
 };
-use crate::{authenticated_index::Hash, storage_model::CodecError};
+use crate::{index::Hash, storage::CodecError};
 #[cfg(feature = "capability-ingress")]
 use crate::{
-    immutable_root_ref::ImmutableObjectRef,
-    source_prepare_model::{OriginalPublicationAllocation, OriginalQualifiedStageSeal},
-    source_publication_model::{self as source, NativeAcceptedRoot},
+    object::ImmutableObjectRef,
+    source::prepare::{OriginalPublicationAllocation, OriginalQualifiedStageSeal},
+    source::publication::{self as source, NativeAcceptedRoot},
 };
 #[cfg(feature = "capability-ingress")]
 use prost::Message;
@@ -325,8 +325,8 @@ pub fn observe_candidate(
 #[cfg(feature = "capability-ingress")]
 pub fn verify_original_candidate_selection(
     a: &OriginalPublicationAllocation,
-    head: &crate::source_publication_model::SourceHead,
-    selected_catalog: &crate::source_catalog_model::CatalogDescriptor,
+    head: &crate::source::publication::SourceHead,
+    selected_catalog: &crate::source::catalog::CatalogDescriptor,
     issue: &OriginalStageIssue,
     initial: &VerifiedInitial,
     terminal: &OriginalStageTerminal,
@@ -403,8 +403,8 @@ pub fn verify_original_candidate_selection(
 #[cfg(feature = "capability-ingress")]
 pub fn require_original_append_base(
     a: &OriginalPublicationAllocation,
-    head: &crate::source_publication_model::SourceHead,
-    selected_catalog: &crate::source_catalog_model::CatalogDescriptor,
+    head: &crate::source::publication::SourceHead,
+    selected_catalog: &crate::source::catalog::CatalogDescriptor,
     parent: &crate::original_v2::pangrova::protocol::v2::LanceBlobAppendBase,
 ) -> Result<(), CodecError> {
     let accepted = head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;

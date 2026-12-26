@@ -1,11 +1,11 @@
 use super::*;
 use super::{inventory::*, observation::*};
-use crate::{immutable_root_ref::ImmutableObjectRef, source_publication_model as source};
+use crate::{object::ImmutableObjectRef, source::publication as source};
 use crate::{
-    immutable_root_ref::ObjectProvider,
-    source_acl_model::TableIdentity,
-    source_publication_model::SourceIdentity,
-    worker_model::{WorkerIdentity, WorkerRegistration},
+    object::ObjectProvider,
+    source::acl::TableIdentity,
+    source::publication::SourceIdentity,
+    worker::{WorkerIdentity, WorkerRegistration},
 };
 use prost::Message;
 
@@ -140,8 +140,8 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         acceptance_sha256: [18; 32],
         inventory_sha256: Sha256::digest(&producer_member.registration.capability_inventory).into(),
         retirement_enabled: true,
-        frame_provider: crate::source_input_frame::FrameProviderPolicy {
-            provider: crate::immutable_root_ref::ObjectProvider::S3,
+        frame_provider: crate::source::input::FrameProviderPolicy {
+            provider: crate::object::ObjectProvider::S3,
             scope_sha256: [21; 32],
             key_prefix: "private/original-frames".into(),
             purpose_mask: 15,

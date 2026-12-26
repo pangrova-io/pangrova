@@ -2,13 +2,13 @@
 //! bounded provider admission for root-only recovery. No storage/user FILE
 //! endpoint and no generic provider credentials in the Meta process.
 use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock}};
-use meta_protocol::{rpc as wire,command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
- snapshot_model::{SnapshotManifest,SnapshotLimits},storage_model::{CodecError,PersistedLogId},
- immutable_root_ref::{ImmutableObjectRef},
- receipt::archive::{ArchiveRoot,captured_roster::CapturedArchiveScope,transfer::SlotKind,index::{OriginalReadWitness,OriginalReadUse,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::OriginalCoverageReader},snapshot_proof::AuthorizedSnapshotArchiveReader,safety::FixedRetentionEvidence},
- group_recovery_floor::GroupRecoveryFloor};
+use meta_protocol::{rpc as wire,command::{InstantValue,MetaScopeRoute},state::GroupPlacementIdentity,
+ snapshot::{SnapshotManifest,SnapshotLimits},storage::{CodecError,PersistedLogId},
+ object::{ImmutableObjectRef},
+ receipt::archive::{ArchiveRoot,roster::CapturedArchiveScope,transfer::SlotKind,index::{OriginalReadWitness,OriginalReadUse,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::OriginalCoverageReader},snapshot::AuthorizedSnapshotArchiveReader,safety::FixedRetentionEvidence},
+ group::floor::GroupRecoveryFloor};
 use meta_raft::{node::RunningGroup,peer::VerifiedPeer,state_machine::{RootBackupSessionFacts,LocalRootRecoveryIdentity,RootRecoveryArchiveSession,
- RootRecoveryBackupReader,ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,TrustedReadClock,read_deadline::ReadDeadline}};
+ RootRecoveryBackupReader,ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,TrustedReadClock,read::deadline::ReadDeadline}};
 use super::{provider::BackupProviderClient,codec::{wire_ref,receipt::wire_purpose}};
 use crate::codec::{wire_time,wire_route};
 use sha2::{Digest,Sha256};
@@ -130,7 +130,7 @@ impl Session{
  }
 }
 impl WitnessedArchiveReader for Session{
- fn new_witness(&mut self,root_commitment:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{let scope=self.captured_scope()?;if scope.root.commitment(scope.limits)?!=root_commitment{return Err(CodecError::Inconsistent)}let max=meta_protocol::receipt::archive::index::OriginalReadWitness::maximum_stream_bytes(meta_protocol::immutable_index_pages::PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*scope.limits.max_object_bytes.min(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64)})?;let deadline=self.deadline;let clock=self.clock.clone();self.spool.new_path(&scope.route.scope_id,root_commitment,budget,self.original.max_witness_bytes.min(max),Arc::new(move||deadline.check(clock.now()?,None).map_err(|_|err("captured path proof deadline"))))}
+ fn new_witness(&mut self,root_commitment:[u8;32],budget:meta_protocol::index::pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{let scope=self.captured_scope()?;if scope.root.commitment(scope.limits)?!=root_commitment{return Err(CodecError::Inconsistent)}let max=meta_protocol::receipt::archive::index::OriginalReadWitness::maximum_stream_bytes(meta_protocol::index::pages::PathReadLimits{max_page_reads:meta_protocol::index::DEPTH+1,max_total_bytes:(meta_protocol::index::DEPTH as u64+1)*scope.limits.max_object_bytes.min(meta_protocol::index::pages::MAX_PAGE_BYTES as u64)})?;let deadline=self.deadline;let clock=self.clock.clone();self.spool.new_path(&scope.route.scope_id,root_commitment,budget,self.original.max_witness_bytes.min(max),Arc::new(move||deadline.check(clock.now()?,None).map_err(|_|err("captured path proof deadline"))))}
  fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
   if !matches!(usage,OriginalReadUse::Range{..}){return Err(CodecError::Inconsistent)}
   Ok(self.witness_range(object,usage,witness,self.original.required_horizon)?.0)
@@ -210,7 +210,7 @@ impl ColdReceiptSession{
  }
 }
 impl WitnessedArchiveReader for ColdReceiptSession{
- fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
+ fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::index::pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
   let current=self.fresh().map_err(codec)?;if current.archive.root_commitment()?!=root||budget.max_page_reads!=current.path_budget().max_page_reads||budget.max_total_bytes!=current.path_budget().max_total_bytes||self.intent.is_some(){return Err(CodecError::Inconsistent)}
   let body=current.request.intent.encode_body()?;let maximum=OriginalReadWitness::maximum_stream_bytes(budget)?;let deadline=self.deadline;let clock=self.clock.clone();
   let (builder,intent)=self.spool.new_admission_path(&current.request.route.scope_id,root,budget,maximum,&body,current.request.intent.purpose().maximum_body_bytes() as u64,Arc::new(move||deadline.check(clock.now()?,None).map_err(|_|err("original admission proof deadline"))))?;

@@ -1,13 +1,13 @@
 //! Valid catalog inputs can exceed a persisted revision or merged property
 //! budget. Keep those conflicts distinct from an unreadable selected cell.
 use super::*;
-use crate::typed_apply::ApplyLimits;
+use crate::ApplyLimits;
 use meta_protocol::{
-    managed_iceberg_catalog::{
+    managed::iceberg::{
         ManagedIcebergCatalogAction::*, MAX_PROPERTIES, MAX_PROPERTY_TOTAL_BYTES,
     },
-    source_publication_model::SourceIntent,
-    storage_model::{PersistedMembership, PersistedStoredMembership},
+    source::publication::SourceIntent,
+    storage::{PersistedMembership, PersistedStoredMembership},
 };
 use meta_storage::{
     AtomicBatch, BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity,

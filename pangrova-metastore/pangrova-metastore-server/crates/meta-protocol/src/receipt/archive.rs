@@ -2,11 +2,11 @@
 //! and one small current Meta root. No storage/network I/O, authority mint,
 //! receipt deletion, or provider verification implemented in this model.
 use crate::{
-    authenticated_index::{self,Hash,IndexDomain,Proof},
-    command_model::{InstantValue,framed,read_frame,opaque},
-    state_model::{OperationReceipt,decode_operation_receipt,operation_receipt_storage_bytes},
-    storage_model::{self,CodecError,Cursor,Kind},
-    immutable_root_ref::{ImmutableObjectRef,ImmutableRootRef,RootOwner,RootType,RootLimits,MAX_ROOT_REF_BYTES},
+    index::{Hash,IndexDomain,Proof},
+    command::{InstantValue,framed,read_frame,opaque},
+    state::{OperationReceipt,decode_operation_receipt,operation_receipt_storage_bytes},
+    storage::{self,CodecError,Cursor,Kind},
+    object::{ImmutableObjectRef,ImmutableRootRef,RootOwner,RootType,RootLimits,MAX_ROOT_REF_BYTES},
 };
 use meta_common::digest::sha256 as sha;
 use sha2::{Digest,Sha256};
@@ -20,7 +20,7 @@ const MAX_OP_ID:usize=128;
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 
 #[cfg(test)]
-use crate::immutable_root_ref::ObjectProvider;
+use crate::object::ObjectProvider;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ArchiveLimits {
@@ -32,10 +32,10 @@ pub struct ArchiveLimits {
 
 fn valid_limits(limits:ArchiveLimits)->Result<(),CodecError>{
     if limits.max_object_bytes==0||limits.max_receipt_payload==0||limits.max_roster_anchors==0
-        ||limits.max_leaf_bytes==0||limits.max_leaf_bytes>authenticated_index::MAX_LEAF_BYTES{
+        ||limits.max_leaf_bytes==0||limits.max_leaf_bytes>crate::index::MAX_LEAF_BYTES{
         return Err(CodecError::Bounds)
     }
-    storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?;
+    storage::max_encoded_envelope_bytes(limits.max_receipt_payload)?;
     Ok(())
 }
 
@@ -48,9 +48,9 @@ impl ReceiptKind{
     }
     pub(crate) fn require_scope(self,scope:&[u8])->Result<(),CodecError>{
         match self{
-            Self::QueryJournal=>crate::execution_owner_model::require_scope(scope),Self::SourceAuthority=>if scope==crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::RootEmergency|Self::RootGroup=>if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::Worker=>crate::worker_model::require_worker_registry_scope(scope),Self::ExecutionOwner=>crate::execution_owner_model::require_scope(scope),
-            Self::CoordinatorMembership if scope==crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE=>Ok(()),
-            Self::RootActor|Self::RootScope|Self::RootRecoveryAnchor if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>Ok(()),Self::TaskWindow=>crate::execution_owner_model::require_scope(scope),
+            Self::QueryJournal=>crate::execution::owner::require_scope(scope),Self::SourceAuthority=>if scope==crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::RootEmergency|Self::RootGroup=>if scope==crate::root::directory::ROOT_DIRECTORY_SCOPE{Ok(())}else{Err(CodecError::Inconsistent)},Self::Worker=>crate::worker::require_worker_registry_scope(scope),Self::ExecutionOwner=>crate::execution::owner::require_scope(scope),
+            Self::CoordinatorMembership if scope==crate::coordinator::COORDINATOR_REGISTRY_SCOPE=>Ok(()),
+            Self::RootActor|Self::RootScope|Self::RootRecoveryAnchor if scope==crate::root::directory::ROOT_DIRECTORY_SCOPE=>Ok(()),Self::TaskWindow=>crate::execution::owner::require_scope(scope),
             _=>Err(CodecError::Inconsistent),
         }
     }
@@ -101,7 +101,7 @@ impl ArchiveLeaf{
         if !matches!(self.kind,ReceiptKind::Worker|ReceiptKind::ExecutionOwner|ReceiptKind::SourceAuthority)||!safety::terminal_archive_scope(&self.scope_id){return Err(CodecError::Inconsistent)}
         self.absolute_deadline.validate()?;
         self.object.validate(limits.max_object_bytes)?;
-        if self.applied_revision==0||self.length==0||self.length>u64::try_from(storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?).map_err(|_|CodecError::Bounds)?
+        if self.applied_revision==0||self.length==0||self.length>u64::try_from(storage::max_encoded_envelope_bytes(limits.max_receipt_payload)?).map_err(|_|CodecError::Bounds)?
             ||self.offset.checked_add(self.length).is_none_or(|end|end>self.object.size_bytes as u64){
             return Err(CodecError::Bounds)
         }
@@ -138,16 +138,16 @@ impl ArchiveLeaf{
         }
         Ok(actual)
     }
-    fn index_leaf(&self,limits:ArchiveLimits)->Result<authenticated_index::LeafHash,CodecError>{
+    fn index_leaf(&self,limits:ArchiveLimits)->Result<crate::index::LeafHash,CodecError>{
         let key=operation_key(&self.scope_id,&self.operation_id)?;
-        authenticated_index::leaf(key,&self.encode(limits)?).map_err(|_|CodecError::Bounds)
+        crate::index::leaf(key,&self.encode(limits)?).map_err(|_|CodecError::Bounds)
     }
 }
 
-fn operation_key(scope:&[u8],operation:&[u8])->Result<authenticated_index::IndexKey,CodecError>{
+fn operation_key(scope:&[u8],operation:&[u8])->Result<crate::index::IndexKey,CodecError>{
     opaque(scope)?;opaque(operation)?;
     let mut p=Vec::new();framed(&mut p,scope)?;framed(&mut p,operation)?;
-    authenticated_index::key(DOMAIN,&p).map_err(|_|CodecError::Bounds)
+    crate::index::key(DOMAIN,&p).map_err(|_|CodecError::Bounds)
 }
 
 /// Root belongs to the single current scope state. Archive version increments
@@ -164,12 +164,12 @@ pub struct ArchiveRoot{
 }
 impl ArchiveRoot{
     pub fn empty(scope_id:Vec<u8>)->Result<Self,CodecError>{
-        opaque(&scope_id)?;Ok(Self{scope_id,version:0,count:0,tree_sha256:authenticated_index::empty_root(DOMAIN),index:None,min_retained_through:None})
+        opaque(&scope_id)?;Ok(Self{scope_id,version:0,count:0,tree_sha256:crate::index::empty_root(DOMAIN),index:None,min_retained_through:None})
     }
     fn payload(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
         valid_limits(limits)?;opaque(&self.scope_id)?;
         if self.version!=self.count{return Err(CodecError::Inconsistent)}
-        let empty=authenticated_index::empty_root(DOMAIN);
+        let empty=crate::index::empty_root(DOMAIN);
         if (self.count==0)!=(self.tree_sha256==empty) || (self.count==0)!=self.index.is_none() || (self.count==0)!=self.min_retained_through.is_none(){
             return Err(CodecError::Inconsistent)
         }
@@ -183,10 +183,10 @@ impl ArchiveRoot{
         Ok(p)
     }
     pub fn encode(&self,applied_revision:u64,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
-        storage_model::encode(Kind::ArchiveRoot,applied_revision,retention::FEATURE_ARCHIVE,&self.payload(limits)?,ROOT_MAX_PAYLOAD)
+        storage::encode(Kind::ArchiveRoot,applied_revision,retention::FEATURE_ARCHIVE,&self.payload(limits)?,ROOT_MAX_PAYLOAD)
     }
     pub fn decode(bytes:&[u8],limits:ArchiveLimits)->Result<(u64,Self),CodecError>{
-        let(revision,features,payload)=storage_model::decode(Kind::ArchiveRoot,bytes,retention::FEATURE_ARCHIVE,ROOT_MAX_PAYLOAD)?;
+        let(revision,features,payload)=storage::decode(Kind::ArchiveRoot,bytes,retention::FEATURE_ARCHIVE,ROOT_MAX_PAYLOAD)?;
         if features!=retention::FEATURE_ARCHIVE{return Err(CodecError::Feature)}
         let mut r=Cursor::new(payload);
         let value=Self{scope_id:read_frame(&mut r,MAX_OP_ID)?,version:r.u64()?,count:r.u64()?,tree_sha256:hash(&mut r)?,
@@ -307,10 +307,10 @@ pub mod control;
 
 pub mod safety;
 
-pub mod backup_proof;
 
-pub mod snapshot_proof;
 
-pub mod root_backup;
+pub mod snapshot;
 
-pub mod captured_roster;
+pub mod backup;
+
+pub mod roster;

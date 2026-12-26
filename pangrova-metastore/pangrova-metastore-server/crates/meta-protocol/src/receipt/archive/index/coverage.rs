@@ -4,15 +4,15 @@
 //! provider retention/immutable bytes must be verified for every reachable
 //! page and receipt object. Interrupted scans yield only progress, not coverage.
 use super::*;
-use crate::authenticated_index::sibling_prefix;
+use crate::index::sibling_prefix;
 use super::super::safety::FixedRetentionEvidence;
 
 pub trait OriginalCoverageReader:WitnessedArchiveReader{
  /// The original authorized provider actor must use exact immutable revision
  /// fixed COMPLIANCE API, with actual I/O budget and current role check.
  fn fixed_retention_witnessed(&mut self,object:&ImmutableObjectRef,required:InstantValue,witness:&dyn WitnessProofSource)->Result<FixedRetentionEvidence,CodecError>;
- fn read_known_custody(&mut self,scope:&super::super::captured_roster::CapturedArchiveScope,sequence:u64,kind:super::super::transfer::SlotKind,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>;
- fn fixed_retention_known_custody(&mut self,scope:&super::super::captured_roster::CapturedArchiveScope,sequence:u64,kind:super::super::transfer::SlotKind,object:&ImmutableObjectRef,required:InstantValue)->Result<FixedRetentionEvidence,CodecError>;
+ fn read_known_custody(&mut self,scope:&super::super::roster::CapturedArchiveScope,sequence:u64,kind:super::super::transfer::SlotKind,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>;
+ fn fixed_retention_known_custody(&mut self,scope:&super::super::roster::CapturedArchiveScope,sequence:u64,kind:super::super::transfer::SlotKind,object:&ImmutableObjectRef,required:InstantValue)->Result<FixedRetentionEvidence,CodecError>;
 }
 #[derive(Clone,Debug,Eq,PartialEq)]struct Pending{node:NodeRef,prefix:Hash}
 #[derive(Clone,Debug)]pub struct CoverageCursor{
@@ -49,7 +49,7 @@ impl CoverageCursor{
  pub fn begin(root:&ArchiveRoot,transfer:&ArchiveTransferState,required:InstantValue,limits:ArchiveLimits)->Result<Self,CodecError>{
   Self::begin_inner(root,transfer,required,limits,false)
  }
- pub fn begin_captured(scope:&super::super::captured_roster::CapturedArchiveScope,required:InstantValue)->Result<Self,CodecError>{let active=scope.mode==super::super::captured_roster::CapturedArchiveMode::KnownReceiptCustody;if active{scope.known_custody_objects()?;}Self::begin_inner(&scope.root,&scope.transfer,required,scope.limits,active)}
+ pub fn begin_captured(scope:&super::super::roster::CapturedArchiveScope,required:InstantValue)->Result<Self,CodecError>{let active=scope.mode==super::super::roster::CapturedArchiveMode::KnownReceiptCustody;if active{scope.known_custody_objects()?;}Self::begin_inner(&scope.root,&scope.transfer,required,scope.limits,active)}
  fn begin_inner(root:&ArchiveRoot,transfer:&ArchiveTransferState,required:InstantValue,limits:ArchiveLimits,captured_custody:bool)->Result<Self,CodecError>{
   required.validate()?;let root_commitment=root.commitment(limits)?;let transfer_commitment=coverage_transfer(root,transfer,limits,captured_custody)?;
   let pending=match &root.index{None=>Vec::new(),Some(index)=>vec![Pending{node:NodeRef{object:index.object.clone(),height:DEPTH as u16,tree_sha256:root.tree_sha256},prefix:[0;32]}]};
@@ -96,7 +96,7 @@ impl CoverageCursor{
   }
   if cursor.transfer_commitment!=coverage_transfer(current,transfer,limits,captured_custody)?||cursor.root_commitment!=current.commitment(limits)?||cursor.scope!=current.scope_id||cursor.expected_count!=current.count||cursor.checkpoint_bytes(transfer,limits)?!=bytes{return Err(CodecError::Inconsistent)}Ok(cursor)
  }
- fn advance_frontier(&mut self,page:&physical::VerifiedSubtree,h:usize,key:crate::authenticated_index::IndexKey)->Result<(),CodecError>{
+ fn advance_frontier(&mut self,page:&physical::VerifiedSubtree,h:usize,key:crate::index::IndexKey)->Result<(),CodecError>{
   self.pending.pop().ok_or(CodecError::Inconsistent)?;self.seen=self.seen.checked_add(1).ok_or(CodecError::Bounds)?;if self.seen>self.expected_count{return Err(CodecError::Inconsistent)}
   for i in (0..h).rev(){if let Some(node)=page.sibling(i){self.pending.push(Pending{node:node.clone(),prefix:sibling_prefix(key,i).map_err(|_|CodecError::Inconsistent)?});}}
   if self.pending.len()>DEPTH+1{return Err(CodecError::Bounds)}Ok(())
@@ -180,8 +180,8 @@ impl CoverageCursor{
 // Durable original scope owner: bounded frontier + rolling transcript, not
 // one Meta row per historical receipt or an unbounded whole-history scan.
 use super::super::{transfer::ProviderIdentity,transfer::ArchiveAuthority};
-use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
-pub const MAX_COVERAGE_CHECKPOINT_BYTES:usize=512+(DEPTH+1)*(1+32+2* (2+crate::immutable_root_ref::MAX_OBJECT_TEXT_BYTES)+8+32+2+32+32);
+use crate::{command::MetaScopeRoute,storage::PersistedLogId};
+pub const MAX_COVERAGE_CHECKPOINT_BYTES:usize=512+(DEPTH+1)*(1+32+2* (2+crate::object::MAX_OBJECT_TEXT_BYTES)+8+32+2+32+32);
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CoverageIdentity{
  pub route:MetaScopeRoute,pub root:Hash,pub transfer:Hash,pub policy:Hash,pub created:PersistedLogId,
@@ -218,12 +218,12 @@ impl CancelledCoverage{
 pub struct CoveragePageEvidence{pub page:Vec<u8>,pub receipt:Vec<u8>,pub page_retention:FixedRetentionEvidence,pub receipt_retention:FixedRetentionEvidence}
 impl CoveragePageEvidence{
  pub(crate) fn append(&self,p:&mut Vec<u8>,limits:ArchiveLimits)->Result<(),CodecError>{
-  if self.page.is_empty()||self.page.len()>MAX_PAGE_BYTES||self.receipt.is_empty()||self.receipt.len()>crate::storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?{return Err(CodecError::Bounds)}
+  if self.page.is_empty()||self.page.len()>MAX_PAGE_BYTES||self.receipt.is_empty()||self.receipt.len()>crate::storage::max_encoded_envelope_bytes(limits.max_receipt_payload)?{return Err(CodecError::Bounds)}
   for raw in [&self.page,&self.receipt]{p.extend(u32::try_from(raw.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(raw);}self.page_retention.append(p)?;self.receipt_retention.append(p)
  }
  pub(crate) fn read(r:&mut Cursor<'_>,limits:ArchiveLimits)->Result<Self,CodecError>{
   fn bounded(r:&mut Cursor<'_>,max:usize)->Result<Vec<u8>,CodecError>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n==0||n>max{return Err(CodecError::Bounds)}Ok(r.take(n)?.to_vec())}
-  let v=Self{page:bounded(r,MAX_PAGE_BYTES)?,receipt:bounded(r,crate::storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?)?,page_retention:FixedRetentionEvidence::read(r)?,receipt_retention:FixedRetentionEvidence::read(r)?};v.append(&mut Vec::new(),limits)?;Ok(v)
+  let v=Self{page:bounded(r,MAX_PAGE_BYTES)?,receipt:bounded(r,crate::storage::max_encoded_envelope_bytes(limits.max_receipt_payload)?)?,page_retention:FixedRetentionEvidence::read(r)?,receipt_retention:FixedRetentionEvidence::read(r)?};v.append(&mut Vec::new(),limits)?;Ok(v)
  }
 }
 impl CoverageProgress{

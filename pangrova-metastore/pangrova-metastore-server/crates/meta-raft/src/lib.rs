@@ -6,6 +6,6 @@ pub mod live_horizon;
 pub mod node;
 pub mod peer;
 
-mod recovery_floor_guard;
+mod recovery_floor;
 
 type ActualRaft = openraft::Raft<codec::MetaConfig, state_machine::StateMachine>;

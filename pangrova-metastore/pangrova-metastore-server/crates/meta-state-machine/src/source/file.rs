@@ -2,17 +2,18 @@
 //! Only the existing source-publication transaction owns these bounded cells;
 //! no provider I/O, credentials or per-object facts are recorded here.
 use super::{err, Selected};
-use crate::file_registry::{by_name, current_profile, scan};
+pub(super) mod registry;
+use registry::{by_name, current_profile, scan};
 use meta_protocol::{
-    command_model::InstantValue,
-    source_file_model::{
+    command::InstantValue,
+    source::file::{
         external_locations_overlap, file_space_id, file_space_key, file_space_name_key,
         managed_root, require_canonical_location, storage_profile_incarnation,
         storage_profile_current_key, storage_profile_key, FileSpaceAction, FileSpaceIntent,
         FileSpaceMutation, FileSpaceNameIndex, FileSpaceState, FileSpaceType, StorageProfileAction,
         StorageProfileCurrentIndex, StorageProfileIntent, StorageProfileState,
     },
-    source_publication_model::{
+    source::publication::{
         SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome,
     },
 };
@@ -413,7 +414,7 @@ pub(super) fn plan_new(
 
 pub(super) fn require_authority(
     selected: &mut Selected<'_, '_>,
-    route: &meta_protocol::command_model::MetaScopeRoute,
+    route: &meta_protocol::command::MetaScopeRoute,
     clock: InstantValue,
     intent: &SourceIntent,
 ) -> io::Result<bool> {

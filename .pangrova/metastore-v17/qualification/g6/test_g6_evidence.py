@@ -23,6 +23,18 @@ class EvidenceInputTests(unittest.TestCase):
         self.assertTrue(all(row["g6"] == "MISSING_FULL_CHAIN_EVIDENCE" for row in result))
         self.assertFalse(any(row["native_support"] == "VERIFIED_PARTIAL" for row in g6.summarize(rows, log, False)))
 
+    def test_signed_voters_require_the_cluster_scenario(self):
+        rows = g6.map_rows()
+        names = [name for row in rows for name in row["native_partial_tests"]
+                 if name.endswith("::actual_signed_three_root_voters_ready_restart_before_release")]
+        self.assertEqual(len(names), 2)
+        self.assertEqual(names[0], names[1])
+        name = names[0]
+        self.assertTrue(name.startswith("qualification::cluster::"))
+        self.assertEqual(g6.one_result(f"test {name} ... ok", name), ["ok"])
+        other = name.replace("qualification::cluster::", "other::cluster::")
+        self.assertEqual(g6.one_result(f"test {other} ... ok", name), [])
+
     def test_duplicate_failed_or_missing_native_lines_never_count(self):
         rows = g6.map_rows()
         first = next(row for row in rows if row["native_partial_tests"])

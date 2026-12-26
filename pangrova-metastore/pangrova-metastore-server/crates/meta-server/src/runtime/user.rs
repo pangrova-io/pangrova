@@ -4,15 +4,15 @@ use super::{
     confirm_listener, end_after, fail, report_held, startup_error, trust, HostMonitor, HostState,
     RunningHost,
 };
-use crate::{
-    config::PeerTlsMaterial,
-    user_admission::{LARGE_WIRE_BYTES, ORDINARY_WIRE_BYTES},
+use crate::config::{
+    admission::{LARGE_WIRE_BYTES, ORDINARY_WIRE_BYTES},
+    UserListenerConfig,
 };
 use meta_protocol::rpc::{
     coordinator_membership_service_server::CoordinatorMembershipServiceServer,
     root_directory_read_service_server::RootDirectoryReadServiceServer,
 };
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_service::backup::supervisor::RootBackupRunResult;
 use meta_service::{
     transport::listener::bounded_incoming, registry::WorkerRegistryTransport,
@@ -81,7 +81,7 @@ impl RunningUserHost {
             .host
             .monitor
             .spawn("floor_maintenance_exited", async move {
-                use meta_raft::state_machine::read_deadline::RECOVERY_MAINTENANCE_POLL_MILLIS;
+                use meta_raft::state_machine::read::deadline::RECOVERY_MAINTENANCE_POLL_MILLIS;
                 let interval = Duration::from_millis(RECOVERY_MAINTENANCE_POLL_MILLIS);
                 let mut previous = None;
                 loop {
@@ -167,18 +167,6 @@ impl RunningUserHost {
         }
         result
     }
-}
-pub struct UserListenerConfig {
-    pub(crate) bind: std::net::SocketAddr,
-    pub(crate) tls: PeerTlsMaterial,
-    pub(crate) max_groups: usize,
-    pub(crate) requests: usize,
-    pub(crate) admin_requests: usize,
-    pub(crate) provider_control_requests: usize,
-    pub(crate) per_connection: usize,
-    pub(crate) max_message_bytes_total: usize,
-    pub(crate) startup: Duration,
-    pub(crate) admission: crate::user_admission::UserAdmissionLimits,
 }
 impl RunningHost {
     pub async fn start_user_listener(
@@ -266,7 +254,7 @@ impl RunningHost {
             clock.clone(),
             ordinary.clone(),
         )?;
-        let directory = meta_service::directory_route_service::RootDirectoryReadService::new(
+        let directory = meta_service::directory::route::RootDirectoryReadService::new(
             root.clone(),
             clock.clone(),
             ordinary.clone(),
@@ -293,7 +281,7 @@ impl RunningHost {
                 cfg.admission.catalog_total_bytes,
                 cfg.admission.catalog_workflow_millis,
             )?;
-        let journal = meta_service::query_journal::QueryJournalService::new(
+        let journal = meta_service::query::journal::QueryJournalService::new(
             root.clone(),
             clock.clone(),
             seal,
@@ -303,7 +291,7 @@ impl RunningHost {
             &service,
             cfg.admission.task_window_requests,
         )?;
-        let admin = meta_service::root_recovery_service::RootRecoveryService::new(
+        let admin = meta_service::root::recovery::RootRecoveryService::new(
             root.clone(),
             clock.clone(),
             Arc::new(Semaphore::new(cfg.admin_requests)),

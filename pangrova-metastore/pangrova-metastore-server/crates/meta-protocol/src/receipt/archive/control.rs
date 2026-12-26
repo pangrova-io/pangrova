@@ -3,7 +3,7 @@
 //! normal command operation identity and receipt namespace remain separate.
 use super::*;
 use super::{index::OriginalPath,transfer::{ArchiveAuthority,SlotKind,RecoveryVerifiedEvidence}};
-use crate::{command_model::MetaScopeRoute,immutable_root_ref::ImmutableObjectTarget,storage_model::PersistedLogId};
+use crate::{command::MetaScopeRoute,object::ImmutableObjectTarget,storage::PersistedLogId};
 use super::index::coverage::extension::{CoverageExtensionKind,ExtensionObservation};
 use serde::{Serialize,Deserialize};
 /// Bounded sparse physical path plus typed leaf/actor/target framing.
@@ -13,17 +13,17 @@ pub const MIN_ARCHIVE_COMMAND_BYTES:usize=2*1024*1024;
 /// immutable objects and fixed original retention proofs. Same actual
 /// actor/route bounds as the canonical command and no payload truncation.
 pub fn minimum_coverage_command_bytes(max_receipt_payload:usize)->Result<usize,CodecError>{
- let route=3*(2+crate::command_model::MAX_ID_BYTES)+24;
- let actor=3*(2+crate::command_model::MAX_TEXT_BYTES)+8+2*32;
+ let route=3*(2+crate::command::MAX_ID_BYTES)+24;
+ let actor=3*(2+crate::command::MAX_TEXT_BYTES)+8+2*32;
  let provider=3*32+8;
  let evidence=2*(32+3*12);
  let fixed=2+route+12+2*32+4+actor+4+1+32+provider+2*4+evidence;
- fixed.checked_add(crate::immutable_index_pages::MAX_PAGE_BYTES).and_then(|v|v.checked_add(crate::storage_model::max_encoded_envelope_bytes(max_receipt_payload).ok()?)).ok_or(CodecError::Bounds)
+ fixed.checked_add(crate::index::pages::MAX_PAGE_BYTES).and_then(|v|v.checked_add(crate::storage::max_encoded_envelope_bytes(max_receipt_payload).ok()?)).ok_or(CodecError::Bounds)
 }
 
 #[derive(Clone,Debug)]
 pub enum ArchiveAction{
- RootBackup(super::root_backup::RootBackupAction),
+ RootBackup(super::backup::RootBackupAction),
  BeginCoverage{expected_safety:Hash,provider:super::transfer::ProviderIdentity,required:InstantValue},
  StepCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity,evidence:super::index::coverage::CoveragePageEvidence},
  CompleteCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity},
@@ -33,8 +33,8 @@ pub enum ArchiveAction{
  AdmitCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,kind:CoverageExtensionKind,start:PersistedLogId,claim:Hash},
  ObserveCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,kind:CoverageExtensionKind,claim:Hash,observation:ExtensionObservation,evidence:RecoveryVerifiedEvidence},
  AdvanceWatermark,
- IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage},
- RebindRecoveryBarrier{sequence:u64,prior_barrier_sha256:Hash,backup:super::backup_proof::VerifiedBackupCoverage,receipt:Option<RecoveryVerifiedEvidence>,index:Option<RecoveryVerifiedEvidence>},
+ IssueSafetyBarrier{backup:super::backup::proof::VerifiedBackupCoverage},
+ RebindRecoveryBarrier{sequence:u64,prior_barrier_sha256:Hash,backup:super::backup::proof::VerifiedBackupCoverage,receipt:Option<RecoveryVerifiedEvidence>,index:Option<RecoveryVerifiedEvidence>},
  Begin{operation_id:Vec<u8>,target:ImmutableObjectTarget},
  ClaimRecovery{sequence:u64},
  Start{sequence:u64,kind:SlotKind,absolute_deadline:InstantValue},
@@ -80,8 +80,8 @@ impl ArchiveAction{
  }
  fn decode(raw:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   let mut r=Cursor::new(raw);let action=match r.u8()?{
-   tag@11..=17=>Self::RootBackup(super::root_backup::RootBackupAction::read(tag,&mut r)?),
-   27=>Self::RootBackup(super::root_backup::RootBackupAction::read(27,&mut r)?),
+   tag@11..=17=>Self::RootBackup(super::backup::RootBackupAction::read(tag,&mut r)?),
+   27=>Self::RootBackup(super::backup::RootBackupAction::read(27,&mut r)?),
    18=>Self::BeginCoverage{expected_safety:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,required:InstantValue::read(&mut r)?},
    19=>Self::StepCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index::coverage::CoveragePageEvidence::read(&mut r,limits)?},
    22=>Self::PrepareCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index::coverage::CoveragePageEvidence::read(&mut r,limits)?},
@@ -91,15 +91,15 @@ impl ArchiveAction{
    21=>Self::CancelCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?},
    20=>Self::CompleteCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?},
    8=>Self::AdvanceWatermark,
-   9=>Self::IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?},
-   10=>Self::RebindRecoveryBarrier{sequence:r.u64()?,prior_barrier_sha256:hash(&mut r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?,receipt:read_evidence(&mut r,limits.max_object_bytes)?,index:read_evidence(&mut r,limits.max_object_bytes)?},
+   9=>Self::IssueSafetyBarrier{backup:super::backup::proof::VerifiedBackupCoverage::read(&mut r)?},
+   10=>Self::RebindRecoveryBarrier{sequence:r.u64()?,prior_barrier_sha256:hash(&mut r)?,backup:super::backup::proof::VerifiedBackupCoverage::read(&mut r)?,receipt:read_evidence(&mut r,limits.max_object_bytes)?,index:read_evidence(&mut r,limits.max_object_bytes)?},
    1=>Self::Begin{operation_id:read_frame(&mut r,MAX_OP_ID)?,target:ImmutableObjectTarget::read(&mut r,limits.max_object_bytes)?},
    2=>Self::ClaimRecovery{sequence:r.u64()?},3=>Self::Start{sequence:r.u64()?,kind:read_kind(&mut r)?,absolute_deadline:InstantValue::read(&mut r)?},
    26=>Self::ProviderAdmit{sequence:r.u64()?,kind:read_kind(&mut r)?,start_log:PersistedLogId::read_payload(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,claim_id:hash(&mut r)?},
    4=>Self::Acknowledge{sequence:r.u64()?,kind:read_kind(&mut r)?,claim:super::transfer::ProviderAdmission::read(&mut r)?,original:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?},
    5=>Self::Confirm{sequence:r.u64()?,kind:read_kind(&mut r)?,original:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?,observed_sha256:hash(&mut r)?,retention:super::safety::FixedRetentionEvidence::read(&mut r)?},
-   6=>Self::ReserveIndex{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,crate::immutable_index_pages::MAX_PAGE_BYTES)?,limits)?,target:ImmutableObjectTarget::read(&mut r,limits.max_object_bytes)?},
-   7=>Self::Retire{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,crate::immutable_index_pages::MAX_PAGE_BYTES)?,limits)?,index:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?},
+   6=>Self::ReserveIndex{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,crate::index::pages::MAX_PAGE_BYTES)?,limits)?,target:ImmutableObjectTarget::read(&mut r,limits.max_object_bytes)?},
+   7=>Self::Retire{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,crate::index::pages::MAX_PAGE_BYTES)?,limits)?,index:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?},
    _=>return Err(CodecError::Kind)};
   r.finish()?;if action.encode(limits)?!=raw{return Err(CodecError::NonCanonical)}Ok(action)
  }
@@ -113,7 +113,7 @@ impl ArchiveControlCommand{
  pub fn new(route:MetaScopeRoute,activation_version:u64,observed_at:InstantValue,expected_root:Hash,expected_policy_sha256:Hash,actor:&ArchiveAuthority,action:&ArchiveAction,limits:ArchiveLimits)->Result<Self,CodecError>{let mut a=Vec::new();actor.append(&mut a)?;let c=Self{route,activation_version,observed_at,expected_root,expected_policy_sha256,actor:a,action:action.encode(limits)?};c.decode_for_policy(limits)?;Ok(c)}
  pub fn decode_for_policy(&self,limits:ArchiveLimits)->Result<(ArchiveAuthority,ArchiveAction),CodecError>{
   self.route.validate()?;self.observed_at.validate()?;if self.observed_at.nano%1000!=0||self.activation_version==0{return Err(CodecError::Bounds)}let mut r=Cursor::new(&self.actor);let actor=ArchiveAuthority::read(&mut r)?;r.finish()?;let action=ArchiveAction::decode(&self.action,limits)?;
-  match &action{ArchiveAction::RootBackup(_) if self.route.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>return Err(CodecError::Inconsistent),ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
+  match &action{ArchiveAction::RootBackup(_) if self.route.scope_id!=crate::root::directory::ROOT_DIRECTORY_SCOPE=>return Err(CodecError::Inconsistent),ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
  }
  pub fn requires_live_ordinary_floor(&self,max_command_bytes:usize)->Result<bool,CodecError>{let(_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;Ok(action.requires_live_ordinary_floor())}
  pub fn is_receipt_work_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
@@ -126,9 +126,9 @@ impl ArchiveControlCommand{
  }
  pub fn is_root_backup_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
   let (_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;
-  Ok(self.route.scope_id==crate::root_directory_model::ROOT_DIRECTORY_SCOPE&&matches!(action,ArchiveAction::RootBackup(_)))
+  Ok(self.route.scope_id==crate::root::directory::ROOT_DIRECTORY_SCOPE&&matches!(action,ArchiveAction::RootBackup(_)))
  }
- fn hard(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:authenticated_index::MAX_LEAF_BYTES}}
+ fn hard(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:crate::index::MAX_LEAF_BYTES}}
  pub(crate) fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{
   self.decode_for_policy(Self::hard(max))?;let mut p=Vec::new();self.route.append(&mut p)?;self.observed_at.append(&mut p);p.extend(self.expected_root);p.extend(self.expected_policy_sha256);bytes(&mut p,&self.actor)?;bytes(&mut p,&self.action)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)
  }
@@ -145,13 +145,13 @@ pub enum ArchiveControlOutcome{Updated{state_sha256:Hash},Retired{root_commitmen
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::{TypedCommand,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt::archive::retention::ArchiveGenesis,immutable_root_ref::ObjectProvider};
+ use crate::{command::{TypedCommand,FEATURE_RENEW_OWNED},state::ReceiptBudget,receipt::archive::retention::ArchiveGenesis,object::ObjectProvider};
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  #[test]fn recovery_has_distinct_canonical_action_and_exact_prior_barrier(){
-  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let limits=ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:8,max_leaf_bytes:8192};
   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:2},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
-  let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",7,t(100),t(200));
+  let backup=super::super::backup::proof::fixture_backup(b"cluster",b"group",7,t(100),t(200));
   let action=ArchiveAction::RebindRecoveryBarrier{sequence:1,prior_barrier_sha256:[9;32],backup:backup.clone(),receipt:None,index:None};
   let command=TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(100),[1;32],[2;32],&actor,&action,limits).unwrap());
   let encoded=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&encoded,command.required_features(),1,32768).unwrap(),command);
@@ -159,15 +159,15 @@ mod tests{
   let malformed=ArchiveAction::RebindRecoveryBarrier{sequence:1,prior_barrier_sha256:[0;32],backup,receipt:None,index:None};assert!(ArchiveControlCommand::new(route,1,t(100),[1;32],[2;32],&actor,&malformed,limits).is_err());
  }
  #[test]fn one_canonical_control_and_normal_archive_sidecar_outside_stable_intent(){
-  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let genesis=ArchiveGenesis::new(route.cluster_incarnation.clone(),route.scope_id.clone(),super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/original".into()},t(100),1000,60000,1024*1024,8192).unwrap();
   let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};let limits=genesis.retention.limits(&budget).unwrap();
   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
   let command=TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(101),genesis.root.commitment(limits).unwrap(),sha(&genesis.retention.encode(0).unwrap()),&actor,&ArchiveAction::AdvanceWatermark,limits).unwrap());
   let raw=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&raw,command.required_features(),1,32768).unwrap(),command);
   assert!(TypedCommand::decode_payload(&raw,0,1,32768).is_err());let mut malformed=raw.clone();malformed.push(0);assert!(TypedCommand::decode_payload(&malformed,command.required_features(),1,32768).is_err());
-  use crate::execution_owner_model::{ExecutionOwnerCommand,ExecutionOwnerIntent,ExecutionAction};
-  use crate::coordinator_model::{CoordinatorFence,CoordinatorIdentity};
+  use crate::execution::owner::{ExecutionOwnerCommand,ExecutionOwnerIntent,ExecutionAction};
+  use crate::coordinator::{CoordinatorFence,CoordinatorIdentity};
 
   let intent=ExecutionOwnerIntent{operation_id:b"op".to_vec(),execution_id:String::new(),owner:CoordinatorFence{identity:CoordinatorIdentity{coordinator_id:"owner".into(),incarnation:"inc".into()},generation:1,token:1},action:ExecutionAction::RenewOwned{lease_millis:1000},absolute_deadline:t(120)};
   let digest=intent.digest().unwrap();let mut normal=ExecutionOwnerCommand::from_intent(&intent,route,[7;32],1,t(101),1,None).unwrap();

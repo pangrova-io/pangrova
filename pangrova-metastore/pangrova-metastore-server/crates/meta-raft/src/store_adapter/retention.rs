@@ -2,6 +2,12 @@
 //! Ordinary admission reserves at least the upper half of the signed
 //! capacity for exact internal recovery/control. The hard cap remains on
 //! every actual append, including Raft-generated blanks and replication.
+pub(super) mod coverage;
+#[cfg(test)]
+mod qualification;
+pub(super) mod receipt;
+pub(super) mod source;
+
 use std::io;
 pub(super) fn require_hard(used_entries:u64,used_bytes:u64,max_entries:u64,max_bytes:u64)->io::Result<()>{
     if max_entries==0||max_bytes==0||used_entries>max_entries||used_bytes>max_bytes{

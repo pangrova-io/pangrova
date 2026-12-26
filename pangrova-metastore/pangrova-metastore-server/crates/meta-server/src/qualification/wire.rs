@@ -1,11 +1,15 @@
 //! Exact wire fields used by qualification clients. Missing fields fail the test.
 use super::{shift, AdvancingClock};
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute},
+    command::{InstantValue, MetaScopeRoute},
     rpc as wire,
-    storage_model::PersistedLogId,
+    storage::PersistedLogId,
 };
 use meta_raft::state_machine::TrustedReadClock;
+use tonic::transport::Channel;
+
+pub(super) type ExecutionClient =
+    wire::execution_owner_service_client::ExecutionOwnerServiceClient<Channel>;
 
 pub(crate) fn wire_time(t: InstantValue) -> wire::AnchorInstant {
     wire::AnchorInstant {

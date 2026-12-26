@@ -13,18 +13,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use meta_protocol::{
-    bootstrap_model::RootBootstrapManifest,
-    command_model::InstantValue,
-    immutable_root_ref::ObjectProvider,
+    root::bootstrap::RootBootstrapManifest,
+    command::InstantValue,
+    object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
-    root_directory_model::{
+    root::directory::{
         DirectoryBudget, GroupDescriptor, ROOT_DIRECTORY_SCOPE, ReplicaNode, RootActorEnrollment,
         RootActorRole,
     },
-    root_genesis::{RootGenesisBody, RootGenesisCommand},
+    root::genesis::{RootGenesisBody, RootGenesisCommand},
     rpc as wire,
-    state_model::{GroupPlacementIdentity, ReceiptBudget},
-    storage_model::PersistedLogId,
+    state::{GroupPlacementIdentity, ReceiptBudget},
+    storage::PersistedLogId,
 };
 use sha2::{Digest, Sha256};
 
@@ -187,10 +187,10 @@ fn write_node_config(
     provider_cert: [u8; 32],
 ) -> PathBuf {
     let storage_root = private_dir(&dir.join(format!("node-{node_id}")));
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes().unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap());
-    let key = meta_protocol::state_model::max_state_key_bytes();
+    let value = meta_protocol::receipt::archive::backup::max_encoded_bytes().unwrap()
+        .max(meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
+        .max(meta_protocol::state::max_state_value_bytes().unwrap());
+    let key = meta_protocol::state::max_state_key_bytes();
     let record = key.checked_add(value).unwrap();
     let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
     let cfg = serde_json::json!({

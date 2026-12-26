@@ -8,23 +8,23 @@ use super::{
     state::{SourceStageAction, SourceStageIntent, SourceStageState},
     CurrentStageWorker,
 };
-use crate::storage_model::CodecError;
+use crate::storage::CodecError;
 
 /// The actual source owner selects these from one original state snapshot.
 /// Raw Worker bodies are checked through the sole generated original codec;
 
 /// the shared receipt never itself grants a second dispatch.
 pub struct CurrentSourceStage<'a> {
-    pub original: &'a crate::source_prepare_model::CurrentSourcePrepare<'a>,
+    pub original: &'a crate::source::prepare::CurrentSourcePrepare<'a>,
     pub current_worker: CurrentStageWorker<'a>,
     pub stage: Option<&'a SourceStageState>,
-    pub selected_input_frame: &'a crate::source_input_frame::OriginalStageInputFrame,
+    pub selected_input_frame: &'a crate::source::input::OriginalStageInputFrame,
     pub slots: &'a [OriginalStageSlot],
-    pub existing_observed: Option<&'a crate::source_prepare_model::OriginalQualifiedStageSeal>,
+    pub existing_observed: Option<&'a crate::source::prepare::OriginalQualifiedStageSeal>,
 }
 
 pub struct SourceStagePlan {
-    pub cells: Vec<crate::source_publication_model::SourceCell>,
+    pub cells: Vec<crate::source::publication::SourceCell>,
     pub delete_slots: Vec<u16>,
     pub phase: u8,
     pub entered_now: bool,
@@ -96,7 +96,7 @@ impl SourceStageIntent {
         &self,
         current: &CurrentSourceStage<'_>,
     ) -> Result<SourceStagePlan, CodecError> {
-        use crate::source_publication_model::SourceCell;
+        use crate::source::publication::SourceCell;
         self.require_current(current)?;
         let a = current
             .original
@@ -311,10 +311,10 @@ impl SourceStageIntent {
 /// original selected source/Coordinator. Every transition preserves the
 /// same exact native stage grant and elected input identity.
 pub struct CurrentSourceFrame<'a> {
-    pub original: &'a crate::source_prepare_model::CurrentSourcePrepare<'a>,
+    pub original: &'a crate::source::prepare::CurrentSourcePrepare<'a>,
     pub worker: CurrentStageWorker<'a>,
-    pub transfer: Option<&'a crate::source_input_frame::OriginalFrameTransfer>,
-    pub frame: Option<&'a crate::source_input_frame::OriginalStageInputFrame>,
+    pub transfer: Option<&'a crate::source::input::OriginalFrameTransfer>,
+    pub frame: Option<&'a crate::source::input::OriginalStageInputFrame>,
 }
 
 impl SourceStageIntent {
@@ -368,8 +368,8 @@ impl SourceStageIntent {
         operation: &[u8],
     ) -> Result<SourceStagePlan, CodecError> {
         use crate::{
-            source_input_frame::{FrameTransferPhase, OriginalFrameTransfer},
-            source_publication_model::SourceCell,
+            source::input::{FrameTransferPhase, OriginalFrameTransfer},
+            source::publication::SourceCell,
         };
         self.require_frame_current(c)?;
         let a = c.original.allocation.ok_or(CodecError::Inconsistent)?;

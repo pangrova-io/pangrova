@@ -2,14 +2,14 @@
 //! All restarts use ordinary serve. Inspect physical state only after shutdown.
 use super::*;
 use meta_protocol::{
-    command_model::TypedCommand,
-    entry_model::{EntryBody, EntryLimits, PersistedEntry},
-    root_actor_command::{RootActorChange, RootActorIntent, RootActorReceipt},
-    root_directory_model::{actor_enrollment_key, RootActorProcess},
-    root_genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
-    snapshot_model::{SnapshotLimits, SnapshotManifest},
-    state_model,
-    storage_model::{self, MembershipLimits, PersistedStoredMembership, STORAGE_FORMAT},
+    command::TypedCommand,
+    storage::entry::{EntryBody, EntryLimits, PersistedEntry},
+    root::actor::{RootActorChange, RootActorIntent, RootActorReceipt},
+    root::directory::{actor_enrollment_key, RootActorProcess},
+    root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
+    snapshot::{SnapshotLimits, SnapshotManifest},
+    state,
+    storage::{self, MembershipLimits, PersistedStoredMembership, STORAGE_FORMAT},
 };
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory, StorageIdentity};
 use wire::{
@@ -570,9 +570,9 @@ impl<'a> Campaign<'a> {
             let (db, entries, snapshots) = self.open_stopped(n);
             let hard = |key| db.read(Family::HardState, key).unwrap().unwrap();
             let g =
-                state_model::decode_active_generation(&hard(state_model::ACTIVE_GENERATION_KEY))
+                state::decode_active_generation(&hard(state::ACTIVE_GENERATION_KEY))
                     .unwrap();
-            let applied = PersistedLogId::decode(&hard(state_model::LAST_APPLIED_KEY)).unwrap();
+            let applied = PersistedLogId::decode(&hard(state::LAST_APPLIED_KEY)).unwrap();
             assert!(
                 applied.index >= self.last_ack(),
                 "node {n} at {applied:?}, last ack {}",
@@ -603,7 +603,7 @@ impl<'a> Campaign<'a> {
                 }
                 let actor_key = actor_enrollment_key(g, actor.certificate_sha256).unwrap();
                 let receipt_key =
-                    state_model::receipt_key(g, ROOT_DIRECTORY_SCOPE, &intent.operation_id)
+                    state::receipt_key(g, ROOT_DIRECTORY_SCOPE, &intent.operation_id)
                         .unwrap();
                 assert_eq!(
                     db.read(Family::State, &actor_key).unwrap(),
@@ -659,8 +659,8 @@ impl<'a> Campaign<'a> {
         assert_eq!(root.committed_at.unwrap().index, self.genesis);
         assert!(root.ready.as_ref().unwrap().ready_at.at_or_before(applied));
         assert!(root.retention_released.is_none());
-        assert!(hard(storage_model::PURGED_KEY).is_none());
-        let bytes = hard(state_model::APPLIED_MEMBERSHIP_KEY).unwrap();
+        assert!(hard(storage::PURGED_KEY).is_none());
+        let bytes = hard(state::APPLIED_MEMBERSHIP_KEY).unwrap();
         let members = PersistedStoredMembership::decode(&bytes, entries.membership).unwrap();
         root.require_initial_membership(&members, entries.membership)
             .unwrap();
@@ -669,7 +669,7 @@ impl<'a> Campaign<'a> {
             .require_current_membership(&members, applied)
             .unwrap();
 
-        let tail = PersistedLogId::decode(&hard(storage_model::LAST_KEY).unwrap()).unwrap();
+        let tail = PersistedLogId::decode(&hard(storage::LAST_KEY).unwrap()).unwrap();
         let ack = retained_entry(db, entries, self.last_ack()).log_id;
         assert!(ack.at_or_before(applied) && applied.at_or_before(tail));
         let exact = |id: PersistedLogId| {
@@ -678,14 +678,14 @@ impl<'a> Campaign<'a> {
         exact(tail);
         exact(applied);
         exact(members.log_id.unwrap());
-        let committed = hard(storage_model::COMMITTED_KEY).map(|raw| {
+        let committed = hard(storage::COMMITTED_KEY).map(|raw| {
             let id = PersistedLogId::decode(&raw).unwrap();
             assert!(id.at_or_before(tail));
             assert!(id.at_or_before(applied) || applied.at_or_before(id));
             exact(id);
             id.index
         });
-        let snapshot = hard(state_model::SNAPSHOT_SELECTION_KEY).map(|raw| {
+        let snapshot = hard(state::SNAPSHOT_SELECTION_KEY).map(|raw| {
             let manifest = SnapshotManifest::decode(&raw, snapshots).unwrap();
             assert_eq!(manifest.cluster_incarnation, self.cluster);
             assert_eq!(manifest.group_id, genesis.group.group_id);
@@ -705,7 +705,7 @@ impl<'a> Campaign<'a> {
 
 fn retained_entry(db: &GroupDb, limits: EntryLimits, index: u64) -> PersistedEntry {
     let raw = db
-        .read(Family::RaftLog, &storage_model::log_key(index))
+        .read(Family::RaftLog, &storage::log_key(index))
         .unwrap()
         .unwrap();
     PersistedEntry::decode(index, &raw, limits).unwrap()

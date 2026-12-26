@@ -2,7 +2,7 @@
 //! Only the explicit root and target bootstrap paths may create physical groups.
 mod activation;
 mod monitor;
-pub(crate) mod placement;
+mod provider;
 mod remote;
 mod root;
 mod user;
@@ -12,18 +12,18 @@ pub use remote::{
     start_pending_target, start_remote_host, PendingTargetHost, RemoteRunningHost, TargetStart,
 };
 pub use root::{start_existing_root, start_root, BootstrappingHost, RootStart};
-pub use user::{RunningUserHost, UserListenerConfig};
+pub use user::RunningUserHost;
 
 use crate::config::PeerTlsMaterial;
 use crate::observability::report_held;
 use activation::GroupActivationConfig;
 #[cfg(test)]
-use meta_protocol::storage_model::PersistedLogId;
-use meta_protocol::{command_model::InstantValue, state_model::GroupPlacementIdentity};
+use meta_protocol::storage::PersistedLogId;
+use meta_protocol::{command::InstantValue, state::GroupPlacementIdentity};
 use meta_raft::{
     node::{PeerTransportLimits, RunningGroup},
     peer::PeerFrameGuard,
-    state_machine::read_deadline::ReadDeadline,
+    state_machine::read::deadline::ReadDeadline,
 };
 use meta_service::{
     peer::{

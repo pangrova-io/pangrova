@@ -1,13 +1,19 @@
-pub mod peer;
-pub mod transport;
 mod codec;
 pub mod execution;
-pub mod root_recovery_service;
+pub mod peer;
+pub mod transport;
+pub mod root {
+    pub mod recovery;
+}
 pub mod backup;
 
-pub mod registry;
 pub mod group;
+pub mod registry;
 pub mod source;
-pub mod query_journal;
+pub mod query {
+    pub mod journal;
+}
 
-pub mod directory_route_service;
+pub mod directory {
+    pub mod route;
+}

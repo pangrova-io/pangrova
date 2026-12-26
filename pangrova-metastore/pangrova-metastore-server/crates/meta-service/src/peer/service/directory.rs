@@ -8,7 +8,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         &self,
         raw: &wire::PeerDirectoryPlacementRequest,
         leaf: [u8; 32],
-        pending: Option<(meta_protocol::storage_model::PersistedLogId, [u8; 32])>,
+        pending: Option<(meta_protocol::storage::PersistedLogId, [u8; 32])>,
     ) -> Result<meta_raft::state_machine::DirectoryPlacementObservation, Status> {
         let root = GroupPlacementIdentity {
             cluster_incarnation: raw.cluster_incarnation.clone(),
@@ -54,7 +54,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             raw.absolute_deadline.clone(),
             "root directory deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read_deadline::ReadDeadline::start(
+        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(
             self.clock.now().map_err(peer_error)?,
             absolute,
         )
@@ -96,15 +96,15 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             }
             _ => Status::unavailable("fresh current root placement unavailable"),
         })?;
-        let root_bound = meta_protocol::root_directory_model::max_group_encoded_bytes()
+        let root_bound = meta_protocol::root::directory::max_group_encoded_bytes()
             .map_err(|_| Status::internal("root directory bound"))?;
         let group_bound = if pending.is_some() {
-            meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes()
+            meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes()
                 .map_err(|_| Status::internal("pending group witness bound"))?
         } else {
             root_bound
         };
-        if result.root_descriptor.len()>root_bound||result.group_descriptor.len()>group_bound||result.qualified_witness.as_ref().is_some_and(|v|v.len()>meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().unwrap_or(0)){return Err(Status::internal("actual root directory descriptor bound exceeded"))}
+        if result.root_descriptor.len()>root_bound||result.group_descriptor.len()>group_bound||result.qualified_witness.as_ref().is_some_and(|v|v.len()>meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes().unwrap_or(0)){return Err(Status::internal("actual root directory descriptor bound exceeded"))}
         Ok(result)
     }
     pub(super) async fn directory_placement_request(
@@ -165,7 +165,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         {
             return Err(invalid("exact distinct root collector role"));
         }
-        let log=|v:Option<wire::RaftLogId>|->Result<meta_protocol::storage_model::PersistedLogId,Status>{crate::codec::log(required(v,"exact bootstrap full LogId")?)};
+        let log=|v:Option<wire::RaftLogId>|->Result<meta_protocol::storage::PersistedLogId,Status>{crate::codec::log(required(v,"exact bootstrap full LogId")?)};
         let hash = |v: &[u8]| -> Result<[u8; 32], Status> {
             let h: [u8; 32] = v
                 .try_into()
@@ -191,7 +191,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             raw.absolute_deadline.clone(),
             "bootstrap witness absolute deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read_deadline::ReadDeadline::start(
+        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(
             self.clock.now().map_err(peer_error)?,
             absolute,
         )

@@ -1,7 +1,7 @@
 //! Real mTLS handshakes. Server-side application dispatch and reverse
 //! authorization are exercised by the root recovery process tests.
 use super::*;
-use meta_protocol::command_model::InstantValue;
+use meta_protocol::command::InstantValue;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::{
     fs,

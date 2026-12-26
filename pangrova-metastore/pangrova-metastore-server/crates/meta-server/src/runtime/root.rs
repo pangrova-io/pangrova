@@ -1,12 +1,12 @@
 //! Root genesis, committed restart and activation of verified target groups.
 use super::{
     end_after, fail,
-    placement::{expected_membership, require_placement},
     remaining, startup_error, trust, HostMonitor, RunningHost,
 };
 use crate::{
+    authority::{expected_membership, require_placement},
     config::ValidatedHost,
-    current_root_authority::{transition::RootPeerTransition, CurrentRootAuthority},
+    authority::current::{transition::RootPeerTransition, CurrentRootAuthority},
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
 use meta_service::peer::{network::PeerNetworkFactory, service::PeerService};
@@ -33,10 +33,10 @@ pub enum RootStart {
 pub struct BootstrappingHost {
     running: RunningHost,
     root: Arc<RunningGroup>,
-    verified: Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,
+    verified: Arc<meta_protocol::root::bootstrap::VerifiedRootBootstrap>,
     proposer: Option<meta_raft::node::RootGenesisProposer>,
     ready: Option<meta_raft::node::RootReadyProposer>,
-    genesis_command: meta_protocol::root_genesis::RootGenesisCommand,
+    genesis_command: meta_protocol::root::genesis::RootGenesisCommand,
     collector: PeerNetworkFactory<Arc<RootPeerTransition>>,
     operation_timeout: Duration,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
@@ -119,14 +119,14 @@ impl BootstrappingHost {
     #[cfg(test)]
     pub(crate) async fn propose_genesis(
         &mut self,
-    ) -> io::Result<meta_protocol::command_model::TypedResponse> {
+    ) -> io::Result<meta_protocol::command::TypedResponse> {
         self.propose_genesis_until(end_after(self.operation_timeout)?).await
     }
 
     async fn propose_genesis_until(
         &mut self,
         startup_deadline: Instant,
-    ) -> io::Result<meta_protocol::command_model::TypedResponse> {
+    ) -> io::Result<meta_protocol::command::TypedResponse> {
         if !self.running.peer_running() || !self.root.is_local_leader().await {
             return Err(fail(
                 "root peer listener inactive or not current local leader",
@@ -150,7 +150,7 @@ impl BootstrappingHost {
     async fn collect_and_declare_ready(
         &mut self,
         startup_deadline: Instant,
-    ) -> io::Result<meta_protocol::command_model::TypedResponse> {
+    ) -> io::Result<meta_protocol::command::TypedResponse> {
         use meta_raft::node::RootBootstrapStatus;
         if !self.running.peer_running() || !self.root.is_local_leader().await {
             return Err(fail(
@@ -204,7 +204,7 @@ impl BootstrappingHost {
         .map_err(|_| fail("actual local applied ack deadline"))??;
         acks.push(local);
         acks.sort_by_key(|a| a.node_id);
-        let proof = meta_protocol::root_genesis::RootGenesisReadyProof { acks };
+        let proof = meta_protocol::root::genesis::RootGenesisReadyProof { acks };
         proof
             .canonical_bytes()
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -277,8 +277,8 @@ impl BootstrappingHost {
 pub async fn start_root(
     mut validated: ValidatedHost,
     mode: RootStart,
-    verified: Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,
-    genesis_command: meta_protocol::root_genesis::RootGenesisCommand,
+    verified: Arc<meta_protocol::root::bootstrap::VerifiedRootBootstrap>,
+    genesis_command: meta_protocol::root::genesis::RootGenesisCommand,
     actual_process_incarnation: &[u8],
     current: Arc<CurrentRootAuthority>,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
@@ -298,7 +298,7 @@ pub async fn start_root(
         .next()
         .ok_or_else(|| fail("missing local root"))?;
     let tls = trust(validated.tls)?;
-    let assembly = crate::root_provider_assembly::RootProviderAssembly::new(
+    let assembly = super::provider::RootProviderAssembly::new(
         backup_provider,
         &tls,
         actual_process_incarnation,
@@ -528,7 +528,7 @@ pub async fn start_existing_root(
     let backup_provider = validated.take_root_provider()?;
     let spec = validated.groups.remove(root_index);
     let tls = trust(validated.tls)?;
-    let assembly = crate::root_provider_assembly::RootProviderAssembly::new(
+    let assembly = super::provider::RootProviderAssembly::new(
         backup_provider,
         &tls,
         actual_process_incarnation,

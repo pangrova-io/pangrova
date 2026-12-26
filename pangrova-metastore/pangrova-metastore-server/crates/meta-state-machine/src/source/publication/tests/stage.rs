@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayable() {
-    use meta_protocol::source_prepare_model::{
+    use meta_protocol::source::prepare::{
         CurrentSourcePrepare, OriginalQualifiedStageSeal, SourcePrepareAction, SourcePrepareIntent,
     };
     let auth = OriginalSecurity::new();

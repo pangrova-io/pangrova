@@ -3,15 +3,15 @@ use super::*;
 #[test]
 fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
     use meta_protocol::{
-        immutable_root_ref::ObjectProvider,
-        root_directory_model::{RootActorEnrollment, RootActorRole},
-        source_input_frame::FrameProviderPolicy,
+        object::ObjectProvider,
+        root::directory::{RootActorEnrollment, RootActorRole},
+        source::input::FrameProviderPolicy,
         source::stage::{CurrentStageWorker, SignedSourceQualification, StageWorker},
-        source_task_model::{
+        source::task::{
             CurrentSourceTask, CurrentTaskRegistration, OriginalSourceTask, OriginalSourceTaskPlan,
             SourceTaskAction, SourceTaskIntent, TaskFrameRole,
         },
-        worker_model::{
+        worker::{
             WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration,
         },
     };
@@ -25,9 +25,9 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
     source.head.accepted = Some(base);
     let route = route();
     let mut root = route.clone();
-    root.scope_id = meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec();
+    root.scope_id = meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec();
     let mut registry = route.clone();
-    registry.scope_id = meta_protocol::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
+    registry.scope_id = meta_protocol::worker::WORKER_REGISTRY_SCOPE.to_vec();
     let owner = sessions::SqlOwner {
         tenant: "tenant".into(),
         principal: "writer".into(),
@@ -64,8 +64,8 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
         content_sha256: content,
     };
     let plan = OriginalSourceTaskPlan {
-        authority: meta_protocol::source_task_model::OriginalTaskOwner {
-            source: meta_protocol::source_task_model::OriginalTaskSource::Lance(
+        authority: meta_protocol::source::task::OriginalTaskOwner {
+            source: meta_protocol::source::task::OriginalTaskSource::Lance(
                 source.head.source.clone(),
             ),
             execution_scope: execution_route().scope_id,
@@ -113,7 +113,7 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
         root_authority_epoch: 2,
         registry_authority_epoch: 2,
         active: true,
-        allowed_scopes: vec![meta_protocol::worker_model::WORKER_REGISTRY_SCOPE.to_vec()],
+        allowed_scopes: vec![meta_protocol::worker::WORKER_REGISTRY_SCOPE.to_vec()],
     };
     let member = WorkerMember {
         qualified_worker_pool_id: None,
@@ -338,7 +338,7 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
         ..facts()
     };
     assert!(plan_task_registration(&register, &missing_logical, None, 13, 1).is_err());
-    let mut request = meta_protocol::source_task_model::OriginalTaskSelectionRequest {
+    let mut request = meta_protocol::source::task::OriginalTaskSelectionRequest {
         operation_id: vec![1; 32],
         execution_id: "write".into(),
         task_id: "task1".into(),

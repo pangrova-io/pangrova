@@ -5,9 +5,9 @@ impl<'a, 'b> Selected<'a, 'b> {
     pub(super) fn at_prior(
         view: &'a ReadView<'b>,
         generation: u64,
-        prior: meta_protocol::storage_model::PersistedLogId,
-        membership: meta_protocol::storage_model::PersistedStoredMembership,
-        limits: crate::typed_apply::ApplyLimits,
+        prior: meta_protocol::storage::PersistedLogId,
+        membership: meta_protocol::storage::PersistedStoredMembership,
+        limits: crate::ApplyLimits,
     ) -> Self {
         Self {
             view,
@@ -114,14 +114,14 @@ impl<'a, 'b> Selected<'a, 'b> {
         &mut self,
         scope: &[u8],
     ) -> io::Result<Option<(MetaScopeRoute, u64)>> {
-        let Some(raw) = self.get(state_model::route_key(self.generation, scope).map_err(err)?)?
+        let Some(raw) = self.get(state::route_key(self.generation, scope).map_err(err)?)?
         else {
             return Ok(None);
         };
-        let (rev, route, activation) = state_model::decode_route(&raw).map_err(err)?;
+        let (rev, route, activation) = state::decode_route(&raw).map_err(err)?;
         prior(rev, self.previous)?;
         let Some(raw) =
-            self.get(root_directory_model::scope_key(self.generation, scope).map_err(err)?)?
+            self.get(directory::scope_key(self.generation, scope).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -136,7 +136,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         if scope != ROOT_DIRECTORY_SCOPE {
-            let key = meta_protocol::scope_recovery_release::scope_recovery_qualified_key(
+            let key = meta_protocol::scope::recovery::release::scope_recovery_qualified_key(
                 self.generation,
                 scope,
             )
@@ -144,7 +144,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             let Some(raw) = self.get(key)? else {
                 return Ok(None);
             };
-            let q = meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&raw)
+            let q = meta_protocol::scope::recovery::release::ScopeRecoveryQualified::decode(&raw)
                 .map_err(err)?;
             prior(q.activated.index, self.previous)?;
             if q.require_route(&selected, self.applied).is_err() {
@@ -152,7 +152,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             }
         }
         let Some(raw) = self
-            .get(root_directory_model::group_key(self.generation, &route.group_id).map_err(err)?)?
+            .get(directory::group_key(self.generation, &route.group_id).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -200,7 +200,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         };
         let Some(raw) = self
-            .get(root_directory_model::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -220,9 +220,9 @@ impl<'a, 'b> Selected<'a, 'b> {
     pub(super) fn require_transport(
         &mut self,
         intent: &SourceIntent,
-        proof: &meta_protocol::source_transport_model::SourceTransportActor,
+        proof: &meta_protocol::source::transport::SourceTransportActor,
         target: &MetaScopeRoute,
-        prior_id: meta_protocol::storage_model::PersistedLogId,
+        prior_id: meta_protocol::storage::PersistedLogId,
     ) -> io::Result<bool> {
         let (role, cert, expected_rev) = intent.transport_subject();
         self.require_transport_subject(&role, cert, expected_rev, proof, target, prior_id)
@@ -232,9 +232,9 @@ impl<'a, 'b> Selected<'a, 'b> {
         role: &RootActorRole,
         cert: [u8; 32],
         expected_rev: Option<u64>,
-        proof: &meta_protocol::source_transport_model::SourceTransportActor,
+        proof: &meta_protocol::source::transport::SourceTransportActor,
         target: &MetaScopeRoute,
-        prior_id: meta_protocol::storage_model::PersistedLogId,
+        prior_id: meta_protocol::storage::PersistedLogId,
     ) -> io::Result<bool> {
         if proof.certificate_sha256 != cert
             || expected_rev.is_some_and(|r| r != proof.enrollment_revision)
@@ -244,12 +244,12 @@ impl<'a, 'b> Selected<'a, 'b> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
             return Ok(false);
         };
-        let scope = meta_protocol::source_transport_model::registry_scope(role).map_err(err)?;
+        let scope = meta_protocol::source::transport::registry_scope(role).map_err(err)?;
         let Some((registry, _)) = self.active_route(scope)? else {
             return Ok(false);
         };
         let Some(raw) = self
-            .get(root_directory_model::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(false);
         };
@@ -265,9 +265,9 @@ impl<'a, 'b> Selected<'a, 'b> {
     }
     pub(super) fn ddl_owner(
         &mut self,
-        expected: &source_publication_model::DdlExecutionOwner,
+        expected: &published::DdlExecutionOwner,
         target: &MetaScopeRoute,
-        clock: meta_protocol::command_model::InstantValue,
+        clock: meta_protocol::command::InstantValue,
     ) -> io::Result<Option<OwnedDdl>> {
         self.ddl_owner_purpose(
             expected,
@@ -278,9 +278,9 @@ impl<'a, 'b> Selected<'a, 'b> {
     }
     pub(super) fn ddl_owner_purpose(
         &mut self,
-        expected: &source_publication_model::DdlExecutionOwner,
+        expected: &published::DdlExecutionOwner,
         target: &MetaScopeRoute,
-        clock: meta_protocol::command_model::InstantValue,
+        clock: meta_protocol::command::InstantValue,
         purpose: CoordinatorPurpose,
     ) -> io::Result<Option<OwnedDdl>> {
         let Some(member_expires_at) = self.coordinator_owner_purpose(
@@ -296,7 +296,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         };
         let Some((execution_route, _)) =
-            self.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)?
+            self.active_route(meta_protocol::root::directory::EXECUTION_OWNER_SCOPE)?
         else {
             return Ok(None);
         };
@@ -332,7 +332,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(false);
         }
         let Some(raw) = self.get(
-            root_directory_model::actor_enrollment_key(
+            directory::actor_enrollment_key(
                 self.generation,
                 expected.certificate_sha256,
             )
@@ -360,7 +360,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         owner: &str,
         incarnation: &str,
         target: &MetaScopeRoute,
-        now: meta_protocol::command_model::InstantValue,
+        now: meta_protocol::command::InstantValue,
     ) -> io::Result<bool> {
         Ok(self
             .coordinator_owner_purpose(
@@ -381,9 +381,9 @@ impl<'a, 'b> Selected<'a, 'b> {
         owner: &str,
         incarnation: &str,
         target: &MetaScopeRoute,
-        now: meta_protocol::command_model::InstantValue,
+        now: meta_protocol::command::InstantValue,
         purpose: CoordinatorPurpose,
-    ) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
+    ) -> io::Result<Option<meta_protocol::command::InstantValue>> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
             return Ok(None);
         };
@@ -394,7 +394,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         let Some(raw) = self
-            .get(root_directory_model::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -409,7 +409,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         let Some(raw) =
-            self.get(coordinator_model::member_key(self.generation, owner).map_err(err)?)?
+            self.get(coordinator::member_key(self.generation, owner).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -417,7 +417,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         prior(rev, self.previous)?;
         let Some(raw) = self.get_family(
             Family::Auxiliary,
-            coordinator_model::credential_key(self.generation, cert).map_err(err)?,
+            coordinator::credential_key(self.generation, cert).map_err(err)?,
         )?
         else {
             return Ok(None);
@@ -425,12 +425,12 @@ impl<'a, 'b> Selected<'a, 'b> {
         let (rev, index) = CoordinatorCredentialIndex::decode(&raw).map_err(err)?;
         prior(rev, self.previous)?;
         let Some(raw) = self.get(
-            state_model::clock_key(self.generation, COORDINATOR_REGISTRY_SCOPE).map_err(err)?,
+            state::clock_key(self.generation, COORDINATOR_REGISTRY_SCOPE).map_err(err)?,
         )?
         else {
             return Ok(None);
         };
-        let (clock_rev, floor) = state_model::decode_clock(&raw).map_err(err)?;
+        let (clock_rev, floor) = state::decode_clock(&raw).map_err(err)?;
         prior(clock_rev, self.previous)?;
         let identity = &member.member.fence.identity;
         let verified = VerifiedCoordinatorActor {
@@ -444,7 +444,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             || now < floor
             || member.require_clock_floor(floor).is_err()
             || index.require_current(&member, &registry, cert).is_err()
-            || coordinator_model::check_actor(
+            || coordinator::check_actor(
                 &member.member,
                 &verified,
                 &registry,
@@ -466,13 +466,13 @@ impl<'a, 'b> Selected<'a, 'b> {
         incarnation: &str,
         fence: i64,
     ) -> io::Result<Option<AnchorState>> {
-        if state_model::execution_owner_scope(execution).map_err(err)?
-            != meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
+        if state::execution_owner_scope(execution).map_err(err)?
+            != meta_protocol::root::directory::EXECUTION_OWNER_SCOPE
         {
             return Ok(None);
         }
         let Some(raw) = self
-            .get(state_model::authoritative_anchor_key(self.generation, execution).map_err(err)?)?
+            .get(state::authoritative_anchor_key(self.generation, execution).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -487,7 +487,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         }
         let Some(raw) = self.get_family(
             Family::Auxiliary,
-            state_model::authoritative_owner_index_key(
+            state::authoritative_owner_index_key(
                 self.generation,
                 owner,
                 incarnation,
@@ -498,7 +498,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         else {
             return Ok(None);
         };
-        let (index_rev, index) = state_model::OwnerIndex::decode(&raw).map_err(err)?;
+        let (index_rev, index) = state::OwnerIndex::decode(&raw).map_err(err)?;
         prior(index_rev, self.previous)?;
         if index_rev != revision || index.token != fence || index.version != anchor.version {
             return Err(err("global execution anchor/owner index mismatch"));
@@ -519,7 +519,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         provider: &rustls::crypto::CryptoProvider,
     ) -> io::Result<Option<SignedSourceQualification>> {
         let Some(SourceCell::SourceQualification(evidence)) = self.source(
-            source_publication_model::original_source_qualification_key(self.generation, &stable)
+            published::original_source_qualification_key(self.generation, &stable)
                 .map_err(err)?,
         )?
         else {
@@ -541,7 +541,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         expected: &StageWorker,
         stable_scope: [u8; 32],
         target: &MetaScopeRoute,
-        now: meta_protocol::command_model::InstantValue,
+        now: meta_protocol::command::InstantValue,
         provider: &rustls::crypto::CryptoProvider,
     ) -> io::Result<Option<OwnedStageWorker>> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
@@ -558,7 +558,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         let Some(raw) = self.get(
-            root_directory_model::actor_enrollment_key(
+            directory::actor_enrollment_key(
                 self.generation,
                 expected.certificate_sha256,
             )
@@ -573,7 +573,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         let Some(raw) = self.get(
-            worker_model::registration_key(
+            registry::registration_key(
                 self.generation,
                 WORKER_REGISTRY_SCOPE,
                 &expected.fence.identity,
@@ -586,7 +586,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         let registration = WorkerRegistrationRecord::decode(&raw).map_err(err)?;
         prior(registration.revision, self.previous)?;
         let Some(raw) = self.get(
-            worker_model::lease_key(
+            registry::lease_key(
                 self.generation,
                 WORKER_REGISTRY_SCOPE,
                 &expected.fence.identity,
@@ -600,11 +600,11 @@ impl<'a, 'b> Selected<'a, 'b> {
         prior(lease.revision, self.previous)?;
         let member = WorkerMember::join_records(registration, lease).map_err(err)?;
         let Some(raw) =
-            self.get(state_model::clock_key(self.generation, WORKER_REGISTRY_SCOPE).map_err(err)?)?
+            self.get(state::clock_key(self.generation, WORKER_REGISTRY_SCOPE).map_err(err)?)?
         else {
             return Ok(None);
         };
-        let (cr, floor) = state_model::decode_clock(&raw).map_err(err)?;
+        let (cr, floor) = state::decode_clock(&raw).map_err(err)?;
         prior(cr, self.previous)?;
         if floor > now || member.registered_at > floor {
             return Ok(None);
@@ -626,7 +626,7 @@ impl<'a, 'b> Selected<'a, 'b> {
     }
     pub(super) fn subject(&mut self, query: &[u8]) -> io::Result<Option<SourceSubjectAttestation>> {
         let Some(raw) = self
-            .get(source_subject_model::source_subject_key(self.generation, query).map_err(err)?)?
+            .get(subject::source_subject_key(self.generation, query).map_err(err)?)?
         else {
             return Ok(None);
         };

@@ -2,7 +2,7 @@ use super::traversal::{
     read_admission_evidence, read_historical_admission_evidence, read_original_path,
 };
 use super::*;
-use crate::authenticated_index::test_support::Tree;
+use crate::index::test_support::Tree;
 use std::collections::BTreeMap;
 fn reads() -> PathReadLimits {
     PathReadLimits {
@@ -38,7 +38,7 @@ fn namespace() -> super::super::transfer::ArchiveNamespace {
 fn transfer(highwater: u64) -> ArchiveTransferState {
     ArchiveTransferState {
         cluster_incarnation: b"cluster".to_vec(),
-        scope_id: crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         namespace: namespace(),
         highwater,
         active: crate::receipt::archive::transfer::ArchiveActiveTransfer::Idle,
@@ -48,14 +48,14 @@ fn key(sequence: u64, kind: super::super::transfer::SlotKind) -> String {
     namespace()
         .key(
             b"cluster",
-            crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+            crate::root::directory::EXECUTION_OWNER_SCOPE,
             sequence,
             kind,
         )
         .unwrap()
 }
 fn leaf(op: &[u8], sequence: u64) -> (ArchiveLeaf, Vec<u8>) {
-    let receipt = crate::execution_owner_model::fixture_bulk_capacity(
+    let receipt = crate::execution::owner::fixture_bulk_capacity(
         op.to_vec(),
         [3; 32],
         8,
@@ -66,7 +66,7 @@ fn leaf(op: &[u8], sequence: u64) -> (ArchiveLeaf, Vec<u8>) {
     );
     let bytes = receipt.encode(limits().max_receipt_payload).unwrap();
     let leaf = ArchiveLeaf {
-        scope_id: crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         operation_id: op.to_vec(),
         kind: ReceiptKind::ExecutionOwner,
         intent_sha256: [3; 32],
@@ -105,7 +105,7 @@ fn insert(root: &ArchiveRoot, fixture: &mut Fixture, op: &[u8], i: usize) -> Arc
     let path = read_path(
         root,
         &transfer(i as u64),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         op,
         fixture,
         limits(),
@@ -138,7 +138,7 @@ fn insert(root: &ArchiveRoot, fixture: &mut Fixture, op: &[u8], i: usize) -> Arc
 fn persistent_one_page_insert_and_exact_bounded_lookup() {
     let mut fixture = Fixture::default();
     let mut root =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let mut tree = Tree::new(DOMAIN);
     for i in 0..16 {
         let op = format!("op-{i}");
@@ -146,7 +146,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
         let (leaf, _) = leaf(op.as_bytes(), i as u64 + 1);
         tree.set(
             operation_key(
-                crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+                crate::root::directory::EXECUTION_OWNER_SCOPE,
                 op.as_bytes(),
             )
             .unwrap(),
@@ -161,7 +161,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
     assert!(read_path(
         &root,
         &transfer(16),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"op-0",
         &mut fixture,
         limits(),
@@ -178,7 +178,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
         let path = read_path(
             &root,
             &transfer(16),
-            crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+            crate::root::directory::EXECUTION_OWNER_SCOPE,
             op.as_bytes(),
             &mut fixture,
             limits(),
@@ -194,7 +194,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
         assert!(matches!(
             lookup(
                 &root,
-                crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+                crate::root::directory::EXECUTION_OWNER_SCOPE,
                 op.as_bytes(),
                 ReceiptKind::ExecutionOwner,
                 [3; 32],
@@ -208,7 +208,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
     let absent = read_path(
         &root,
         &transfer(16),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"not-present",
         &mut fixture,
         limits(),
@@ -219,7 +219,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
     assert_eq!(
         lookup(
             &root,
-            crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+            crate::root::directory::EXECUTION_OWNER_SCOPE,
             b"not-present",
             ReceiptKind::ExecutionOwner,
             [3; 32],
@@ -307,7 +307,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
         }
         fn read_known_custody(
             &mut self,
-            _: &super::super::captured_roster::CapturedArchiveScope,
+            _: &super::super::roster::CapturedArchiveScope,
             _: u64,
             _: super::super::transfer::SlotKind,
             _: &ImmutableObjectRef,
@@ -316,7 +316,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
         }
         fn fixed_retention_known_custody(
             &mut self,
-            _: &super::super::captured_roster::CapturedArchiveScope,
+            _: &super::super::roster::CapturedArchiveScope,
             _: u64,
             _: super::super::transfer::SlotKind,
             _: &ImmutableObjectRef,
@@ -327,7 +327,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
     }
     let mut fixture = Fixture::default();
     let mut root =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     for i in 0..16 {
         root = insert(&root, &mut fixture, format!("cover-{i}").as_bytes(), i);
     }
@@ -360,7 +360,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
     };
     let transfer = ArchiveTransferState {
         cluster_incarnation: b"cluster".to_vec(),
-        scope_id: crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         namespace: namespace(),
         highwater: 16,
         active: crate::receipt::archive::transfer::ArchiveActiveTransfer::Idle,
@@ -449,7 +449,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
     assert!(read_path(
         &root,
         &changed,
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"new",
         &mut reader,
         limits(),
@@ -460,7 +460,7 @@ fn full_reachable_retention_exact_multi_step_and_missing_original_denies() {
     let selected_path = read_path(
         &root,
         &transfer,
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"new",
         &mut reader,
         limits(),
@@ -511,7 +511,7 @@ fn durable_coverage_one_page_cas_resume_and_exact_retention_renewal() {
         transfer::ProviderIdentity,
         transfer::{ArchiveActor, ArchiveAuthority},
     };
-    use crate::{command_model::MetaScopeRoute, storage_model::PersistedLogId};
+    use crate::{command::MetaScopeRoute, storage::PersistedLogId};
     use coverage::{CoverageIdentity, CoveragePageEvidence, CoverageProgress, DurableCoverage};
     let t = |epoch_second| InstantValue {
         epoch_second,
@@ -524,7 +524,7 @@ fn durable_coverage_one_page_cas_resume_and_exact_retention_renewal() {
     };
     let mut fixture = Fixture::default();
     let mut root =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let mut receipts = BTreeMap::new();
     for i in 0..16 {
         let op = format!("durable-{i}");
@@ -862,7 +862,7 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
         transfer::ProviderIdentity,
         transfer::{ArchiveActor, ArchiveAuthority, RecoveryVerifiedEvidence},
     };
-    use crate::{command_model::MetaScopeRoute, storage_model::PersistedLogId};
+    use crate::{command::MetaScopeRoute, storage::PersistedLogId};
     use coverage::{
         extension::{CoverageExtensionKind as K, ExtensionObservation as O},
         CoverageIdentity, CoveragePageEvidence, CoverageProgress, DurableCoverage,
@@ -878,7 +878,7 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
     };
     let mut fixture = Fixture::default();
     let empty =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let root = insert(&empty, &mut fixture, b"extend", 0);
     let transfer = transfer(1);
     let route = MetaScopeRoute {
@@ -1174,8 +1174,8 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
         },
     };
     let valid = before_bad.encode(26, limits().max_object_bytes).unwrap();
-    let (revision, feature, raw) = crate::storage_model::decode(
-        crate::storage_model::Kind::ArchiveSafetyBarrier,
+    let (revision, feature, raw) = crate::storage::decode(
+        crate::storage::Kind::ArchiveSafetyBarrier,
         &valid,
         super::super::retention::FEATURE_ARCHIVE,
         super::super::safety::MAX_BARRIER_BYTES,
@@ -1186,8 +1186,8 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
     final_page.append(&mut exact).unwrap();
     let pos = raw.windows(exact.len()).position(|w| w == exact).unwrap();
     raw[pos + 32..pos + 40].copy_from_slice(&250i64.to_be_bytes());
-    let malformed = crate::storage_model::encode(
-        crate::storage_model::Kind::ArchiveSafetyBarrier,
+    let malformed = crate::storage::encode(
+        crate::storage::Kind::ArchiveSafetyBarrier,
         revision,
         feature,
         &raw,
@@ -1318,7 +1318,7 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
 fn captured_page_witness_produces_only_exact_typed_child_or_receipt_edges() {
     let mut fixture = Fixture::default();
     let mut root =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     for i in 0..8 {
         root = insert(&root, &mut fixture, format!("proof-{i}").as_bytes(), i);
     }
@@ -1786,7 +1786,7 @@ fn witnessed_actual_multi_page_hot_miss_receipt_range_and_fail_closed() {
             Ok(out)
         }
     }
-    let scope = crate::root_directory_model::EXECUTION_OWNER_SCOPE;
+    let scope = crate::root::directory::EXECUTION_OWNER_SCOPE;
     let mut fixture = Fixture::default();
     let mut root = ArchiveRoot::empty(scope.to_vec()).unwrap();
     let zero = transfer(0);
@@ -2150,11 +2150,11 @@ fn witnessed_actual_multi_page_hot_miss_receipt_range_and_fail_closed() {
 fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
     let mut fixture = Fixture::default();
     let empty =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let stale = read_path(
         &empty,
         &transfer(0),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"new",
         &mut fixture,
         limits(),
@@ -2168,7 +2168,7 @@ fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
     let path = read_path(
         &second,
         &transfer(2),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"new",
         &mut fixture,
         limits(),
@@ -2196,7 +2196,7 @@ fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
     assert!(read_path(
         &second,
         &transfer(2),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"first",
         &mut fixture,
         limits(),
@@ -2211,7 +2211,7 @@ fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
     assert!(read_path(
         &second,
         &transfer(2),
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"second",
         &mut fixture,
         limits(),
@@ -2222,7 +2222,7 @@ fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
 
 #[test]
 fn admission_moves_the_verified_proof_without_rebuilding_its_siblings() {
-    let scope = crate::root_directory_model::EXECUTION_OWNER_SCOPE;
+    let scope = crate::root::directory::EXECUTION_OWNER_SCOPE;
     let mut fixture = Fixture::default();
     let root = insert(
         &ArchiveRoot::empty(scope.to_vec()).unwrap(),

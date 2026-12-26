@@ -1,20 +1,20 @@
 //! Active actor selected from the same root and registry for model and apply tests.
 use super::protocol;
-use protocol::{command_model::MetaScopeRoute, source_publication_model::SourceIntent};
+use protocol::{command::MetaScopeRoute, source::publication::SourceIntent};
 pub(crate) fn test_transport_actor(
     intent: &SourceIntent,
     target: &MetaScopeRoute,
-) -> protocol::source_transport_model::SourceTransportActor {
-    use protocol::root_directory_model::{
+) -> protocol::source::transport::SourceTransportActor {
+    use protocol::root::directory::{
         ROOT_DIRECTORY_SCOPE, RootActorEnrollment, RootActorProcess, RootActorRole as Role,
     };
-    use protocol::storage_model::PersistedLogId;
+    use protocol::storage::PersistedLogId;
     let (role, certificate_sha256, revision) = intent.transport_subject();
     let revision = revision.unwrap_or(1);
     let mut root = target.clone();
     root.scope_id = ROOT_DIRECTORY_SCOPE.to_vec();
     let mut registry = target.clone();
-    registry.scope_id = protocol::source_transport_model::registry_scope(&role)
+    registry.scope_id = protocol::source::transport::registry_scope(&role)
         .unwrap()
         .to_vec();
     let mut scopes = match role {
@@ -44,7 +44,7 @@ pub(crate) fn test_transport_actor(
         allowed_scopes: scopes,
     };
     let process = RootActorProcess::for_actor(&actor).unwrap();
-    protocol::source_transport_model::SourceTransportActor::from_selected(
+    protocol::source::transport::SourceTransportActor::from_selected(
         &role,
         root,
         registry,

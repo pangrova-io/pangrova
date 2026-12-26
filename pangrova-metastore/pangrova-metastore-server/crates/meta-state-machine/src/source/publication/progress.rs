@@ -169,18 +169,18 @@ pub(in crate::source) fn plan_frame(
 }
 pub(in crate::source) fn plan_task(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_task_model::CurrentTaskCommand<'_>,
+    current: &meta_protocol::source::task::CurrentTaskCommand<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<
     (
-        meta_protocol::source_task_model::TaskCommandPlan,
+        meta_protocol::source::task::TaskCommandPlan,
         SourceAuthorityReceipt,
     ),
     CodecError,
 > {
-    use meta_protocol::source_task_model::TaskCommandPlan;
+    use meta_protocol::source::task::TaskCommandPlan;
     exact_current(
         cmd,
         current.current.route,
@@ -225,18 +225,18 @@ pub(in crate::source) fn plan_task(
 }
 pub(in crate::source) fn plan_task_frame(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_task_model::CurrentTaskFrame<'_>,
+    current: &meta_protocol::source::task::CurrentTaskFrame<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<
     (
-        meta_protocol::source_task_model::TaskCommandPlan,
+        meta_protocol::source::task::TaskCommandPlan,
         SourceAuthorityReceipt,
     ),
     CodecError,
 > {
-    use meta_protocol::source_task_model::TaskCommandPlan;
+    use meta_protocol::source::task::TaskCommandPlan;
     exact_current(
         cmd,
         current.current.route,
@@ -286,18 +286,18 @@ pub(in crate::source) fn plan_task_frame(
 /// registration without mutating state.
 pub(in crate::source) fn plan_task_registration(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_task_model::CurrentTaskRegistration<'_>,
+    current: &meta_protocol::source::task::CurrentTaskRegistration<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<
     (
-        meta_protocol::source_task_model::TaskCommandPlan,
+        meta_protocol::source::task::TaskCommandPlan,
         SourceAuthorityReceipt,
     ),
     CodecError,
 > {
-    use meta_protocol::source_task_model::{SourceTaskAction, TaskCommandPlan};
+    use meta_protocol::source::task::{SourceTaskAction, TaskCommandPlan};
     exact_current(
         cmd,
         current.current.route,

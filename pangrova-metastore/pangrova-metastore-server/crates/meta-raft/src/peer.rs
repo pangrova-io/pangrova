@@ -2,7 +2,7 @@
 //! and committed directory membership/placement are the external authority;
 //! this layer does not infer identity from request fields, Raft terms or DNS.
 use crate::{codec::MetaConfig,live_horizon::LiveHorizon,store_adapter::{CanonicalLogCodec,LogCodec,StoreLimits}};
-use meta_protocol::{state_model::GroupPlacementIdentity,storage_model::PersistedLogId};
+use meta_protocol::{state::GroupPlacementIdentity,storage::PersistedLogId};
 use openraft::{Config,entry::RaftEntry,raft::{AppendEntriesRequest,AppendError,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},type_config::alias::{LogIdOf,SnapshotMetaOf,VoteOf}};
 use std::{future::Future,io};
 
@@ -44,7 +44,7 @@ impl PeerFrameGuard{
         let max_bytes=worst.checked_mul(max_append).ok_or_else(||fail("peer append byte bound overflow"))?;
         Ok(Self{horizon,codec,max_append,max_bytes:limits.max_bytes.min(max_bytes)})
     }
-    pub(crate) fn transport_bounds(self)->(meta_protocol::entry_model::EntryLimits,usize,usize){
+    pub(crate) fn transport_bounds(self)->(meta_protocol::storage::entry::EntryLimits,usize,usize){
         (self.codec.entry_limits(),self.max_append,self.max_bytes)
     }
     pub(crate) fn verify_principal(&self,local:&GroupPlacementIdentity,peer:&VerifiedPeer,sender:u64)->io::Result<()>{
@@ -149,7 +149,7 @@ impl PeerFrameGuard{
 }
 #[cfg(test)]mod tests{
     use super::*;
-    use meta_protocol::{entry_model::EntryLimits,storage_model::MembershipLimits,command_model::FEATURE_RENEW_OWNED};
+    use meta_protocol::{storage::entry::EntryLimits,storage::MembershipLimits,command::FEATURE_RENEW_OWNED};
     use meta_storage::BatchLimits;
     use openraft::{LogId,impls::{Vote,leader_id_adv::LeaderId},raft::ConflictHint,type_config::alias::EntryOf};
     use std::time::Duration;

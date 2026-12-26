@@ -3,8 +3,8 @@ use super::codec::{decode, digest, failure, wire_properties};
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
-use meta_protocol::source_sql_session_model::SqlProperty;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_protocol::source::session::SqlProperty;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::state_machine::ReadFailure;
 use tonic::{Response, Status};
 
@@ -64,7 +64,7 @@ pub(super) async fn read_actor(
     certificate: [u8; 32],
     request: wire::ReadCurrentSourceActorRequest,
 ) -> Result<Response<wire::ReadCurrentSourceActorResponse>, Status> {
-    use meta_protocol::root_directory_model::RootActorRole;
+    use meta_protocol::root::directory::RootActorRole;
     use wire::read_current_source_actor_response::Result as R;
 
     let w = request;
@@ -118,7 +118,7 @@ pub(super) async fn read_sql_session(
     certificate: [u8; 32],
     request: wire::ReadSourceSqlSessionRequest,
 ) -> Result<Response<wire::ReadSourceSqlSessionResponse>, Status> {
-    use meta_protocol::source_sql_session_model::{
+    use meta_protocol::source::session::{
         SqlOwner, SqlProperties, SqlSessionOpenReadIntent, SqlSessionReadIntent,
         SqlSessionReadPurpose,
     };

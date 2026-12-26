@@ -97,12 +97,12 @@ fn changed_manifest_selection_or_length_invalidates_read_only_check() {
     drop(GroupDb::create_new(&dir, &identity(b"group"), limits()).unwrap());
     let current = dir.path().join("CURRENT");
     let original = fs::read_to_string(&current).unwrap();
-    let manifest = wal_manifest::Manifest::open(dir.path()).unwrap();
+    let manifest = wal::manifest::Manifest::open(dir.path()).unwrap();
     fs::write(&current, b"MANIFEST-18446744073709551615\n").unwrap();
     assert!(manifest.max_closed_wal(dir.path()).is_err());
 
     fs::write(current, &original).unwrap();
-    let manifest = wal_manifest::Manifest::open(dir.path()).unwrap();
+    let manifest = wal::manifest::Manifest::open(dir.path()).unwrap();
     let file = dir.path().join(original.trim_end());
     let length = fs::metadata(&file).unwrap().len();
     fs::OpenOptions::new().write(true).open(file).unwrap().set_len(length + 1).unwrap();

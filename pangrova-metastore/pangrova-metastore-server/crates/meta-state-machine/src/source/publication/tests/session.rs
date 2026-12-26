@@ -172,7 +172,7 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let (set_admission, _) = plan_freeze_query(&set_freeze_cmd, &freeze_current, None, 2).unwrap();
     let set_admission = set_admission.unwrap();
     let property = SqlProperty::Schema("raw".into());
-    use meta_protocol::query_journal_acceptance::{
+    use meta_protocol::journal::acceptance::{
         AcceptedQueryEvent, CurrentAcceptedSessionAssignment, QueryJournalAcceptance,
         QueryJournalIdempotency, session_assignment_statement_sha256,
     };
@@ -190,8 +190,8 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
         accepted: AcceptedQueryEvent {
             event_id: [32; 16],
             timestamp_ms: 10_000,
-            frame: meta_protocol::immutable_root_ref::ImmutableObjectRef {
-                provider: meta_protocol::immutable_root_ref::ObjectProvider::S3,
+            frame: meta_protocol::object::ImmutableObjectRef {
+                provider: meta_protocol::object::ObjectProvider::S3,
                 scope_sha256: [33; 32],
                 object_key: "journal/set/queued".into(),
                 version_id: "version".into(),
@@ -353,7 +353,7 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
         (None, receipt)
     );
     let mut wrong = enrolled.clone();
-    wrong.role = meta_protocol::root_directory_model::RootActorRole::Coordinator;
+    wrong.role = meta_protocol::root::directory::RootActorRole::Coordinator;
     let wrong = CurrentSubjectIssuer {
         enrollment: &wrong,
         original_admission: admission.evidence().unwrap(),

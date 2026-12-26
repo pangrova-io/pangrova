@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_reenter() {
     use meta_protocol::{
-        immutable_root_ref::ImmutableObjectTarget,
-        root_directory_model::{RootActorEnrollment, RootActorRole},
-        source_input_frame::{FrameProviderPolicy, FrameTransferPhase, OriginalStageInputFrame},
-        source_prepare_model::{
+        object::ImmutableObjectTarget,
+        root::directory::{RootActorEnrollment, RootActorRole},
+        source::input::{FrameProviderPolicy, FrameTransferPhase, OriginalStageInputFrame},
+        source::prepare::{
             CurrentSourcePrepare, OriginalPublicationAllocation, SourcePrepareAction,
             SourcePrepareIntent,
         },
@@ -16,13 +16,13 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             state::{SourceStageAction, SourceStageIntent},
             transition::CurrentSourceFrame,
         },
-        source_task_model::{
+        source::task::{
             CurrentSourceTask, CurrentTaskCommand, CurrentTaskFrame, OriginalSourceTask,
             OriginalSourceTaskPlan, OriginalTaskFrame, OriginalTaskPartition, OriginalTaskTerminal,
             SourceTaskAction, SourceTaskFrameIntent, SourceTaskIntent, TaskFrameAction,
             TaskFrameRole,
         },
-        worker_model::{
+        worker::{
             WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration,
         },
     };
@@ -36,9 +36,9 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
     source.head.accepted = Some(base);
     let route = route();
     let mut root = route.clone();
-    root.scope_id = meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec();
+    root.scope_id = meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec();
     let mut registry = route.clone();
-    registry.scope_id = meta_protocol::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
+    registry.scope_id = meta_protocol::worker::WORKER_REGISTRY_SCOPE.to_vec();
     let owner = sessions::SqlOwner {
         tenant: "tenant".into(),
         principal: "writer".into(),
@@ -75,8 +75,8 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         content_sha256: content,
     };
     let plan = OriginalSourceTaskPlan {
-        authority: meta_protocol::source_task_model::OriginalTaskOwner {
-            source: meta_protocol::source_task_model::OriginalTaskSource::Lance(
+        authority: meta_protocol::source::task::OriginalTaskOwner {
+            source: meta_protocol::source::task::OriginalTaskSource::Lance(
                 source.head.source.clone(),
             ),
             execution_scope: execution_route().scope_id,
@@ -124,7 +124,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         root_authority_epoch: 2,
         registry_authority_epoch: 2,
         active: true,
-        allowed_scopes: vec![meta_protocol::worker_model::WORKER_REGISTRY_SCOPE.to_vec()],
+        allowed_scopes: vec![meta_protocol::worker::WORKER_REGISTRY_SCOPE.to_vec()],
     };
     let member = WorkerMember {
         qualified_worker_pool_id: None,
@@ -211,7 +211,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         use meta_protocol::original_v2::pangrova::protocol::v2::{
             ExecutionOwnerIdentity, TaskAttemptId, WorkerExecutionIdentity,
         };
-        use meta_protocol::source_task_model::canonical_attempt;
+        use meta_protocol::source::task::canonical_attempt;
         let epoch = source.execution_route.authority_epoch;
         let mut attempt = TaskAttemptId {
             query_or_job_id: task.execution.clone(),
@@ -235,7 +235,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         let mut selected = task.clone();
         let raw = canonical_attempt(&attempt);
         selected.attempt_sha256 = Sha256::digest(&raw).into();
-        let require = meta_protocol::source_task_model::require_selected_worker_attempt;
+        let require = meta_protocol::source::task::require_selected_worker_attempt;
         assert!(require(&raw, &selected, &plan, epoch).is_ok());
         assert!(require(&raw, &selected, &plan, epoch + 1).is_err());
         let mut malformed = raw.clone();

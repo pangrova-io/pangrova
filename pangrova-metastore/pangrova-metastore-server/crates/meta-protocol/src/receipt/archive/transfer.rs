@@ -4,7 +4,7 @@
 //! actor is the existing selected execution AnchorState, not a caller boolean.
 use super::*;
 use super::safety::FixedRetentionEvidence;
-use crate::{command_model::{text,read_text,MetaScopeRoute},immutable_root_ref::{ImmutableObjectTarget,ObjectProvider,require_object_key},state_model::AnchorState,storage_model::PersistedLogId};
+use crate::{command::{text,read_text,MetaScopeRoute},object::{ImmutableObjectTarget,ObjectProvider,require_object_key},state::AnchorState,storage::PersistedLogId};
 const MAX_TRANSFER_PAYLOAD:usize=64*1024;
 const NAMESPACE_DOMAIN:&[u8]=b"PANGROVA-META-ARCHIVE-OBJECT-KEY-V1\0";
 
@@ -42,7 +42,7 @@ impl ArchiveNamespace{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{require_object_key(&self.key_prefix)?;p.push(self.provider as u8);p.extend(self.scope_sha256);framed(p,self.key_prefix.as_bytes())?;Ok(())}
  fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{provider:ObjectProvider::read(r)?,scope_sha256:hash(r)?,key_prefix:String::from_utf8(read_frame(r,1024)?).map_err(|_|CodecError::Utf8)?};let mut p=Vec::new();v.append(&mut p)?;Ok(v)}
  pub(super) fn key(&self,cluster:&[u8],scope:&[u8],sequence:u64,kind:SlotKind)->Result<String,CodecError>{self.owned_key(cluster,scope,sequence,match kind{SlotKind::Receipt=>"receipt",SlotKind::Index=>"index"})}
- pub(crate) fn backup_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,manifest:bool)->Result<String,CodecError>{if scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}self.owned_key(cluster,scope,sequence,if manifest{"backup-manifest"}else{"backup-content"})}
+ pub(crate) fn backup_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,manifest:bool)->Result<String,CodecError>{if scope!=crate::root::directory::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}self.owned_key(cluster,scope,sequence,if manifest{"backup-manifest"}else{"backup-content"})}
  fn owned_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,tail:&str)->Result<String,CodecError>{
   if sequence==0{return Err(CodecError::Bounds)}opaque(cluster)?;opaque(scope)?;let mut p=Vec::new();framed(&mut p,cluster)?;framed(&mut p,scope)?;
   let mut h=Sha256::new();h.update(NAMESPACE_DOMAIN);h.update(p);let digest:Hash=h.finalize().into();
@@ -121,19 +121,19 @@ impl TransferSlot{
   Ok(())}
  pub(crate) fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let target=ImmutableObjectTarget::read(r,max)?;let phase=match r.u8()?{
   0=>SlotPhase::Reserved,1=>SlotPhase::Started(ArchiveAuthority::read(r)?),2=>SlotPhase::Acknowledged(ArchiveAuthority::read(r)?,ImmutableObjectRef::read(r,max)?),3=>SlotPhase::Verified(ArchiveAuthority::read(r)?,ImmutableObjectRef::read(r,max)?,FixedRetentionEvidence::read(r)?),_=>return Err(CodecError::Kind)};
-  let cuts=crate::original_transfer_cuts::OriginalTransferCuts::read(Self::kind(&phase),r)?;
+  let cuts=crate::object::transfer::OriginalTransferCuts::read(Self::kind(&phase),r)?;
   let dispatch=match r.u8()?{0=>ProviderDispatch::Unstarted,1=>ProviderDispatch::Started{start_log:cuts.start_cut().ok_or(CodecError::Inconsistent)?},2=>ProviderDispatch::ProviderAdmitted(ProviderAdmission{start_log:cuts.start_cut().ok_or(CodecError::Inconsistent)?,admitted_log:PersistedLogId::read_payload(r)?,provider:ProviderIdentity::read(r)?,claim_id:hash(r)?}),_=>return Err(CodecError::Kind)};
   let(started_deadline,started_required_through)=if matches!(&phase,SlotPhase::Reserved){(None,None)}else{(Some(InstantValue::read(r)?),Some(InstantValue::read(r)?))};
   let v=Self{target,phase,dispatch,started_deadline,started_required_through,acknowledged_at:cuts.ack_cut(),verified_at:cuts.verified_cut()};let mut p=Vec::new();v.append(&mut p,max)?;Ok(v)}
  pub fn original_starter(&self)->Option<&ArchiveAuthority>{match &self.phase{SlotPhase::Reserved=>None,SlotPhase::Started(v)|SlotPhase::Acknowledged(v,_)|SlotPhase::Verified(v,_,_)=>Some(v)}}
  pub fn start_log(&self)->Option<PersistedLogId>{match &self.dispatch{ProviderDispatch::Unstarted=>None,ProviderDispatch::Started{start_log}=>Some(*start_log),ProviderDispatch::ProviderAdmitted(v)=>Some(v.start_log)}}
- fn kind(phase:&SlotPhase)->crate::original_transfer_cuts::OriginalTransferPhase{
-  use crate::original_transfer_cuts::OriginalTransferPhase as P;
+ fn kind(phase:&SlotPhase)->crate::object::transfer::OriginalTransferPhase{
+  use crate::object::transfer::OriginalTransferPhase as P;
   match phase{SlotPhase::Reserved=>P::Reserved,SlotPhase::Started(_)=>P::Started,SlotPhase::Acknowledged(..)=>P::Acknowledged,SlotPhase::Verified(..)=>P::Verified}
  }
- fn phase_kind(&self)->crate::original_transfer_cuts::OriginalTransferPhase{Self::kind(&self.phase)}
- pub fn original_cuts(&self)->Result<crate::original_transfer_cuts::OriginalTransferCuts,CodecError>{
-  crate::original_transfer_cuts::OriginalTransferCuts::new(self.phase_kind(),self.start_log(),self.acknowledged_at,self.verified_at)
+ fn phase_kind(&self)->crate::object::transfer::OriginalTransferPhase{Self::kind(&self.phase)}
+ pub fn original_cuts(&self)->Result<crate::object::transfer::OriginalTransferCuts,CodecError>{
+  crate::object::transfer::OriginalTransferCuts::new(self.phase_kind(),self.start_log(),self.acknowledged_at,self.verified_at)
  }
  pub(crate) fn require_reserved_at(&self,reserved:PersistedLogId,boundary:PersistedLogId)->Result<(),CodecError>{
   self.original_cuts()?.require_reservation(reserved,boundary)
@@ -184,10 +184,10 @@ impl TransferSlot{
 /// One original provider claim domain, four disjoint physical purposes.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum OriginalProviderSlotKind{Receipt,Index,BackupManifest,BackupContent}
 impl OriginalProviderSlotKind{
- pub fn backup_kind(self)->Option<super::root_backup::BackupSlotKind>{match self{Self::BackupManifest=>Some(super::root_backup::BackupSlotKind::Manifest),Self::BackupContent=>Some(super::root_backup::BackupSlotKind::Content),_=>None}}
+ pub fn backup_kind(self)->Option<super::backup::BackupSlotKind>{match self{Self::BackupManifest=>Some(super::backup::BackupSlotKind::Manifest),Self::BackupContent=>Some(super::backup::BackupSlotKind::Content),_=>None}}
  pub fn archive_kind(self)->Option<SlotKind>{match self{Self::Receipt=>Some(SlotKind::Receipt),Self::Index=>Some(SlotKind::Index),_=>None}}
 }
-impl From<super::root_backup::BackupSlotKind> for OriginalProviderSlotKind{fn from(v:super::root_backup::BackupSlotKind)->Self{match v{super::root_backup::BackupSlotKind::Manifest=>Self::BackupManifest,super::root_backup::BackupSlotKind::Content=>Self::BackupContent}}}
+impl From<super::backup::BackupSlotKind> for OriginalProviderSlotKind{fn from(v:super::backup::BackupSlotKind)->Self{match v{super::backup::BackupSlotKind::Manifest=>Self::BackupManifest,super::backup::BackupSlotKind::Content=>Self::BackupContent}}}
 impl From<SlotKind> for OriginalProviderSlotKind{fn from(v:SlotKind)->Self{match v{SlotKind::Receipt=>Self::Receipt,SlotKind::Index=>Self::Index}}}
 pub(crate) fn derive_provider_claim(route:&MetaScopeRoute,sequence:u64,kind:OriginalProviderSlotKind,operation:Option<&[u8]>,slot:&TransferSlot,reserved:PersistedLogId,start_log:PersistedLogId,provider:&ProviderIdentity,max:u64)->Result<Hash,CodecError>{
  if sequence==0||start_log.index==0||slot.start_log()!=Some(start_log){return Err(CodecError::Inconsistent)}
@@ -238,7 +238,7 @@ impl ArchiveActiveTransfer{
 impl ArchiveTransferState{
  fn payload(&self,max:u64)->Result<Vec<u8>,CodecError>{
   opaque(&self.cluster_incarnation)?;opaque(&self.scope_id)?;let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;framed(&mut p,&self.scope_id)?;self.namespace.append(&mut p)?;p.extend(self.highwater.to_be_bytes());
-  match &self.active{ArchiveActiveTransfer::Idle=>p.push(0),ArchiveActiveTransfer::RootBackup{sequence}=>{if *sequence==0||*sequence!=self.highwater||self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}p.push(2);p.extend(sequence.to_be_bytes())},ArchiveActiveTransfer::Receipt(a)=>{
+  match &self.active{ArchiveActiveTransfer::Idle=>p.push(0),ArchiveActiveTransfer::RootBackup{sequence}=>{if *sequence==0||*sequence!=self.highwater||self.scope_id!=crate::root::directory::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}p.push(2);p.extend(sequence.to_be_bytes())},ArchiveActiveTransfer::Receipt(a)=>{
    if a.created.index==0||a.route.directory_revision>a.created.index||a.sequence==0||a.sequence!=self.highwater||a.receipt.target.content_sha256!=a.receipt_sha256||a.route.cluster_incarnation!=self.cluster_incarnation||a.route.scope_id!=self.scope_id{return Err(CodecError::Inconsistent)}opaque(&a.operation_id)?;
    a.receipt.require_original_reservation(a.created)?;
    match (&a.index,a.index_reserved_at){(None,None)=>(),(Some(slot),Some(reserved))=>{let verified=a.receipt.verified_at.ok_or(CodecError::Inconsistent)?;if verified.index>=reserved.index||!verified.at_or_before(reserved){return Err(CodecError::Inconsistent)}slot.require_original_reservation(reserved)?;},_=>return Err(CodecError::Inconsistent)}
@@ -249,21 +249,21 @@ impl ArchiveTransferState{
    match &a.index{None=>p.push(0),Some(v)=>{a.receipt.verified()?;v.require_starter(&a.actor)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Index,&v.target,max)?;p.push(1);a.index_reserved_at.ok_or(CodecError::Inconsistent)?.append_payload(&mut p);v.append(&mut p,max)?;}}
   }}if p.len()>MAX_TRANSFER_PAYLOAD{return Err(CodecError::Bounds)}Ok(p)
  }
- pub fn required_features(&self)->u64{super::retention::FEATURE_ARCHIVE|if self.active.backup_sequence().is_some(){crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT}else{0}}
- pub fn encode(&self,revision:u64,max:u64)->Result<Vec<u8>,CodecError>{storage_model::encode(Kind::ArchiveTransferState,revision,self.required_features(),&self.payload(max)?,MAX_TRANSFER_PAYLOAD)}
+ pub fn required_features(&self)->u64{super::retention::FEATURE_ARCHIVE|if self.active.backup_sequence().is_some(){crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT}else{0}}
+ pub fn encode(&self,revision:u64,max:u64)->Result<Vec<u8>,CodecError>{storage::encode(Kind::ArchiveTransferState,revision,self.required_features(),&self.payload(max)?,MAX_TRANSFER_PAYLOAD)}
  pub fn decode(bytes:&[u8],max:u64)->Result<(u64,Self),CodecError>{
-  let (revision,features,p)=storage_model::decode(Kind::ArchiveTransferState,bytes,super::retention::FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,MAX_TRANSFER_PAYLOAD)?;
+  let (revision,features,p)=storage::decode(Kind::ArchiveTransferState,bytes,super::retention::FEATURE_ARCHIVE|crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,MAX_TRANSFER_PAYLOAD)?;
   let mut r=Cursor::new(p);let cluster_incarnation=read_frame(&mut r,MAX_OP_ID)?;let scope_id=read_frame(&mut r,MAX_OP_ID)?;let namespace=ArchiveNamespace::read(&mut r)?;let highwater=r.u64()?;
   let active=match r.u8()?{0=>ArchiveActiveTransfer::Idle,1=>{let route=MetaScopeRoute::read(&mut r)?;let sequence=r.u64()?;let created=PersistedLogId::read_payload(&mut r)?;let actor=ArchiveAuthority::read(&mut r)?;let root_commitment=hash(&mut r)?;let operation_id=read_frame(&mut r,MAX_OP_ID)?;let receipt_sha256=hash(&mut r)?;let receipt=TransferSlot::read(&mut r,max)?;let (index_reserved_at,index)=match r.u8()?{0=>(None,None),1=>(Some(PersistedLogId::read_payload(&mut r)?),Some(TransferSlot::read(&mut r,max)?)),_=>return Err(CodecError::Kind)};ArchiveActiveTransfer::Receipt(Box::new(ActiveArchiveTransfer{route,sequence,created,actor,root_commitment,operation_id,receipt_sha256,receipt,index,index_reserved_at}))},2=>ArchiveActiveTransfer::RootBackup{sequence:r.u64()?},_=>return Err(CodecError::Kind)};
   r.finish()?;let v=Self{cluster_incarnation,scope_id,namespace,highwater,active};if features!=v.required_features(){return Err(CodecError::Feature)}if v.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,v))
  }
  pub(super) fn prior_committed_sequence(&self)->Result<u64,CodecError>{match &self.active{ArchiveActiveTransfer::Idle=>Ok(self.highwater),ArchiveActiveTransfer::Receipt(a) if a.sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),ArchiveActiveTransfer::RootBackup{sequence} if *sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),_=>Err(CodecError::Inconsistent)}}
- pub(crate) fn reserve_root_backup(&self,max:u64)->Result<Self,CodecError>{if self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE||!self.active.is_idle(){return Err(CodecError::Inconsistent)}let mut n=self.checked(max)?;n.highwater=n.highwater.checked_add(1).ok_or(CodecError::Bounds)?;n.active=ArchiveActiveTransfer::RootBackup{sequence:n.highwater};n.checked(max)}
+ pub(crate) fn reserve_root_backup(&self,max:u64)->Result<Self,CodecError>{if self.scope_id!=crate::root::directory::ROOT_DIRECTORY_SCOPE||!self.active.is_idle(){return Err(CodecError::Inconsistent)}let mut n=self.checked(max)?;n.highwater=n.highwater.checked_add(1).ok_or(CodecError::Bounds)?;n.active=ArchiveActiveTransfer::RootBackup{sequence:n.highwater};n.checked(max)}
  /// Original next reservation preview only: no physical write permission.
- pub fn require_next_root_backup_target(&self,sequence:u64,kind:super::root_backup::BackupSlotKind,target:&ImmutableObjectTarget,max_archive_object:u64)->Result<(),CodecError>{
+ pub fn require_next_root_backup_target(&self,sequence:u64,kind:super::backup::BackupSlotKind,target:&ImmutableObjectTarget,max_archive_object:u64)->Result<(),CodecError>{
   let next=self.reserve_root_backup(max_archive_object)?;
   target.validate(i64::MAX as u64)?;
-  if next.highwater!=sequence||target.provider!=self.namespace.provider||target.scope_sha256!=self.namespace.scope_sha256||target.object_key!=self.namespace.backup_key(&self.cluster_incarnation,&self.scope_id,sequence,kind==super::root_backup::BackupSlotKind::Manifest)?{return Err(CodecError::Inconsistent)}Ok(())
+  if next.highwater!=sequence||target.provider!=self.namespace.provider||target.scope_sha256!=self.namespace.scope_sha256||target.object_key!=self.namespace.backup_key(&self.cluster_incarnation,&self.scope_id,sequence,kind==super::backup::BackupSlotKind::Manifest)?{return Err(CodecError::Inconsistent)}Ok(())
  }
  pub(crate) fn complete_root_backup(&self,sequence:u64,max:u64)->Result<Self,CodecError>{if self.active.backup_sequence()!=Some(sequence){return Err(CodecError::Inconsistent)}let mut n=self.checked(max)?;n.active=ArchiveActiveTransfer::Idle;n.checked(max)}
  pub fn next_key(&self,kind:SlotKind)->Result<String,CodecError>{let sequence=match kind{SlotKind::Receipt=>{if !self.active.is_idle(){return Err(CodecError::Inconsistent)}self.highwater.checked_add(1).ok_or(CodecError::Bounds)?},SlotKind::Index=>self.active.receipt().ok_or(CodecError::Inconsistent)?.sequence};self.namespace.key(&self.cluster_incarnation,&self.scope_id,sequence,kind)}
@@ -376,9 +376,9 @@ impl ArchiveTransferState{
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::AnchorReceipt};
+ use crate::{command::AnchorReceipt};
  use super::super::index::{read_path,prepare_page};
- use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
+ use crate::index::pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
  fn time(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  fn id(index:u64)->PersistedLogId{PersistedLogId{term:1,node_id:1,index}}
  fn route(state:&ArchiveTransferState)->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:state.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:state.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1}}
@@ -395,8 +395,8 @@ mod tests{
  fn ack(v:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256}}
  fn retained(object:&ImmutableObjectRef,observed:i64)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(object,time(observed),time(200),time(300),limits().max_object_bytes).unwrap()}
  fn initial()->(ArchiveTransferState,ArchiveRoot,Vec<u8>){
-  let scope=crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:ArchiveActiveTransfer::Idle};
-  let root=ArchiveRoot::empty(scope).unwrap();let raw=crate::execution_owner_model::fixture_bulk_capacity(b"op".to_vec(),[3;32],8,time(100)).encode(32768).unwrap();(state,root,raw)
+  let scope=crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:ArchiveActiveTransfer::Idle};
+  let root=ArchiveRoot::empty(scope).unwrap();let raw=crate::execution::owner::fixture_bulk_capacity(b"op".to_vec(),[3;32],8,time(100)).encode(32768).unwrap();(state,root,raw)
  }
  struct Empty;impl OriginalIndexReader for Empty{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive")}}
  #[test]fn exact_original_start_late_ack_recovery_and_index_finish(){
@@ -412,8 +412,8 @@ mod tests{
   let mut transplant=a.clone();transplant.credential_sha256=[9;32];assert!(state.acknowledge(&transplant,SlotKind::Receipt,&claim,chunk.clone(),id(12),limits().max_object_bytes).is_err());let state=state.acknowledge(&a,SlotKind::Receipt,&claim,chunk.clone(),id(12),limits().max_object_bytes).unwrap();assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),7);assert!(state.acknowledge(&a,SlotKind::Receipt,&claim,ack(&chunk_target,"v2"),id(12),limits().max_object_bytes).is_err());
   assert!(state.confirm(&a,&aa,time(12),SlotKind::Receipt,&chunk,sha(&raw),retained(&chunk,12),time(200),id(13),limits().max_object_bytes).is_err());
   let state=state.confirm(&b,&bb,time(12),SlotKind::Receipt,&chunk,sha(&raw),retained(&chunk,12),time(200),id(13),limits().max_object_bytes).unwrap();assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),6);
-  let leaf=ArchiveLeaf{scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),operation_id:b"op".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
-  let path=read_path(&root,&state,crate::root_directory_model::EXECUTION_OWNER_SCOPE,b"op",&mut Empty,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,limits()).unwrap();let page_target=target(&state,SlotKind::Index,&page);let page_object=ack(&page_target,"index-v1");
+  let leaf=ArchiveLeaf{scope_id:crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),operation_id:b"op".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
+  let path=read_path(&root,&state,crate::root::directory::EXECUTION_OWNER_SCOPE,b"op",&mut Empty,limits(),PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let page=prepare_page(&root,&path,&leaf,limits()).unwrap();let page_target=target(&state,SlotKind::Index,&page);let page_object=ack(&page_target,"index-v1");
   assert!(state.finish_verified(&b,&bb,time(12),&root,&leaf,&page_object,limits()).is_err());
   assert!(state.reserve_index(&b,&bb,time(12),&root,&path,&leaf,page_target.clone(),id(13),limits()).is_err());
   let state=state.reserve_index(&b,&bb,time(12),&root,&path,&leaf,page_target,id(14),limits()).unwrap();assert!(state.require_applied(14,PersistedLogId{node_id:2,..id(14)}).is_err());assert!(state.start(&b,&bb,time(13),SlotKind::Index,time(50),time(200),id(14),limits().max_object_bytes).is_err());assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),5);let state=state.start(&b,&bb,time(13),SlotKind::Index,time(50),time(200),id(15),limits().max_object_bytes).unwrap();assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),4);let(state,index_claim)=admit(&state,&b,&bb,time(13),SlotKind::Index,15,16);assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),3);let state=state.acknowledge(&b,SlotKind::Index,&index_claim,page_object.clone(),id(17),limits().max_object_bytes).unwrap();assert_eq!(state.active.receipt().unwrap().remaining_log_controls().unwrap(),2);
@@ -421,11 +421,11 @@ mod tests{
   let finished=state.finish_verified(&b,&bb,time(14),&root,&leaf,&page_object,limits()).unwrap();assert!(finished.active.is_idle());assert_eq!(finished.highwater,1);assert_ne!(finished.next_key(SlotKind::Receipt).unwrap(),chunk_target.object_key);
  }
  #[test]fn captured_recovery_custody_never_infers_unknown_start(){
-  use super::super::{captured_roster::{CapturedArchiveScope,CapturedArchiveMode},index::OriginalReadUse};
+  use super::super::{roster::{CapturedArchiveScope,CapturedArchiveMode},index::OriginalReadUse};
   let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,1000);
   let target=target(&state,SlotKind::Receipt,&raw);let object=ack(&target,"exact-v1");
   let reserved=state.begin(&route(&state),a.clone(),&aa,time(2),&root,&raw,target,id(9),limits()).unwrap();
-  let capture=|transfer:ArchiveTransferState|CapturedArchiveScope{route:crate::command_model::MetaScopeRoute{cluster_incarnation:transfer.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:transfer.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1},root:root.clone(),transfer,limits:limits(),mode:CapturedArchiveMode::KnownReceiptCustody,coverage:None,route_raw_sha256:[1;32],root_raw_sha256:[2;32],transfer_raw_sha256:[3;32],budget_raw_sha256:[4;32],policy_raw_sha256:[5;32]};
+  let capture=|transfer:ArchiveTransferState|CapturedArchiveScope{route:crate::command::MetaScopeRoute{cluster_incarnation:transfer.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:transfer.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1},root:root.clone(),transfer,limits:limits(),mode:CapturedArchiveMode::KnownReceiptCustody,coverage:None,route_raw_sha256:[1;32],root_raw_sha256:[2;32],transfer_raw_sha256:[3;32],budget_raw_sha256:[4;32],policy_raw_sha256:[5;32]};
   assert!(capture(reserved.clone()).known_custody_objects().unwrap().is_empty());
   let started=reserved.start(&a,&aa,time(3),SlotKind::Receipt,time(9),time(200),id(10),limits().max_object_bytes).unwrap();assert!(capture(started.clone()).known_custody_objects().is_err());
   let(started,claim)=admit(&started,&a,&aa,time(4),SlotKind::Receipt,10,11);assert!(capture(started.clone()).known_custody_objects().is_err());

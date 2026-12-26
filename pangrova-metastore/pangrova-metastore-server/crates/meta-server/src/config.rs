@@ -1,7 +1,10 @@
 //! Bounded operator-local configuration, never an RPC authority or a source
 //! of peer/worker/client grants. Every group must be separately authorized
 //! by the actual original placement owner before storage is opened.
-use meta_protocol::{entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity,storage_model::MembershipLimits};
+pub(crate) mod admission;
+pub(crate) mod input;
+
+use meta_protocol::{storage::entry::EntryLimits,snapshot::SnapshotLimits,state::GroupPlacementIdentity,storage::MembershipLimits};
 use meta_raft::{live_horizon::LiveHorizon,node::GroupStorageConfig,
     peer::PeerFrameGuard,state_machine::{ApplyLimits,SnapshotRuntimeLimits},
     store_adapter::{CanonicalLogCodec,StoreLimits}};
@@ -10,8 +13,8 @@ use openraft::{Config,SnapshotPolicy};
 use std::{collections::BTreeSet,ffi::OsStr,io,net::SocketAddr,path::Path,sync::Arc,time::Duration};
 use tokio::sync::Semaphore;
 
-use crate::config_model::{AuthorityFiles,StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local,sha32};
-pub use crate::config_model::OperatorConfig;
+use input::{AuthorityFiles,StorageConfig,RaftConfig,CONFIG_MAX,TLS_FILE_MAX,invalid,hex,read_local,sha32};
+pub use input::OperatorConfig;
 fn other(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn finite(ms:u64)->io::Result<Duration>{
     let d=Duration::from_millis(ms);
@@ -19,6 +22,27 @@ fn finite(ms:u64)->io::Result<Duration>{
     Ok(d)
 }
 fn nonzero(v:usize)->io::Result<usize>{if v==0{return Err(invalid("zero host/group quota"))}Ok(v)}
+pub struct UserListenerConfig {
+    pub(crate) bind: SocketAddr,
+    pub(crate) tls: PeerTlsMaterial,
+    pub(crate) max_groups: usize,
+    pub(crate) requests: usize,
+    pub(crate) admin_requests: usize,
+    pub(crate) provider_control_requests: usize,
+    pub(crate) per_connection: usize,
+    pub(crate) max_message_bytes_total: usize,
+    pub(crate) startup: Duration,
+    pub(crate) admission: admission::UserAdmissionLimits,
+}
+
+pub(crate) struct ProviderConfig {
+    pub https: String,
+    pub dns: String,
+    pub certificate: [u8; 32],
+    pub admin: PeerTlsMaterial,
+    pub spool: Arc<meta_service::backup::spool::WitnessSpoolPool>,
+}
+
 pub struct ValidatedHost{
     authority:ValidatedAuthority,
     pub(crate) peer_bind:SocketAddr,pub(crate) tls:PeerTlsMaterial,
@@ -28,7 +52,7 @@ pub struct ValidatedHost{
     pub(crate) recovery_operation:Duration,pub(crate) ack_persistence:Duration,pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) root_directory_requests:usize,pub(crate) provider_io_workers:usize,
 }
 enum ValidatedAuthority{
-    Root{user_listener:Option<crate::runtime::UserListenerConfig>,backup_provider:Option<crate::root_provider_assembly::ProviderConfig>},
+    Root{user_listener:Option<UserListenerConfig>,backup_provider:Option<ProviderConfig>},
     Remote{authority:Option<ValidatedRemoteAuthority>},
 }
 pub struct ValidatedRemoteAuthority{
@@ -41,11 +65,11 @@ impl ValidatedHost{
     pub fn startup_timeout(&self)->Duration{self.startup}
     pub fn shutdown_timeout(&self)->Duration{self.shutdown}
     pub fn recovery_timeout(&self)->Duration{self.recovery_operation}
-    pub fn take_user_listener(&mut self)->io::Result<crate::runtime::UserListenerConfig>{
+    pub fn take_user_listener(&mut self)->io::Result<UserListenerConfig>{
         let ValidatedAuthority::Root{user_listener,..}=&mut self.authority else{return Err(invalid("remote-only host has no root user listener"))};
         user_listener.take().ok_or_else(||invalid("operator user listener already consumed"))
     }
-    pub(crate) fn take_root_provider(&mut self)->io::Result<crate::root_provider_assembly::ProviderConfig>{
+    pub(crate) fn take_root_provider(&mut self)->io::Result<ProviderConfig>{
         let ValidatedAuthority::Root{backup_provider,..}=&mut self.authority else{return Err(invalid("remote-only host cannot use root administrator credentials"))};
         backup_provider.take().ok_or_else(||invalid("root provider configuration already consumed"))
     }
@@ -119,7 +143,7 @@ impl OperatorConfig{
             certificate:read_local(&user.tls.certificate_pem,TLS_FILE_MAX,false)?,
             key:read_local(&user.tls.private_key_pem,TLS_FILE_MAX,true)?};
         if user_tls.certificate==tls.certificate||user_tls.key==tls.key{return Err(invalid("separate actual user/peer TLS identity required"))}
-        let user_listener=crate::runtime::UserListenerConfig{bind:user.bind,tls:user_tls,max_groups:host.max_groups,
+        let user_listener=UserListenerConfig{bind:user.bind,tls:user_tls,max_groups:host.max_groups,
             requests:user.requests,admin_requests:user.admin_requests,provider_control_requests:user.provider_control_requests,per_connection:user.per_connection,max_message_bytes_total:user_bytes,startup:finite(host.startup_ms)?,admission:user.admission};
         let cert=sha32(&p.certificate_sha256_hex,"exact provider SHA-256")?;
         if cert==[0;32]||p.https_uri.len()>512||p.dns_name.is_empty()||p.dns_name.len()>253{return Err(invalid("invalid fixed original provider endpoint"))}
@@ -145,7 +169,7 @@ impl OperatorConfig{
         // hashing copies independently of the incrementally streamed pages.
         let cold_parser=meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES.checked_mul(6).and_then(|v|v.checked_add(4*1024*1024)).ok_or_else(||invalid("cold original intent parser memory overflow"))?;
         buffered=buffered.checked_add(usize::try_from(simultaneous).map_err(other)?.checked_mul(cold_parser).ok_or_else(||invalid("captured witness parser memory overflow"))?).ok_or_else(||invalid("host captured witness parser memory overflow"))?;
-        let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls,spool};
+        let backup_provider=ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls,spool};
         ValidatedAuthority::Root{user_listener:Some(user_listener),backup_provider:Some(backup_provider)}
 
             },
@@ -177,7 +201,7 @@ impl OperatorConfig{
         }
         let recovery_operation=finite(host.recovery_operation_ms)?;let ack_persistence=finite(host.ack_persistence_ms)?;
         if matches!(&authority,ValidatedAuthority::Root{..}){
-            meta_raft::state_machine::read_deadline::RecoveryMaintenanceWindow::new(recovery_operation).map_err(|_|invalid("two complete root recovery operations cannot fit original signed anchor lease and polling margins"))?;
+            meta_raft::state_machine::read::deadline::RecoveryMaintenanceWindow::new(recovery_operation).map_err(|_|invalid("two complete root recovery operations cannot fit original signed anchor lease and polling margins"))?;
         }
         if recovery_operation<=finite(host.peer_rpc_ms)?||ack_persistence>recovery_operation{return Err(invalid("invalid recovery/ACK duration relative to ordinary peer bound"))}
         Ok(ValidatedHost{authority,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,root_directory_requests:host.root_directory_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
@@ -194,10 +218,10 @@ impl StorageConfig{
         let log=StoreLimits{batch,max_entries:self.log_entries,max_bytes:self.log_bytes,page_entries:self.log_page_entries,page_bytes:self.log_page_bytes,recovery_timeout:finite(self.recovery_ms)?};
         let horizon=LiveHorizon::new(self.max_live_index,self.max_live_term)?;
         let apply=ApplyLimits{max_anchors:self.apply.max_anchors,max_receipt_bytes:self.apply.max_receipt_bytes,scan_records:self.apply.scan_records,scan_bytes:self.apply.scan_bytes};
-        meta_protocol::managed_format_model::require_source_feature_pair(entry.supported_features)
+        meta_protocol::managed::format::require_source_feature_pair(entry.supported_features)
             .map_err(|_|invalid("source publication and managed format schema capabilities must activate together"))?;
-        if entry.supported_features&meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION!=0{
-            meta_protocol::source_scope_policy::require_sql_roster_scan_capacity(apply.scan_records,apply.scan_bytes)
+        if entry.supported_features&meta_protocol::source::acl::FEATURE_SOURCE_PUBLICATION!=0{
+            meta_protocol::source::policy::require_sql_roster_scan_capacity(apply.scan_records,apply.scan_bytes)
                 .map_err(|_|invalid("actual selected source capacity cannot verify all original SQL session quota heads"))?;
         }
         let snapshot=SnapshotLimits{membership,supported_features:entry.supported_features,max_manifest_bytes:self.snapshot.max_manifest_bytes,max_records:self.snapshot.max_records,max_stream_bytes:self.snapshot.max_stream_bytes,max_key_bytes:self.snapshot.max_key_bytes,max_value_bytes:self.snapshot.max_value_bytes};
@@ -237,7 +261,7 @@ mod tests{
         let mut dir=fs::DirBuilder::new();
         #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}
         dir.create(&root).unwrap();let root=fs::canonicalize(root).unwrap();
-        let mut fixture=crate::config_model::tests::fixture();
+        let mut fixture=crate::config::input::tests::fixture();
         fixture["storage_root"]=serde_json::json!(root);
         for (field,name) in [("ca_pem","ca.pem"),("certificate_pem","cert.pem"),("private_key_pem","key.pem")]{
             let path=root.join(name);let mut options=fs::OpenOptions::new();options.write(true).create_new(true);
@@ -261,9 +285,9 @@ mod tests{
         assert!(!root.join("group-zero").exists()); // never create on config validation
         let mut insufficient_source=fixture.clone();
         let mut legacy_source=fixture.clone();
-        legacy_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::source_acl_model::FEATURE_SOURCE_PUBLICATION);
+        legacy_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::source::acl::FEATURE_SOURCE_PUBLICATION);
         assert!(validate(&legacy_source).err().unwrap().to_string().contains("managed format schema capabilities must activate together"));
-        insufficient_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES);
+        insufficient_source["groups"][0]["storage"]["supported_features"]=serde_json::json!(9|meta_protocol::managed::format::MANAGED_SOURCE_FEATURES);
         insufficient_source["groups"][0]["storage"]["apply"]["scan_records"]=serde_json::json!(64);
         insufficient_source["groups"][0]["storage"]["apply"]["scan_bytes"]=serde_json::json!(8*1024*1024);
         assert!(validate(&insufficient_source).err().unwrap().to_string().contains("all original SQL session quota heads"));

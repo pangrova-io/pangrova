@@ -4,11 +4,11 @@ use crate::codec::{
     invalid, log, require_sha256_bytes, required, route, time, wire_log, wire_route, wire_time,
 };
 use meta_protocol::{
-    command_model::MetaScopeRoute,
+    command::MetaScopeRoute,
     rpc as wire,
-    watch_model::{WatchCursor, WatchPosition},
-    worker_model::*,
-    worker_telemetry_model::{
+    watch::{WatchCursor, WatchPosition},
+    worker::*,
+    worker::telemetry::{
         self as telemetry, WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerTenantUsage,
     },
 };

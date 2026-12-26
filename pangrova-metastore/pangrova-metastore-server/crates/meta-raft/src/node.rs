@@ -1,17 +1,53 @@
 //! Sole actual Raft construction/recovery owner. Transport is supplied by the
 //! authenticated peer service; this module does not construct a fake network,
 //! initialize membership, or infer group authority from a storage path.
-pub use crate::recovery_floor_guard::GroupRecoveryRuntime;
+pub use crate::recovery_floor::GroupRecoveryRuntime;
+mod metrics;
 #[cfg(feature = "recovery-test-ledger")]
 #[doc(hidden)]
 pub mod recovery_observation;
-mod metrics;
-mod target_bootstrap;
-pub use target_bootstrap::{PreparedTargetBootstrap,RunningTargetBootstrap,TargetInitializer,TargetBootstrapProposer};
+mod archive {
+    pub(super) mod admission;
+    pub(super) mod coverage;
+}
+mod coordinator {
+    pub(super) mod catalog;
+    pub(super) mod membership;
+}
+mod directory {
+    pub(super) mod bootstrap;
+    pub(super) mod route;
+}
+mod execution {
+    pub(super) mod owner;
+}
+mod query {
+    pub(super) mod journal;
+}
+mod root {
+    pub(super) mod backup;
+    pub(super) mod control;
+    pub(super) mod emergency;
+    pub(super) mod group;
+    pub(super) mod recovery;
+}
+mod source {
+    pub(super) mod authority;
+    pub(super) mod bootstrap;
+}
+mod task {
+    pub(super) mod window;
+}
+mod worker {
+    pub(super) mod peer;
+}
+pub use directory::bootstrap::{
+    PreparedTargetBootstrap, RunningTargetBootstrap, TargetBootstrapProposer, TargetInitializer,
+};
 use crate::{ActualRaft,peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
     state_machine::{ApplyLimits,SnapshotData,SnapshotRuntimeLimits,StateMachine,SnapshotReceiver,SnapshotReceive,PeerArchiveAuthority},
     store_adapter::{CanonicalLogCodec,StartupRelation,StoreAdapter,StoreReader,StoreLimits}};
-use meta_protocol::{bootstrap_model::VerifiedRootBootstrap,command_model::InstantValue,storage_model::PersistedStoredMembership,entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity};
+use meta_protocol::{root::bootstrap::VerifiedRootBootstrap,command::InstantValue,storage::PersistedStoredMembership,storage::entry::EntryLimits,snapshot::SnapshotLimits,state::GroupPlacementIdentity};
 use meta_storage::{GroupDb,GroupDirectory};
 use openraft::{Config,Raft,RaftNetworkFactory,network::NetSnapshot};
 use std::{io,sync::Arc,time::Duration};
@@ -26,7 +62,7 @@ pub struct GroupStorageConfig{
 }
 pub struct PreparedGroup {
     activity: Arc<metrics::Activity>,
-    target_marker: Option<meta_protocol::group_provision_model::GroupBootstrapMarker>,
+    target_marker: Option<meta_protocol::group::provision::GroupBootstrapMarker>,
     log_read: ActualLogReader,
     root_readiness_pending: bool,
     startup: StartupRelation,
@@ -35,7 +71,7 @@ pub struct PreparedGroup {
     guard: PeerFrameGuard,
     receiver: SnapshotReceiver,
     limits: PeerTransportLimits,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    membership: meta_protocol::storage::PersistedStoredMembership,
     state: crate::state_machine::StartupStateReader,
 }
 pub struct RunningGroup {
@@ -56,7 +92,7 @@ pub struct AuthorizedExistingGroup(PreparedGroup);
 pub struct PreparedRootBootstrap{prepared:PreparedGroup,verified:Arc<VerifiedRootBootstrap>,expected:PersistedStoredMembership,local_leaf:[u8;32],allow_initialize:bool}
 pub struct RunningRootBootstrap{pub group:Arc<RunningGroup>,pub initializer:Option<RootInitializer>,pub genesis:RootGenesisProposer,pub ready:RootReadyProposer}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum RootBootstrapStatus{Pending,Committed(meta_protocol::storage_model::PersistedLogId)}
+pub enum RootBootstrapStatus{Pending,Committed(meta_protocol::storage::PersistedLogId)}
 pub struct RootReadyProposer{group:Arc<RunningGroup>,verified:Arc<VerifiedRootBootstrap>}
 pub struct RootGenesisProposer{group:Arc<RunningGroup>,verified:Arc<VerifiedRootBootstrap>,local_leaf:[u8;32]}
 /// One use; only the designated exact signed node receives this handle.
@@ -72,7 +108,7 @@ pub struct PeerTransportLimits{
 pub struct PeerSnapshotReceive{
     inner:SnapshotReceive,vote:openraft::type_config::alias::VoteOf<MetaConfig>,
     meta:openraft::type_config::alias::SnapshotMetaOf<MetaConfig>,peer:crate::peer::VerifiedPeer,
-    deadline:crate::state_machine::read_deadline::SnapshotStreamDeadline,
+    deadline:crate::state_machine::read::deadline::SnapshotStreamDeadline,
 }
 impl PeerSnapshotReceive{
     pub async fn write_chunk(mut self,offset:u64,bytes:Vec<u8>)->io::Result<Self>{
@@ -168,7 +204,7 @@ impl PreparedGroup{
         // Current root authority and exact local applied membership come
         // from the same actual selected state, independently of peers.
         let expected=PersistedStoredMembership{log_id:Some(descriptor.membership_log_id),
-            membership:meta_protocol::storage_model::PersistedMembership{configs:descriptor.voter_configs,
+            membership:meta_protocol::storage::PersistedMembership{configs:descriptor.voter_configs,
                 nodes:descriptor.replica_nodes.into_iter().map(|n|(n.placement.node_id,n.peer_endpoint)).collect()}};
         self.authorize_existing(&expected)
     }
@@ -193,7 +229,7 @@ impl PreparedGroup{
     /// Explicit fresh root only. No existing directory is recreated; no
     /// unsigned local config roster can enter the first membership operation.
     pub async fn prepare_new_root<N,F>(directory:&GroupDirectory,placement:&GroupPlacementIdentity,settings:GroupStorageConfig,
-        raft_config:Arc<Config>,network:F,permits:Arc<Semaphore>,verified:Arc<VerifiedRootBootstrap>,genesis_command:&meta_protocol::root_genesis::RootGenesisCommand,actual_leaf:[u8;32],actual_process_incarnation:&[u8],now:InstantValue,recovery:GroupRecoveryRuntime)
+        raft_config:Arc<Config>,network:F,permits:Arc<Semaphore>,verified:Arc<VerifiedRootBootstrap>,genesis_command:&meta_protocol::root::genesis::RootGenesisCommand,actual_leaf:[u8;32],actual_process_incarnation:&[u8],now:InstantValue,recovery:GroupRecoveryRuntime)
         ->io::Result<PreparedRootBootstrap>
     where N:RaftNetworkFactory<MetaConfig>,N::Network:NetSnapshot<MetaConfig,SnapshotData=SnapshotData>,
         F:FnOnce(PeerFrameGuard,PeerTransportLimits)->io::Result<N>{
@@ -202,7 +238,7 @@ impl PreparedGroup{
             {let body=genesis_command.body().map_err(err)?;body.group!=verified.manifest().descriptor||
                 body.operator_signer_sha256!=verified.signer_sha256()||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||
                 body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes}{return Err(err("actual signed canonical genesis body differs"))}
-        meta_state_machine::root_genesis_apply::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
+        meta_state_machine::root::genesis::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
         settings.horizon.check(verified.manifest().unreleased_max_log_entries.checked_sub(1).ok_or_else(||err("zero signed root log limit"))?,0)?;
         let max=u64::try_from(settings.entry.max_encoded_entry_bytes().map_err(err)?).map_err(err)?.checked_add(8).ok_or_else(||err("signed root log entry bound overflow"))?;
         let voters=u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?;
@@ -228,11 +264,11 @@ impl PreparedGroup{
     /// match. An unknown initializer ACK never triggers re-initialization:
     /// only a provably empty local Raft log/vote/applied owner permits it.
     pub async fn resume_pending_root<N,F>(directory:&GroupDirectory,placement:&GroupPlacementIdentity,settings:GroupStorageConfig,
-        raft_config:Arc<Config>,network:F,permits:Arc<Semaphore>,verified:Arc<VerifiedRootBootstrap>,genesis_command:&meta_protocol::root_genesis::RootGenesisCommand,actual_leaf:[u8;32],actual_process_incarnation:&[u8],now:InstantValue,recovery:GroupRecoveryRuntime)
+        raft_config:Arc<Config>,network:F,permits:Arc<Semaphore>,verified:Arc<VerifiedRootBootstrap>,genesis_command:&meta_protocol::root::genesis::RootGenesisCommand,actual_leaf:[u8;32],actual_process_incarnation:&[u8],now:InstantValue,recovery:GroupRecoveryRuntime)
         ->io::Result<PreparedRootBootstrap>
     where N:RaftNetworkFactory<MetaConfig>,N::Network:NetSnapshot<MetaConfig,SnapshotData=SnapshotData>,
         F:FnOnce(PeerFrameGuard,PeerTransportLimits)->io::Result<N>{
-        use meta_protocol::root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment};
+        use meta_protocol::root::genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment};
         use meta_storage::Family;
         use sha2::{Digest,Sha256};
         use openraft::{storage::RaftLogReaderExt,entry::{RaftEntry,EntryPayload}};
@@ -241,7 +277,7 @@ impl PreparedGroup{
             {let body=genesis_command.body().map_err(err)?;body.group!=verified.manifest().descriptor||
                 body.operator_signer_sha256!=verified.signer_sha256()||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||
                 body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes}{return Err(err("actual signed canonical genesis body differs"))}
-        meta_state_machine::root_genesis_apply::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
+        meta_state_machine::root::genesis::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
         settings.horizon.check(verified.manifest().unreleased_max_log_entries.checked_sub(1).ok_or_else(||err("zero signed root log limit"))?,0)?;
         let max=u64::try_from(settings.entry.max_encoded_entry_bytes().map_err(err)?).map_err(err)?.checked_add(8).ok_or_else(||err("signed root log entry bound overflow"))?;
         let voters=u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?;
@@ -321,8 +357,8 @@ impl RootGenesisProposer{
     /// The same signed canonical digest and exact original initial membership
     /// are checked before proposal and independently by deterministic apply.
     /// This handle is consumed even on an unknown reply; resolve via marker.
-    pub async fn commit(self,command:meta_protocol::root_genesis::RootGenesisCommand,now:InstantValue)
-        ->io::Result<meta_protocol::command_model::TypedResponse>{
+    pub async fn commit(self,command:meta_protocol::root::genesis::RootGenesisCommand,now:InstantValue)
+        ->io::Result<meta_protocol::command::TypedResponse>{
         self.verified.require_current(now).map_err(err)?;
         self.verified.require_local(self.group.placement(),self.local_leaf).map_err(err)?;
         if command.digest().map_err(err)?!=self.verified.manifest().root_genesis_sha256||
@@ -334,7 +370,7 @@ impl RootGenesisProposer{
         }
         let expected=self.group.initial_root.as_ref().ok_or_else(||io::Error::other("missing initial root membership witness"))?;
         self.group.require_current_membership(expected).await?;
-        self.group.submit_root_command(meta_protocol::command_model::TypedCommand::RootGenesis(command)).await
+        self.group.submit_root_command(meta_protocol::command::TypedCommand::RootGenesis(command)).await
     }
 }
 impl RootReadyProposer{
@@ -342,15 +378,15 @@ impl RootReadyProposer{
     /// Ready proof. The exact original marker, current full descriptor,
     /// actual local applied frontier and all expected voter identities are
     /// compared again before the independent deterministic commit.
-    pub async fn declare_ready(self,proof:meta_protocol::root_genesis::RootGenesisReadyProof)->io::Result<meta_protocol::command_model::TypedResponse>{
+    pub async fn declare_ready(self,proof:meta_protocol::root::genesis::RootGenesisReadyProof)->io::Result<meta_protocol::command::TypedResponse>{
         let marker=self.group.state.root_genesis_marker(self.group.receiver.db_for_startup()).await?;
         if marker.ready.is_some()||marker.signed_manifest_sha256!=self.verified.body_sha256()||
             marker.root_genesis_sha256!=self.verified.manifest().root_genesis_sha256{return Err(err("original root readiness commitment changed or consumed"))}
         let id=marker.committed_at.ok_or_else(||err("root genesis not committed"))?;
         let ack=self.group.root_genesis_local_ack(marker.signed_manifest_sha256,marker.root_genesis_sha256,marker.initial_membership_sha256,id).await?;
         proof.require(&marker,&self.verified.manifest().descriptor,ack.local_applied).map_err(err)?;
-        let command=meta_protocol::root_genesis::RootGenesisReadyCommand::from_proof(&proof).map_err(err)?;
-        self.group.submit_root_command(meta_protocol::command_model::TypedCommand::RootGenesisReady(command)).await
+        let command=meta_protocol::root::genesis::RootGenesisReadyCommand::from_proof(&proof).map_err(err)?;
+        self.group.submit_root_command(meta_protocol::command::TypedCommand::RootGenesisReady(command)).await
     }
 }
 #[cfg(test)]
@@ -362,28 +398,28 @@ impl RunningGroup{
     /// reserved admission flag: only exact internal typed bootstrap
     /// commands qualify here. Future real recovery role/grant proposals
     /// must use this same port with their independently verified scope.
-    pub(crate) async fn submit_root_command(&self,command:meta_protocol::command_model::TypedCommand)
-        ->io::Result<meta_protocol::command_model::TypedResponse>{
+    pub(crate) async fn submit_root_command(&self,command:meta_protocol::command::TypedCommand)
+        ->io::Result<meta_protocol::command::TypedResponse>{
         self.submit_root_inner(command,None).await.map(|(_,reply)|reply)
     }
-    pub(crate) async fn submit_root_control_command(&self,command:meta_protocol::command_model::TypedCommand,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
-        ->Result<meta_protocol::command_model::TypedResponse,crate::state_machine::ReadFailure>{
+    pub(crate) async fn submit_root_control_command(&self,command:meta_protocol::command::TypedCommand,
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        ->Result<meta_protocol::command::TypedResponse,crate::state_machine::ReadFailure>{
         self.submit_root_control_with_id(command,deadline,clock).await.map(|(_,reply)|reply)
     }
-    pub(crate) async fn submit_root_control_with_id(&self,command:meta_protocol::command_model::TypedCommand,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
-        ->Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::command_model::TypedResponse),crate::state_machine::ReadFailure>{
+    pub(crate) async fn submit_root_control_with_id(&self,command:meta_protocol::command::TypedCommand,
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        ->Result<(meta_protocol::storage::PersistedLogId,meta_protocol::command::TypedResponse),crate::state_machine::ReadFailure>{
         self.submit_root_inner(command,Some((deadline,clock))).await.map_err(|e|{
             if e.kind()==io::ErrorKind::TimedOut{crate::state_machine::ReadFailure::DeadlineExceeded}else{crate::state_machine::ReadFailure::Unavailable}
         })
     }
     // Same actual owner/gate for bootstrap, root admin and original provider
     // admission. Internal typed callers cannot choose reserved capacity.
-    async fn submit_root_inner(&self,mut command:meta_protocol::command_model::TypedCommand,
-        deadline:Option<(crate::state_machine::read_deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)
-        ->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::command_model::TypedResponse)>{
-        use meta_protocol::{command_model::TypedCommand,root_actor_command::RootActorChange,root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
+    async fn submit_root_inner(&self,mut command:meta_protocol::command::TypedCommand,
+        deadline:Option<(crate::state_machine::read::deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)
+        ->io::Result<(meta_protocol::storage::PersistedLogId,meta_protocol::command::TypedResponse)>{
+        use meta_protocol::{command::TypedCommand,root::actor::RootActorChange,root::directory::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
         // These commands use the host sample for business expiry
         // independently of the signed intent and immutable archive proof.
         fn execution_time(command: &mut TypedCommand) -> Option<&mut InstantValue> {
@@ -396,14 +432,14 @@ impl RunningGroup{
         }
         let mut latest = execution_time(&mut command).copied();
         fn require_deadline(
-            timing: &Option<(crate::state_machine::read_deadline::ReadDeadline, Arc<dyn crate::state_machine::TrustedReadClock>)>,
+            timing: &Option<(crate::state_machine::read::deadline::ReadDeadline, Arc<dyn crate::state_machine::TrustedReadClock>)>,
             latest: &mut Option<InstantValue>,
         ) -> io::Result<()> {
             if let Some((deadline,clock))=timing{
                 let now=clock.now()?;if now.nano%1000!=0{return Err(err("trusted root control time is not canonical"))}
                 deadline.check(now,*latest).map_err(|failure|match failure{
-                    crate::state_machine::read_deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root control deadline before submission"),
-                    crate::state_machine::read_deadline::DeadlineFailure::ClockRegressed=>err("trusted root control clock regressed"),
+                    crate::state_machine::read::deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root control deadline before submission"),
+                    crate::state_machine::read::deadline::DeadlineFailure::ClockRegressed=>err("trusted root control clock regressed"),
                 })?;
                 if latest.is_some() {
                     *latest = Some(now);
@@ -417,7 +453,7 @@ impl RunningGroup{
         let gate=match &deadline{Some((d,_))=>tokio::time::timeout_at(d.end,lock).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"root proposal gate deadline"))?,None=>lock.await};
         require_deadline(&deadline, &mut latest)?;
         let reserved=match &command{
-            TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::RootGroup(meta_protocol::group_provision_model::RootGroupCommand::TargetBootstrap{..})=>true,
+            TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::RootGroup(meta_protocol::group::provision::RootGroupCommand::TargetBootstrap{..})=>true,
             TypedCommand::RootRecoveryAnchor(c)=>c.route.scope_id==ROOT_DIRECTORY_SCOPE,
             TypedCommand::RootEmergency(c)=>c.intent().map_err(err)?.route.scope_id==ROOT_DIRECTORY_SCOPE,
             TypedCommand::RootActor(c) if c.route.scope_id==ROOT_DIRECTORY_SCOPE=>match &c.intent.change{
@@ -429,7 +465,7 @@ impl RunningGroup{
             TypedCommand::ArchiveControl(c)=>c.is_root_backup_control(self.limits.entry.max_command_bytes).map_err(err)?,
             _=>false,
         };
-        let ordinary=meta_state_machine::requires_live_ordinary_floor(&command,self.limits.entry.max_command_bytes).map_err(err)?;
+        let ordinary=meta_state_machine::recovery::requires_live_ordinary_floor(&command,self.limits.entry.max_command_bytes).map_err(err)?;
         let state=self.state.clone();let expected=self.receiver.db_for_startup();
         let reader=self.log_read.clone();let raft=self.raft.clone();let maximum_command=self.limits.entry.max_command_bytes;let max=self.limits.entry.max_encoded_entry_bytes().map_err(err)?;
         let until=deadline.as_ref().map(|(d,_)|d.end);
@@ -490,7 +526,7 @@ impl RunningGroup{
     /// Host maintenance: two short actual local state-worker calls with
     /// external original provider hydration strictly BETWEEN them. Neither
     /// Raft callback waits on reverse root ReadIndex or provider I/O.
-    pub async fn hydrate_current_recovery_floor(&self,deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<bool>{
+    pub async fn hydrate_current_recovery_floor(&self,deadline:crate::state_machine::read::deadline::ReadDeadline)->io::Result<bool>{
         let plan=tokio::time::timeout_at(deadline.end,self.raft.with_state_machine(move|sm|Box::pin(async move{
             sm.plan_floor_hydration(deadline).await
         }))).await.map_err(err)?.map_err(err)??;
@@ -502,16 +538,16 @@ impl RunningGroup{
         Ok(true)
     }
     /// Current locally durable root membership for consensus transport only.
-    pub async fn local_root_peer_descriptor(&self)->io::Result<meta_protocol::root_directory_model::GroupDescriptor>{
+    pub async fn local_root_peer_descriptor(&self)->io::Result<meta_protocol::root::directory::GroupDescriptor>{
         crate::state_machine::local_root_peer_descriptor(&self.raft).await
     }
     /// Actual fresh root directory barrier for non-root consensus routing.
-    pub async fn read_directory_group(&self,group:Vec<u8>,deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::root_directory_model::GroupDescriptor,crate::state_machine::ReadFailure>{
+    pub async fn read_directory_group(&self,group:Vec<u8>,deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::root::directory::GroupDescriptor,crate::state_machine::ReadFailure>{
         crate::state_machine::read_directory_group(&self.raft,group,deadline,clock).await
     }
 
     /// Actual current directory scope, not a caller-selected endpoint.
-    pub async fn read_directory_scope(&self,scope:Vec<u8>,deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::root_directory_model::ScopeRoute,crate::state_machine::ReadFailure>{
+    pub async fn read_directory_scope(&self,scope:Vec<u8>,deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::root::directory::ScopeRoute,crate::state_machine::ReadFailure>{
         crate::state_machine::read_directory_scope(&self.raft,scope,deadline,clock).await
     }
 
@@ -519,7 +555,7 @@ impl RunningGroup{
     /// owner startup. The local host supplies its enrolled TLS/process
     /// identity, and the pinned root view checks both root and target nodes.
     pub async fn current_colocated_placement(&self,requester:GroupPlacementIdentity,process:Vec<u8>,leaf:[u8;32],
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
         ->Result<crate::state_machine::DirectoryPlacementObservation,crate::state_machine::ReadFailure>{
         crate::state_machine::read_authorized_directory_placement(&self.raft,requester,process.clone(),leaf,
             self.placement.clone(),process,leaf,crate::state_machine::DirectoryPlacementMode::Current,deadline,clock).await
@@ -533,8 +569,8 @@ impl RunningGroup{
         self.raft.metrics()
     }
     pub fn placement(&self)->&GroupPlacementIdentity{&self.placement}
-    pub async fn root_genesis_local_ack(&self,signed:[u8;32],genesis:[u8;32],membership:[u8;32],id:meta_protocol::storage_model::PersistedLogId)
-        ->io::Result<meta_protocol::root_genesis::RootGenesisAppliedAck>{
+    pub async fn root_genesis_local_ack(&self,signed:[u8;32],genesis:[u8;32],membership:[u8;32],id:meta_protocol::storage::PersistedLogId)
+        ->io::Result<meta_protocol::root::genesis::RootGenesisAppliedAck>{
         crate::state_machine::local_root_genesis_ack(&self.raft,&self.placement,signed,genesis,membership,id).await
     }
 
@@ -591,13 +627,13 @@ impl RunningGroup{
     /// Exact actual applied committed membership at the same local state
     /// owner. Caller must first obtain the current authorized directory
     /// membership; an ordinary startup/readiness flag is not that authority.
-    pub async fn require_current_membership(&self,expected:&meta_protocol::storage_model::PersistedStoredMembership)->io::Result<()>{
+    pub async fn require_current_membership(&self,expected:&meta_protocol::storage::PersistedStoredMembership)->io::Result<()>{
         let actual=self.state.membership_for(self.receiver.db_for_startup()).await?;
         if expected.log_id.is_none()||&actual!=expected{return Err(io::Error::other("actual current committed membership differs from authority"))}
         Ok(())
     }
     /// Exact internal actor read, not a detached grant; service uses actual TLS.
-    pub async fn read_current_execution_anchor(&self,root:&RunningGroup,registry:&RunningGroup,request:crate::state_machine::AnchorRequest,certificate_sha256:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->crate::state_machine::AnchorOutcome{
+    pub async fn read_current_execution_anchor(&self,root:&RunningGroup,registry:&RunningGroup,request:crate::state_machine::AnchorRequest,certificate_sha256:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->crate::state_machine::AnchorOutcome{
         crate::state_machine::read_authorized_current_anchor(&root.raft,&registry.raft,&self.raft,request,certificate_sha256,deadline,clock).await
     }
 
@@ -609,12 +645,12 @@ impl RunningGroup{
     /// Leadership is endpoint discovery only; the actual root ReadIndex
     /// below (local or authenticated remote) establishes provider authority.
     pub async fn observed_leader(&self)->Option<u64>{self.raft.current_leader().await}
-    pub async fn current_backup_provider(&self,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
-        let scope=self.read_directory_scope(meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec(),deadline,clock.clone()).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
-        let actor=crate::state_machine::root_control_read::read_current_root_actor(&self.raft,scope.binding().map_err(err)?,certificate,
-          meta_protocol::root_directory_model::RootActorRole::BackupProvider,deadline,clock).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
-        if actor.enrollment.allowed_scopes.as_slice()!=[meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec()]{return Err(io::Error::other("provider original root role scope differs"))}
+    pub async fn current_backup_provider(&self,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
+        let scope=self.read_directory_scope(meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec(),deadline,clock.clone()).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
+        let actor=crate::state_machine::root::control::read_current_root_actor(&self.raft,scope.binding().map_err(err)?,certificate,
+          meta_protocol::root::directory::RootActorRole::BackupProvider,deadline,clock).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
+        if actor.enrollment.allowed_scopes.as_slice()!=[meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec()]{return Err(io::Error::other("provider original root role scope differs"))}
         Ok((actor.applied,meta_protocol::receipt::archive::transfer::ProviderIdentity{certificate_sha256:actor.enrollment.certificate_sha256,
             enrollment_revision:actor.enrollment_revision,enrollment_sha256:actor.enrollment_sha256,process_sha256:actor.permanent_process_sha256}))
     }
@@ -623,7 +659,7 @@ impl RunningGroup{
     /// the serial state worker; the fixed provider session owns that phase.
     pub async fn root_backup_session_facts(&self,local:crate::state_machine::LocalRootRecoveryIdentity,
         peer:Option<crate::peer::VerifiedPeer>,manifest:[u8;32],released_floor:bool,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
         ->io::Result<crate::state_machine::RootBackupSessionFacts>{
         crate::state_machine::root_backup_session_cut(&self.raft,self.placement.clone(),local,peer,manifest,
             released_floor,self.limits.snapshot,clock,deadline).await
@@ -632,18 +668,18 @@ impl RunningGroup{
     /// Actual leader capture under the same verified current root role,
     /// unselected physical SnapshotOwner artifact (no independent selector).
     pub async fn capture_root_backup(&self,credential:[u8;32],clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        window:crate::state_machine::read_deadline::RecoveryMaintenanceWindow,deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<crate::state_machine::RootRecoveryCapture>{
+        window:crate::state_machine::read::deadline::RecoveryMaintenanceWindow,deadline:crate::state_machine::read::deadline::ReadDeadline,chunk:usize)->io::Result<crate::state_machine::RootRecoveryCapture>{
         crate::state_machine::capture_ready_root(&self.raft,&self.placement,credential,clock,window,deadline,chunk).await
     }
     pub async fn root_backup_recovery_status(&self,credential:[u8;32],clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupRecoveryStatus>{
+        deadline:crate::state_machine::read::deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupRecoveryStatus>{
         let result=crate::state_machine::recovery_status(&self.raft,self.placement.clone(),credential,clock,deadline,self.limits.snapshot).await;
         #[cfg(feature = "recovery-test-ledger")]
         recovery_observation::record(&result);
         result
     }
     pub async fn reopen_root_backup_capture(&self,plan:crate::state_machine::RootBackupPlan,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<Option<crate::state_machine::RootRecoveryCapture>>{
+        deadline:crate::state_machine::read::deadline::ReadDeadline,chunk:usize)->io::Result<Option<crate::state_machine::RootRecoveryCapture>>{
         let placement=self.placement.clone();
         tokio::time::timeout_at(deadline.end,self.raft.with_state_machine(move|sm|Box::pin(async move{
             sm.reopen_root_backup_capture(placement,plan,clock,deadline,chunk).await
@@ -653,13 +689,13 @@ impl RunningGroup{
     /// Existing sole root proposal owner and exact originally captured scope.
     /// No network or provider call under the proposal gate.
     pub async fn submit_root_backup_action(&self,plan:&crate::state_machine::RootBackupPlan,
-        action:meta_protocol::receipt::archive::root_backup::RootBackupAction,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
-        deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupActionResult>{
+        action:meta_protocol::receipt::archive::backup::RootBackupAction,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
+        deadline:crate::state_machine::read::deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupActionResult>{
         let now=clock.now()?;deadline.check(now,None).map_err(|_|io::Error::other("root backup deadline"))?;
         let command=plan.command(&action,now)?;
         let(id,response)=self.submit_root_control_with_id(command,deadline,clock).await.map_err(|e|io::Error::other(format!("root backup outcome unknown: {e:?}")))?;
         match response{
-            meta_protocol::command_model::TypedResponse::ArchiveControl{applied_revision,sequence,outcome} if applied_revision==id.index&&sequence==plan.sequence()=>
+            meta_protocol::command::TypedResponse::ArchiveControl{applied_revision,sequence,outcome} if applied_revision==id.index&&sequence==plan.sequence()=>
                 Ok(crate::state_machine::RootBackupActionResult{id,outcome}),
             _=>Err(io::Error::other("root backup exact typed result differs")),
         }
@@ -686,8 +722,8 @@ impl PeerTransportLimits{
         // Canonical entry payload budget plus bounded protobuf framing/route.
         let append_wire=max_append_entries.checked_mul(32).and_then(|n|n.checked_add(max_append_bytes))
             .and_then(|n|n.checked_add(1024)).ok_or_else(||io::Error::other("peer append message bound overflow"))?;
-        let manifest_bytes=meta_protocol::storage_model::max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(err)?;
-        let member_bytes=meta_protocol::storage_model::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?;
+        let manifest_bytes=meta_protocol::storage::max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(err)?;
+        let member_bytes=meta_protocol::storage::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?;
         let snapshot_wire=manifest_bytes.checked_add(member_bytes)
             .and_then(|n|n.checked_add(1024)).ok_or_else(||io::Error::other("peer snapshot header bound overflow"))?;
         let chunk_wire=max_chunk_bytes.checked_add(32).ok_or_else(||io::Error::other("peer chunk wire bound overflow"))?;
@@ -701,9 +737,9 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     /// a user query or a remote quorum observation. Host local TLS identity
     /// and absolute deadline are fixed by the original authenticated service.
     pub async fn root_recovery_ack(&self,context:&A::Context,local:crate::state_machine::LocalRootRecoveryIdentity,
-        completed_at:meta_protocol::storage_model::PersistedLogId,backup_commitment:[u8;32],manifest:Vec<u8>,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>,deadline:crate::state_machine::read_deadline::ReadDeadline)
-        ->io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>{
+        completed_at:meta_protocol::storage::PersistedLogId,backup_commitment:[u8;32],manifest:Vec<u8>,
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>,deadline:crate::state_machine::read::deadline::ReadDeadline)
+        ->io::Result<meta_protocol::root::genesis::RootGenesisRecoveryAck>{
         let peer=tokio::time::timeout_at(deadline.end,self.authority.authorize(context,&self.group.placement)).await.map_err(err)??;
         let backup=crate::state_machine::read_completed_root_backup(&self.group.raft,self.group.placement.clone(),local.clone(),
             peer.clone(),completed_at,backup_commitment,self.group.limits.snapshot,clock.clone(),deadline).await?;
@@ -717,9 +753,9 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     /// Same strict actual voter and immutable provider qualification for a
     /// committed pending scope roster. Not an alternate root-ready proof.
     pub async fn scope_recovery_ack(&self,context:&A::Context,local:crate::state_machine::LocalRootRecoveryIdentity,
-        completed_at:meta_protocol::storage_model::PersistedLogId,backup_commitment:[u8;32],manifest:Vec<u8>,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>,deadline:crate::state_machine::read_deadline::ReadDeadline)
-        ->io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>{
+        completed_at:meta_protocol::storage::PersistedLogId,backup_commitment:[u8;32],manifest:Vec<u8>,
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>,deadline:crate::state_machine::read::deadline::ReadDeadline)
+        ->io::Result<meta_protocol::scope::recovery::release::ScopeRecoveryVoterAck>{
         let peer=tokio::time::timeout_at(deadline.end,self.authority.authorize(context,&self.group.placement)).await.map_err(err)??;
         let backup=crate::state_machine::read_completed_root_backup(&self.group.raft,self.group.placement.clone(),local.clone(),
             peer.clone(),completed_at,backup_commitment,self.group.limits.snapshot,clock.clone(),deadline).await?;
@@ -731,8 +767,8 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     }
 
     /// Current authenticated root peer only, actual fresh root ReadIndex.
-    pub async fn backup_provider_role(&self,context:&A::Context,cert:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
+    pub async fn backup_provider_role(&self,context:&A::Context,cert:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
         let peer=tokio::time::timeout_at(deadline.end,self.authority.authorize(context,&self.group.placement)).await.map_err(err)??;
         if peer.role!=crate::peer::PeerRole::Voter{return Err(io::Error::other("original root voter role required"))}
         let result=self.group.current_backup_provider(cert,deadline,clock.clone()).await?;
@@ -745,21 +781,21 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     /// peer RPC authorizer: the one actual current root selected directory
     /// checks the requester's original enrolled placement and TLS identity.
     pub async fn directory_placement(&self,requester:GroupPlacementIdentity,process:Vec<u8>,certificate:[u8;32],
-        local:crate::state_machine::LocalRootRecoveryIdentity,deadline:crate::state_machine::read_deadline::ReadDeadline,
+        local:crate::state_machine::LocalRootRecoveryIdentity,deadline:crate::state_machine::read::deadline::ReadDeadline,
         clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::DirectoryPlacementObservation,crate::state_machine::ReadFailure>{
         crate::state_machine::read_authorized_directory_placement(&self.group.raft,requester,process,certificate,self.group.placement.clone(),
             local.process_incarnation,local.certificate_sha256,crate::state_machine::DirectoryPlacementMode::Current,deadline,clock).await
     }
     pub async fn pending_directory_placement(&self,requester:GroupPlacementIdentity,process:Vec<u8>,certificate:[u8;32],
-        local:crate::state_machine::LocalRootRecoveryIdentity,root_created:meta_protocol::storage_model::PersistedLogId,manifest_sha256:[u8;32],
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        local:crate::state_machine::LocalRootRecoveryIdentity,root_created:meta_protocol::storage::PersistedLogId,manifest_sha256:[u8;32],
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
         ->Result<crate::state_machine::DirectoryPlacementObservation,crate::state_machine::ReadFailure>{
         crate::state_machine::read_authorized_directory_placement(&self.group.raft,requester,process,certificate,self.group.placement.clone(),
             local.process_incarnation,local.certificate_sha256,crate::state_machine::DirectoryPlacementMode::Pending{root_created,manifest_sha256},deadline,clock).await
     }
 
-    pub async fn group_bootstrap_applied(&self,verified:meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,
-        local:crate::state_machine::LocalRootRecoveryIdentity)->io::Result<meta_protocol::group_provision_model::GroupBootstrapAck>{
+    pub async fn group_bootstrap_applied(&self,verified:meta_protocol::group::provision::VerifiedPendingGroupBootstrap,
+        local:crate::state_machine::LocalRootRecoveryIdentity)->io::Result<meta_protocol::group::provision::GroupBootstrapAck>{
         crate::state_machine::local_group_bootstrap_ack(&self.group.raft,self.group.placement.clone(),verified,local).await
     }
     pub fn transport_limits(&self)->io::Result<PeerTransportLimits>{Ok(self.group.limits)}
@@ -767,8 +803,8 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     /// witness. Actual caller authority must be current before and after
     /// selected durable read; this cannot grant user permissions.
     pub async fn root_genesis_applied(&self,context:&A::Context,
-        signed:[u8;32],genesis:[u8;32],membership:[u8;32],id:meta_protocol::storage_model::PersistedLogId)
-        ->io::Result<(meta_protocol::root_genesis::RootGenesisAppliedAck,meta_protocol::storage_model::PersistedLogId)>{
+        signed:[u8;32],genesis:[u8;32],membership:[u8;32],id:meta_protocol::storage::PersistedLogId)
+        ->io::Result<(meta_protocol::root::genesis::RootGenesisAppliedAck,meta_protocol::storage::PersistedLogId)>{
         let peer=self.authority.authorize(context,&self.group.placement).await?;
         if peer.role!=crate::peer::PeerRole::Voter||peer.membership_log_id.index!=0{return Err(io::Error::other("original root voter authority required"))}
         let ack=crate::state_machine::local_root_genesis_ack(&self.group.raft,&self.group.placement,signed,genesis,membership,id).await?;
@@ -798,9 +834,9 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     /// service must bound gRPC message sizes and absolute stream deadline.
     pub async fn begin_snapshot(&self,context:&A::Context,vote:openraft::type_config::alias::VoteOf<MetaConfig>,
         meta:openraft::type_config::alias::SnapshotMetaOf<MetaConfig>,manifest:Vec<u8>,bytes:u64,sha:[u8;32],
-        deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
+        deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)
         ->io::Result<PeerSnapshotReceive>{
-        let mut deadline=crate::state_machine::read_deadline::SnapshotStreamDeadline::new(deadline,clock);
+        let mut deadline=crate::state_machine::read::deadline::SnapshotStreamDeadline::new(deadline,clock);
         let peer=deadline.wait(self.authority.authorize(context,&self.group.placement),"snapshot initial peer authorization deadline").await?;
         self.group.guard.snapshot(&self.group.placement,&peer,&vote,&meta)?;
         self.group.state.require_snapshot_ingress(self.group.receiver.db_for_startup(),&mut deadline).await?;
@@ -831,7 +867,7 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
         self.group.proposal_gate.clone().lock_owned().await
     }
     #[cfg(test)] pub(crate) async fn qualification_capacity(&self)->io::Result<(u64,u64,u64,u64)>{self.group.log_read.observed_retention_capacity().await?.ok_or_else(||err("actual signed capacity absent"))}
-    #[cfg(test)] pub(crate) async fn qualification_receipt_capacity(&self,command:meta_protocol::command_model::TypedCommand,deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<()>{
+    #[cfg(test)] pub(crate) async fn qualification_receipt_capacity(&self,command:meta_protocol::command::TypedCommand,deadline:crate::state_machine::read::deadline::ReadDeadline)->io::Result<()>{
         let credit=self.group.state.receipt_capacity_credit(self.group.receiver.db_for_startup(),command.clone(),deadline).await?;
         let capacity=self.group.log_read.root_control_capacity(&command,credit).await?.ok_or_else(||err("actual signed receipt capacity absent"))?;
         if capacity.receipt_fence().is_none(){return Err(err("actual receipt transition lacks exact conditional fence"))}
@@ -842,43 +878,39 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     }
 }
 
-mod root_backup_provider;
-mod root_emergency;
-pub use root_emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
-pub use root_backup_provider::{BackupPutAdmission,ReceiptRetirementWork};
-pub use crate::state_machine::receipt_archive_provider_read::ReceiptIndexPathClaim;
-pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
+pub use root::emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
+pub use root::backup::{BackupPutAdmission,ReceiptRetirementWork};
+pub use crate::state_machine::archive::provider::ReceiptIndexPathClaim;
+pub use crate::state_machine::root::backup::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
 
-mod root_recovery_collector;
-mod root_control;
-pub use root_control::{RootActorEnrollmentRequest,RootRecoveryControlAction,RootRecoveryControlRequest,OriginalRootAdministrator,RootRecoveryActorObservation};
+pub use root::control::{RootActorEnrollmentRequest,RootRecoveryControlAction,RootRecoveryControlRequest,OriginalRootAdministrator,RootRecoveryActorObservation};
 
 impl RunningGroup {
- pub async fn read_worker_point(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerPointRequest,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerAuthorizedPoint,crate::state_machine::ReadFailure>{crate::state_machine::worker_registry_read::read_worker_point(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock).await}
- pub async fn open_worker_list(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerListRequest,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>,permit:tokio::sync::OwnedSemaphorePermit)->Result<crate::state_machine::WorkerListSession,crate::state_machine::ReadFailure>{crate::state_machine::worker_registry_read::open_worker_list(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock,permit).await}
- pub async fn next_worker_list(&self,root:&RunningGroup,coordinator:&RunningGroup,certificate:[u8;32],session:&mut crate::state_machine::WorkerListSession,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerRegistryPage,crate::state_machine::ReadFailure>{if session.route().group_id!=self.placement.group_id{return Err(crate::state_machine::ReadFailure::StaleRoute)}crate::state_machine::worker_registry_read::next_worker_list(&root.raft,&coordinator.raft,&self.raft,certificate,session,clock).await}
- pub async fn read_worker_watch(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerWatchRequest,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>,verify_cursor:impl FnOnce(&crate::state_machine::WorkerReadActorIdentity)->bool)->Result<crate::state_machine::WorkerAuthorizedWatch,crate::state_machine::ReadFailure>{crate::state_machine::worker_registry_read::read_worker_watch(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock,verify_cursor).await}
- pub async fn verify_worker_telemetry(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerTelemetryRequest,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerPeerIdentityObservation,crate::state_machine::ReadFailure>{crate::state_machine::worker_peer_read::verify_worker_telemetry(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock).await}
- pub async fn report_worker_soft_telemetry(&self,root:&RunningGroup,route:meta_protocol::command_model::MetaScopeRoute,worker_id:String,expected:meta_protocol::worker_model::WorkerFence,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::worker_telemetry_model::WorkerSoftTelemetryStamp,crate::state_machine::ReadFailure>{crate::state_machine::worker_telemetry_read::report_worker_soft_telemetry(&root.raft,&self.raft,route,worker_id,expected,certificate,deadline,clock).await}
- pub async fn read_worker_soft_telemetry(&self,root:&RunningGroup,coordinator:&RunningGroup,route:meta_protocol::command_model::MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerTelemetryReadAuthorization,crate::state_machine::ReadFailure>{crate::state_machine::worker_telemetry_read::read_worker_soft_telemetry(&root.raft,&coordinator.raft,&self.raft,route,worker_id,certificate,deadline,clock).await}
+ pub async fn read_worker_point(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerPointRequest,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerAuthorizedPoint,crate::state_machine::ReadFailure>{crate::state_machine::worker::registry::read_worker_point(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock).await}
+ pub async fn open_worker_list(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerListRequest,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>,permit:tokio::sync::OwnedSemaphorePermit)->Result<crate::state_machine::WorkerListSession,crate::state_machine::ReadFailure>{crate::state_machine::worker::registry::open_worker_list(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock,permit).await}
+ pub async fn next_worker_list(&self,root:&RunningGroup,coordinator:&RunningGroup,certificate:[u8;32],session:&mut crate::state_machine::WorkerListSession,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerRegistryPage,crate::state_machine::ReadFailure>{if session.route().group_id!=self.placement.group_id{return Err(crate::state_machine::ReadFailure::StaleRoute)}crate::state_machine::worker::registry::next_worker_list(&root.raft,&coordinator.raft,&self.raft,certificate,session,clock).await}
+ pub async fn read_worker_watch(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerWatchRequest,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>,verify_cursor:impl FnOnce(&crate::state_machine::WorkerReadActorIdentity)->bool)->Result<crate::state_machine::WorkerAuthorizedWatch,crate::state_machine::ReadFailure>{crate::state_machine::worker::registry::read_worker_watch(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock,verify_cursor).await}
+ pub async fn verify_worker_telemetry(&self,root:&RunningGroup,coordinator:&RunningGroup,request:crate::state_machine::WorkerTelemetryRequest,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerPeerIdentityObservation,crate::state_machine::ReadFailure>{crate::state_machine::worker::peer::verify_worker_telemetry(&root.raft,&coordinator.raft,&self.raft,request,certificate,deadline,clock).await}
+ pub async fn report_worker_soft_telemetry(&self,root:&RunningGroup,route:meta_protocol::command::MetaScopeRoute,worker_id:String,expected:meta_protocol::worker::WorkerFence,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::worker::telemetry::WorkerSoftTelemetryStamp,crate::state_machine::ReadFailure>{crate::state_machine::worker::telemetry::report_worker_soft_telemetry(&root.raft,&self.raft,route,worker_id,expected,certificate,deadline,clock).await}
+ pub async fn read_worker_soft_telemetry(&self,root:&RunningGroup,coordinator:&RunningGroup,route:meta_protocol::command::MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerTelemetryReadAuthorization,crate::state_machine::ReadFailure>{crate::state_machine::worker::telemetry::read_worker_soft_telemetry(&root.raft,&coordinator.raft,&self.raft,route,worker_id,certificate,deadline,clock).await}
 }
 impl RunningGroup {
- pub async fn mutate_worker(&self,route:meta_protocol::command_model::MetaScopeRoute,intent:meta_protocol::worker_model::WorkerIntent,intent_sha256:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::command_model::TypedResponse,crate::state_machine::ReadFailure>{
-  use crate::state_machine::{ReadFailure,worker_mutation_read::prepare_worker_mutation};use meta_protocol::{command_model::TypedCommand,worker_model::{WorkerAction,WorkerCommand}};
+ pub async fn mutate_worker(&self,route:meta_protocol::command::MetaScopeRoute,intent:meta_protocol::worker::WorkerIntent,intent_sha256:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<meta_protocol::command::TypedResponse,crate::state_machine::ReadFailure>{
+  use crate::state_machine::{ReadFailure,worker::mutation::prepare_worker_mutation};use meta_protocol::{command::TypedCommand,worker::{WorkerAction,WorkerCommand}};
   if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||intent.scope_id!=route.scope_id||intent.absolute_deadline!=deadline.absolute||intent.digest().ok()!=Some(intent_sha256){return Err(ReadFailure::PermissionDenied)}
   let mut prepared=prepare_worker_mutation(&self.raft,route.clone(),certificate,deadline,clock.clone()).await?;if prepared.identity!=intent.identity{return Err(ReadFailure::PermissionDenied)}
   if let WorkerAction::Register{registration,..}=&intent.action{
-   if !meta_state_machine::verify_inventory(&registration.capability_inventory).map_err(|_|ReadFailure::Unavailable)?{
+   if !meta_state_machine::worker::verify_inventory(&registration.capability_inventory).map_err(|_|ReadFailure::Unavailable)?{
     return Err(ReadFailure::PermissionDenied)
    }
   }
   let (mut deadline,mut clock)=(deadline,clock);
   let evidence=if prepared.evidence.is_none(){
-   use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
+   use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state::OperationReceipt};
    let original=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerMutation(intent.clone()))};
    let resolved=self.cold_receipt_admission(original,deadline,clock.clone()).await?;
    let (bounded,accumulated,latest)=resolved.finish_timing(deadline)?;deadline=bounded;clock=accumulated;
-   if let AdmissionDecision::ExactReplay(OperationReceipt::Worker(receipt))=resolved.decision{return Ok(meta_protocol::command_model::TypedResponse::Worker(receipt))}
+   if let AdmissionDecision::ExactReplay(OperationReceipt::Worker(receipt))=resolved.decision{return Ok(meta_protocol::command::TypedResponse::Worker(receipt))}
    if !matches!(resolved.decision,AdmissionDecision::ProvenNewOperation){return Err(ReadFailure::PermissionDenied)}
    if resolved.selected.actor.enrollment_revision!=prepared.authority.enrollment_revision||resolved.selected.actor.enrollment_sha256!=prepared.authority.enrollment_sha256||resolved.selected.actor.permanent_process_sha256!=prepared.authority.permanent_process_sha256||resolved.selected.archive.activation_version!=prepared.activation{return Err(ReadFailure::PermissionDenied)}
    prepared.observed=latest;resolved.evidence
@@ -886,10 +918,10 @@ impl RunningGroup {
   let command=WorkerCommand{route,intent,intent_sha256,observed_at:prepared.observed,activation_version:prepared.activation,archive_evidence:evidence,authority:prepared.authority};command.validate().map_err(|_|ReadFailure::PermissionDenied)?;
   self.submit_root_control_command(TypedCommand::Worker(command),deadline,clock).await
  }
- pub async fn resolve_worker_operation(&self,route:meta_protocol::command_model::MetaScopeRoute,operation_id:Vec<u8>,digest:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerOperationStatus,crate::state_machine::ReadFailure>{if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||digest==[0;32]||meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(crate::state_machine::ReadFailure::PermissionDenied)}{
+ pub async fn resolve_worker_operation(&self,route:meta_protocol::command::MetaScopeRoute,operation_id:Vec<u8>,digest:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerOperationStatus,crate::state_machine::ReadFailure>{if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||digest==[0;32]||meta_protocol::state::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(crate::state_machine::ReadFailure::PermissionDenied)}{
   use crate::state_machine::{ReadFailure,WorkerOperationStatus};
-  use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
-  let status=crate::state_machine::worker_mutation_read::resolve_worker_operation(&self.raft,route.clone(),certificate,operation_id.clone(),digest,deadline,clock.clone()).await?;
+  use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state::OperationReceipt};
+  let status=crate::state_machine::worker::mutation::resolve_worker_operation(&self.raft,route.clone(),certificate,operation_id.clone(),digest,deadline,clock.clone()).await?;
   if !matches!(status,WorkerOperationStatus::Unavailable){return Ok(status)}
   let request=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerResolve{operation_id,intent_sha256:digest})};
   let result=self.cold_receipt_admission(request,deadline,clock).await?;
@@ -903,19 +935,6 @@ impl RunningGroup {
  }}
 }
 
-mod worker_private;
-mod coordinator_membership;
-mod coordinator_catalog;
-mod execution_owner;
-mod root_group;
-mod source_bootstrap;
-mod source_authority;
-mod query_journal;
-mod task_window;
 
-mod directory_route;
 
-mod coverage_extension;
-pub use coverage_extension::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted,CoverageWitnessClaim,CoverageMaintenanceWork};
-
-mod receipt_admission;
+pub use archive::coverage::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted,CoverageWitnessClaim,CoverageMaintenanceWork};

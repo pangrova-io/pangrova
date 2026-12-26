@@ -10,7 +10,6 @@ use std::{
 
 mod view;
 mod wal;
-mod wal_manifest;
 
 pub use view::{OrderedCursor, ReadView, ScanPage, ScanRecord, ScanStart, StateFamily};
 
@@ -251,7 +250,7 @@ impl GroupDb {
             return Err(GroupError::InvalidCurrent);
         }
         require_roster(directory)?;
-        let manifest = wal_manifest::Manifest::open(directory.path()).map_err(GroupError::DirectoryIo)?;
+        let manifest = wal::manifest::Manifest::open(directory.path()).map_err(GroupError::DirectoryIo)?;
         // Validate identity through the selected library's read-only open
         // before allowing any writable recovery on a mistakenly selected
         // operator group path. This may require replaying WAL into a private

@@ -3,19 +3,19 @@ use meta_protocol as protocol;
 mod fixture;
 use super::*;
 use fixture::test_transport_actor;
-use meta_protocol::command_model::AnchorReceipt;
-use meta_protocol::source_acl_model::{
+use meta_protocol::command::AnchorReceipt;
+use meta_protocol::source::acl::{
     DirectRoleAssignments, OriginalGrant, TenantAuthority, TenantMembership,
 };
 use meta_protocol::{
-    immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
-    root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,
-    source_acl_model::TableIdentity,
-    source_publication_model::*,
+    object::{ImmutableObjectRef, ObjectProvider},
+    root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+    source::acl::TableIdentity,
+    source::publication::*,
 };
 use meta_protocol::{
-    source_catalog_model::CatalogMutationIntent, source_scope_policy::CatalogConfigProviderPolicy,
-    source_sql_session_model::SqlProperties,
+    source::catalog::CatalogMutationIntent, source::policy::CatalogConfigProviderPolicy,
+    source::session::SqlProperties,
 };
 fn at(s: i64) -> InstantValue {
     InstantValue {
@@ -35,7 +35,7 @@ fn route() -> MetaScopeRoute {
 }
 fn execution_route() -> MetaScopeRoute {
     let mut r = route();
-    r.scope_id = meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec();
+    r.scope_id = meta_protocol::root::directory::EXECUTION_OWNER_SCOPE.to_vec();
     r
 }
 fn ddl_owner(query: &str) -> DdlExecutionOwner {
@@ -286,23 +286,23 @@ impl OriginalSource {
             catalog: CatalogDescriptor {
                 native_format_owner: None,
                 name: "lake".into(),
-                catalog_type: meta_protocol::source_catalog_model::CatalogType::Connector,
+                catalog_type: meta_protocol::source::catalog::CatalogType::Connector,
                 provider: "lance".into(),
-                state: meta_protocol::source_catalog_model::CatalogState::Active,
-                deployment_use: meta_protocol::source_catalog_model::DeploymentUse::Serving,
+                state: meta_protocol::source::catalog::CatalogState::Active,
+                deployment_use: meta_protocol::source::catalog::DeploymentUse::Serving,
                 incarnation: "catalog-inc".into(),
                 revision: 2,
                 allowed_tenants: vec!["tenant".into()],
                 storage: Some(
-                    meta_protocol::source_catalog_model::CatalogStorageContract {
+                    meta_protocol::source::catalog::CatalogStorageContract {
                         provider: "lance".into(),
                         revision: 1,
                         s3:
-                            meta_protocol::source_catalog_model::RoutePolicy::RequireStandardBinding,
+                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
                         oss:
-                            meta_protocol::source_catalog_model::RoutePolicy::RequireStandardBinding,
+                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
                         other:
-                            meta_protocol::source_catalog_model::RoutePolicy::RequireStandardBinding,
+                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
                     },
                 ),
                 content: ImmutableObjectRef {
@@ -457,12 +457,12 @@ fn subject() -> SourceSubjectAttestation {
         statement_sha256: intent.statement_sha256(b"revoke").unwrap(),
     }
 }
-fn issuer_enrollment() -> meta_protocol::root_directory_model::RootActorEnrollment {
-    meta_protocol::root_directory_model::RootActorEnrollment {
+fn issuer_enrollment() -> meta_protocol::root::directory::RootActorEnrollment {
+    meta_protocol::root::directory::RootActorEnrollment {
         qualified_worker_pool_id: None,
         cluster_incarnation: b"cluster".to_vec(),
         certificate_sha256: [19; 32],
-        role: meta_protocol::root_directory_model::RootActorRole::AuthenticationIssuer,
+        role: meta_protocol::root::directory::RootActorRole::AuthenticationIssuer,
         logical_id: "issuer".into(),
         process_incarnation: "issuer-inc".into(),
         worker_admission_domain_id: None,
@@ -474,13 +474,13 @@ fn issuer_enrollment() -> meta_protocol::root_directory_model::RootActorEnrollme
 }
 fn issuer_root_route() -> MetaScopeRoute {
     let mut r = route();
-    r.scope_id = meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec();
+    r.scope_id = meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec();
     r
 }
 fn issuer<'a>(
     route: &'a MetaScopeRoute,
     s: &'a SourceSubjectAttestation,
-    enrollment: &'a meta_protocol::root_directory_model::RootActorEnrollment,
+    enrollment: &'a meta_protocol::root::directory::RootActorEnrollment,
     root: &'a MetaScopeRoute,
 ) -> CurrentSubjectIssuer<'a> {
     CurrentSubjectIssuer {
@@ -489,7 +489,7 @@ fn issuer<'a>(
         enrollment,
         enrollment_revision: s.issuer_enrollment_revision,
         current_at: at(10),
-        original_admission: meta_protocol::source_subject_model::OriginalSqlAdmissionEvidence {
+        original_admission: meta_protocol::source::subject::OriginalSqlAdmissionEvidence {
             query_operation_id: &s.query_operation_id,
             tenant: &s.tenant,
             principal: &s.principal,
@@ -559,7 +559,7 @@ mod authorization;
 mod session;
 #[test]
 fn source_intent_preimage_keeps_exact_original_digest_and_stable_session_projection() {
-    use meta_protocol::source_sql_session_model::{
+    use meta_protocol::source::session::{
         SessionActor, SqlOwner, SqlProperties, SqlSessionIntent, SqlSessionMutation,
     };
     let route = route();

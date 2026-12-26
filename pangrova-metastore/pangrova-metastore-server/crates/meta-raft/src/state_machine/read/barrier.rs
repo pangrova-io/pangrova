@@ -3,12 +3,12 @@ use super::{checked_clock, deadline_check, diagnostics, err, ReadFailure, Truste
 use crate::{
     codec::log_from_library,
     state_machine::{
-        apply_core::{Inner, Selected},
-        read_deadline::ReadDeadline,
+        apply::{Inner, Selected},
+        read::deadline::ReadDeadline,
     },
     ActualRaft,
 };
-use meta_protocol::{command_model::InstantValue, storage_model::PersistedLogId};
+use meta_protocol::{command::InstantValue, storage::PersistedLogId};
 use meta_storage::ReadView;
 use openraft::{
     errors::{LinearizableReadError, RaftError},

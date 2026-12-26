@@ -1,5 +1,7 @@
 //! Live WAL custody for the single serialized writer. The restart check uses
 //! persisted MANIFEST evidence separately. No write outcome is inferred here.
+pub(super) mod manifest;
+
 use super::GroupError;
 use std::{fs, io, path::Path};
 

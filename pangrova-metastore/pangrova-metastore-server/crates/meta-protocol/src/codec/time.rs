@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(invalid.validate_micros(), Err(CodecError::Bounds));
         for n in [-1, 0] {
             assert_eq!(
-                crate::state_model::plus_millis(last, n),
+                crate::state::plus_millis(last, n),
                 Err(CodecError::Bounds)
             );
         }

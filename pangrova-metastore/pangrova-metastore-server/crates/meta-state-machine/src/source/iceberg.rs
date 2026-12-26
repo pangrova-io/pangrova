@@ -3,19 +3,19 @@
 //! SDK/object store; only the bounded current pointer and namespace bindings
 //! are stored in Meta.
 use super::{err, prior, load_acl, Change, Selected, SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES};
-use meta_protocol::managed_iceberg_catalog::{
+use meta_protocol::managed::iceberg::{
     ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome,
     ManagedIcebergCatalogQuery, ManagedIcebergCatalogRead, ManagedIcebergNamespace, ManagedIcebergTable,
     next_revision, require_property_budget, MAX_LIST_RECORDS,
 };
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute},
-    managed_format_model::ManagedNativeAuthority,
-    root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,
-    source_catalog_model::{CatalogCell, CatalogType, CatalogState, DeploymentUse},
-    source_publication_model::SourceCell,
-    state_model,
-    storage_model::{CodecError, PersistedLogId},
+    command::{InstantValue, MetaScopeRoute},
+    managed::format::ManagedNativeAuthority,
+    root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+    source::catalog::{CatalogCell, CatalogType, CatalogState, DeploymentUse},
+    source::publication::SourceCell,
+    state,
+    storage::{CodecError, PersistedLogId},
 };
 use meta_storage::{Family, ReadView, ScanStart, StateFamily};
 use std::collections::BTreeMap;
@@ -88,7 +88,7 @@ fn cell_change(
 fn prefix_has_records(
     selected: &Selected<'_, '_>, prefix: Vec<u8>,
 ) -> io::Result<bool> {
-    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
+    let end = state::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
@@ -117,9 +117,9 @@ fn prefix_has_records(
 
 fn catalog_descriptor(
     selected: &mut Selected<'_, '_>, intent: &ManagedIcebergCatalogIntent,
-) -> io::Result<Option<meta_protocol::source_catalog_model::CatalogDescriptor>> {
+) -> io::Result<Option<meta_protocol::source::catalog::CatalogDescriptor>> {
     let Some(CatalogCell::Current(descriptor)) = selected
-        .catalog(meta_protocol::source_catalog_model::catalog_current_key(
+        .catalog(meta_protocol::source::catalog::catalog_current_key(
             selected.generation, &intent.catalog,
         ).map_err(err)?)?
     else {
@@ -148,11 +148,11 @@ fn catalog_descriptor(
 fn clock_floor(selected: &Selected<'_, '_>, now: InstantValue) -> io::Result<bool> {
     let Some(raw) = selected.view.read(
         Family::State,
-        &state_model::clock_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?,
+        &state::clock_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?,
     ).map_err(err)? else {
         return Ok(false);
     };
-    let (clock_revision, floor) = state_model::decode_clock(&raw).map_err(err)?;
+    let (clock_revision, floor) = state::decode_clock(&raw).map_err(err)?;
     prior(clock_revision, selected.previous)?;
     Ok(now >= floor)
 }
@@ -221,7 +221,7 @@ pub(super) fn plan(
     let g = selected.generation;
     match &intent.action {
         ManagedIcebergCatalogAction::CreateNamespace { namespace, properties } => {
-            let key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             if selected.get(key.clone())?.is_some() {
@@ -255,7 +255,7 @@ pub(super) fn plan(
         ManagedIcebergCatalogAction::AlterNamespace {
             namespace, expected_revision, updates, removals,
         } => {
-            let key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let Some((key, existing)) = decode_namespace(selected, intent, key)? else {
@@ -309,7 +309,7 @@ pub(super) fn plan(
             })
         }
         ManagedIcebergCatalogAction::DropNamespace { namespace, expected_revision } => {
-            let key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let Some((key, existing)) = decode_namespace(selected, intent, key)? else {
@@ -320,7 +320,7 @@ pub(super) fn plan(
             }
             if prefix_has_records(
                 selected,
-                meta_protocol::managed_iceberg_catalog::table_prefix(
+                meta_protocol::managed::iceberg::table_prefix(
                     g, &intent.tenant, &intent.catalog, namespace,
                 ).map_err(err)?,
             )? {
@@ -341,13 +341,13 @@ pub(super) fn plan(
         ManagedIcebergCatalogAction::CreateTable {
             namespace, table, table_uuid, location, metadata_location, format_version,
         } => {
-            let ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let ns_key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let Some((_, namespace_record)) = decode_namespace(selected, intent, ns_key)? else {
                 return Ok(PlanDecision::Conflict);
             };
-            let key = meta_protocol::managed_iceberg_catalog::table_key(
+            let key = meta_protocol::managed::iceberg::table_key(
                 g, &intent.tenant, &intent.catalog, namespace, table,
             ).map_err(err)?;
             if selected.get(key.clone())?.is_some() {
@@ -387,13 +387,13 @@ pub(super) fn plan(
             namespace, table, table_uuid, expected_head_revision, expected_metadata_location,
             format_version, next_metadata_location,
         } => {
-            let ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let ns_key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let Some((_, namespace_record)) = decode_namespace(selected, intent, ns_key)? else {
                 return Ok(PlanDecision::Conflict);
             };
-            let key = meta_protocol::managed_iceberg_catalog::table_key(
+            let key = meta_protocol::managed::iceberg::table_key(
                 g, &intent.tenant, &intent.catalog, namespace, table,
             ).map_err(err)?;
             let Some((key, existing)) = decode_table(selected, intent, key)? else {
@@ -443,19 +443,19 @@ pub(super) fn plan(
             namespace, table, expected_head_revision, expected_metadata_location,
             new_namespace, new_table,
         } => {
-            let ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let ns_key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let Some((_, namespace_record)) = decode_namespace(selected, intent, ns_key)? else {
                 return Ok(PlanDecision::Conflict);
             };
-            let target_ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let target_ns_key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, new_namespace,
             ).map_err(err)?;
             let Some((_, target_namespace)) = decode_namespace(selected, intent, target_ns_key)? else {
                 return Ok(PlanDecision::Conflict);
             };
-            let old_key = meta_protocol::managed_iceberg_catalog::table_key(
+            let old_key = meta_protocol::managed::iceberg::table_key(
                 g, &intent.tenant, &intent.catalog, namespace, table,
             ).map_err(err)?;
             let Some((old_key, existing)) = decode_table(selected, intent, old_key)? else {
@@ -467,7 +467,7 @@ pub(super) fn plan(
             {
                 return Ok(PlanDecision::Conflict);
             }
-            let new_key = meta_protocol::managed_iceberg_catalog::table_key(
+            let new_key = meta_protocol::managed::iceberg::table_key(
                 g, &intent.tenant, &intent.catalog, new_namespace, new_table,
             ).map_err(err)?;
             if selected.get(new_key.clone())?.is_some() {
@@ -511,11 +511,11 @@ pub(super) fn plan(
         ManagedIcebergCatalogAction::DropTable {
             namespace, table, expected_head_revision, expected_metadata_location,
         } => {
-            let ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let ns_key = meta_protocol::managed::iceberg::namespace_key(
                 g, &intent.tenant, &intent.catalog, namespace,
             ).map_err(err)?;
             let namespace_record = decode_namespace(selected, intent, ns_key)?;
-            let key = meta_protocol::managed_iceberg_catalog::table_key(
+            let key = meta_protocol::managed::iceberg::table_key(
                 g, &intent.tenant, &intent.catalog, namespace, table,
             ).map_err(err)?;
             let Some((key, existing)) = decode_table(selected, intent, key)? else {
@@ -546,18 +546,18 @@ pub(super) fn plan(
 pub(crate) fn read(
     view: &ReadView<'_>, generation: u64, applied: PersistedLogId, target: &MetaScopeRoute,
     tenant: &str, principal: &str, catalog: &str, query: &ManagedIcebergCatalogQuery,
-    transport: &meta_protocol::source_transport_model::SourceTransportActor, now: InstantValue,
-    membership: meta_protocol::storage_model::PersistedStoredMembership,
-    limits: super::super::typed_apply::ApplyLimits,
+    transport: &meta_protocol::source::transport::SourceTransportActor, now: InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
 ) -> io::Result<Option<ManagedIcebergCatalogRead>> {
     let mut selected = Selected {
         view, generation, previous: applied.index, raw: BTreeMap::new(), bytes: 0,
-        max_records: limits.scan_records.min(meta_protocol::source_scope_policy::MAX_SOURCE_SELECTED_RECORDS),
-        max_bytes: limits.scan_bytes.min(meta_protocol::source_scope_policy::MAX_SOURCE_SELECTED_BYTES),
+        max_records: limits.scan_records.min(meta_protocol::source::policy::MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(meta_protocol::source::policy::MAX_SOURCE_SELECTED_BYTES),
         exhausted: false, membership, applied,
     };
     if !selected.require_transport_subject(
-        &meta_protocol::root_directory_model::RootActorRole::Coordinator,
+        &meta_protocol::root::directory::RootActorRole::Coordinator,
         transport.certificate_sha256, None, transport, target, applied,
     )? {
         return Ok(None);
@@ -572,7 +572,7 @@ pub(crate) fn read(
         return Ok(None);
     }
     let Some(CatalogCell::Current(descriptor)) = selected
-        .catalog(meta_protocol::source_catalog_model::catalog_current_key(generation, catalog).map_err(err)?)?
+        .catalog(meta_protocol::source::catalog::catalog_current_key(generation, catalog).map_err(err)?)?
     else {
         return Ok(None);
     };
@@ -617,7 +617,7 @@ pub(crate) fn read(
             Ok(Some(read))
         }
         ManagedIcebergCatalogQuery::Namespace { namespace } => {
-            let key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let key = meta_protocol::managed::iceberg::namespace_key(
                 generation, tenant, catalog, namespace,
             ).map_err(err)?;
             let raw = match selected.get(key.clone())? {
@@ -646,7 +646,7 @@ pub(crate) fn read(
             Ok(Some(read))
         }
         ManagedIcebergCatalogQuery::ListTables { namespace } => {
-            let ns_key = meta_protocol::managed_iceberg_catalog::namespace_key(
+            let ns_key = meta_protocol::managed::iceberg::namespace_key(
                 generation, tenant, catalog, namespace,
             ).map_err(err)?;
             let namespace_present = selected.get(ns_key)?.is_some();
@@ -667,7 +667,7 @@ pub(crate) fn read(
             Ok(Some(read))
         }
         ManagedIcebergCatalogQuery::Table { namespace, table } => {
-            let key = meta_protocol::managed_iceberg_catalog::table_key(
+            let key = meta_protocol::managed::iceberg::table_key(
                 generation, tenant, catalog, namespace, table,
             ).map_err(err)?;
             let raw = match selected.get(key.clone())? {
@@ -702,10 +702,10 @@ pub(crate) fn read(
 fn scan_namespaces(
     selected: &mut Selected<'_, '_>, tenant: &str, catalog: &str,
 ) -> io::Result<(Vec<ManagedIcebergNamespace>, bool)> {
-    let prefix = meta_protocol::managed_iceberg_catalog::namespace_prefix(
+    let prefix = meta_protocol::managed::iceberg::namespace_prefix(
         selected.generation, tenant, catalog,
     ).map_err(err)?;
-    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
+    let end = state::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
@@ -722,7 +722,7 @@ fn scan_namespaces(
                 return Err(err("managed Iceberg namespace scan left its prefix"));
             }
             bytes = bytes.checked_add(record.key.len() + record.value.len()).ok_or_else(|| err("namespace scan overflow"))?;
-            if bytes > selected.max_bytes.min(meta_protocol::source_scope_policy::MAX_SOURCE_SELECTED_BYTES) {
+            if bytes > selected.max_bytes.min(meta_protocol::source::policy::MAX_SOURCE_SELECTED_BYTES) {
                 return Err(err("managed Iceberg namespace scan exceeded selected bound"));
             }
             let (record_revision, cell) = SourceCell::decode(&record.value).map_err(err)?;
@@ -750,10 +750,10 @@ fn scan_namespaces(
 fn scan_tables(
     selected: &mut Selected<'_, '_>, tenant: &str, catalog: &str, namespace: &str,
 ) -> io::Result<Vec<ManagedIcebergTable>> {
-    let prefix = meta_protocol::managed_iceberg_catalog::table_prefix(
+    let prefix = meta_protocol::managed::iceberg::table_prefix(
         selected.generation, tenant, catalog, namespace,
     ).map_err(err)?;
-    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
+    let end = state::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
@@ -770,7 +770,7 @@ fn scan_tables(
                 return Err(err("managed Iceberg table scan left its prefix"));
             }
             bytes = bytes.checked_add(record.key.len() + record.value.len()).ok_or_else(|| err("table scan overflow"))?;
-            if bytes > selected.max_bytes.min(meta_protocol::source_scope_policy::MAX_SOURCE_SELECTED_BYTES) {
+            if bytes > selected.max_bytes.min(meta_protocol::source::policy::MAX_SOURCE_SELECTED_BYTES) {
                 return Err(err("managed Iceberg table scan exceeded selected bound"));
             }
             let (record_revision, cell) = SourceCell::decode(&record.value).map_err(err)?;

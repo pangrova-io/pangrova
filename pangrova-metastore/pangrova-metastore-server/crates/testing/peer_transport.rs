@@ -2,12 +2,12 @@
 //! actual incoming peer certificate and records an independent call count.
 use super::{RemoteDirectoryClient, RootDirectorySeed};
 use meta_protocol::{
-    command_model::InstantValue,
-    group_provision_model::{GroupProvisionWitness, QualifiedGroupProvision},
-    root_directory_model::{GroupDescriptor, ReplicaNode},
+    command::InstantValue,
+    group::provision::{GroupProvisionWitness, QualifiedGroupProvision},
+    root::directory::{GroupDescriptor, ReplicaNode},
     rpc as wire,
-    state_model::GroupPlacementIdentity,
-    storage_model::{MembershipLimits, PersistedLogId},
+    state::GroupPlacementIdentity,
+    storage::{MembershipLimits, PersistedLogId},
 };
 use meta_raft::state_machine::TrustedReadClock;
 use rustls::{

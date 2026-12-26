@@ -1,8 +1,8 @@
 //! Bounded in-memory Worker soft telemetry ownership. No Raft entry, snapshot,
 //! receipt or per-sample history is created; a process restart/failover starts
 //! empty and stays fail-closed until the next exact Ready report.
-use meta_protocol::command_model::InstantValue;
-use meta_protocol::worker_telemetry_model::{
+use meta_protocol::command::InstantValue;
+use meta_protocol::worker::telemetry::{
     WorkerSoftTelemetryRecord, WorkerSoftTelemetrySample, WorkerSoftTelemetryStamp,
 };
 use std::collections::BTreeMap;
@@ -184,10 +184,10 @@ impl WorkerSoftTelemetryStore {
 mod tests {
     use super::*;
     use meta_protocol::{
-        command_model::{InstantValue, MetaScopeRoute},
-        storage_model::PersistedLogId,
-        worker_model::{WORKER_REGISTRY_SCOPE, WorkerFence, WorkerIdentity},
-        worker_telemetry_model::{
+        command::{InstantValue, MetaScopeRoute},
+        storage::PersistedLogId,
+        worker::{WORKER_REGISTRY_SCOPE, WorkerFence, WorkerIdentity},
+        worker::telemetry::{
             WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerSoftTelemetryStamp,
             WorkerTenantUsage,
         },

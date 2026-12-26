@@ -4,7 +4,7 @@ impl Transition<'_> {
     pub(super) fn revoke_insert_restrict(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &source_publication_model::RevokeSourceIntent,
+        i: &published::RevokeSourceIntent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let route = &self.cmd.route;
@@ -164,7 +164,7 @@ impl Transition<'_> {
             let mut changes = Vec::new();
             if let Some(v) = new {
                 changes.push(Change::Put(
-                    source_subject_model::source_subject_key(g, &v.query_operation_id)
+                    subject::source_subject_key(g, &v.query_operation_id)
                         .map_err(err)?,
                     v.encode(revision).map_err(err)?,
                 ));
@@ -317,19 +317,19 @@ impl Transition<'_> {
                 } = &i.mutation
                 {
                     use meta_protocol::{
-                        query_journal_acceptance as journal,
-                        query_journal_provider as journal_provider,
+                        journal::acceptance as journal,
+                        journal::provider as journal_provider,
                     };
                     let Some(owned) = selected.ddl_owner(execution_owner, route, clock)? else {
                         return Err(PlanError::Denied);
                     };
                     let Some(raw) = selected
-                        .get(meta_protocol::execution_owner_model::budget_key(g).map_err(err)?)?
+                        .get(meta_protocol::execution::owner::budget_key(g).map_err(err)?)?
                     else {
                         return Err(PlanError::Denied);
                     };
                     let (budget_rev, budget) =
-                        meta_protocol::execution_owner_model::ExecutionOwnerBudget::decode(&raw)
+                        meta_protocol::execution::owner::ExecutionOwnerBudget::decode(&raw)
                             .map_err(err)?;
                     prior(budget_rev, prev)?;
                     let Some(raw) = selected
@@ -409,7 +409,7 @@ impl Transition<'_> {
                         return Err(PlanError::Denied);
                     };
                     Some(
-                        meta_protocol::query_journal_acceptance::CurrentAcceptedSessionAssignment {
+                        meta_protocol::journal::acceptance::CurrentAcceptedSessionAssignment {
                             accepted,
                             index,
                             admission,

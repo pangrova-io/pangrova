@@ -1,5 +1,5 @@
 use super::*;
-use crate::authenticated_index::test_support::Tree;
+use crate::index::test_support::Tree;
 fn limits() -> ArchiveLimits {
     ArchiveLimits {
         max_object_bytes: 8 * 1024 * 1024,
@@ -19,7 +19,7 @@ fn object(key: &str, version: &str, size: i64) -> ImmutableObjectRef {
     }
 }
 fn original(op: &[u8], digest: Hash) -> (ArchiveLeaf, Vec<u8>) {
-    let receipt = crate::execution_owner_model::fixture_bulk_capacity(
+    let receipt = crate::execution::owner::fixture_bulk_capacity(
         op.to_vec(),
         digest,
         8,
@@ -30,7 +30,7 @@ fn original(op: &[u8], digest: Hash) -> (ArchiveLeaf, Vec<u8>) {
     );
     let bytes = receipt.encode(limits().max_receipt_payload).unwrap();
     let leaf = ArchiveLeaf {
-        scope_id: crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         operation_id: op.to_vec(),
         kind: ReceiptKind::ExecutionOwner,
         intent_sha256: digest,
@@ -63,7 +63,7 @@ fn exact_archive_root_and_original_receipt_roundtrip() {
     assert_eq!(ArchiveLeaf::decode(&known, limits()).unwrap(), leaf);
     leaf.verify_receipt_bytes(&raw, limits()).unwrap();
     let empty =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let p = ArchiveLookupProof {
         expected_root: empty.commitment(limits()).unwrap(),
         path: Proof::for_empty_tree(DOMAIN),
@@ -98,7 +98,7 @@ fn exact_archive_root_and_original_receipt_roundtrip() {
     assert_eq!(
         candidate.exact_hot_bytes,
         operation_receipt_storage_bytes(
-            crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+            crate::root::directory::EXECUTION_OWNER_SCOPE,
             &actual,
             32768
         )
@@ -108,7 +108,7 @@ fn exact_archive_root_and_original_receipt_roundtrip() {
 #[test]
 fn explicit_nonmembership_then_historical_conflict_and_stale_proof() {
     let (mut leaf, raw) = original(b"op", [3; 32]);
-    let scope = crate::root_directory_model::EXECUTION_OWNER_SCOPE;
+    let scope = crate::root::directory::EXECUTION_OWNER_SCOPE;
     leaf.scope_id = scope.to_vec();
     let empty = ArchiveRoot::empty(scope.to_vec()).unwrap();
     let mut tree = Tree::new(DOMAIN);
@@ -290,11 +290,11 @@ fn explicit_nonmembership_then_historical_conflict_and_stale_proof() {
 }
 #[test]
 fn correctly_checksummed_worker_receipt_cannot_cross_original_singleton_scope() {
-    use crate::worker_model::{
+    use crate::worker::{
         WorkerOutcome, WorkerReceipt, WorkerRejection, WORKER_REGISTRY_SCOPE,
     };
     let receipt = OperationReceipt::Worker(WorkerReceipt {
-        identity: crate::worker_model::WorkerIdentity {
+        identity: crate::worker::WorkerIdentity {
             worker_id: "worker".into(),
             admission_domain_id: "00000000-0000-0000-0000-000000000001".into(),
             incarnation_id: "00000000-0000-0000-0000-000000000002".into(),
@@ -362,7 +362,7 @@ fn correctly_checksummed_worker_receipt_cannot_cross_original_singleton_scope() 
 fn malformed_identity_version_range_receipt_and_proof_never_admit() {
     let (leaf, mut raw) = original(b"op", [7; 32]);
     let empty =
-        ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let p = ArchiveLookupProof {
         expected_root: empty.commitment(limits()).unwrap(),
         path: Proof::for_empty_tree(DOMAIN),
@@ -394,7 +394,7 @@ fn malformed_identity_version_range_receipt_and_proof_never_admit() {
     assert_eq!(
         lookup(
             &empty,
-            crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+            crate::root::directory::EXECUTION_OWNER_SCOPE,
             b"op",
             ReceiptKind::ExecutionOwner,
             [7; 32],
@@ -410,7 +410,7 @@ fn malformed_identity_version_range_receipt_and_proof_never_admit() {
     bad.path = Proof::decode(&bytes).unwrap();
     assert!(lookup(
         &empty,
-        crate::root_directory_model::EXECUTION_OWNER_SCOPE,
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
         b"op",
         ReceiptKind::ExecutionOwner,
         [7; 32],

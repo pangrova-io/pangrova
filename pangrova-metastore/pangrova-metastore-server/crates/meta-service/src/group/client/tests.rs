@@ -4,12 +4,12 @@ use aws_lc_rs::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute},
-    group_provision_model::{GroupBootstrapRefresh, RootGroupAction, RootGroupIntent},
-    root_directory_model::ROOT_DIRECTORY_SCOPE,
-    storage_model::PersistedLogId,
+    command::{InstantValue, MetaScopeRoute},
+    group::provision::{GroupBootstrapRefresh, RootGroupAction, RootGroupIntent},
+    root::directory::ROOT_DIRECTORY_SCOPE,
+    storage::PersistedLogId,
 };
-use meta_raft::state_machine::read_deadline::DeadlineFailure;
+use meta_raft::state_machine::read::deadline::DeadlineFailure;
 use std::{io::ErrorKind, time::Duration};
 
 fn time(epoch_second: i64) -> InstantValue {

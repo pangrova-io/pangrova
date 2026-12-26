@@ -2,9 +2,9 @@
 use super::codec::{decode, failure, receipt, rejected, unavailable};
 use super::SourceAuthorityService;
 use crate::codec::{required, time, wire_time};
-use meta_protocol::command_model::TypedResponse;
+use meta_protocol::command::TypedResponse;
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::state_machine::{ReadFailure, SourceAuthorityStatus};
 use tonic::{Response, Status};
 

@@ -6,7 +6,7 @@ use super::{
 };
 use super::{nonzero, OriginalStageSlot, SlotState, MAX_OBJECT_BYTES};
 use crate::{
-    authenticated_index::Hash, immutable_root_ref::ImmutableObjectRef, storage_model::CodecError,
+    index::Hash, object::ImmutableObjectRef, storage::CodecError,
 };
 #[cfg(feature = "capability-ingress")]
 use prost::Message;
@@ -83,8 +83,8 @@ impl OriginalStageSlot {
         }
         let r = v.revision.ok_or(CodecError::Inconsistent)?;
         let provider = match r.provider {
-            1 => crate::immutable_root_ref::ObjectProvider::S3,
-            2 => crate::immutable_root_ref::ObjectProvider::Oss,
+            1 => crate::object::ObjectProvider::S3,
+            2 => crate::object::ObjectProvider::Oss,
             _ => return Err(CodecError::Inconsistent),
         };
         let revision = ImmutableObjectRef {

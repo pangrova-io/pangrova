@@ -4,7 +4,7 @@ mod dial;
 
 use super::{denied, unavailable, Client, RemoteDirectoryClient, RootDirectorySeed};
 use crate::transport::tls::PinnedPeerVerifier;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use rustls::pki_types::UnixTime;
 use std::{
     io,

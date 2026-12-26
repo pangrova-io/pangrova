@@ -1,23 +1,23 @@
 //! Decide changes against already selected source facts. All writes, budgets
 //! and receipt admission remain in the enclosing atomic apply.
 use meta_protocol::{
-    authenticated_index::Hash,
-    command_model::{InstantValue, MetaScopeRoute},
-    source_acl_model::{AclCell, CurrentAcl, GrantChildren, RevokeAclPlan, RoleGrants},
-    source_catalog_model::{CatalogCell, CatalogDescriptor, CatalogMutation, CurrentCatalogProof},
-    source_publication_model::{
+    index::Hash,
+    command::{InstantValue, MetaScopeRoute},
+    source::acl::{AclCell, CurrentAcl, GrantChildren, RevokeAclPlan, RoleGrants},
+    source::catalog::{CatalogCell, CatalogDescriptor, CatalogMutation, CurrentCatalogProof},
+    source::publication::{
         CurrentDdlOwner, MAX_SOURCE_CELL_BYTES, NativeWriteFinalization,
         OriginalPublicationReservation, OriginalWriteJournal, SourceAcceptIntent,
         SourceAuthorityCommand, SourceAuthorityReceipt, SourceCell, SourceHead, SourceIntent,
         SourceOutcome, WriteState,
     },
-    source_sql_session_model::{
+    source::session::{
         self as sessions, CurrentSessionIssuer, OriginalQueryAdmission, SqlOpenIndex,
         SqlSessionCell, SqlSessionHead, SqlSessionMutation, SqlSessionRevision, SqlTenantRoster,
     },
-    source_subject_model::{CurrentSubjectIssuer, SourceSubjectAttestation},
-    state_model::AnchorState,
-    storage_model::CodecError,
+    source::subject::{CurrentSubjectIssuer, SourceSubjectAttestation},
+    state::AnchorState,
+    storage::CodecError,
 };
 use sha2::{Digest, Sha256};
 pub(super) struct CurrentSourceAccept<'a> {
@@ -60,7 +60,7 @@ pub(super) struct CurrentSqlMutation<'a> {
     pub open_index: Option<&'a SqlOpenIndex>,
     pub tenant_roster: &'a SqlTenantRoster,
     pub accepted_assignment:
-        Option<&'a meta_protocol::query_journal_acceptance::CurrentAcceptedSessionAssignment<'a>>,
+        Option<&'a meta_protocol::journal::acceptance::CurrentAcceptedSessionAssignment<'a>>,
 }
 pub(super) struct CurrentQueryFreeze<'a> {
     pub issuer: CurrentSessionIssuer<'a>,
@@ -122,7 +122,7 @@ fn receipt_matches(
 }
 pub(super) fn plan_qualification(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_qualification_model::CurrentSourceQualification<'_>,
+    current: &meta_protocol::source::qualification::CurrentSourceQualification<'_>,
     clock: InstantValue,
     activation: u64,
     existing: Option<&SourceAuthorityReceipt>,
@@ -292,12 +292,12 @@ pub(super) fn plan_accept(
 }
 pub(super) fn plan_prepare(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_prepare_model::CurrentSourcePrepare<'_>,
+    current: &meta_protocol::source::prepare::CurrentSourcePrepare<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<(Vec<SourceCell>, SourceAuthorityReceipt), CodecError> {
-    use meta_protocol::source_prepare_model::{OriginalPublicationAllocation, SourcePrepareAction};
+    use meta_protocol::source::prepare::{OriginalPublicationAllocation, SourcePrepareAction};
     exact_current(cmd, current.route, current.effective_at, activation)?;
     let SourceIntent::Prepare(i) = &cmd.intent else {
         return Err(CodecError::Kind);
@@ -374,7 +374,7 @@ pub(super) fn plan_catalog(
     cmd: &SourceAuthorityCommand,
     current: &CurrentCatalogProof<'_>,
     existing: Option<&SourceAuthorityReceipt>,
-    applied: meta_protocol::storage_model::PersistedLogId,
+    applied: meta_protocol::storage::PersistedLogId,
     activation: u64,
 ) -> Result<(Vec<CatalogCell>, bool, bool, SourceAuthorityReceipt), CodecError> {
     exact_current(cmd, current.route, current.observed_at, activation)?;

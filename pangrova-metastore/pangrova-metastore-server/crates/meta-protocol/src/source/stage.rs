@@ -13,14 +13,14 @@ mod tests;
 #[cfg(feature = "capability-ingress")]
 pub mod transition;
 use crate::{
-    authenticated_index::Hash,
-    command_model::{InstantValue, MetaScopeRoute},
-    root_directory_model::{
+    index::Hash,
+    command::{InstantValue, MetaScopeRoute},
+    root::directory::{
         RootActorEnrollment, RootActorRole, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
-    source_prepare_model::OriginalPublicationAllocation,
-    storage_model::CodecError,
-    worker_model::{WorkerFence, WorkerLifecycle, WorkerMember, WORKER_REGISTRY_SCOPE},
+    source::prepare::OriginalPublicationAllocation,
+    storage::CodecError,
+    worker::{WorkerFence, WorkerLifecycle, WorkerMember, WORKER_REGISTRY_SCOPE},
 };
 use sha2::{Digest, Sha256};
 
@@ -59,7 +59,7 @@ pub struct SignedSourceQualification {
     pub acceptance_sha256: Hash,
     pub inventory_sha256: Hash,
     pub retirement_enabled: bool,
-    pub frame_provider: crate::source_input_frame::FrameProviderPolicy,
+    pub frame_provider: crate::source::input::FrameProviderPolicy,
     /// Separate trusted original metadata-provider authorization receipt; Native ABI/signature alone is not a frame-write grant.
     pub frame_authority_sha256: Hash,
 }

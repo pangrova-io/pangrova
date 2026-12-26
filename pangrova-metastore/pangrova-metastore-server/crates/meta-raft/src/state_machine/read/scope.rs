@@ -1,10 +1,10 @@
 //! Physical scope binding and committed clock floor on a pinned state view.
 use super::{err, ReadFailure};
-use crate::state_machine::apply_core::{Inner, Selected};
+use crate::state_machine::apply::{Inner, Selected};
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute},
-    state_model,
-    storage_model::PersistedLogId,
+    command::{InstantValue, MetaScopeRoute},
+    state,
+    storage::PersistedLogId,
 };
 use meta_storage::{Family, ReadView};
 use std::io;
@@ -28,13 +28,13 @@ pub(in crate::state_machine) fn exact_scope(
     let Some(route) = view
         .read(
             Family::State,
-            &state_model::route_key(selected.generation, scope).map_err(err)?,
+            &state::route_key(selected.generation, scope).map_err(err)?,
         )
         .map_err(err)?
     else {
         return Ok(Err(ReadFailure::StaleRoute));
     };
-    let (rev, binding, activation) = state_model::decode_route(&route).map_err(|e| {
+    let (rev, binding, activation) = state::decode_route(&route).map_err(|e| {
         inner.db.quarantine();
         err(e)
     })?;
@@ -47,13 +47,13 @@ pub(in crate::state_machine) fn exact_scope(
     let Some(clock) = view
         .read(
             Family::State,
-            &state_model::clock_key(selected.generation, scope).map_err(err)?,
+            &state::clock_key(selected.generation, scope).map_err(err)?,
         )
         .map_err(err)?
     else {
         return inner.corrupt("read scope missing committed clock");
     };
-    let (rev, floor) = state_model::decode_clock(&clock).map_err(|e| {
+    let (rev, floor) = state::decode_clock(&clock).map_err(|e| {
         inner.db.quarantine();
         err(e)
     })?;

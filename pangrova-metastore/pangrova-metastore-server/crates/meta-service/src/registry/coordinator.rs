@@ -1,25 +1,25 @@
 //! Original Coordinator's direct mTLS membership/receipt service. The
 //! caller never chooses a role or an authoritative process identity.
 use meta_protocol::{
-    command_model::{MetaScopeRoute, TypedResponse},
-    coordinator_model::*,
+    command::{MetaScopeRoute, TypedResponse},
+    coordinator::*,
     rpc as wire,
 };
 use meta_raft::{
     node::RunningGroup,
     state_machine::{
-        CoordinatorOperationStatus, ReadFailure, TrustedReadClock, read_deadline::ReadDeadline,
+        CoordinatorOperationStatus, ReadFailure, TrustedReadClock, read::deadline::ReadDeadline,
     },
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
-mod catalog_baseline_service;
+mod baseline;
 use crate::{
     codec::{invalid, require_sha256_bytes, required, route, time, wire_route, wire_time},
     transport::cursor::ReadCursorSeal,
 };
-use catalog_baseline_service::CatalogBaselineService;
+use baseline::CatalogBaselineService;
 fn identity(v: wire::CoordinatorProcessIdentity) -> CoordinatorIdentity {
     CoordinatorIdentity {
         coordinator_id: v.coordinator_id,
@@ -90,7 +90,7 @@ fn mutation(
             completed_seal = Some(a.completed_seal);
             CoordinatorMembershipAction::MarkReady {
                 expected: fence(required(a.expected, "expected coordinator fence")?)?,
-                baseline: catalog_baseline_service::parse_baseline(required(
+                baseline: baseline::parse_baseline(required(
                     a.baseline,
                     "complete catalog baseline",
                 )?)?,
@@ -100,7 +100,7 @@ fn mutation(
             completed_seal = Some(a.completed_seal);
             CoordinatorMembershipAction::CommitInvalidation {
                 expected: fence(required(a.expected, "expected coordinator fence")?)?,
-                progress: catalog_baseline_service::parse_progress(required(
+                progress: baseline::parse_progress(required(
                     a.progress,
                     "complete catalog progress",
                 )?)?,
@@ -407,4 +407,4 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
     }
 }
 
-pub use catalog_baseline_service::required_catalog_memory;
+pub use baseline::required_catalog_memory;

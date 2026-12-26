@@ -1,5 +1,5 @@
 use super::*;
-use meta_protocol::storage_model::MembershipLimits;
+use meta_protocol::storage::MembershipLimits;
 use meta_raft::state_machine::{GroupArchiveAuthority, PeerArchiveAuthority};
 use tokio::time::{timeout, Duration};
 

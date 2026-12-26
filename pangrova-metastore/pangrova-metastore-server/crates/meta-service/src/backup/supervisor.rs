@@ -5,13 +5,13 @@
 //! attempt; only an explicit committed abandon may consume its sequence and
 //! authorize a fresh capture under a new immutable sequence.
 use std::{io::{self,Read,Cursor},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
-use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
- snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef},
- receipt::archive::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
- root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
- root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,floor_advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
+use meta_protocol::{rpc as wire,command::InstantValue,storage::PersistedLogId,
+ snapshot::SnapshotLimits,object::{ImmutableObjectRef},
+ receipt::archive::{backup::proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
+ backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
+ root::genesis::RootGenesisRetentionProof,scope::recovery::release::ScopeRecoveryReleaseProof,group::floor::advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
 use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryAuthority,
- TrustedReadClock,RootBackupRecoveryStatus,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
+ TrustedReadClock,RootBackupRecoveryStatus,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
 use crate::{peer::network::RootRecoveryPeerClient,codec::{wire_time,time,wire_log,wire_route}};
 use super::{provider::{BackupProviderClient,SealedBackupSource},codec::{reference,admission,wire_admission,wire_ref,wire_slot,wire_owner}};
@@ -113,7 +113,7 @@ impl RootBackupSupervisor{
  pub async fn maintenance_tick(&self,credential:[u8;32])->io::Result<()>{
   let _owner=self.workflow.enter()?;let cap=self.window.cap();
   let now=self.clock.now()?;let millis=i64::try_from(cap.as_millis()).map_err(err)?;
-  let absolute=meta_protocol::state_model::plus_millis(now,millis).map_err(err)?;
+  let absolute=meta_protocol::state::plus_millis(now,millis).map_err(err)?;
   let deadline=ReadDeadline::start_recovery(now,absolute,cap).map_err(|_|err("root maintenance deadline"))?;
   if self.root.is_local_leader().await{
    let result=self.run_owned(credential,deadline).await?;result.floor_hydration?;
@@ -165,7 +165,7 @@ impl RootBackupSupervisor{
   if durable.completed_at!=completed||durable.proof!=proof||durable.purpose!=plan.capture().purpose{return Err(err("completed original backup/purpose differs from actual selected"))}
   self.release_completed(completed,proof,durable.purpose,plan.manifest(),&group,ready,floor_authorization,pending,owner,deadline).await
  }
- async fn release_completed(&self,completed:PersistedLogId,proof:VerifiedBackupCoverage,purpose:BackupPurpose,manifest:&[u8],group:&meta_protocol::root_directory_model::GroupDescriptor,
+ async fn release_completed(&self,completed:PersistedLogId,proof:VerifiedBackupCoverage,purpose:BackupPurpose,manifest:&[u8],group:&meta_protocol::root::directory::GroupDescriptor,
   ready:PersistedLogId,floor_authorization:InstantValue,pending:Option<GroupRecoveryPending>,owner:ArchiveAuthority,deadline:ReadDeadline)->io::Result<RootBackupRunResult>{
   let original_retained=proof.minimum_retained_through();
   let check_next=|ack_min:InstantValue|->io::Result<()>{
@@ -234,9 +234,9 @@ impl Read for OriginalReader{
  }
 }
 
-mod coverage_maintenance;
-mod receipt_retirement;
+mod coverage;
+mod retirement;
 mod recovery;
 
-mod continuity_admission;
-use continuity_admission::RootMaintenanceAdmission;
+mod admission;
+use admission::RootMaintenanceAdmission;

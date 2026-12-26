@@ -14,15 +14,15 @@ use super::{
 use crate::transport::tls::ClientIdentity;
 use channel::{Client, Transport};
 use meta_protocol::{
-    receipt::archive::{backup_proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
-    root_directory_model::ReplicaNode,
-    root_genesis::RootGenesisRecoveryAck,
-    scope_recovery_release::ScopeRecoveryVoterAck,
+    receipt::archive::{backup::proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
+    root::directory::ReplicaNode,
+    root::genesis::RootGenesisRecoveryAck,
+    scope::recovery::release::ScopeRecoveryVoterAck,
 };
 use meta_protocol::{
-    rpc as wire, state_model::GroupPlacementIdentity, storage_model::PersistedLogId,
+    rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
 };
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::{
     codec::{encode_entry, stored_from_library, MetaConfig},
     node::PeerTransportLimits,

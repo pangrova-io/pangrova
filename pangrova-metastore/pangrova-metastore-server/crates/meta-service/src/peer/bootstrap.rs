@@ -2,7 +2,7 @@
 use super::{remaining, required, Client};
 use crate::transport::tls::PinnedPeerVerifier;
 use meta_protocol::{
-    rpc as wire, state_model::GroupPlacementIdentity, storage_model::PersistedLogId,
+    rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
 };
 use rustls::{crypto::CryptoProvider, RootCertStore};
 use std::{future::Future, io, sync::Arc, time::Duration};
@@ -17,9 +17,9 @@ pub struct GroupBootstrapCollectorClaim {
     pub root: GroupPlacementIdentity,
     pub root_process: Vec<u8>,
     pub root_certificate: [u8; 32],
-    pub root_membership: meta_protocol::storage_model::PersistedLogId,
+    pub root_membership: meta_protocol::storage::PersistedLogId,
     pub target: GroupPlacementIdentity,
-    pub root_created: meta_protocol::storage_model::PersistedLogId,
+    pub root_created: meta_protocol::storage::PersistedLogId,
     pub manifest_sha256: [u8; 32],
     pub authorization_sha256: [u8; 32],
 }
@@ -27,12 +27,12 @@ pub trait PendingGroupBootstrapAuthority: Send + Sync {
     fn authorize<'a>(
         &'a self,
         claim: &'a GroupBootstrapCollectorClaim,
-        deadline: meta_raft::state_machine::read_deadline::ReadDeadline,
+        deadline: meta_raft::state_machine::read::deadline::ReadDeadline,
     ) -> std::pin::Pin<
         Box<
             dyn Future<
                     Output = io::Result<
-                        meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,
+                        meta_protocol::group::provision::VerifiedPendingGroupBootstrap,
                     >,
                 > + Send
                 + 'a,
@@ -78,11 +78,11 @@ impl GroupBootstrapClient {
         root: &GroupPlacementIdentity,
         root_process: &[u8],
         root_membership: PersistedLogId,
-        pending: &meta_protocol::group_provision_model::PendingGroupProvision,
-        target: &meta_protocol::root_directory_model::ReplicaNode,
-        deadline: meta_raft::state_machine::read_deadline::ReadDeadline,
-    ) -> io::Result<meta_protocol::group_provision_model::GroupBootstrapAck> {
-        use meta_protocol::group_provision_model::GroupBootstrapAck;
+        pending: &meta_protocol::group::provision::PendingGroupProvision,
+        target: &meta_protocol::root::directory::ReplicaNode,
+        deadline: meta_raft::state_machine::read::deadline::ReadDeadline,
+    ) -> io::Result<meta_protocol::group::provision::GroupBootstrapAck> {
+        use meta_protocol::group::provision::GroupBootstrapAck;
         let manifest = &pending.original.manifest;
         let descriptor = &manifest.descriptor;
         if pending.created.index == 0

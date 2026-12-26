@@ -1,8 +1,8 @@
 //! One non-regressing sample sequence per operation, shared by async calls
 //! and any parallel blocking readers. It never grants authority.
 use super::TrustedReadClock;
-use crate::state_machine::read_deadline::ReadDeadline;
-use meta_protocol::command_model::InstantValue;
+use crate::state_machine::read::deadline::ReadDeadline;
+use meta_protocol::command::InstantValue;
 use std::{
     io,
     sync::{Arc, Mutex},

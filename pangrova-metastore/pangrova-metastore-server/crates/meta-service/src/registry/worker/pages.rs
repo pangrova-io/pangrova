@@ -1,10 +1,10 @@
 //! One-use list sessions and backpressured watches share a bounded response budget.
 use super::{SavedList, WIRE_MAX, WIRE_OVERHEAD, WorkerRegistryService, c, watch};
 use crate::codec::{invalid, required, route, time};
-use meta_protocol::{rpc as wire, watch_model::WatchChange};
+use meta_protocol::{rpc as wire, watch::WatchChange};
 use meta_raft::state_machine::{
     ReadFailure, WorkerListLimits, WorkerListRequest, WorkerWatchRequest,
-    read_deadline::ReadDeadline,
+    read::deadline::ReadDeadline,
 };
 use prost::Message;
 use std::sync::Arc;
@@ -262,7 +262,7 @@ impl WorkerRegistryService {
                 let result = async {
                     let directory = root
                         .read_directory_scope(
-                            meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec(),
+                            meta_protocol::coordinator::COORDINATOR_REGISTRY_SCOPE.to_vec(),
                             d,
                             clock.clone(),
                         )

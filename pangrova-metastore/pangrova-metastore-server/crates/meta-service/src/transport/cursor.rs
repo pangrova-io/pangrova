@@ -4,8 +4,8 @@
 //! from the same configured Rustls CryptoProvider; old leader/restart seals
 //! cannot authorize a different process. Fixed monotonic expiry is authenticated.
 use aws_lc_rs::hmac;
-use meta_protocol::{command_model::InstantValue, rpc as wire};
-use meta_raft::state_machine::{WorkerReadActorIdentity, read_deadline::ReadDeadline};
+use meta_protocol::{command::InstantValue, rpc as wire};
+use meta_raft::state_machine::{WorkerReadActorIdentity, read::deadline::ReadDeadline};
 use prost::Message;
 use std::{io, sync::Arc, time::Instant};
 const PREFIX: usize = 1 + 12 + 12 + 8;

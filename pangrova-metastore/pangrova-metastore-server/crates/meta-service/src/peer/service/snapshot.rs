@@ -43,16 +43,16 @@ fn stream_ttl<T>(request: &Request<T>) -> Result<Duration, Status> {
     Ok(Duration::from_nanos(nanos))
 }
 fn wall_upper(
-    start: meta_protocol::command_model::InstantValue,
+    start: meta_protocol::command::InstantValue,
     cap: Duration,
-) -> Result<meta_protocol::command_model::InstantValue, Status> {
+) -> Result<meta_protocol::command::InstantValue, Status> {
     let nano = u64::from(start.nano) + u64::from(cap.subsec_nanos());
     let seconds = cap
         .as_secs()
         .checked_add(nano / 1_000_000_000)
         .and_then(|v| i64::try_from(v).ok())
         .ok_or_else(|| invalid("snapshot deadline overflow"))?;
-    Ok(meta_protocol::command_model::InstantValue {
+    Ok(meta_protocol::command::InstantValue {
         epoch_second: start
             .epoch_second
             .checked_add(seconds)
@@ -83,7 +83,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             .ok_or_else(|| Status::deadline_exceeded("snapshot sender timeout"))?
             .min(self.recovery_timeout);
         let now = self.clock.now().map_err(peer_error)?;
-        let deadline = meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(
+        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start_recovery(
             now,
             wall_upper(now, left)?,
             left,
@@ -96,9 +96,9 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         let slot = self.group(&context.claim)?;
         let limits = slot.limits.snapshot;
         let manifest_bytes =
-            meta_protocol::storage_model::max_encoded_envelope_bytes(limits.max_manifest_bytes)
+            meta_protocol::storage::max_encoded_envelope_bytes(limits.max_manifest_bytes)
                 .map_err(|_| Status::internal("manifest bound overflow"))?;
-        let member_bytes = meta_protocol::storage_model::max_encoded_envelope_bytes(
+        let member_bytes = meta_protocol::storage::max_encoded_envelope_bytes(
             limits.membership.max_payload_bytes,
         )
         .map_err(|_| Status::internal("stored membership bound overflow"))?;

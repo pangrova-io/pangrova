@@ -41,7 +41,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
         membership: [u8; 32],
         genesis_id: PersistedLogId,
         end: Instant,
-    ) -> io::Result<meta_protocol::root_genesis::RootGenesisAppliedAck> {
+    ) -> io::Result<meta_protocol::root::genesis::RootGenesisAppliedAck> {
         if !remote.voter || remote.placement.node_id == self.settings.local.node_id {
             return Err(unavailable());
         }
@@ -80,7 +80,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
             if !genesis_id.at_or_before(applied) {
                 return Err(unavailable());
             }
-            Ok(meta_protocol::root_genesis::RootGenesisAppliedAck {
+            Ok(meta_protocol::root::genesis::RootGenesisAppliedAck {
                 node_id: remote.placement.node_id,
                 storage_generation: remote.placement.storage_generation,
                 process_incarnation: remote.process_incarnation.clone(),

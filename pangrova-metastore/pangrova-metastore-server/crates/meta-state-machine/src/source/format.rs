@@ -2,9 +2,9 @@
 //! New journals cannot be synthesized from a request. The original qualified
 //! SDK producer and eager-write journal admission must first be wired.
 use super::*;
-use meta_protocol::managed_format_model::{ManagedFormat,ManagedFormatHead,ManagedFormatIntent,ManagedFormatAction,ManagedFormatJournal,ManagedFormatJournalPhase,NativeNameIndex};
+use meta_protocol::managed::format::{ManagedFormat,ManagedFormatHead,ManagedFormatIntent,ManagedFormatAction,ManagedFormatJournal,ManagedFormatJournalPhase,NativeNameIndex};
 pub(super) struct Facts{head:ManagedFormatHead,journal:Option<Box<ManagedFormatJournal>>}
-pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,route:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue)->io::Result<Option<Facts>>{
+pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,route:&MetaScopeRoute,now:meta_protocol::command::InstantValue)->io::Result<Option<Facts>>{
  // Current source-only rollout has no actual original provider/namespace
  // qualification producer. Fail closed even for a structurally sound old
  // journal/head; never enable publication/abort from invented state. This
@@ -25,23 +25,23 @@ pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,
   ||subject.current(route,now)?.require(route,&subject.subject).is_err(){return Ok(None)}
  let Some(CatalogCell::Current(c))=selected.catalog(catalog::catalog_current_key(g,&w.identity.table.catalog).map_err(err)?)?else{return Ok(None)};
  if w.identity.require_catalog_projection(w.format,&c).is_err(){return Ok(None)}
- let key=source_publication_model::source_head_identity_key(g,&w.identity.table,&w.identity.deployment_incarnation).map_err(err)?;
+ let key=published::source_head_identity_key(g,&w.identity.table,&w.identity.deployment_incarnation).map_err(err)?;
  let head=match selected.source(key)?{
   Some(SourceCell::IcebergHead(v))=>ManagedFormatHead::Iceberg(*v),
   Some(SourceCell::PaimonHead(v))=>ManagedFormatHead::Paimon(*v),_=>return Ok(None),
  };
  if head.format()!=w.format||head.identity()!=&w.identity{return Ok(None)}
  for idx in NativeNameIndex::for_head(head.identity(),head.format()).map_err(err)?{
-  let Some(SourceCell::NativeNameIndex(actual))=selected.source(source_publication_model::native_name_index_key(g,&idx).map_err(err)?)?else{return Ok(None)};
+  let Some(SourceCell::NativeNameIndex(actual))=selected.source(published::native_name_index_key(g,&idx).map_err(err)?)?else{return Ok(None)};
   if actual!=idx{return Ok(None)}
  }
- let journal=match selected.source(source_publication_model::original_journal_key(g,&w.owner.execution_id).map_err(err)?)?{
+ let journal=match selected.source(published::original_journal_key(g,&w.owner.execution_id).map_err(err)?)?{
   None=>None,Some(SourceCell::ManagedFormatJournal(v))if v.write==*w=>Some(v),_=>return Ok(None)
  };
  Ok(Some(Facts{head,journal}))
 }
 pub(super) fn plan(facts:Facts,intent:&ManagedFormatIntent,cmd:&SourceAuthorityCommand,old:Option<&SourceAuthorityReceipt>,
- applied:meta_protocol::storage_model::PersistedLogId,g:u64,mut domain:SourceDomainBudget)->io::Result<Option<(SourceDomainBudget,(u64,u64),Mutation)>>{
+ applied:meta_protocol::storage::PersistedLogId,g:u64,mut domain:SourceDomainBudget)->io::Result<Option<(SourceDomainBudget,(u64,u64),Mutation)>>{
  let Some(mut journal)=facts.journal else{return Ok(None)};
  let old_reserve=journal.future_domain_reserve().map_err(err)?;
  if let Some(receipt)=old{

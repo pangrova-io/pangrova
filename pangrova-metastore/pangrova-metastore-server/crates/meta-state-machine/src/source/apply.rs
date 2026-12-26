@@ -2,9 +2,11 @@
 //! Each planner chooses the admission point only after its current authority
 //! checks. A replay can return the original receipt, never another state delta.
 use super::*;
-use meta_protocol::{snapshot_model::SnapshotLimits, storage_model::PersistedLogId};
+use meta_protocol::{snapshot::SnapshotLimits, storage::PersistedLogId};
 
-mod catalog_authority;
+mod configuration;
+mod managed;
+mod namespace;
 mod session;
 mod task;
 mod write;
@@ -66,8 +68,8 @@ impl Transition<'_> {
             }
         };
         if replay.is_none()
-            && !crate::recovery_horizon::source_custody_completion(&self.cmd.intent)
-            && !crate::recovery_horizon::require_current(
+            && !crate::recovery::horizon::source_custody_completion(&self.cmd.intent)
+            && !crate::recovery::horizon::require_current(
                 selected.view,
                 selected.generation,
                 selected.applied,

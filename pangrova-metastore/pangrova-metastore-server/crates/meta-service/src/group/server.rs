@@ -6,17 +6,17 @@ use crate::{
     transport::tls::certificate,
 };
 use meta_protocol::{
-    command_model::{MetaScopeRoute, TypedResponse},
-    group_provision_model::{
+    command::{MetaScopeRoute, TypedResponse},
+    group::provision::{
         GroupBootstrapRefresh, GroupProvisionWitness, MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction,
         RootGroupIntent, RootGroupOutcome, RootGroupReceipt, SignedGroupBootstrap,
     },
-    root_actor_command::RootActorRejection,
+    root::actor::RootActorRejection,
     rpc as wire,
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{ReadFailure, RootGroupStatus, TrustedReadClock, read_deadline::ReadDeadline},
+    state_machine::{ReadFailure, RootGroupStatus, TrustedReadClock, read::deadline::ReadDeadline},
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;

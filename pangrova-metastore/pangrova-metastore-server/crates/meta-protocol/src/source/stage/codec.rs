@@ -5,11 +5,11 @@ use super::{
     nonzero, OriginalStageIssue, StageWorker, MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX,
 };
 use crate::{
-    authenticated_index::Hash,
-    command_model::{framed, read_frame, text},
-    immutable_root_ref::{ImmutableObjectRef, ImmutableObjectTarget},
-    storage_model::{CodecError, Cursor},
-    worker_model::{WorkerFence, WorkerIdentity},
+    index::Hash,
+    command::{framed, read_frame, text},
+    object::{ImmutableObjectRef, ImmutableObjectTarget},
+    storage::{CodecError, Cursor},
+    worker::{WorkerFence, WorkerIdentity},
 };
 
 pub(super) fn read_digest(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {

@@ -4,7 +4,7 @@ use super::transport::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::read::deadline::ReadDeadline;
 use meta_raft::state_machine::ReadFailure;
 use tonic::{Response, Status};
 
@@ -14,8 +14,8 @@ pub(super) async fn read_config_transfer(
     request: wire::ReadCatalogConfigTransferRequest,
 ) -> Result<Response<wire::ReadCatalogConfigTransferResponse>, Status> {
     use meta_protocol::{
-        source_catalog_model::CatalogConfigReadPurpose as P,
-        source_input_frame::FrameTransferPhase as F,
+        source::catalog::CatalogConfigReadPurpose as P,
+        source::input::FrameTransferPhase as F,
     };
     use wire::read_catalog_config_transfer_response::Result as R;
 
@@ -101,7 +101,7 @@ pub(super) async fn read_managed_iceberg(
     certificate: [u8; 32],
     request: wire::ReadManagedIcebergCatalogRequest,
 ) -> Result<Response<wire::ReadManagedIcebergCatalogResponse>, Status> {
-    use meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery as Q;
+    use meta_protocol::managed::iceberg::ManagedIcebergCatalogQuery as Q;
     use wire::read_managed_iceberg_catalog_request::Query;
     use wire::read_managed_iceberg_catalog_response::Result as R;
 
@@ -111,7 +111,7 @@ pub(super) async fn read_managed_iceberg(
         "exact managed Iceberg read deadline",
     )?)?;
     let target = route(required(w.route, "exact source route")?)?;
-    let identifier = meta_protocol::managed_iceberg_catalog::MAX_IDENTIFIER_BYTES;
+    let identifier = meta_protocol::managed::iceberg::MAX_IDENTIFIER_BYTES;
     if w.tenant.is_empty()
         || w.tenant.len() > identifier
         || w.tenant.contains('\0')

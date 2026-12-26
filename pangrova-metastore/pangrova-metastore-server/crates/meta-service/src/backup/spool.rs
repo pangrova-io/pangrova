@@ -4,9 +4,9 @@
 use std::{collections::BTreeMap,fs::{File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}}};
 use sha2::{Digest,Sha256};
 pub(super) const CAPTURED_CONTROL:usize=WITNESS_CHUNK_BYTES+4096;
-pub(super) fn witness_limits()->PathReadLimits{PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}}
+pub(super) fn witness_limits()->PathReadLimits{PathReadLimits{max_page_reads:meta_protocol::index::DEPTH+1,max_total_bytes:(meta_protocol::index::DEPTH as u64+1)*meta_protocol::index::pages::MAX_PAGE_BYTES as u64}}
 pub const WITNESS_CHUNK_BYTES:usize=64*1024;
-pub const MAX_CANONICAL_WITNESS_BYTES:u64=(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64+34+7*(meta_protocol::authenticated_index::DEPTH as u64+1);
+pub const MAX_CANONICAL_WITNESS_BYTES:u64=(meta_protocol::index::DEPTH as u64+1)*meta_protocol::index::pages::MAX_PAGE_BYTES as u64+34+7*(meta_protocol::index::DEPTH as u64+1);
 pub const MAX_CANONICAL_ADMISSION_SPOOL_BYTES:u64=MAX_CANONICAL_WITNESS_BYTES+meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
 fn invalid(s:&'static str)->io::Error{io::Error::other(s)}
 struct Quota{used:u64,by_scope:BTreeMap<Vec<u8>,u64>}
@@ -86,7 +86,7 @@ impl Read for WitnessRead{fn read(&mut self,output:&mut[u8])->io::Result<usize>{
  #[cfg(windows)]let read={use std::os::windows::fs::FileExt;self.file.seek_read(&mut output[..width],self.position)?};
  if read==0{return Err(invalid("truncated sealed captured witness spool"))}self.position+=read as u64;Ok(read)
 }}
-use meta_protocol::{immutable_index_pages::PathReadLimits,receipt::archive::index::{WitnessProofSource,WitnessProofBuilder,ReadNext},storage_model::CodecError};
+use meta_protocol::{index::pages::PathReadLimits,receipt::archive::index::{WitnessProofSource,WitnessProofBuilder,ReadNext},storage::CodecError};
 fn codec(_:io::Error)->CodecError{CodecError::Inconsistent}
 impl WitnessProofSource for SealedWitness{
  fn len(&self)->u64{self.len}

@@ -1,11 +1,11 @@
 //! Sole actual Meta server process. Explicit signed fresh/resume or ordinary
 //! Ready-existing root startup; no fallback creation or old service runtime.
-mod shutdown_signal;
+mod shutdown;
 use std::{io::{self,Write},path::Path,sync::Arc,time::Duration};
-use meta_server::{config::OperatorConfig,bootstrap_input::VerifiedBootstrapInput,current_root_authority::CurrentRootAuthority,
- runtime::{self,RootStart,TargetStart},system_clock::SystemReadClock};
-use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
-use meta_protocol::{command_model::InstantValue,storage_model::PersistedLogId};
+use meta_server::{config::OperatorConfig,bootstrap::VerifiedBootstrapInput,authority::current::CurrentRootAuthority,
+ runtime::{self,RootStart,TargetStart},clock::SystemReadClock};
+use meta_raft::state_machine::{TrustedReadClock,read::deadline::ReadDeadline};
+use meta_protocol::{command::InstantValue,storage::PersistedLogId};
 use tokio::time::Instant;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
  "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|probe-remote-ready|submit-root-emergency|resolve-root-emergency|submit-root-group|resolve-root-group|read-root-group> ...")}
@@ -23,7 +23,7 @@ fn decimal_u64(text:&str)->io::Result<u64>{
 /// A listener or maintenance exit is terminal even if the task returned
 /// successfully. Prefer an already reported failure over a concurrent signal.
 async fn wait_for_stop(
-    signals: &mut shutdown_signal::ShutdownSignals,
+    signals: &mut shutdown::ShutdownSignals,
     monitor: &runtime::HostMonitor,
     mode: &str,
     group: &str,
@@ -41,7 +41,7 @@ async fn wait_for_stop(
 /// All serving modes drain the original owners once, on one absolute
 /// deadline. A completed drain must never turn a failed host into a clean exit.
 async fn drain_host<F>(
-    signals: shutdown_signal::ShutdownSignals,
+    signals: shutdown::ShutdownSignals,
     mode: &str,
     group: &str,
     shutdown: Duration,
@@ -111,18 +111,18 @@ async fn serve()->io::Result<()>{
  let args=cli_arguments(std::env::args_os().skip(1))?;
  if args.as_slice()==["--version"]{return writeln!(io::stdout(),"meta-server {}",env!("CARGO_PKG_VERSION"))}
  if args.first().is_some_and(|v|v=="prepare-genesis"){
-  let digest=meta_server::genesis_bundle::run(&args)?;
+  let digest=meta_server::operator::genesis::run(&args)?;
   return write_hex(io::stdout(),&digest).map_err(|error|
    io::Error::new(error.kind(),"genesis files created but digest output failed"))
  }
  if args.first().is_some_and(|v|v=="probe-ready"){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let proof=meta_server::readiness_probe::run(&args).await?;
+  let proof=meta_server::operator::readiness::run(&args).await?;
   return writeln!(io::stdout(),"{}",proof.to_json())
  }
  if args.first().is_some_and(|v|v=="probe-remote-ready"){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let proof=meta_server::readiness_probe::run_remote(&args).await?;
+  let proof=meta_server::operator::readiness::run_remote(&args).await?;
   return writeln!(io::stdout(),"{}",proof.to_json())
  }
  if args.first().is_some_and(|v| matches!(v.as_str(), "submit-root-group" | "resolve-root-group" | "read-root-group")) {
@@ -137,7 +137,7 @@ async fn serve()->io::Result<()>{
  }
  if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let receipt=meta_server::operator::root_emergency_operator::run(&args).await?;
+  let receipt=meta_server::operator::emergency::run(&args).await?;
   return write_hex(io::stdout(),&receipt).map_err(|error|
    io::Error::new(error.kind(),"receipt output failed; use resolve-root-emergency with the exact original intent"))
  }
@@ -153,7 +153,7 @@ async fn serve()->io::Result<()>{
  let ready_probe=ready_flag.clone();
  let startup:io::Result<()>=async move{
  let mode=mode_arg.as_str();
- let mut signals=shutdown_signal::ShutdownSignals::install()?;
+ let mut signals=shutdown::ShutdownSignals::install()?;
  // Exactly the qualified one product provider; no alternative crypto
  // fallback. Also used by tonic standard handshake and signed bootstrap.
  let provider=rustls::crypto::aws_lc_rs::default_provider();
@@ -210,7 +210,7 @@ async fn serve()->io::Result<()>{
  let (host,genesis_index)=if matches!(mode,"fresh-root"|"resume-root"){
   let pin:[u8;32]=OperatorConfig::decode_identity_hex(&args[7])?.try_into().map_err(|_|invalid())?;
   let input=VerifiedBootstrapInput::load(Path::new(&args[4]),Path::new(&args[5]),Path::new(&args[6]),pin,provider.as_ref(),
-   clock.now()?,meta_protocol::bootstrap_model::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)?;
+   clock.now()?,meta_protocol::root::bootstrap::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)?;
   if input.verified.manifest().descriptor.group_id!=root_id{return Err(invalid())}
   let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
    input.verified,input.command,&process,current,clock.clone(),provider.clone()).await?;
@@ -249,7 +249,7 @@ async fn serve()->io::Result<()>{
    // Never interrupt a valid original ACK with a second outer timeout.
    // A late completion cannot establish readiness for ongoing maintenance.
    limit.check(clock.now()?,None).map_err(|reason|match reason{
-    meta_raft::state_machine::read_deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root recovery deadline exceeded"),
+    meta_raft::state_machine::read::deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root recovery deadline exceeded"),
     _=>io::Error::other("root recovery clock regressed"),
    })?;
    // Preserve the Java operator notice without panicking on a closed pipe.
@@ -312,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_host_drains_once_and_does_not_exit_cleanly() {
-        let signals = shutdown_signal::ShutdownSignals::install().unwrap();
+        let signals = shutdown::ShutdownSignals::install().unwrap();
         let (joined, done) = tokio::sync::oneshot::channel();
         let error = drain_host(signals, "serve", "67", Duration::from_secs(1),
             Err(io::Error::other("peer_listener_exited")), |stop| async move {
@@ -326,7 +326,7 @@ mod tests {
 
     #[tokio::test]
     async fn original_drain_deadline_also_applies_after_listener_failure() {
-        let signals = shutdown_signal::ShutdownSignals::install().unwrap();
+        let signals = shutdown::ShutdownSignals::install().unwrap();
         let error = drain_host(signals, "serve", "67", Duration::from_millis(20),
             Err(io::Error::other("user_listener_exited")), |_| std::future::pending())
             .await.unwrap_err();

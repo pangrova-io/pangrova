@@ -1,7 +1,7 @@
 //! Sealed original typed request for cold receipt admission. This is the
 //! same original domain intent codec, not a permission or new receipt.
-use crate::{command_model::{InstantValue,framed,read_frame},storage_model::{CodecError,Cursor},worker_model::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution_owner_model::ExecutionOwnerIntent,query_journal_command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt::archive::ReceiptKind,task_window_model::TaskWindowIntent,
- source_publication_model::{SourceIntentPreimage,MAX_SOURCE_INTENT_PREIMAGE_BYTES},source_bootstrap_command::{SourceBootstrapIntent,MAX_SOURCE_BOOTSTRAP_INTENT_BYTES},source_sql_session_model::{SqlSessionReceiptRead,MAX_SQL_SESSION_RECEIPT_READ_BYTES}};
+use crate::{command::{InstantValue,framed,read_frame},storage::{CodecError,Cursor},worker::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution::owner::ExecutionOwnerIntent,journal::command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt::archive::ReceiptKind,task::window::TaskWindowIntent,
+ source::publication::{SourceIntentPreimage,MAX_SOURCE_INTENT_PREIMAGE_BYTES},source::bootstrap::command::{SourceBootstrapIntent,MAX_SOURCE_BOOTSTRAP_INTENT_BYTES},source::session::{SqlSessionReceiptRead,MAX_SQL_SESSION_RECEIPT_READ_BYTES}};
 pub const MAX_COLD_RECEIPT_INTENT_BYTES:usize=MAX_WORKER_INTENT_BYTES;
 const WORKER_RESOLVE_DOMAIN:&[u8]=b"PANGROVA-META-WORKER-RESOLVE-V1\0";
 pub const MAX_WORKER_RESOLVE_INTENT_BYTES:usize=WORKER_RESOLVE_DOMAIN.len()+2+128+32;
@@ -36,7 +36,7 @@ impl ReceiptAdmissionIntent{
  pub fn encode_body(&self)->Result<Vec<u8>,CodecError>{
   let body=match self{
    Self::WorkerMutation(v)=>v.canonical_bytes()?,
-   Self::WorkerResolve{operation_id,intent_sha256}=>{crate::command_model::opaque(operation_id)?;if *intent_sha256==[0;32]{return Err(CodecError::Inconsistent)}let mut p=WORKER_RESOLVE_DOMAIN.to_vec();framed(&mut p,operation_id)?;p.extend(intent_sha256);p},
+   Self::WorkerResolve{operation_id,intent_sha256}=>{crate::command::opaque(operation_id)?;if *intent_sha256==[0;32]{return Err(CodecError::Inconsistent)}let mut p=WORKER_RESOLVE_DOMAIN.to_vec();framed(&mut p,operation_id)?;p.extend(intent_sha256);p},
    Self::Execution{intent,..}=>intent.encode_body()?,
    Self::QueryJournal{intent,..}=>intent.encode_body()?,
    Self::TaskWindow{intent,..}=>intent.encode_body()?,
@@ -66,7 +66,7 @@ impl ReceiptAdmissionIntent{
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn exact_original_cold_intent_purposes_and_small_worker_resolve(){
-  use crate::{worker_model::{WorkerIdentity,WorkerFence,WorkerAction,WORKER_REGISTRY_SCOPE},coordinator_model::{CoordinatorIdentity,CoordinatorFence},execution_owner_model::ExecutionAction,query_journal_command::JournalEventSelector,query_journal_acceptance::JournalProviderActor};
+  use crate::{worker::{WorkerIdentity,WorkerFence,WorkerAction,WORKER_REGISTRY_SCOPE},coordinator::{CoordinatorIdentity,CoordinatorFence},execution::owner::ExecutionAction,journal::command::JournalEventSelector,journal::acceptance::JournalProviderActor};
   let deadline=InstantValue{epoch_second:100,nano:1000};
   let worker=WorkerIdentity{worker_id:"worker-a".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()};
   let intent=WorkerIntent{scope_id:WORKER_REGISTRY_SCOPE.to_vec(),operation_id:b"worker-op".to_vec(),identity:worker.clone(),absolute_deadline:deadline,action:WorkerAction::Renew{expected:WorkerFence{identity:worker,generation:1,token:1},lease_millis:1000}};
@@ -86,10 +86,10 @@ impl ReceiptAdmissionIntent{
   let journal=QueryJournalIntent::Start{selector:JournalEventSelector{query_id:"query-cold".into(),event_id:[4;16],draft_sha256:[5;32]},actor:JournalProviderActor{certificate_sha256:[6;32],enrollment_revision:7},terminal:false};
   let digest=QueryJournalCommand::intent_digest(&journal,deadline).unwrap();let raw=journal.encode_body().unwrap();
   for resolve in [false,true]{let v=ReceiptAdmissionIntent::QueryJournal{intent:journal.clone(),absolute_deadline:deadline,resolve};assert_eq!(v.intent_sha256().unwrap(),digest);assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).is_err())}
-  let source=crate::source_publication_model::SourceIntent::SqlSession(crate::source_sql_session_model::SqlSessionIntent{actor:crate::source_sql_session_model::SessionActor{owner:crate::source_sql_session_model::SqlOwner{tenant:"t".into(),principal:"p".into()},issuer_certificate_sha256:[7;32],enrollment_revision:2},mutation:crate::source_sql_session_model::SqlSessionMutation::Open{session_id:[9;16],open_key_sha256:[8;32],properties:crate::source_sql_session_model::SqlProperties(vec![]),lifetime_ms:1000}});
-  let preimage=crate::source_publication_model::SourceIntentPreimage{scope_id:crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),operation_id:b"source-op".to_vec(),absolute_deadline:deadline,intent:source};
+  let source=crate::source::publication::SourceIntent::SqlSession(crate::source::session::SqlSessionIntent{actor:crate::source::session::SessionActor{owner:crate::source::session::SqlOwner{tenant:"t".into(),principal:"p".into()},issuer_certificate_sha256:[7;32],enrollment_revision:2},mutation:crate::source::session::SqlSessionMutation::Open{session_id:[9;16],open_key_sha256:[8;32],properties:crate::source::session::SqlProperties(vec![]),lifetime_ms:1000}});
+  let preimage=crate::source::publication::SourceIntentPreimage{scope_id:crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),operation_id:b"source-op".to_vec(),absolute_deadline:deadline,intent:source};
   for resolve in [false,true]{let v=ReceiptAdmissionIntent::SourceAuthority{preimage:Box::new(preimage.clone()),resolve};let raw=v.encode_body().unwrap();assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).is_err());assert_eq!(v.intent_sha256().unwrap(),preimage.digest().unwrap())}
-  let read=crate::source_sql_session_model::SqlSessionReceiptRead::Open(crate::source_sql_session_model::SqlSessionOpenReadIntent{owner:crate::source_sql_session_model::SqlOwner{tenant:"t".into(),principal:"p".into()},key_sha256:[8;32],lifetime_ms:1000,properties:crate::source_sql_session_model::SqlProperties(vec![])});
+  let read=crate::source::session::SqlSessionReceiptRead::Open(crate::source::session::SqlSessionOpenReadIntent{owner:crate::source::session::SqlOwner{tenant:"t".into(),principal:"p".into()},key_sha256:[8;32],lifetime_ms:1000,properties:crate::source::session::SqlProperties(vec![])});
   let v=ReceiptAdmissionIntent::SourceAuthorityHistory{read};let raw=v.encode_body().unwrap();assert_eq!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,None).unwrap(),v);assert!(ReceiptAdmissionIntent::decode_body(v.purpose(),&raw,Some(deadline)).is_err());
   assert_eq!(MAX_COLD_RECEIPT_INTENT_BYTES,4_227_072);
  }
@@ -101,17 +101,17 @@ impl ReceiptAdmissionIntent{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ReceiptAdmissionActorCut{
  pub certificate_sha256:[u8;32],pub enrollment_revision:u64,pub enrollment_sha256:[u8;32],pub permanent_process_sha256:[u8;32],
- pub root_route:crate::command_model::MetaScopeRoute,pub registry_route:crate::command_model::MetaScopeRoute,pub scope_route:crate::command_model::MetaScopeRoute,
+ pub root_route:crate::command::MetaScopeRoute,pub registry_route:crate::command::MetaScopeRoute,pub scope_route:crate::command::MetaScopeRoute,
  pub coordinator:Option<ReceiptCoordinatorCut>,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ReceiptCoordinatorCut{
- pub fence:crate::coordinator_model::CoordinatorFence,pub member_revision:u64,pub credential_revision:u64,pub expires_at:InstantValue,
+ pub fence:crate::coordinator::CoordinatorFence,pub member_revision:u64,pub credential_revision:u64,pub expires_at:InstantValue,
 }
 impl ReceiptAdmissionActorCut{
  pub fn commitment(&self,purpose:ReceiptAdmissionPurpose)->Result<[u8;32],CodecError>{
   use sha2::{Digest,Sha256};
-  if self.enrollment_revision==0||[self.certificate_sha256,self.enrollment_sha256,self.permanent_process_sha256].contains(&[0;32])||self.root_route.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE||self.root_route.cluster_incarnation!=self.scope_route.cluster_incarnation||self.root_route.group_id!=self.scope_route.group_id||self.root_route.cluster_incarnation!=self.registry_route.cluster_incarnation||self.root_route.group_id!=self.registry_route.group_id{return Err(CodecError::Inconsistent)}
+  if self.enrollment_revision==0||[self.certificate_sha256,self.enrollment_sha256,self.permanent_process_sha256].contains(&[0;32])||self.root_route.scope_id!=crate::root::directory::ROOT_DIRECTORY_SCOPE||self.root_route.cluster_incarnation!=self.scope_route.cluster_incarnation||self.root_route.group_id!=self.scope_route.group_id||self.root_route.cluster_incarnation!=self.registry_route.cluster_incarnation||self.root_route.group_id!=self.registry_route.group_id{return Err(CodecError::Inconsistent)}
   purpose.kind().require_scope(&self.scope_route.scope_id)?;
   let exec=matches!(purpose,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve);
   if exec&&self.coordinator.is_none()||matches!(purpose,ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve)&&self.coordinator.is_some(){return Err(CodecError::Inconsistent)}
@@ -119,7 +119,7 @@ impl ReceiptAdmissionActorCut{
   p.push(purpose.tag());
   p.extend(self.certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());p.extend(self.enrollment_sha256);p.extend(self.permanent_process_sha256);
   self.root_route.append(&mut p)?;self.registry_route.append(&mut p)?;self.scope_route.append(&mut p)?;
-  p.push(u8::from(self.coordinator.is_some()));if let Some(c)=&self.coordinator{if c.member_revision==0||c.credential_revision==0||c.expires_at.nano%1000!=0{return Err(CodecError::Inconsistent)}c.expires_at.validate()?;crate::coordinator_model::append_fence(&c.fence,&mut p)?;p.extend(c.member_revision.to_be_bytes());p.extend(c.credential_revision.to_be_bytes());c.expires_at.append(&mut p);}
+  p.push(u8::from(self.coordinator.is_some()));if let Some(c)=&self.coordinator{if c.member_revision==0||c.credential_revision==0||c.expires_at.nano%1000!=0{return Err(CodecError::Inconsistent)}c.expires_at.validate()?;crate::coordinator::append_fence(&c.fence,&mut p)?;p.extend(c.member_revision.to_be_bytes());p.extend(c.credential_revision.to_be_bytes());c.expires_at.append(&mut p);}
   Ok(Sha256::digest(&p).into())
  }
 }

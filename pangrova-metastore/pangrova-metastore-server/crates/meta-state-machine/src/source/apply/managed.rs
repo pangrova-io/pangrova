@@ -1,0 +1,81 @@
+//! Native catalog and managed format bindings under the selected authority.
+use super::*;
+
+impl Transition<'_> {
+    pub(super) fn managed_iceberg_catalog(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+        i: &meta_protocol::managed::iceberg::ManagedIcebergCatalogIntent,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        let route = &self.cmd.route;
+        let revision = self.applied.index;
+        let clock = self.cmd.observed_at;
+        Ok({
+            if !iceberg::authorize(selected, i, route, clock)? {
+                return Err(PlanError::Denied);
+            }
+            let replay = self.admit(selected)?;
+            let old = replay.as_ref();
+            if let Some(old_receipt) = old {
+                let SourceOutcome::ManagedIcebergCatalog(outcome) = &old_receipt.outcome else {
+                    return Err(err("managed Iceberg replay changed receipt outcome kind").into());
+                };
+                if !i.matches_outcome(outcome) {
+                    return Err(PlanError::Denied);
+                }
+                Mutation {
+                    changes: Vec::new(),
+                    receipt: old_receipt.clone(),
+                    entered_now: false,
+                }
+            } else {
+                match iceberg::plan(selected, i, revision)? {
+                    iceberg::PlanDecision::Conflict => {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+                    }
+                    iceberg::PlanDecision::Applied { changes, outcome } => {
+                        let receipt = SourceAuthorityReceipt {
+                            operation_id: cmd.operation_id.clone(),
+                            intent_sha256: cmd.intent_sha256,
+                            applied_revision: revision,
+                            absolute_deadline: cmd.absolute_deadline,
+                            outcome: SourceOutcome::ManagedIcebergCatalog(outcome),
+                        };
+                        Mutation {
+                            changes,
+                            receipt,
+                            entered_now: false,
+                        }
+                    }
+                }
+            }
+        })
+    }
+    pub(super) fn managed_format(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+        i: &meta_protocol::managed::format::ManagedFormatIntent,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        let route = &self.cmd.route;
+        let applied = self.applied;
+        let g = selected.generation;
+        let clock = self.cmd.observed_at;
+        Ok({
+            let Some(facts) = format::select(selected, i, route, clock)? else {
+                return Err(PlanError::Denied);
+            };
+            let replay = self.admit(selected)?;
+            let old = replay.as_ref();
+            let Some((next_domain, reserve, mutation)) =
+                format::plan(facts, i, cmd, old, applied, g, self.format_domain)?
+            else {
+                return Err(PlanError::Denied);
+            };
+            self.format_domain = next_domain;
+            self.native_reserve = Some(reserve);
+            mutation
+        })
+    }
+}

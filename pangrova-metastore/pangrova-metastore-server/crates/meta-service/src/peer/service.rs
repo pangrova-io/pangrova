@@ -5,13 +5,13 @@ mod directory;
 mod raft;
 mod recovery;
 mod snapshot;
-mod target_readiness;
+mod readiness;
 use super::{
     authority::CommittedPeerResolver,
     bootstrap::{GroupBootstrapCollectorClaim, PendingGroupBootstrapAuthority},
     codec::{encode_vote, optional_id, reverse_route, vote},
 };
-use meta_protocol::{rpc as wire, state_model::GroupPlacementIdentity};
+use meta_protocol::{rpc as wire, state::GroupPlacementIdentity};
 use meta_raft::{
     codec::{decode_stored_membership, MetaConfig},
     node::{PeerIngress, PeerTransportLimits, RunningGroup},
@@ -141,7 +141,7 @@ struct GroupPeer<R> {
 /// The route is selected only from pre-enrolled actual local placement; every
 /// RPC still resolves authenticated current committed peer authority.
 pub struct PeerService<R> {
-    readiness: Option<target_readiness::LocalReadiness>,
+    readiness: Option<readiness::LocalReadiness>,
     bootstrap_authority: Option<Arc<dyn PendingGroupBootstrapAuthority>>,
     local_recovery: meta_raft::state_machine::LocalRootRecoveryIdentity,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,

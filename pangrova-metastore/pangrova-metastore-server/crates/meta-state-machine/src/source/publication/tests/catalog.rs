@@ -3,11 +3,11 @@ use super::*;
 #[test]
 fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     use meta_protocol::{
-        immutable_root_ref::ImmutableObjectTarget,
-        source_catalog_model::{
+        object::ImmutableObjectTarget,
+        source::catalog::{
             CatalogConfigActor, CatalogConfigTransfer, CatalogDraft, CatalogState,
         },
-        source_input_frame::FrameTransferPhase,
+        source::input::FrameTransferPhase,
     };
     let mut sec = OriginalSecurity::new();
     let g = &mut sec.writer_grants.grants[0];
@@ -113,7 +113,7 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
             &cmd,
             &c,
             old,
-            meta_protocol::storage_model::PersistedLogId {
+            meta_protocol::storage::PersistedLogId {
                 term: 1,
                 node_id: 1,
                 index: 9 + u64::from(i.action.number()),
@@ -163,7 +163,7 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let target_bytes = reserved.canonical_target_bytes().unwrap();
 
     assert_eq!(
-        meta_protocol::immutable_root_ref::ImmutableObjectTarget::decode(
+        meta_protocol::object::ImmutableObjectTarget::decode(
             &target_bytes,
             4 * 1024 * 1024
         )
@@ -173,14 +173,14 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let mut trailing = target_bytes;
     trailing.push(0);
     assert!(
-        meta_protocol::immutable_root_ref::ImmutableObjectTarget::decode(
+        meta_protocol::object::ImmutableObjectTarget::decode(
             &trailing,
             4 * 1024 * 1024
         )
         .is_err()
     );
     assert_eq!(reserved.canonical_acknowledged_ref_bytes().unwrap(), None);
-    use meta_protocol::source_catalog_model::CatalogConfigReadPurpose::*;
+    use meta_protocol::source::catalog::CatalogConfigReadPurpose::*;
     let policy_sha = policy.commitment().unwrap();
     assert!(
         reserved
@@ -350,7 +350,7 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let mut trailing = ref_bytes;
     trailing.push(0);
     assert!(
-        meta_protocol::immutable_root_ref::ImmutableObjectRef::decode(&trailing, 4 * 1024 * 1024)
+        meta_protocol::object::ImmutableObjectRef::decode(&trailing, 4 * 1024 * 1024)
             .is_err()
     );
     assert!(

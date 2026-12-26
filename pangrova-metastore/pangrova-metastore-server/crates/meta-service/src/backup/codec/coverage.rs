@@ -1,6 +1,6 @@
 //! Coverage extension identity is shared by the provider and the authority.
 use super::*;
-use meta_protocol::command_model::InstantValue;
+use meta_protocol::command::InstantValue;
 use meta_protocol::receipt::archive::{
     index::coverage::extension::{CoverageExtensionKind, ExtensionAdmission},
     safety::FixedRetentionEvidence,

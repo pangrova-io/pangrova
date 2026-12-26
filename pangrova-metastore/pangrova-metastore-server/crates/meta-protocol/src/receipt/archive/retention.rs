@@ -4,7 +4,7 @@
 use super::*;
 use super::index::{OriginalPath,verify_page_insert};
 use super::{safety::ArchiveSafetyBarrier,transfer::ArchiveAuthority};
-use crate::state_model::ReceiptBudget;
+use crate::state::ReceiptBudget;
 /// First terminal-only issuer scans the complete committed hot roster.
 /// Provisioning must never admit a scope too large for this operation.
 pub const MAX_TERMINAL_HOT_RECEIPTS:u64=4096;
@@ -22,13 +22,13 @@ impl ArchiveRetentionPolicy{
  fn payload(&self)->Result<Vec<u8>,CodecError>{
   opaque(&self.scope_id)?;self.safe_before.validate()?;
   if self.safe_before.nano%1000!=0||self.max_object_bytes==0||self.max_object_bytes>8*1024*1024
-    ||self.max_leaf_bytes==0||self.max_leaf_bytes as usize>authenticated_index::MAX_LEAF_BYTES||self.min_hot_replay_millis==0||self.min_archive_protection_millis==0{return Err(CodecError::Bounds)}
+    ||self.max_leaf_bytes==0||self.max_leaf_bytes as usize>crate::index::MAX_LEAF_BYTES||self.min_hot_replay_millis==0||self.min_archive_protection_millis==0{return Err(CodecError::Bounds)}
   let mut p=Vec::new();framed(&mut p,&self.scope_id)?;p.extend(self.safe_through_revision.to_be_bytes());self.safe_before.append(&mut p);
   p.extend(self.max_object_bytes.to_be_bytes());p.extend(self.max_leaf_bytes.to_be_bytes());p.extend(self.min_hot_replay_millis.to_be_bytes());p.extend(self.min_archive_protection_millis.to_be_bytes());Ok(p)
  }
- pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{if self.safe_through_revision>revision{return Err(CodecError::Inconsistent)}storage_model::encode(Kind::ArchiveRetentionPolicy,revision,FEATURE_ARCHIVE,&self.payload()?,512)}
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{if self.safe_through_revision>revision{return Err(CodecError::Inconsistent)}storage::encode(Kind::ArchiveRetentionPolicy,revision,FEATURE_ARCHIVE,&self.payload()?,512)}
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
-  let (revision,features,p)=storage_model::decode(Kind::ArchiveRetentionPolicy,bytes,FEATURE_ARCHIVE,512)?;if features!=FEATURE_ARCHIVE{return Err(CodecError::Feature)}
+  let (revision,features,p)=storage::decode(Kind::ArchiveRetentionPolicy,bytes,FEATURE_ARCHIVE,512)?;if features!=FEATURE_ARCHIVE{return Err(CodecError::Feature)}
   let mut r=Cursor::new(p);let policy=Self{scope_id:read_frame(&mut r,MAX_OP_ID)?,safe_through_revision:r.u64()?,safe_before:InstantValue::read(&mut r)?,max_object_bytes:r.u64()?,max_leaf_bytes:r.u32()?,min_hot_replay_millis:r.u64()?,min_archive_protection_millis:r.u64()?};r.finish()?;
   if policy.payload()?!=p||policy.safe_through_revision>revision{return Err(CodecError::Inconsistent)}Ok((revision,policy))
  }
@@ -122,12 +122,12 @@ impl ArchiveAdmissionProof{
  /// payload before checking leaf and receipt lengths against admitted limits.
  pub fn decode(bytes:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   valid_limits(limits)?;
-  let receipt_bound=storage_model::max_encoded_envelope_bytes(limits.max_receipt_payload)?;
-  let maximum=32usize.checked_add(authenticated_index::PROOF_BYTES).and_then(|n|n.checked_add(10))
+  let receipt_bound=storage::max_encoded_envelope_bytes(limits.max_receipt_payload)?;
+  let maximum=32usize.checked_add(crate::index::PROOF_BYTES).and_then(|n|n.checked_add(10))
     .and_then(|n|n.checked_add(limits.max_leaf_bytes)).and_then(|n|n.checked_add(receipt_bound)).ok_or(CodecError::Bounds)?;
   if bytes.len()>maximum{return Err(CodecError::Bounds)}
   let mut r=Cursor::new(bytes);let expected_root=hash(&mut r)?;
-  let path=Proof::decode(r.take(authenticated_index::PROOF_BYTES)?).map_err(|_|CodecError::NonCanonical)?;
+  let path=Proof::decode(r.take(crate::index::PROOF_BYTES)?).map_err(|_|CodecError::NonCanonical)?;
   let leaf=match r.u8()?{0=>None,1=>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>limits.max_leaf_bytes{return Err(CodecError::Bounds)}Some(ArchiveLeaf::decode(r.take(n)?,limits)?)},_=>return Err(CodecError::NonCanonical)};
   let archived_receipt_bytes=match r.u8()?{0=>None,1=>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>receipt_bound{return Err(CodecError::Bounds)}Some(r.take(n)?.to_vec())},_=>return Err(CodecError::NonCanonical)};
   r.finish()?;let value=Self{membership:ArchiveLookupProof{expected_root,path,leaf},archived_receipt_bytes};
@@ -137,7 +137,7 @@ impl ArchiveAdmissionProof{
 
 /// Actual durable barrier, not the mathematical clock, is the authoritative
 /// safe watermark. Timing bounds only constrain already verified evidence.
-pub fn advance_verified_watermark(current:&ArchiveRetentionPolicy,barrier:&ArchiveSafetyBarrier,actor:&ArchiveAuthority,root:&ArchiveRoot,budget:&ReceiptBudget,route_sha256:Hash,cluster:&[u8],group:&[u8],applied:crate::storage_model::PersistedLogId,clock:InstantValue)->Result<ArchiveRetentionPolicy,CodecError>{
+pub fn advance_verified_watermark(current:&ArchiveRetentionPolicy,barrier:&ArchiveSafetyBarrier,actor:&ArchiveAuthority,root:&ArchiveRoot,budget:&ReceiptBudget,route_sha256:Hash,cluster:&[u8],group:&[u8],applied:crate::storage::PersistedLogId,clock:InstantValue)->Result<ArchiveRetentionPolicy,CodecError>{
  let v=barrier.require_current(actor,root,current,route_sha256,cluster,group,applied,clock,current.limits(budget)?)?;
  let mut next=current.clone();next.safe_through_revision=v.safe_through_revision;next.safe_before=v.safe_before;next.payload()?;Ok(next)
 }
@@ -151,7 +151,7 @@ pub struct ArchiveAdmissionEvidence(Vec<u8>);
 impl ArchiveAdmissionEvidence{
  pub fn from_proof(proof:&ArchiveAdmissionProof,limits:ArchiveLimits)->Result<Self,CodecError>{Ok(Self(proof.encode(limits)?))}
  pub fn decode_for_policy(&self,limits:ArchiveLimits)->Result<ArchiveAdmissionProof,CodecError>{ArchiveAdmissionProof::decode(&self.0,limits)}
- fn hard_limits(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:authenticated_index::MAX_LEAF_BYTES}}
+ fn hard_limits(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:crate::index::MAX_LEAF_BYTES}}
  pub(crate) fn append_optional(value:Option<&Self>,p:&mut Vec<u8>,max:usize)->Result<(),CodecError>{match value{None=>p.push(0),Some(v)=>{
   if v.0.len()>max{return Err(CodecError::Bounds)}v.decode_for_policy(Self::hard_limits(max))?;
   p.push(1);p.extend(u32::try_from(v.0.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(&v.0);
@@ -208,7 +208,7 @@ pub fn resolve_historical_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8
 
 pub struct RetirementInput<'a>{
  pub root:&'a ArchiveRoot,pub policy:&'a ArchiveRetentionPolicy,pub budget:&'a ReceiptBudget,pub barrier:&'a ArchiveSafetyBarrier,pub actor:&'a ArchiveAuthority,pub route_sha256:Hash,pub cluster:&'a[u8],pub group:&'a[u8],pub coverage:ArchiveInsertCoverage,
- pub current_applied:crate::storage_model::PersistedLogId,pub committed_clock:InstantValue,pub old_path:&'a OriginalPath,pub leaf:&'a ArchiveLeaf,
+ pub current_applied:crate::storage::PersistedLogId,pub committed_clock:InstantValue,pub old_path:&'a OriginalPath,pub leaf:&'a ArchiveLeaf,
  pub exact_hot_receipt:&'a[u8],pub verified_receipt_chunk:&'a[u8],pub new_index_object:ImmutableObjectRef,pub verified_index_page:&'a[u8],
 }
 #[derive(Clone,Debug)]
@@ -246,8 +246,8 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
 mod tests{
  use super::*;
  use super::super::index::{read_path,prepare_page};
- use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
- const SCOPE:&[u8]=crate::root_directory_model::EXECUTION_OWNER_SCOPE;const OP:&[u8]=b"operation";
+ use crate::index::pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
+ const SCOPE:&[u8]=crate::root::directory::EXECUTION_OWNER_SCOPE;const OP:&[u8]=b"operation";
  fn time(n:i64)->InstantValue{InstantValue{epoch_second:n,nano:0}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:"exact-v1".into(),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
  fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:crate::receipt::archive::transfer::ArchiveActiveTransfer::Idle}}
@@ -257,18 +257,18 @@ mod tests{
  impl Fixture{
   fn new()->Self{
    let root=ArchiveRoot::empty(SCOPE.to_vec()).unwrap();let policy=ArchiveRetentionPolicy{scope_id:SCOPE.to_vec(),safe_through_revision:8,safe_before:time(101),max_object_bytes:1024*1024,max_leaf_bytes:8192,min_hot_replay_millis:1000,min_archive_protection_millis:60000};
-   let receipt=crate::execution_owner_model::fixture_bulk_capacity(OP.to_vec(),[3;32],8,time(100));
+   let receipt=crate::execution::owner::fixture_bulk_capacity(OP.to_vec(),[3;32],8,time(100));
    let raw=receipt.encode(32768).unwrap();let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:2,max_bytes:1024*1024,used_count:1,used_bytes:operation_receipt_storage_bytes(SCOPE,&receipt,32768).unwrap(),reserved_count:0,reserved_bytes:0};
    let mut chunk=b"prefix".to_vec();chunk.extend(&raw);chunk.extend(b"suffix");
    let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:OP.to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:object(&transfer(0).namespace.key(b"cluster",SCOPE,1,super::super::transfer::SlotKind::Receipt).unwrap(),&chunk),offset:6,length:raw.len() as u64,receipt_sha256:sha(&raw)};
    let limits=policy.limits(&budget).unwrap();let old_path=read_path(&root,&transfer(0),SCOPE,OP,&mut NoProvider,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
    let page=prepare_page(&root,&old_path,&leaf,limits).unwrap();let index=object(&transfer(0).namespace.key(b"cluster",SCOPE,1,super::super::transfer::SlotKind::Index).unwrap(),&page);
    let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"archive".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
-   let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",8,time(100),time(200));
-   let commitment=root.commitment(limits).unwrap();let barrier=ArchiveSafetyBarrier{scope_id:SCOPE.to_vec(),epoch:1,coverage:Default::default(),verified:Some(super::super::safety::VerifiedRetentionBarrier{actor:actor.clone(),issued_at:crate::storage_model::PersistedLogId{term:1,node_id:1,index:8},route_sha256:[8;32],hot_roster_count:1,hot_roster_bytes:budget.used_bytes,terminal_roster_count:1,terminal_roster_bytes:budget.used_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:8,safe_before:time(101),required_archive_through:time(200),backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
+   let backup=super::super::backup::proof::fixture_backup(b"cluster",b"group",8,time(100),time(200));
+   let commitment=root.commitment(limits).unwrap();let barrier=ArchiveSafetyBarrier{scope_id:SCOPE.to_vec(),epoch:1,coverage:Default::default(),verified:Some(super::super::safety::VerifiedRetentionBarrier{actor:actor.clone(),issued_at:crate::storage::PersistedLogId{term:1,node_id:1,index:8},route_sha256:[8;32],hot_roster_count:1,hot_roster_bytes:budget.used_bytes,terminal_roster_count:1,terminal_roster_bytes:budget.used_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:8,safe_before:time(101),required_archive_through:time(200),backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
    Self{root,policy,budget,barrier,actor,leaf,raw,chunk,old_path,page,index}
   }
-  fn input(&self)->RetirementInput<'_>{let mut coverage=fixture_coverage(&self.leaf.object,&self.index,self.policy.limits(&self.budget).unwrap());coverage.observed_clock=time(102);RetirementInput{root:&self.root,policy:&self.policy,budget:&self.budget,barrier:&self.barrier,actor:&self.actor,route_sha256:[8;32],cluster:b"cluster",group:b"group",coverage,current_applied:crate::storage_model::PersistedLogId{term:1,node_id:1,index:9},committed_clock:time(102),old_path:&self.old_path,leaf:&self.leaf,exact_hot_receipt:&self.raw,verified_receipt_chunk:&self.chunk,new_index_object:self.index.clone(),verified_index_page:&self.page}}
+  fn input(&self)->RetirementInput<'_>{let mut coverage=fixture_coverage(&self.leaf.object,&self.index,self.policy.limits(&self.budget).unwrap());coverage.observed_clock=time(102);RetirementInput{root:&self.root,policy:&self.policy,budget:&self.budget,barrier:&self.barrier,actor:&self.actor,route_sha256:[8;32],cluster:b"cluster",group:b"group",coverage,current_applied:crate::storage::PersistedLogId{term:1,node_id:1,index:9},committed_clock:time(102),old_path:&self.old_path,leaf:&self.leaf,exact_hot_receipt:&self.raw,verified_receipt_chunk:&self.chunk,new_index_object:self.index.clone(),verified_index_page:&self.page}}
  }
  #[test]fn exact_terminal_retire_decrements_only_hot_counter_and_original_archived_replay(){
   let f=Fixture::new();let plan=plan_terminal_retirement(f.input(),10).unwrap();assert_eq!(plan.root.next.count,1);assert_eq!(plan.next_budget.used_count,0);assert_eq!(plan.next_budget.used_bytes,0);assert_eq!(plan.next_budget.max_count,f.budget.max_count);assert_eq!(plan.root.next.min_retained_through,Some(time(300)));let carried=f.barrier.carry_after_verified_insert(&f.root,&plan.root.next,f.policy.limits(&f.budget).unwrap()).unwrap();assert_eq!(carried.verified.unwrap().original_verified_root,f.root.commitment(f.policy.limits(&f.budget).unwrap()).unwrap());

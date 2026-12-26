@@ -1,16 +1,16 @@
 //! Sole generated Worker Registry service over actual selected owners. List
 //! continuations are one-use; watches never retain a Raft writer or a cache.
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute, TypedResponse},
+    command::{InstantValue, MetaScopeRoute, TypedResponse},
     rpc as wire,
-    worker_model::WORKER_REGISTRY_SCOPE,
+    worker::WORKER_REGISTRY_SCOPE,
 };
 use meta_raft::{
     node::RunningGroup,
     state_machine::{
         ReadFailure, TrustedReadClock, WorkerListSession, WorkerOperationStatus, WorkerPoint,
         WorkerPointRequest, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
-        read_deadline::ReadDeadline,
+        read::deadline::ReadDeadline,
     },
 };
 use std::{
@@ -25,6 +25,9 @@ mod codec;
 mod pages;
 mod samples;
 mod telemetry;
+mod transport;
+
+pub use transport::WorkerRegistryTransport;
 use self::{codec as c, samples::WorkerSoftTelemetryStore};
 use super::watch;
 use crate::{
@@ -32,7 +35,7 @@ use crate::{
     transport::cursor::ReadCursorSeal,
 };
 pub(crate) use codec::wire_fence as wire_worker_fence;
-const WIRE_MAX: usize = super::worker_registry_transport::LARGE_BYTES;
+const WIRE_MAX: usize = transport::LARGE_BYTES;
 const WIRE_OVERHEAD: usize = 16 * 1024;
 struct SavedList {
     session: WorkerListSession,
@@ -137,7 +140,7 @@ impl WorkerRegistryService {
         let r = self
             .root
             .read_directory_scope(
-                meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec(),
+                meta_protocol::coordinator::COORDINATOR_REGISTRY_SCOPE.to_vec(),
                 d,
                 self.clock.clone(),
             )
@@ -185,7 +188,7 @@ impl WorkerRegistryService {
         let (r, intent, digest) = c::mutation(request.into_inner())?;
         if matches!(
             &intent.action,
-            meta_protocol::worker_model::WorkerAction::Register { .. }
+            meta_protocol::worker::WorkerAction::Register { .. }
         ) != registration
         {
             return Err(invalid("wrong exact Worker mutation transport action"));

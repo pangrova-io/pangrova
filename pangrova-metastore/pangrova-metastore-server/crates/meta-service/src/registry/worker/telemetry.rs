@@ -2,12 +2,12 @@
 use super::{WorkerRegistryService, WorkerSoftTelemetryStore, c, watch};
 use crate::codec::{invalid, required, route, time};
 use meta_protocol::{
-    rpc as wire, worker_model::WORKER_REGISTRY_SCOPE,
-    worker_telemetry_model::WorkerSoftTelemetryStamp,
+    rpc as wire, worker::WORKER_REGISTRY_SCOPE,
+    worker::telemetry::WorkerSoftTelemetryStamp,
 };
 use meta_raft::state_machine::{
     ReadFailure, TrustedReadClock, WorkerTelemetryReadAuthorization, check_publication,
-    read_deadline::ReadDeadline,
+    read::deadline::ReadDeadline,
 };
 use std::sync::Mutex;
 use tonic::{Request, Response, Status};
@@ -77,7 +77,7 @@ impl WorkerRegistryService {
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
         let worker_id = w.worker_id;
         if worker_id.is_empty()
-            || meta_protocol::worker_model::registration_key_by_id(
+            || meta_protocol::worker::registration_key_by_id(
                 1,
                 WORKER_REGISTRY_SCOPE,
                 &worker_id,
@@ -176,8 +176,8 @@ fn publish_read(
 mod tests {
     use super::*;
     use meta_protocol::{
-        command_model::{InstantValue, MetaScopeRoute},
-        storage_model::PersistedLogId,
+        command::{InstantValue, MetaScopeRoute},
+        storage::PersistedLogId,
     };
     use meta_raft::state_machine::WorkerReadRevision;
     use std::sync::atomic::{AtomicBool, Ordering};

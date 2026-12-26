@@ -3,20 +3,18 @@
 //! discovery pins only, no authorization cache or arbitrary redirect.
 mod channel;
 #[cfg(test)]
-mod connection_tests;
-#[cfg(test)]
 use super::transport_fixture;
 use super::Client;
 use crate::{codec::wire_time, transport::tls::ClientIdentity};
 use channel::Seed;
 use meta_protocol::{
-    command_model::InstantValue,
-    root_directory_model::{self, GroupDescriptor},
+    command::InstantValue,
+    root::directory::{self, GroupDescriptor},
     rpc as wire,
-    state_model::GroupPlacementIdentity,
-    storage_model::PersistedLogId,
+    state::GroupPlacementIdentity,
+    storage::PersistedLogId,
 };
-use meta_raft::state_machine::{read_deadline::ReadDeadline, TrustedReadClock};
+use meta_raft::state_machine::{read::deadline::ReadDeadline, TrustedReadClock};
 use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, UnixTime},
@@ -82,9 +80,9 @@ fn required<T>(v: Option<T>) -> io::Result<T> {
 /// root placement. Scope proof and pending witness have their actual model
 /// maxima, not only the smaller ordinary descriptor response.
 pub fn max_directory_response_bytes() -> io::Result<usize> {
-    let group = root_directory_model::max_group_encoded_bytes().map_err(|_| denied())?;
-    let scope = root_directory_model::scope_descriptor_max_encoded_bytes().map_err(|_| denied())?;
-    let pending = meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes()
+    let group = directory::max_group_encoded_bytes().map_err(|_| denied())?;
+    let scope = directory::scope_descriptor_max_encoded_bytes().map_err(|_| denied())?;
+    let pending = meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes()
         .map_err(|_| denied())?;
     let bound = group
         .checked_add(group.max(scope).checked_add(pending).ok_or_else(denied)?)
@@ -98,14 +96,14 @@ pub fn max_directory_response_bytes() -> io::Result<usize> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedActivePlacement {
     pub descriptor: GroupDescriptor,
-    pub qualified: meta_protocol::group_provision_model::QualifiedGroupProvision,
+    pub qualified: meta_protocol::group::provision::QualifiedGroupProvision,
     pub root_applied: PersistedLogId,
 }
 impl VerifiedActivePlacement {
     /// Bind both observations to the full qualified witness, including the
     /// original creator, activation and bootstrap cuts and descriptor digest.
     pub fn qualification_sha256(&self) -> io::Result<[u8; 32]> {
-        use meta_protocol::group_provision_model::GroupProvisionWitness;
+        use meta_protocol::group::provision::GroupProvisionWitness;
         let canonical = GroupProvisionWitness::Qualified(self.qualified.clone())
             .encode()
             .map_err(|_| denied())?;
@@ -113,7 +111,7 @@ impl VerifiedActivePlacement {
     }
 }
 pub struct VerifiedPendingPlacement {
-    pub verified: meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap,
+    pub verified: meta_protocol::group::provision::VerifiedPendingGroupBootstrap,
     pub current_root: GroupDescriptor,
     pub root_applied: PersistedLogId,
 }
@@ -208,7 +206,7 @@ fn validate_response(
     {
         return Err(denied());
     }
-    use meta_protocol::group_provision_model::GroupProvisionWitness;
+    use meta_protocol::group::provision::GroupProvisionWitness;
     let GroupProvisionWitness::Qualified(qualified) =
         GroupProvisionWitness::decode(&out.canonical_qualified_group_witness)
             .map_err(|_| denied())?
@@ -469,7 +467,7 @@ impl RemoteDirectoryClient {
         root_created: PersistedLogId,
         manifest_sha256: [u8; 32],
         operator_pin: [u8; 32],
-        membership: meta_protocol::storage_model::MembershipLimits,
+        membership: meta_protocol::storage::MembershipLimits,
         deadline: ReadDeadline,
     ) -> io::Result<VerifiedPendingPlacement> {
         if root_created.index == 0 || manifest_sha256 == [0; 32] || operator_pin == [0; 32] {
@@ -480,8 +478,8 @@ impl RemoteDirectoryClient {
             deadline,
             |seed, mut client, deadline| async move {
                 use meta_protocol::{
-                    group_provision_model::{GroupProvisionWitness, VerifiedPendingGroupBootstrap},
-                    root_directory_model::{RouteState, ScopeRoute, ROOT_DIRECTORY_SCOPE},
+                    group::provision::{GroupProvisionWitness, VerifiedPendingGroupBootstrap},
+                    root::directory::{RouteState, ScopeRoute, ROOT_DIRECTORY_SCOPE},
                 };
                 let original = wire::PeerPendingGroupPlacementRequest {
                     placement: Some(self.claim(seed, requester, deadline)),

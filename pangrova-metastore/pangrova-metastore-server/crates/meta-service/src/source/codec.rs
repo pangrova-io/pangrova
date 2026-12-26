@@ -1,11 +1,11 @@
 //! Wire conversion of original mutations and receipts shared by the source methods.
 use crate::codec::{invalid, required, route, time, wire_time};
 use meta_protocol::rpc as wire;
-use meta_protocol::source_file_model::{FileSpaceState, StorageProfileState};
-use meta_protocol::source_publication_model::{
+use meta_protocol::source::file::{FileSpaceState, StorageProfileState};
+use meta_protocol::source::publication::{
     SourceAuthorityReceipt, SourceAuthorityRejection, SourceIntent, SourceOutcome,
 };
-use meta_protocol::source_sql_session_model::SqlProperty;
+use meta_protocol::source::session::SqlProperty;
 use meta_raft::state_machine::{ReadFailure, SourceAuthorityOriginal};
 use tonic::Status;
 
@@ -36,15 +36,15 @@ pub(super) fn decode(
         Action::Qualify(v) => (31, v.canonical_original_body),
         Action::ManagedFormat(v) => (37, v.canonical_original_body),
         Action::FileSpace(v) => (
-            meta_protocol::source_file_model::FILE_SPACE_INTENT_TAG,
+            meta_protocol::source::file::FILE_SPACE_INTENT_TAG,
             v.canonical_original_body,
         ),
         Action::StorageProfile(v) => (
-            meta_protocol::source_file_model::STORAGE_PROFILE_INTENT_TAG,
+            meta_protocol::source::file::STORAGE_PROFILE_INTENT_TAG,
             v.canonical_original_body,
         ),
         Action::ManagedIceberg(v) => (
-            meta_protocol::managed_iceberg_catalog::MANAGED_ICEBERG_INTENT_TAG,
+            meta_protocol::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG,
             v.canonical_original_body,
         ),
     };
@@ -56,7 +56,7 @@ pub(super) fn decode(
         ));
     }
     let operation_id = w.operation_id;
-    if meta_protocol::state_model::receipt_key(1, &route.scope_id, &operation_id).is_err() {
+    if meta_protocol::state::receipt_key(1, &route.scope_id, &operation_id).is_err() {
         return Err(invalid("invalid original source operation identity"));
     }
     Ok(SourceAuthorityOriginal {
@@ -69,7 +69,7 @@ pub(super) fn decode(
     })
 }
 pub(super) fn wire_properties(
-    v: meta_protocol::source_sql_session_model::SqlProperties,
+    v: meta_protocol::source::session::SqlProperties,
 ) -> Vec<wire::SourceSqlProperty> {
     use wire::source_sql_property::Value;
     v.0.into_iter()

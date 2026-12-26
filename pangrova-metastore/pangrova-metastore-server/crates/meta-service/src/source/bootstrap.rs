@@ -5,21 +5,21 @@ use crate::{
     transport::tls::certificate,
 };
 use meta_protocol::{
-    command_model::{MetaScopeRoute, TypedResponse},
-    root_actor_command::RootActorRejection,
+    command::{MetaScopeRoute, TypedResponse},
+    root::actor::RootActorRejection,
     rpc as wire,
-    source_bootstrap_command::SourceBootstrapIntent,
-    source_bootstrap_import::{
+    source::bootstrap::command::SourceBootstrapIntent,
+    source::bootstrap::import::{
         SourceBootstrapAction, SourceBootstrapImportPage, MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES,
     },
-    source_bootstrap_receipt::SourceBootstrapEvidence,
-    source_publication_model::{SourceAuthorityReceipt, SourceOutcome},
-    source_qualification_model::{InstallCatalogConfigQualification, SignedOriginalReleaseRole},
+    source::bootstrap::receipt::SourceBootstrapEvidence,
+    source::publication::{SourceAuthorityReceipt, SourceOutcome},
+    source::qualification::{InstallCatalogConfigQualification, SignedOriginalReleaseRole},
 };
 use meta_raft::{
     node::RunningGroup,
     state_machine::{
-        read_deadline::ReadDeadline, CatalogConfigQualificationOriginal, ReadFailure,
+        read::deadline::ReadDeadline, CatalogConfigQualificationOriginal, ReadFailure,
         SourceBootstrapStatus, TrustedReadClock,
     },
 };
@@ -102,7 +102,7 @@ fn decode_qualification(
         intent_sha256: hash(w.intent_sha256)?,
         archive_evidence: None,
     };
-    if meta_protocol::state_model::receipt_key(1, &original.route.scope_id, &original.operation_id)
+    if meta_protocol::state::receipt_key(1, &original.route.scope_id, &original.operation_id)
         .is_err()
     {
         return Err(invalid("invalid qualifier operation identity"));

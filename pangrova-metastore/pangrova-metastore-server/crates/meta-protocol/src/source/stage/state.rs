@@ -8,10 +8,10 @@ use super::{
     OriginalStageIssue, StageWorker, MAX_PREFIX,
 };
 use crate::{
-    authenticated_index::Hash,
-    command_model::opaque,
-    immutable_root_ref::{ImmutableObjectRef, ImmutableObjectTarget},
-    storage_model::{CodecError, Cursor},
+    index::Hash,
+    command::opaque,
+    object::{ImmutableObjectRef, ImmutableObjectTarget},
+    storage::{CodecError, Cursor},
 };
 
 fn flag(r: &mut Cursor<'_>) -> Result<bool, CodecError> {
@@ -329,7 +329,7 @@ pub enum SourceStageAction {
     },
     FrameVerify {
         start_sha256: Hash,
-        frame: crate::source_input_frame::OriginalStageInputFrame,
+        frame: crate::source::input::OriginalStageInputFrame,
     },
 }
 
@@ -402,7 +402,7 @@ impl SourceStageAction {
                 target,
             } => {
                 stage_issue.append(p)?;
-                target.append(p, crate::source_input_frame::MAX_INPUT_FRAME_BYTES)
+                target.append(p, crate::source::input::MAX_INPUT_FRAME_BYTES)
             }
             Self::FrameStart => Ok(()),
             Self::FrameAck {
@@ -411,7 +411,7 @@ impl SourceStageAction {
             } => {
                 nonzero(start_sha256)?;
                 p.extend(start_sha256);
-                revision.append(p, crate::source_input_frame::MAX_INPUT_FRAME_BYTES)
+                revision.append(p, crate::source::input::MAX_INPUT_FRAME_BYTES)
             }
             Self::FrameVerify {
                 start_sha256,
@@ -504,7 +504,7 @@ impl SourceStageAction {
                 stage_issue: OriginalStageIssue::read(r)?,
                 target: ImmutableObjectTarget::read(
                     r,
-                    crate::source_input_frame::MAX_INPUT_FRAME_BYTES,
+                    crate::source::input::MAX_INPUT_FRAME_BYTES,
                 )?,
             },
             11 => Self::FrameStart,
@@ -512,12 +512,12 @@ impl SourceStageAction {
                 start_sha256: read_digest(r)?,
                 revision: ImmutableObjectRef::read(
                     r,
-                    crate::source_input_frame::MAX_INPUT_FRAME_BYTES,
+                    crate::source::input::MAX_INPUT_FRAME_BYTES,
                 )?,
             },
             13 => Self::FrameVerify {
                 start_sha256: read_digest(r)?,
-                frame: crate::source_input_frame::OriginalStageInputFrame::read(r)?,
+                frame: crate::source::input::OriginalStageInputFrame::read(r)?,
             },
             _ => return Err(CodecError::Kind),
         };
@@ -531,7 +531,7 @@ pub struct SourceStageIntent {
     // Same canonical exact original elected write/current owner identity as
     // source preparation; its operation discriminator here is always Allocate,
     // not a second mutable command. The StageAction supplies the stage transition.
-    pub write: crate::source_prepare_model::SourcePrepareIntent,
+    pub write: crate::source::prepare::SourcePrepareIntent,
     pub accepted_actor_certificate_sha256: Hash,
     pub action: SourceStageAction,
 }
@@ -540,7 +540,7 @@ impl SourceStageIntent {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if !matches!(
             self.write.action,
-            crate::source_prepare_model::SourcePrepareAction::Allocate
+            crate::source::prepare::SourcePrepareAction::Allocate
         ) {
             return Err(CodecError::Inconsistent);
         }
@@ -552,7 +552,7 @@ impl SourceStageIntent {
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let v = Self {
-            write: crate::source_prepare_model::SourcePrepareIntent::read(r)?,
+            write: crate::source::prepare::SourcePrepareIntent::read(r)?,
             accepted_actor_certificate_sha256: read_digest(r)?,
             action: SourceStageAction::read(r)?,
         };

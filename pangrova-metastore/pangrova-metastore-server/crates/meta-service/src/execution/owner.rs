@@ -5,8 +5,8 @@ use crate::{
     registry::{fence, wire_coordinator_fence},
 };
 use meta_protocol::{
-    command_model::{AnchorReceipt, MetaScopeRoute},
-    execution_owner_model::{
+    command::{AnchorReceipt, MetaScopeRoute},
+    execution::owner::{
         ExecutionAction, ExecutionOwnerIntent, ExecutionOwnerOutcome, ExecutionOwnerReceipt,
         ExecutionOwnerRejection, ExpectedExecution,
     },
@@ -29,7 +29,7 @@ pub(super) fn mutation(
 ) -> Result<(MetaScopeRoute, ExecutionOwnerIntent, [u8; 32]), Status> {
     use wire::execution_owner_mutation_request::Action as A;
     let r = route(required(v.route, "execution owner route")?)?;
-    if r.scope_id != meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE {
+    if r.scope_id != meta_protocol::root::directory::EXECUTION_OWNER_SCOPE {
         return Err(invalid("execution owner scope"));
     }
     let action = match required(v.action, "exact execution action")? {
@@ -172,8 +172,8 @@ pub(super) fn unavailable(v: ReadFailure) -> wire::CurrentAnchorUnavailable {
 mod bulk_wire_tests {
     use super::*;
     use meta_protocol::{
-        command_model::InstantValue,
-        coordinator_model::{CoordinatorFence, CoordinatorIdentity},
+        command::InstantValue,
+        coordinator::{CoordinatorFence, CoordinatorIdentity},
     };
     #[test]
     fn original_canonical_bulk_always_has_bounded_real_mutate_and_resolve_reply() {
@@ -214,12 +214,12 @@ mod bulk_wire_tests {
             },
         };
         let raw = r.encode(1024 * 1024).unwrap();
-        let overhead = meta_protocol::storage_model::max_encoded_envelope_bytes(0).unwrap();
+        let overhead = meta_protocol::storage::max_encoded_envelope_bytes(0).unwrap();
         let exact = raw.len() - overhead;
         assert!(r.encode(exact).is_ok());
         assert!(r.encode(exact - 1).is_err());
         use meta_raft::state_machine::{
-            check_publication, read_deadline::ReadDeadline, TrustedReadClock,
+            check_publication, read::deadline::ReadDeadline, TrustedReadClock,
         };
         struct Clock(InstantValue);
         impl TrustedReadClock for Clock {

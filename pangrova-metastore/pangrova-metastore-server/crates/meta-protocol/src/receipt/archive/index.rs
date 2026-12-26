@@ -2,8 +2,8 @@
 //! page encoding, path traversal, COW and readback use one shared implementation.
 //! No retained old page parser or compatibility format.
 use super::*;
-use crate::authenticated_index::{DEPTH,IndexDomain};
-use crate::immutable_index_pages::{self as physical,DomainLeaf,OriginalIndexReader,NodeRef,PathReadLimits,MAX_PAGE_BYTES};
+use crate::index::{DEPTH,IndexDomain};
+use crate::index::pages::{self as physical,DomainLeaf,OriginalIndexReader,NodeRef,PathReadLimits,MAX_PAGE_BYTES};
 use super::transfer::ArchiveTransferState;
 
 struct ArchiveDomain<'a>{scope:&'a[u8],limits:ArchiveLimits,transfer:Option<&'a ArchiveTransferState>}

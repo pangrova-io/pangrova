@@ -488,7 +488,7 @@ impl WitnessProofSource for AdmittedWitness {
     }
     fn open_reader(
         &self,
-    ) -> Result<Box<dyn std::io::Read + Send>, meta_protocol::storage_model::CodecError> {
+    ) -> Result<Box<dyn std::io::Read + Send>, meta_protocol::storage::CodecError> {
         Ok(Box::new(AdmittedWitnessReader {
             reader: self.sealed.reader(),
             _permit: self.permit.clone(),

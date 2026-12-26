@@ -1,5 +1,5 @@
 use super::*;
-use meta_protocol::command_model::InstantValue;
+use meta_protocol::command::InstantValue;
 use prost::Message;
 use tonic::Code;
 

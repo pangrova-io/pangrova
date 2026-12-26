@@ -2,8 +2,8 @@
 //! Implementations supply a fresh sample or fail. The same caller-provided
 //! deadline covers selection, local waits and publication.
 use super::ReadFailure;
-use crate::state_machine::read_deadline::{DeadlineFailure, ReadDeadline};
-use meta_protocol::command_model::InstantValue;
+use crate::state_machine::read::deadline::{DeadlineFailure, ReadDeadline};
+use meta_protocol::command::InstantValue;
 use std::io;
 
 /// Supplied by the host. A clock fault cannot grant an extended lease.

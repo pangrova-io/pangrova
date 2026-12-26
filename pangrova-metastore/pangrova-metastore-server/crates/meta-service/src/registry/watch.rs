@@ -1,8 +1,8 @@
 //! Shared catalog and Worker read positions and one-use continuation cleanup.
 use crate::codec::{wire_log, wire_route, wire_time};
-use meta_protocol::{rpc as wire, watch_model::WatchPosition};
+use meta_protocol::{rpc as wire, watch::WatchPosition};
 use meta_raft::state_machine::{
-    ReadFailure, TrustedReadClock, WorkerReadRevision, read_deadline::ReadDeadline,
+    ReadFailure, TrustedReadClock, WorkerReadRevision, read::deadline::ReadDeadline,
 };
 use std::collections::BTreeMap;
 
@@ -41,7 +41,7 @@ pub(super) fn position(v: WatchPosition) -> wire::WorkerWatchPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meta_protocol::command_model::InstantValue;
+    use meta_protocol::command::InstantValue;
     use tokio::sync::Semaphore;
 
     struct Clock(Option<InstantValue>);

@@ -2,7 +2,7 @@
 //! No admission decisions or provider I/O belong in this module.
 use crate::codec::{require_sha256_bytes, required, route, time, wire_log, wire_route, wire_time};
 use meta_protocol::{
-    immutable_root_ref::{ImmutableObjectRef, ImmutableObjectTarget, ObjectProvider},
+    object::{ImmutableObjectRef, ImmutableObjectTarget, ObjectProvider},
     receipt::archive::{
         index::{OriginalReadUse, WitnessProofSource},
         transfer::SlotKind,
@@ -12,7 +12,7 @@ use meta_protocol::{
         },
     },
     rpc as wire,
-    storage_model::PersistedLogId,
+    storage::PersistedLogId,
 };
 use meta_raft::node::{
     BackupAuthorityClaim, BackupRangeClaim, BackupRangeSelection, BackupSlotClaim,

@@ -3,7 +3,7 @@
 use super::{ident, identity, invalid, require_sha256_bytes, required};
 use meta_protocol::{
     rpc as wire,
-    worker_model::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle},
+    worker::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle},
 };
 use tonic::Status;
 

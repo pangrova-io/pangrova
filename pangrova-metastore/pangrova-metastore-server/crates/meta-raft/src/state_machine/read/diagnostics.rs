@@ -2,7 +2,7 @@
 //! owns serialization and nonblocking output. No request or error text crosses
 //! this boundary, and successful reads do not touch diagnostics.
 use crate::ActualRaft;
-use meta_protocol::storage_model::PersistedLogId;
+use meta_protocol::storage::PersistedLogId;
 use openraft::{async_runtime::WatchReceiver, Instant as _};
 use std::{
     io,

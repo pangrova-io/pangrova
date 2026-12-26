@@ -1,6 +1,6 @@
 //! Exact inbound identity and outbound endpoint resolution on a committed roster.
 use super::unavailable;
-use meta_protocol::{state_model::GroupPlacementIdentity, storage_model::PersistedLogId};
+use meta_protocol::{state::GroupPlacementIdentity, storage::PersistedLogId};
 use meta_raft::peer::{PeerRole, VerifiedPeer};
 use std::{future::Future, io, sync::Arc};
 use tonic::transport::Endpoint;
@@ -34,7 +34,7 @@ pub struct PeerEndpoint {
 /// roster and actual current committed group descriptor. The caller holds
 /// original placement/process authority; this helper never mints it.
 pub fn descriptor_endpoint(
-    descriptor: &meta_protocol::root_directory_model::GroupDescriptor,
+    descriptor: &meta_protocol::root::directory::GroupDescriptor,
     local: &GroupPlacementIdentity,
     target: u64,
 ) -> io::Result<PeerEndpoint> {

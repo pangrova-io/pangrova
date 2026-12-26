@@ -6,8 +6,13 @@ mod group;
 mod identity;
 
 pub use batch::{AtomicBatch, BatchError, BatchLimits, Family};
-pub use group::{CommitOutcome, GroupDb, GroupError, OrderedCursor, ScanPage, ScanRecord, ScanStart, ReadView, StateFamily};
+pub use group::{
+    CommitOutcome, GroupDb, GroupError, OrderedCursor, ReadView, ScanPage, ScanRecord, ScanStart,
+    StateFamily,
+};
 pub use identity::{GroupDirectory, IdentityError, StorageIdentity};
 
-mod snapshot_artifact;
-pub use snapshot_artifact::{ArtifactStore,StagingFile,SnapshotData,SnapshotTransferSource};
+mod snapshot {
+    pub(super) mod artifact;
+}
+pub use snapshot::artifact::{ArtifactStore, SnapshotData, SnapshotTransferSource, StagingFile};

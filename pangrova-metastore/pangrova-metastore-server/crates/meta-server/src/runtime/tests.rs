@@ -23,7 +23,7 @@ fn target_readiness_requires_activation_and_stays_closed_after_stop() {
 
 #[test]
 fn requested_group_can_be_any_exact_local_placement() {
-    let mut raw = crate::config_model::tests::fixture();
+    let mut raw = crate::config::input::tests::fixture();
     let mut second = raw["groups"][0].clone();
     second["group_id_hex"] = "6768".into();
     second["directory_component"] = "group-one".into();

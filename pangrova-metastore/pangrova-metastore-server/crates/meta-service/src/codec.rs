@@ -1,9 +1,9 @@
 //! Shared v1 fields at the gRPC boundary. Domain-specific constraints, including
 //! when a zero log index or digest is forbidden, stay with the consuming operation.
 use meta_protocol::{
-    command_model::{InstantValue, MetaScopeRoute},
+    command::{InstantValue, MetaScopeRoute},
     rpc as wire,
-    storage_model::PersistedLogId,
+    storage::PersistedLogId,
 };
 use meta_raft::state_machine::ReadFailure;
 use tonic::Status;

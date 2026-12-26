@@ -1,7 +1,7 @@
 //! Exact selected original source task admission, for the existing Worker role2
 //! execution authority read. No generic anchor lookup or new dispatch grant.
 use super::*;
-use meta_protocol::{command_model::InstantValue,storage_model::{PersistedLogId,PersistedStoredMembership},source_transport_model::SourceTransportActor,source_task_model::CurrentSourceTask};
+use meta_protocol::{command::InstantValue,storage::{PersistedLogId,PersistedStoredMembership},source::transport::SourceTransportActor,source::task::CurrentSourceTask};
 
 #[derive(Clone,Debug)]
 pub struct WorkerExecutionProofIntent{
@@ -17,34 +17,34 @@ impl WorkerExecutionProofIntent{
 #[derive(Clone,Debug)]
 pub struct SelectedWorkerExecutionProof{
  pub expires_at:InstantValue,pub task_revision:u64,pub worker_enrollment_revision:u64,pub worker_registration_revision:u64,
- pub execution_route:MetaScopeRoute,pub worker_fence:worker_model::WorkerFence,
+ pub execution_route:MetaScopeRoute,pub worker_fence:registry::WorkerFence,
 }
 pub fn read_worker_execution_authority(view:&ReadView<'_>,g:u64,applied:PersistedLogId,source_route:&MetaScopeRoute,execution_route:&MetaScopeRoute,
  intent:&WorkerExecutionProofIntent,transport:&SourceTransportActor,now:InstantValue,membership:PersistedStoredMembership,
- limits:super::super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<SelectedWorkerExecutionProof>>{
+ limits:crate::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<SelectedWorkerExecutionProof>>{
  if !intent.validate(){return Ok(None)}
  let mut s=Selected::at_prior(view,g,applied,membership,limits);
  let Some((source,_))=s.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{return Ok(None)};
  if &source!=source_route||!s.require_transport_subject(&RootActorRole::Worker,transport.certificate_sha256,None,transport,source_route,applied)?{return Ok(None)}
- let Some((actual_execution,_))=s.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)?else{return Ok(None)};
+ let Some((actual_execution,_))=s.active_route(meta_protocol::root::directory::EXECUTION_OWNER_SCOPE)?else{return Ok(None)};
  if &actual_execution!=execution_route||actual_execution.authority_epoch!=intent.original_control_epoch{return Ok(None)}
- let Some(SourceCell::TaskPlan(plan))=s.source(source_publication_model::original_task_plan_key(g,&intent.execution).map_err(err)?)?else{return Ok(None)};
+ let Some(SourceCell::TaskPlan(plan))=s.source(published::original_task_plan_key(g,&intent.execution).map_err(err)?)?else{return Ok(None)};
  let p=&plan.authority;let Ok(lance)=p.source.lance()else{return Ok(None)};
  if p.execution!=intent.execution||p.owner!=intent.owner_id||p.owner_incarnation!=intent.owner_incarnation||p.fence!=intent.fencing_token{return Ok(None)}
- let key=source_publication_model::original_task_key(g,&intent.execution,&intent.task_id).map_err(err)?;
+ let key=published::original_task_key(g,&intent.execution,&intent.task_id).map_err(err)?;
  let Some(raw)=s.get(key.clone())?else{return Ok(None)};let(task_revision,cell)=SourceCell::decode(&raw).map_err(err)?;prior(task_revision,applied.index)?;
  if cell.key(g).map_err(err)?!=key{return Err(err("original Worker execution task key mismatch"))}
  let SourceCell::Task(task)=cell else{return Err(err("original Worker execution task kind mismatch"))};
  if task.require_plan(&plan).is_err()||task.execution!=intent.execution||task.task_id!=intent.task_id||task.terminal.is_some()
  ||task.attempt_sha256!=intent.attempt_sha256||task.exact_request.content_sha256!=intent.request_sha256||task.admission_seal_sha256!=intent.seal_sha256
  ||task.worker.certificate_sha256!=transport.certificate_sha256||task.worker.enrollment_revision!=transport.enrollment_revision{return Ok(None)}
- if meta_protocol::source_task_model::require_selected_worker_attempt(&intent.canonical_attempt_body,&task,&plan,actual_execution.authority_epoch).is_err(){return Ok(None)}
- let Some(SourceCell::TaskPartition(partition))=s.source(source_publication_model::original_task_partition_key(g,&intent.execution,task.stage,task.partition).map_err(err)?)?else{return Ok(None)};
+ if meta_protocol::source::task::require_selected_worker_attempt(&intent.canonical_attempt_body,&task,&plan,actual_execution.authority_epoch).is_err(){return Ok(None)}
+ let Some(SourceCell::TaskPartition(partition))=s.source(published::original_task_partition_key(g,&intent.execution,task.stage,task.partition).map_err(err)?)?else{return Ok(None)};
  if partition.require_task(&task).is_err(){return Ok(None)}
  let Some(acl)=load_acl(&mut s,&lance.table.tenant,&p.principal)?else{return Ok(None)};let refs=acl.refs();let actual_acl=acl.view(&refs);
  let Some(coordinator_expires)=s.coordinator_owner_purpose(p.coordinator_certificate_sha256,p.coordinator_enrollment_revision,&p.owner,&p.owner_incarnation,source_route,now,CoordinatorPurpose::ExistingExecutionRead)?else{return Ok(None)};
  let Some(anchor)=s.original_execution_anchor(&p.execution,&p.owner,&p.owner_incarnation,p.fence)?else{return Ok(None)};
- let Some(SourceCell::Head(head))=s.source(source_publication_model::source_head_key(g,lance).map_err(err)?)?else{return Ok(None)};
+ let Some(SourceCell::Head(head))=s.source(published::source_head_key(g,lance).map_err(err)?)?else{return Ok(None)};
  let Some(CatalogCell::Current(catalog))=s.catalog(catalog::catalog_current_key(g,&lance.table.catalog).map_err(err)?)?else{return Ok(None)};
  let Some(subject)=load_subject(&mut s,p.execution.as_bytes())?else{return Ok(None)};
  let issuer=subject.current(source_route,now)?;

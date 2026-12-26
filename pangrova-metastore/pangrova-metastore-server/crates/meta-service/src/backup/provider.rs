@@ -3,8 +3,8 @@
 //! around every call; the endpoint is pinned operator configuration, not
 //! a URI supplied by a request.
 use std::{io,sync::Arc,time::Duration};
-use meta_protocol::{rpc as wire,command_model::InstantValue};
-use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
+use meta_protocol::{rpc as wire,command::InstantValue};
+use meta_raft::state_machine::{TrustedReadClock,read::deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use sha2::{Digest,Sha256};
 use tonic::{Request,transport::Channel};
@@ -295,7 +295,7 @@ fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_prot
  Ok((tokio_stream::wrappers::ReceiverStream::new(rx),producer))
 }
 
-mod coverage_extension;
+mod coverage;
 
-mod floor_preflight;
-use floor_preflight::require_default_protection;
+mod protection;
+use protection::require_default_protection;

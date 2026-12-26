@@ -2,13 +2,13 @@
 use super::hash;
 use crate::codec::{log, time};
 use meta_protocol::{
-    command_model::InstantValue,
-    group_provision_model::{
+    command::InstantValue,
+    group::provision::{
         GroupProvisionWitness, QualifiedGroupProvision, RootGroupOutcome, RootGroupReceipt,
         RootGroupReceiptBinding,
     },
     rpc as wire,
-    storage_model::PersistedLogId,
+    storage::PersistedLogId,
 };
 use std::io;
 
