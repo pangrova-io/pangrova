@@ -13,6 +13,8 @@ use super::super::OriginalSqlSessionRead;
 use meta_storage::Family;
 use sha2::{Digest,Sha256};
 use std::sync::{OnceLock,Weak};
+#[path="cold_receipt_native_qualification/coverage.rs"]
+mod coverage;
 type RootGroup=crate::node::RunningGroup;
 fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
 #[derive(Clone)]
@@ -201,7 +203,7 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  for action in [ArchiveAction::ReserveIndex{sequence,leaf:leaf.clone(),path:path.clone(),target:index_target},ArchiveAction::Start{sequence,kind:SlotKind::Index,absolute_deadline:shift(base,90)}]{let cmd=control(action);updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);}
  let next=transfer();let started=next.active.receipt().unwrap().index.as_ref().unwrap().start_log().unwrap();let claim_id=next.receipt_provider_claim_id(sequence,SlotKind::Index,started,&provider,limits.max_object_bytes).unwrap();
  let cmd=control(ArchiveAction::ProviderAdmit{sequence,kind:SlotKind::Index,start_log:started,provider:provider.clone(),claim_id});updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);
- let admitted=PersistedLogId::decode(&get(Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let claim=ProviderAdmission{start_log:started,admitted_log:admitted,provider,claim_id};
+ let admitted=PersistedLogId::decode(&get(Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let claim=ProviderAdmission{start_log:started,admitted_log:admitted,provider:provider.clone(),claim_id};
  for action in [ArchiveAction::Acknowledge{sequence,kind:SlotKind::Index,claim,original:index_object.clone()},ArchiveAction::Confirm{sequence,kind:SlotKind::Index,original:index_object.clone(),observed_sha256:sha(&page),retention:retention(&index_object)}]{let cmd=control(action);updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);}
  let cmd=control(ArchiveAction::Retire{sequence,leaf,path,index:index_object.clone()});assert!(matches!(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));
  assert!(db.read(Family::Auxiliary,&state_model::receipt_key(g,scope,b"cold-old").unwrap()).unwrap().is_none());
@@ -235,6 +237,7 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  assert!(matches!(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));
  assert!(db.read(Family::Auxiliary,&state_model::receipt_key(g,source_scope,&source_op).unwrap()).unwrap().is_none());
  let s_root_after=ArchiveRoot::decode(&db.read(Family::State,&s_root_key).unwrap().unwrap(),s_limits).unwrap().1;assert_eq!(s_root_after.count,1);
+ let coverage_db=db.clone();
  let actual_clock=Arc::new(ActualClock(Mutex::new(now().unwrap())));let controlled=Arc::new(ActualColdProvider{root:OnceLock::new(),placement:place.clone(),objects:vec![(receipt_object,raw),(index_object,page),(s_receipt_object,s_raw),(s_index_object,s_page)],permits:Arc::new(Semaphore::new(2)),reads:AtomicUsize::new(0),corrupt:AtomicBool::new(false),deny:AtomicBool::new(false),clock:actual_clock.clone(),rollback_at:AtomicUsize::new(usize::MAX)});
  let authority=FixturePeerAuthority{voters:Arc::new([(place.node_id,crate::peer::VerifiedPeer{placement:place.clone(),process_incarnation:b"fixture-node-inc".to_vec(),role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:0,node_id:1,index:0}})].into_iter().collect())};
  let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let running=make_node(place.clone(),db,sm,permits,nodes.clone(),blocked,authority,&entries,crypto,Arc::new(ActualColdAuthority(controlled.clone())),actual_clock.clone()).await;nodes.lock().unwrap().insert(place.node_id,running.clone());
@@ -300,5 +303,6 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  controlled.deny.store(false,Ordering::SeqCst);
  let absent_read=group.read_source_sql_session(source_route.clone(),OriginalSqlSessionRead::Open(SqlSessionOpenReadIntent{owner:source_owner.clone(),key_sha256:[33;32],lifetime_ms:1_000,properties:SqlProperties(vec![])}),None,issuer_cert,deadline(),actual_clock.clone()).await;
  assert!(absent_read.is_err(),"absent archived source operation stays unavailable, never absence");
+ Box::pin(coverage::qualify(&group,&coverage_db,&controlled,&f.root.actor,&provider,limits,base)).await;
  drop(group);drop(raft);running.shutdown().await.unwrap();nodes.lock().unwrap().clear();
 }
