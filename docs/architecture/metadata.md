@@ -531,6 +531,14 @@ in that queue leaves the reservation intact. START, single-use provider
 admission, ACK and VERIFY are durable Raft transitions. Only the admitted
 backup provider writes the physical object.
 
+For a retention extension, the Java provider verifies the current enrollment
+against the original admission before and after the storage SDK operation.
+A changed provider identity prevents a new write or a positive acknowledgement
+of an uncertain result. An independent reconciliation can use a newly enrolled
+read-only observer. It must present the original admission and the current
+owner's credentials. An ordinary backup manifest cannot establish authority
+to extend an archive object's retention.
+
 On restart, the supervisor selects the active or completed attempt from
 one linearizable read. It reads again after coverage maintenance, a claim
 or a slot transition. Each mutation still checks its own authority, deadline

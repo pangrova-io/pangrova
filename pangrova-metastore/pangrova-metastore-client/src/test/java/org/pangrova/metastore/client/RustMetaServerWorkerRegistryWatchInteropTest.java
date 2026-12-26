@@ -38,6 +38,10 @@ import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.MetaBackupObjectProvider;
 import org.pangrova.protocol.meta.v1.MetaBackupObjectRevision;
 import org.pangrova.protocol.meta.v1.MetaBackupObjectTarget;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmission;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.RenewWorker;
@@ -327,6 +331,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var rootAdmin = adminTwo.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class,
                     rootAdmin.readAdministrator(deadline(10), call(deadline(10))));
+
+            rejectBackupAsCoverage(providerPeer, providerLeaf,
+                    adminTwo.backupAuthority(rootRoute, PROVIDER_LOGICAL, PROVIDER_PROCESS), adminLeaf);
 
             var grantAfterRestart = assertInstanceOf(SnapshotSlot.class, rootAdmin.readGrantSlot(
                     rootRoute, rootTarget, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
@@ -780,6 +787,44 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 try { process.stopGracefully(); } catch (Exception ignored) { }
             }
         }
+    }
+
+    // A real original backup and its committed admission are not a coverage
+    // cursor. Both purposes must reach the live RPC and fail closed.
+    private static void rejectBackupAsCoverage(LiveMetaBackupProviderPeer peer, byte[] providerLeaf,
+            MetaBackupAuthorityClient administrator, byte[] adminLeaf) {
+        var verified = peer.verifiedManifest;
+        assertNotNull(verified);
+        var original = verified.getRequest();
+        var claim = original.getStarted().getClaim();
+        var admission = original.getAdmission();
+        assertEquals(ByteString.copyFrom(providerLeaf), admission.getProviderCertificateSha256());
+        assertEquals(ByteString.copyFrom(adminLeaf), claim.getOwner().getCertificateSha256());
+        var end = deadline(5);
+        var start = MetaCoverageExtensionStart.newBuilder().setScopeRoute(claim.getRoute())
+                .setExpectedProgressSha256(admission.getClaimId()).setSlotValue(1)
+                .setOriginal(original.getOriginal()).setOriginalOwner(claim.getOwner())
+                .setStartedAt(admission.getStartedAt()).setAbsoluteDeadline(at(end))
+                .setPriorObservedAt(verified.getObservedAt()).setPriorRequiredThrough(original.getRequiredThrough())
+                .setPriorRetainedThrough(verified.getRetainedThrough())
+                .setRequiredThrough(at(MetaWireCodec.decodeInstant(verified.getRetainedThrough()).plusSeconds(1)))
+                .build();
+        var preview = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                .setOriginalPeerCertificateSha256(claim.getOwner().getCertificateSha256())
+                .setPreviewStarted(start).build();
+        var reconcile = preview.toBuilder().setReconcileAdmitted(MetaCoverageExtensionReconcile.newBuilder()
+                .setOriginalStart(start).setCurrentOwner(claim.getOwner()).setAbsoluteDeadline(at(end))
+                .setOriginalAdmission(MetaCoverageExtensionAdmission.newBuilder().setProviderAdmission(admission)
+                        .setPriorProgressSha256(start.getExpectedProgressSha256()).setOriginalAbsoluteDeadline(at(end)))
+                .setExpectedCurrentProgressSha256(verified.getObservedContentSha256())).build();
+        for (var request : List.of(preview, reconcile)) {
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                    () -> peer.authority.readCoverage(request, admission.getProviderCertificateSha256(), call(end)))
+                    .getStatus().getCode());
+        }
+        assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                () -> administrator.readCoverage(reconcile, ByteString.copyFrom(adminLeaf), call(end)))
+                .getStatus().getCode());
     }
 
     private static MetaClient client(List<MetaClient> clients, TestTlsAuthority authority,

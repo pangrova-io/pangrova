@@ -20,6 +20,7 @@ import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation;
 import org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk;
 import org.pangrova.protocol.meta.v1.MetaReceiptAdmissionWitness;
 import org.pangrova.protocol.meta.v1.MetaBackupOperationAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.MetaBackupOwner;
 import org.pangrova.protocol.meta.v1.MetaBackupSlotClaim;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitResponse;
@@ -40,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 @Internal
 public final class MetaBackupAuthorityClient {
     private static final int MAX_FRAME = 32 * 1024;
+    private static final ByteString ZERO_DIGEST = ByteString.copyFrom(new byte[32]);
     public static final long MAX_CAPTURED_WITNESS_BYTES = 269_485_865L;
     private static final int WITNESS_CHUNK_BYTES = 64 * 1024;
     private static final MethodDescriptor<MetaBackupAuthorityRequest, MetaBackupAuthorityObservation> READ =
@@ -482,6 +484,7 @@ public final class MetaBackupAuthorityClient {
         var minimum = start.getStartedAt();
         Instant absolute;
         if (request.hasPreviewStarted()) {
+            requireCoverageCaller(start.getOriginalOwner(), request.getOriginalPeerCertificateSha256());
             absolute = instant(start.getAbsoluteDeadline());
         } else {
             var reconcile = request.getReconcileAdmitted();
@@ -489,6 +492,10 @@ public final class MetaBackupAuthorityClient {
             if (!reconcile.hasOriginalAdmission() || !reconcile.hasCurrentOwner() || !reconcile.hasAbsoluteDeadline()) {
                 throw new IllegalArgumentException("Incomplete current coverage reconciliation");
             }
+            // The current observer can succeed the original provider. Its owner, not
+            // the historical START owner, is the peer on this read-only request.
+            requireCoverageOwner(reconcile.getCurrentOwner());
+            requireCoverageCaller(reconcile.getCurrentOwner(), request.getOriginalPeerCertificateSha256());
             var admitted = reconcile.getOriginalAdmission();
             if (!admitted.hasProviderAdmission() || !admitted.hasOriginalAbsoluteDeadline()
                     || !admitted.getPriorProgressSha256().equals(start.getExpectedProgressSha256())
@@ -496,12 +503,18 @@ public final class MetaBackupAuthorityClient {
                     || !admitted.getProviderAdmission().getStartedAt().equals(start.getStartedAt())) {
                 throw new IllegalArgumentException("Original coverage admission differs from immutable START");
             }
-            minimum = admitted.getProviderAdmission().getAdmittedAt();
-            requireLog(minimum);
-            if (!MetaWireCodec.later(start.getStartedAt(), minimum)) {
-                throw new IllegalArgumentException("Invalid coverage admission log");
+            var original = admitted.getProviderAdmission();
+            minimum = original.getAdmittedAt();
+            MetaWireCodec.requireLog(minimum);
+            requireDigest(original.getClaimId());
+            requireDigest(original.getProviderCertificateSha256());
+            requireDigest(original.getProviderEnrollmentSha256());
+            requireDigest(original.getPermanentProcessSha256());
+            if (!MetaWireCodec.later(start.getStartedAt(), minimum)
+                    || !enrolledAt(original.getProviderEnrollmentRevision(), minimum)) {
+                throw new IllegalArgumentException("Invalid original coverage admission");
             }
-            absolute = instant(reconcile.getAbsoluteDeadline());
+            absolute = coverageInstant(reconcile.getAbsoluteDeadline());
         }
         deadline.limit(absolute);
         var response = MetaClient.unary(channel, COVERAGE_READ, request, MAX_FRAME, deadline);
@@ -516,7 +529,7 @@ public final class MetaBackupAuthorityClient {
             if (!response.hasPreviewStarted()) throw invalid("Missing exact coverage preview");
             var preview = response.getPreviewStarted();
             if (!preview.getProviderCertificateSha256().equals(providerLeaf)
-                    || !preview.hasProviderEnrollmentRevision() || preview.getProviderEnrollmentRevision() == 0) {
+                    || !enrolledAt(preview.getProviderEnrollmentRevision(), response.getObservedApplied())) {
                 throw invalid("Coverage preview current provider enrollment differs");
             }
             requireDigest(preview.getClaimId());
@@ -526,7 +539,7 @@ public final class MetaBackupAuthorityClient {
             if (!response.hasCurrentReadOnlyObserver()) throw invalid("Missing exact coverage read-only observer");
             var observer = response.getCurrentReadOnlyObserver();
             if (!observer.getCertificateSha256().equals(providerLeaf)
-                    || !observer.hasEnrollmentRevision() || observer.getEnrollmentRevision() == 0) {
+                    || !enrolledAt(observer.getEnrollmentRevision(), response.getObservedApplied())) {
                 throw invalid("Coverage read-only observer current provider enrollment differs");
             }
             requireDigest(observer.getEnrollmentSha256());
@@ -545,6 +558,7 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         var start = request.getOriginalStart();
         requireCoverageStart(start);
+        requireCoverageCaller(start.getOriginalOwner(), request.getOriginalPeerCertificateSha256());
         if (!previewObservation.hasPreviewStarted() || !previewObservation.hasRequest()
                 || !previewObservation.getRequest().hasPreviewStarted()
                 || !previewObservation.getRequest().getPreviewStarted().equals(start)
@@ -594,6 +608,33 @@ public final class MetaBackupAuthorityClient {
         return response;
     }
 
+    private static boolean enrolledAt(long revision, RaftLogId cut) {
+        return revision != 0 && Long.compareUnsigned(revision, cut.getIndex()) <= 0;
+    }
+
+    private static void requireCoverageOwner(MetaBackupOwner owner) {
+        if (!AnchorIdentity.ROOT_RECOVERY_EXECUTION.equals(owner.getExecutionId()) || owner.getFencingToken() <= 0) {
+            throw new IllegalArgumentException("Missing exact root recovery owner");
+        }
+        AnchorIdentity.requireProcess(owner.getOwnerId(), owner.getOwnerIncarnation());
+        requireDigest(owner.getCertificateSha256());
+        requireDigest(owner.getScopedRoleSha256());
+    }
+
+    private static void requireCoverageCaller(MetaBackupOwner owner, ByteString caller) {
+        if (!owner.getCertificateSha256().equals(caller)) {
+            throw new IllegalArgumentException("Coverage owner differs from original peer");
+        }
+    }
+
+    private static Instant coverageInstant(AnchorInstant value) {
+        Instant time = instant(value);
+        if (time.getNano() % 1_000 != 0) {
+            throw new IllegalArgumentException("Coverage instant exceeds microsecond precision");
+        }
+        return time;
+    }
+
     private void requireCoverageStart(MetaCoverageExtensionStart start) {
         requireCoverageScope(start.getScopeRoute());
         requireDigest(start.getExpectedProgressSha256());
@@ -604,8 +645,14 @@ public final class MetaBackupAuthorityClient {
                 || start.getSlotValue() != 1 && start.getSlotValue() != 2) {
             throw new IllegalArgumentException("Incomplete original coverage START");
         }
-        if (instant(start.getPriorRetainedThrough()).isBefore(instant(start.getPriorRequiredThrough()))
-                || !instant(start.getRequiredThrough()).isAfter(instant(start.getPriorRequiredThrough()))) {
+        requireCoverageOwner(start.getOriginalOwner());
+        Instant observed = coverageInstant(start.getPriorObservedAt());
+        Instant prior = instant(start.getPriorRequiredThrough());
+        Instant retained = instant(start.getPriorRetainedThrough());
+        Instant required = coverageInstant(start.getRequiredThrough());
+        Instant deadline = coverageInstant(start.getAbsoluteDeadline());
+        if (!observed.isBefore(prior) || !observed.isBefore(deadline)
+                || retained.isBefore(prior) || retained.isBefore(deadline) || !required.isAfter(retained)) {
             throw new IllegalArgumentException("Invalid prior or next coverage retention horizon");
         }
     }
@@ -635,7 +682,9 @@ public final class MetaBackupAuthorityClient {
     }
 
     private static void requireDigest(ByteString value) {
-        if (value.size() != 32) throw new IllegalArgumentException("Invalid exact authority digest");
+        if (value.size() != 32 || value.equals(ZERO_DIGEST)) {
+            throw new IllegalArgumentException("Invalid exact authority digest");
+        }
     }
 
     private static void requireLog(RaftLogId value) {

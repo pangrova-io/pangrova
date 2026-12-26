@@ -19,6 +19,8 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetaBackupAuthorityClient;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
@@ -65,6 +67,7 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -189,7 +192,8 @@ class MetaBackupProviderServiceTest {
                  var meta = new MetaClient(new MetaClientConfig("localhost", rootServer.getPort(), new byte[]{1},
                          new byte[]{2}, ca.root(), provider.certificateChain(), provider.privateKey(),
                          HexFormat.of().formatHex(fingerprint(root.certificateChain()).toByteArray())))) {
-                var service = new MetaBackupProviderService(sdk, capturedRoutes, meta.backupAuthority(ROUTE, "provider-id", process.identity()), providerLeaf,
+                var authority = meta.backupAuthority(ROUTE, "provider-id", process.identity());
+                var service = new MetaBackupProviderService(sdk, capturedRoutes, authority, providerLeaf,
                         Files.createDirectory(dir.resolve("stage")), Duration.ofSeconds(20), 2, 3 * 1024 * 1024,
                         4_227_072, workers, cancellation);
                 var listener = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
@@ -342,8 +346,10 @@ class MetaBackupProviderServiceTest {
                             archiveData);
                     verifyCurrentCoverageWitness(blocking, recovery, rootFixture, storage,
                             read.toBuilder().setOriginal(archiveOriginal).build(), verify.getCurrentOwner());
-                    verifyCoverageExtension(blocking, recovery, rootFixture, storage, original, archiveOriginal,
-                            start.getClaim().getOwner(), verify.getCurrentOwner(), horizon.plusSeconds(90));
+                    var reconciliation = verifyCoverageExtension(blocking, recovery, rootFixture, storage,
+                            original, archiveOriginal, start.getClaim().getOwner(), verify.getCurrentOwner(),
+                            horizon.plusSeconds(90), authority);
+                    verifySuccessorObserver(ca, root, rootServer.getPort(), rootFixture, reconciliation);
                     assertEquals(2, storage.objectCount());
                     rootFixture.loseAdmission = false;
                     verifyOrdinaryArchives(channel, blocking, recovery, rootFixture, storage, location, archiveLocation,
@@ -921,11 +927,15 @@ class MetaBackupProviderServiceTest {
         assertEquals(payloads, storage.payloadReadCount());
     }
 
-    private static void verifyCoverageExtension(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub originalCaller,
+    private static MetaCoverageExtensionReconcile verifyCoverageExtension(
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub originalCaller,
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery, RootFixture root,
             StorageFixture storage, MetaBackupObjectRevision primary, MetaBackupObjectRevision scoped,
-            org.pangrova.protocol.meta.v1.MetaBackupOwner originalOwner,
-            org.pangrova.protocol.meta.v1.MetaBackupOwner successor, Instant priorRetained) throws Exception {
+            MetaBackupOwner originalOwner, MetaBackupOwner successor, Instant priorRetained,
+            MetaBackupAuthorityClient authority) throws Exception {
+        String execution = "system/root-recovery/v1";
+        originalOwner = originalOwner.toBuilder().setExecutionId(execution).build();
+        successor = successor.toBuilder().setExecutionId(execution).build();
         var first = coverageStart(scoped, originalOwner, priorRetained, priorRetained.plusSeconds(120), 21);
         root.coverageStart = first;
         int before = storage.requestCount();
@@ -936,6 +946,14 @@ class MetaBackupProviderServiceTest {
                 () -> recovery.extendExactCoverageRetention(first)).getStatus().getCode());
         assertEquals(before, storage.requestCount());
         assertEquals(0, root.coverageAdmitted.size());
+        var foreign = MetaCoverageExtensionAuthorityRequest.newBuilder().setPreviewStarted(first)
+                .setOriginalPeerCertificateSha256(root.successor).build();
+        int beforeReads = root.coverageReads;
+        assertThrows(IllegalArgumentException.class, () -> authority.readCoverage(foreign, root.provider, budget()));
+        var late = first.toBuilder().setAbsoluteDeadline(first.getRequiredThrough()).build();
+        var invalid = foreign.toBuilder().setPreviewStarted(late).setOriginalPeerCertificateSha256(root.caller).build();
+        assertThrows(IllegalArgumentException.class, () -> authority.readCoverage(invalid, root.provider, budget()));
+        assertEquals(beforeReads, root.coverageReads);
         var ack = originalCaller.extendExactCoverageRetention(first);
         assertEquals(first, ack.getOriginalStart());
         assertEquals(scoped, ack.getReadback().getOriginal());
@@ -963,13 +981,73 @@ class MetaBackupProviderServiceTest {
         var reconcile = MetaCoverageExtensionReconcile.newBuilder().setOriginalStart(third)
                 .setOriginalAdmission(admitted.getAdmission())
                 .setExpectedCurrentProgressSha256(admitted.getAdmittedProgressSha256())
-                .setCurrentOwner(successor).setAbsoluteDeadline(at(Instant.now().plusSeconds(15))).build();
+                .setCurrentOwner(successor).setAbsoluteDeadline(coverageDeadline()).build();
         assertThrows(io.grpc.StatusRuntimeException.class, () -> originalCaller.reconcileExactCoverageRetention(reconcile));
         var reconciled = recovery.reconcileExactCoverageRetention(reconcile);
         assertEquals(scoped, reconciled.getReadback().getOriginal());
         assertEquals(scoped.getTarget().getContentSha256(), reconciled.getReadback().getObservedContentSha256());
         assertEquals(2, storage.retentionPuts());
         assertEquals(2, storage.objectCount());
+
+        var proof = MetaCoverageExtensionAuthorityRequest.newBuilder().setReconcileAdmitted(reconcile)
+                .setOriginalPeerCertificateSha256(root.successor).build();
+        var stale = proof.toBuilder().setOriginalPeerCertificateSha256(root.caller).build();
+        var admission = reconcile.getOriginalAdmission();
+        var malformed = proof.toBuilder().setReconcileAdmitted(reconcile.toBuilder()
+                .setOriginalAdmission(admission.toBuilder().setProviderAdmission(
+                        admission.getProviderAdmission().toBuilder().clearPermanentProcessSha256()))).build();
+        int calls = root.coverageReads;
+        assertThrows(IllegalArgumentException.class, () -> authority.readCoverage(stale, root.provider, budget()));
+        assertThrows(IllegalArgumentException.class, () -> authority.readCoverage(malformed, root.provider, budget()));
+        assertEquals(calls, root.coverageReads);
+
+        // The observer is a valid read identity, but replacing it before or
+        // after the SDK call cannot authorize a new write or acknowledge one.
+        for (int changeAt : List.of(1, 2)) {
+            var next = coverageStart(scoped, originalOwner, priorRetained.plusSeconds(360),
+                    priorRetained.plusSeconds(480), 50 + changeAt * 10L);
+            root.coverageStart = next;
+            root.changeObserverAt = changeAt;
+            root.observations = 0;
+            int requests = storage.requestCount();
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> originalCaller.extendExactCoverageRetention(next)).getStatus().getCode());
+            assertEquals(changeAt, root.observations);
+            assertEquals(changeAt == 1 ? 2 : 3, storage.retentionPuts());
+            if (changeAt == 1) assertEquals(requests, storage.requestCount());
+            assertThrows(io.grpc.StatusRuntimeException.class, () -> originalCaller.extendExactCoverageRetention(next));
+            assertEquals(changeAt == 1 ? 2 : 3, storage.retentionPuts());
+        }
+        root.changeObserverAt = 0;
+        return reconcile;
+    }
+
+    private static MetaCallDeadline budget() {
+        return MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10)), Duration.ofSeconds(10));
+    }
+
+    private static void verifySuccessorObserver(TestTlsAuthority ca, TestTlsAuthority.Identity server, int port,
+            RootFixture root, MetaCoverageExtensionReconcile reconcile) throws Exception {
+        var replacement = ca.issue("replacement-provider", "localhost", false);
+        root.replacement = fingerprint(replacement.certificateChain());
+        try (var meta = new MetaClient(new MetaClientConfig("localhost", port, new byte[]{1}, new byte[]{2},
+                ca.root(), replacement.certificateChain(), replacement.privateKey(),
+                HexFormat.of().formatHex(fingerprint(server.certificateChain()).toByteArray())))) {
+            var authority = meta.backupAuthority(ROUTE, "provider-id", root.replacementProcess);
+            var read = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(root.successor)
+                    .setReconcileAdmitted(reconcile.toBuilder().setAbsoluteDeadline(coverageDeadline())).build();
+            var observed = authority.readCoverage(read, root.replacement, budget());
+            assertEquals(root.replacement, observed.getCurrentReadOnlyObserver().getCertificateSha256());
+            assertEquals(root.provider, observed.getRequest().getReconcileAdmitted().getOriginalAdmission()
+                    .getProviderAdmission().getProviderCertificateSha256());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> authority.readCoverage(read, root.provider, budget())).getStatus().getCode());
+        }
+    }
+
+    private static AnchorInstant coverageDeadline() {
+        return at(Instant.now().plusSeconds(15).truncatedTo(ChronoUnit.MICROS));
     }
 
     private static MetaCoverageExtensionStart coverageStart(MetaBackupObjectRevision original,
@@ -978,7 +1056,8 @@ class MetaBackupProviderServiceTest {
                         .setScopeId(ByteString.copyFromUtf8("system/test-coverage/v1")))
                 .setExpectedProgressSha256(digest(java.nio.ByteBuffer.allocate(8).putLong(index).array()))
                 .setSlotValue(1).setOriginal(original).setOriginalOwner(owner).setStartedAt(log(index))
-                .setAbsoluteDeadline(at(Instant.now().plusSeconds(15))).setPriorObservedAt(at(Instant.now().minusSeconds(1)))
+                .setAbsoluteDeadline(coverageDeadline())
+                .setPriorObservedAt(at(Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS)))
                 .setPriorRequiredThrough(at(prior)).setPriorRetainedThrough(at(prior)).setRequiredThrough(at(required))
                 .build();
     }
@@ -1126,6 +1205,11 @@ class MetaBackupProviderServiceTest {
         final String process;
         volatile MetaCoverageExtensionStart coverageStart;
         volatile boolean loseCoverageAdmission;
+        volatile int coverageReads;
+        volatile int observations;
+        volatile int changeObserverAt;
+        volatile ByteString replacement;
+        final String replacementProcess = java.util.UUID.randomUUID().toString();
         final Map<ByteString, MetaCoverageExtensionAdmitResponse> coverageAdmitted = new java.util.concurrent.ConcurrentHashMap<>();
 
         RootFixture(ByteString provider, ByteString caller, ByteString successor, String process) {
@@ -1295,12 +1379,16 @@ class MetaBackupProviderServiceTest {
 
         @Override public synchronized void readCurrentCoverageExtension(MetaCoverageExtensionAuthorityRequest request,
                 StreamObserver<MetaCoverageExtensionAuthorityObservation> out) {
-            if (!MetaBackupPeer.originalLeaf().equals(provider)) {
+            coverageReads++;
+            var leaf = MetaBackupPeer.originalLeaf();
+            boolean successorProvider = leaf.equals(replacement) && request.hasReconcileAdmitted();
+            if (!leaf.equals(provider) && !successorProvider) {
                 out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                 return;
             }
             var response = MetaCoverageExtensionAuthorityObservation.newBuilder().setRequest(request)
-                    .setProviderLogicalId("provider-id").setProviderProcessIncarnation(process);
+                    .setProviderLogicalId("provider-id")
+                    .setProviderProcessIncarnation(successorProvider ? replacementProcess : process);
             if (request.hasPreviewStarted()) {
                 var start = request.getPreviewStarted();
                 if (!start.equals(coverageStart) || coverageAdmitted.containsKey(start.getExpectedProgressSha256())
@@ -1320,11 +1408,13 @@ class MetaBackupProviderServiceTest {
                     out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                     return;
                 }
+                boolean changed = ++observations == changeObserverAt || successorProvider;
                 response.setObservedApplied(log(start.getStartedAt().getIndex() + 3))
                         .setExpiresAt(reconcile.getAbsoluteDeadline())
                         .setCurrentReadOnlyObserver(MetaCoverageExtensionObserver.newBuilder()
-                                .setCertificateSha256(provider).setEnrollmentRevision(3)
-                                .setEnrollmentSha256(digest(new byte[]{7})).setPermanentProcessSha256(digest(new byte[]{8})));
+                                .setCertificateSha256(leaf).setEnrollmentRevision(changed ? 4 : 3)
+                                .setEnrollmentSha256(digest(changed ? new byte[]{9} : new byte[]{7}))
+                                .setPermanentProcessSha256(digest(changed ? new byte[]{10} : new byte[]{8})));
             }
             out.onNext(response.build());
             out.onCompleted();

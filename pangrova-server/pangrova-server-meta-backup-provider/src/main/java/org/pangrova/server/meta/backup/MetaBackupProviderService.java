@@ -450,16 +450,30 @@ final class MetaBackupProviderService {
                     .setCurrentOwner(start.getOriginalOwner()).setAbsoluteDeadline(start.getAbsoluteDeadline()).build();
             var current = MetaCoverageExtensionAuthorityRequest.newBuilder()
                     .setOriginalPeerCertificateSha256(leaf).setReconcileAdmitted(reconcile).build();
-            authority.readCoverage(current, providerLeaf, deadline);
+            requireAdmittedProvider(current, deadline);
             var verified = selected.extend(original, hex(start.getOriginal().getTarget().getContentSha256()),
                     instant(start.getPriorRetainedThrough()), instant(start.getRequiredThrough()), deadline);
-            authority.readCoverage(current, providerLeaf, deadline);
+            requireAdmittedProvider(current, deadline);
             deadline.requireLive();
             out.onNext(MetaCoverageExtensionAck.newBuilder().setOriginalStart(start)
                     .setAdmission(admitted.getAdmission())
                     .setAdmittedProgressSha256(admitted.getAdmittedProgressSha256())
                     .setReadback(coverageReadback(start, verified)).build());
         });
+    }
+
+    // Only the known admission can authorize this one extension. A successor
+    // can independently reconcile an earlier admission, never use it to write.
+    private void requireAdmittedProvider(MetaCoverageExtensionAuthorityRequest current, MetaCallDeadline deadline) {
+        var original = current.getReconcileAdmitted().getOriginalAdmission().getProviderAdmission();
+        var observed = authority.readCoverage(current, providerLeaf, deadline).getCurrentReadOnlyObserver();
+        if (!observed.getCertificateSha256().equals(original.getProviderCertificateSha256())
+                || observed.getEnrollmentRevision() != original.getProviderEnrollmentRevision()
+                || !observed.getEnrollmentSha256().equals(original.getProviderEnrollmentSha256())
+                || !observed.getPermanentProcessSha256().equals(original.getPermanentProcessSha256())) {
+            throw Status.PERMISSION_DENIED.withDescription("Coverage provider no longer owns the original admission")
+                    .asRuntimeException();
+        }
     }
 
     private void reconcileCoverage(MetaCoverageExtensionReconcile request,

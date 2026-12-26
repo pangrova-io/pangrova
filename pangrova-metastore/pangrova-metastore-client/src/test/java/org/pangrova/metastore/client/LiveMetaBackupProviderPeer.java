@@ -29,6 +29,7 @@ import org.pangrova.protocol.meta.v1.MetaBackupPutHeader;
 import org.pangrova.protocol.meta.v1.MetaBackupReadClaim;
 import org.pangrova.protocol.meta.v1.MetaBackupReadEnd;
 import org.pangrova.protocol.meta.v1.MetaBackupReadFrame;
+import org.pangrova.protocol.meta.v1.MetaBackupSlot;
 import org.pangrova.protocol.meta.v1.MetaBackupVerifyRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupVerifyResponse;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -64,6 +65,8 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
     private final InitialRecoveryTrace trace = new InitialRecoveryTrace();
     private final Server server;
     private final MetaClient metaClient;
+    final MetaBackupAuthorityClient authority;
+    volatile MetaBackupVerifyResponse verifiedManifest;
     private final Map<String, Stored> objects = new ConcurrentHashMap<>();
 
     LiveMetaBackupProviderPeer(PathContext tls, MetaRoute rootRoute, TestTlsAuthority.Identity provider,
@@ -71,7 +74,7 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
             throws Exception {
         metaClient = new MetaClient(new MetaClientConfig("localhost", tls.userPort(), tls.cluster(), tls.group(),
                 tls.ca(), provider.certificateChain(), provider.privateKey(), tls.userLeafHex()));
-        MetaBackupAuthorityClient authority = metaClient.backupAuthority(rootRoute, logicalId, processIncarnation);
+        authority = metaClient.backupAuthority(rootRoute, logicalId, processIncarnation);
         var service = new MetaBackupProviderServiceGrpc.MetaBackupProviderServiceImplBase() {
             @Override public void preflightBackupTarget(MetaBackupPreflightRequest request,
                     StreamObserver<MetaBackupPreflightResponse> out) {
@@ -189,9 +192,13 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                     if (observation.getRequest().getSerializedSize() == 0) {
                         throw Status.INTERNAL.withDescription("missing authority observation").asRuntimeException();
                     }
-                    out.onNext(MetaBackupVerifyResponse.newBuilder().setRequest(request)
+                    var response = MetaBackupVerifyResponse.newBuilder().setRequest(request)
                             .setObservedContentSha256(ByteString.copyFrom(stored.sha256()))
-                            .setObservedAt(at(now)).setRetainedThrough(at(retained)).build());
+                            .setObservedAt(at(now)).setRetainedThrough(at(retained)).build();
+                    if (request.getStarted().getClaim().getSlot() == MetaBackupSlot.META_BACKUP_SLOT_MANIFEST) {
+                        verifiedManifest = response;
+                    }
+                    out.onNext(response);
                     out.onCompleted();
                 });
             }
