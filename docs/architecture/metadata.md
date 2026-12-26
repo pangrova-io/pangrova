@@ -275,6 +275,12 @@ A window covers between one and 64 slots. Completion requires exactly the
 declared slots. Empty windows, excess coverage bits and out-of-range widths
 cannot signal completion. Each slot retains at most four attempts. Replacing
 an attempt does not release its credits until the original work is drained.
+For a new transition, the execution anchor, its owner index and the issued
+token high-water mark must still match the selected values at commit.
+An operation cannot precede the anchor acquisition time. A known receipt
+remains replayable under its own conditions after the anchor expires.
+Draining an expired attempt still requires its original custody evidence.
+
 The Rust contract groups identity, coverage, attempt history, persisted rows
 and command validation by responsibility. The client supplies the execution
 intent. MetaServer checks the owner, budget, transition and replay conditions
