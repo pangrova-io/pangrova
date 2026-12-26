@@ -90,7 +90,7 @@ MANDATORY=(
     "catalog_baseline_service::capture_memory_tests::cancellation_does_not_release_actual_blocking_capture_capacity",
     "peer::directory::tests::actual_remote_directory_reply_full_identity_and_monotonic_cut",
     "execution::owner::bulk_wire_tests::original_canonical_bulk_always_has_bounded_real_mutate_and_resolve_reply",
-    "source_authority_service::transport_tests::source_self_actor_ordinary_limit_precedes_generated_handler",
+    "source::transport::tests::source_self_actor_ordinary_limit_precedes_generated_handler",
     "store_adapter::continuous_retention_qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen",
     "witness_spool::tests::captured_witness_spool_exact_order_sha_quota_and_cleanup",
     "witness_spool::tests::captured_path_prefix_keeps_original_bytes_and_quota_without_copy",

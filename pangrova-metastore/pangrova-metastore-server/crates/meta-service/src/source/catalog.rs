@@ -1,0 +1,240 @@
+//! Catalog config transfer and managed Iceberg observations.
+use super::codec::{decode, failure};
+use super::transport::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
+use super::SourceAuthorityService;
+use crate::codec::{invalid, required, route, time, wire_route, wire_time};
+use meta_protocol::rpc as wire;
+use meta_raft::state_machine::read_deadline::ReadDeadline;
+use meta_raft::state_machine::ReadFailure;
+use tonic::{Response, Status};
+
+pub(super) async fn read_config_transfer(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadCatalogConfigTransferRequest,
+) -> Result<Response<wire::ReadCatalogConfigTransferResponse>, Status> {
+    use meta_protocol::{
+        source_catalog_model::CatalogConfigReadPurpose as P,
+        source_input_frame::FrameTransferPhase as F,
+    };
+    use wire::read_catalog_config_transfer_response::Result as R;
+
+    let w = request;
+    let absolute = time(required(
+        w.status_deadline,
+        "independent catalog transfer status deadline",
+    )?)?;
+    let purpose = match w.purpose {
+        1 => P::LiveOriginalDdl,
+        2 => P::OriginalStartedCustody,
+        _ => return Err(invalid("explicit original transfer read purpose")),
+    };
+    let purpose_wire = w.purpose;
+    let original = decode(required(
+        w.original,
+        "exact original catalog Reserve or Start",
+    )?)?;
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_catalog_config_transfer(original, purpose, certificate, d, service.clock.clone())
+            .await?;
+        let transfer = v.value;
+        let start = match &transfer.phase {
+            F::Reserved => None,
+            F::Started { start_sha256 }
+            | F::Acknowledged { start_sha256, .. }
+            | F::Verified { start_sha256, .. } => Some(start_sha256.to_vec()),
+        };
+        let verified = if matches!(&transfer.phase, F::Verified { .. }) {
+            Some(
+                transfer
+                    .descriptor()
+                    .and_then(|d| d.commitment())
+                    .map_err(|_| ReadFailure::Unavailable)?
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
+        Ok(R::Observation(wire::CatalogConfigTransferObservation {
+            route: Some(wire_route(v.route)),
+            applied: Some(crate::codec::wire_log(v.applied)),
+            observed_at: Some(wire_time(v.observed)),
+            cell_revision: Some(v.revision),
+            purpose: purpose_wire,
+            phase: Some(transfer.phase.number().into()),
+            transfer_sha256: transfer
+                .commitment()
+                .map_err(|_| ReadFailure::Unavailable)?
+                .to_vec(),
+            canonical_immutable_target: transfer
+                .canonical_target_bytes()
+                .map_err(|_| ReadFailure::Unavailable)?,
+            original_start_sha256: start,
+            canonical_acknowledged_ref: transfer
+                .canonical_acknowledged_ref_bytes()
+                .map_err(|_| ReadFailure::Unavailable)?,
+            verified_descriptor_sha256: verified,
+            provider_policy_sha256: transfer.provider_policy_sha256.to_vec(),
+            provider_acceptance_sha256: transfer.provider_acceptance_sha256.to_vec(),
+            original_start_certificate_sha256: transfer
+                .start_actor
+                .as_ref()
+                .map(|a| a.certificate_sha256.to_vec()),
+            original_start_enrollment_revision: transfer
+                .start_actor
+                .as_ref()
+                .map(|a| a.enrollment_revision),
+        }))
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadCatalogConfigTransferResponse {
+        result: Some(result),
+    }))
+}
+
+pub(super) async fn read_managed_iceberg(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadManagedIcebergCatalogRequest,
+) -> Result<Response<wire::ReadManagedIcebergCatalogResponse>, Status> {
+    use meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery as Q;
+    use wire::read_managed_iceberg_catalog_request::Query;
+    use wire::read_managed_iceberg_catalog_response::Result as R;
+
+    let w = request;
+    let absolute = time(required(
+        w.absolute_deadline,
+        "exact managed Iceberg read deadline",
+    )?)?;
+    let target = route(required(w.route, "exact source route")?)?;
+    let identifier = meta_protocol::managed_iceberg_catalog::MAX_IDENTIFIER_BYTES;
+    if w.tenant.is_empty()
+        || w.tenant.len() > identifier
+        || w.tenant.contains('\0')
+        || w.principal.is_empty()
+        || w.principal.len() > identifier
+        || w.principal.contains('\0')
+        || w.catalog.is_empty()
+        || w.catalog.len() > identifier
+        || w.catalog.contains('\0')
+    {
+        return Err(invalid(
+            "exact managed Iceberg catalog tenant/principal identity",
+        ));
+    }
+    let query = match required(w.query, "exact managed Iceberg read query")? {
+        Query::ListNamespaces(_) => Q::ListNamespaces,
+        Query::Namespace(v) => {
+            if v.namespace.is_empty()
+                || v.namespace.len() > identifier
+                || v.namespace.contains('\0')
+            {
+                return Err(invalid("managed Iceberg namespace identity"));
+            }
+            Q::Namespace {
+                namespace: v.namespace,
+            }
+        }
+        Query::ListTables(v) => {
+            if v.namespace.is_empty()
+                || v.namespace.len() > identifier
+                || v.namespace.contains('\0')
+            {
+                return Err(invalid("managed Iceberg namespace identity"));
+            }
+            Q::ListTables {
+                namespace: v.namespace,
+            }
+        }
+        Query::Table(v) => {
+            if v.namespace.is_empty()
+                || v.namespace.len() > identifier
+                || v.namespace.contains('\0')
+                || v.table.is_empty()
+                || v.table.len() > identifier
+                || v.table.contains('\0')
+            {
+                return Err(invalid("managed Iceberg table identity"));
+            }
+            Q::Table {
+                namespace: v.namespace,
+                table: v.table,
+            }
+        }
+    };
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_managed_iceberg_catalog(
+                target,
+                w.tenant,
+                w.principal,
+                w.catalog,
+                query,
+                certificate,
+                d,
+                service.clock.clone(),
+            )
+            .await?;
+        let value = &v.value;
+        let namespaces = value
+            .namespaces
+            .iter()
+            .map(|n| wire::ManagedIcebergNamespaceObservation {
+                namespace: n.namespace.clone(),
+                properties: n
+                    .properties
+                    .iter()
+                    .map(|(key, value)| wire::ManagedIcebergProperty {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                revision: n.revision,
+            })
+            .collect();
+        let tables = value
+            .tables
+            .iter()
+            .map(|t| wire::ManagedIcebergTableObservation {
+                namespace: t.namespace.clone(),
+                table: t.table.clone(),
+                table_uuid: t.table_uuid.to_vec(),
+                location: t.location.clone(),
+                metadata_location: t.metadata_location.clone(),
+                previous_metadata_location: t.previous_metadata_location.clone(),
+                format_version: u32::from(t.format_version),
+                head_revision: t.head_revision,
+            })
+            .collect();
+        let response = wire::ReadManagedIcebergCatalogResponse {
+            result: Some(R::Observation(wire::ManagedIcebergCatalogObservation {
+                route: Some(wire_route(v.route)),
+                applied: Some(crate::codec::wire_log(v.applied)),
+                observed_at: Some(wire_time(v.observed)),
+                observation_expires_at: Some(wire_time(v.expires_at)),
+                catalog: value.catalog.clone(),
+                catalog_incarnation: value.catalog_incarnation.clone(),
+                catalog_revision: value.catalog_revision,
+                present: value.present,
+                namespaces,
+                tables,
+            })),
+        };
+        if prost::Message::encoded_len(&response) > MAX_MANAGED_ICEBERG_RESPONSE_BYTES {
+            return Err(ReadFailure::Unavailable);
+        }
+        v.publication.check(service.clock.as_ref())?;
+        Ok::<_, ReadFailure>(response)
+    }
+    .await
+    .unwrap_or_else(|e| wire::ReadManagedIcebergCatalogResponse {
+        result: Some(R::Unavailable(failure(e))),
+    });
+    Ok(Response::new(result))
+}

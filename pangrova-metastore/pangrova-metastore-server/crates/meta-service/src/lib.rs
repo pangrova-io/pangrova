@@ -11,8 +11,7 @@ pub mod root_backup_supervisor;
 
 pub mod registry;
 pub mod group;
-pub mod source_bootstrap_service;
-pub mod source_authority_service;
+pub mod source;
 pub mod query_journal;
 
 pub mod directory_route_service;

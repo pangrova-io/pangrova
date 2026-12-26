@@ -544,6 +544,13 @@ selected source route, the authenticated session tenant and principal, an
 optional target `SELECT`/`SHOW_SCHEMAS`/`SHOW_TABLES`/`SHOW_COLUMNS` check and
 an optional expected authorization revision.
 
+The source service assigns method-specific request and reply limits before
+decoding. Its ten authority methods authenticate the peer and hold a shared
+admission permit through response construction. SQL sessions, file registry
+reads, ACL checks, catalog observations and task registration each keep
+their own validation rules. The bootstrap service has a separate admission
+pool for provisioning and large import pages.
+
 Catalog ACL, FILE ACL, FILE registry and managed Iceberg reads select the
 enrolled TLS process, current credential, fence and live Coordinator lease in
 the same Raft snapshot as the requested metadata. These reads require a Ready

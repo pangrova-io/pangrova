@@ -318,12 +318,12 @@ impl RunningHost {
                 .clone(),
             self.recovery_operation,
         )?;
-        let source = meta_service::source_authority_service::SourceAuthorityService::new(
+        let source = meta_service::source::SourceAuthorityService::new(
             root.clone(),
             clock.clone(),
             cfg.admission.source_requests,
         )?;
-        let bootstrap = meta_service::source_bootstrap_service::SourceBootstrapService::new(
+        let bootstrap = meta_service::source::SourceBootstrapService::new(
             root.clone(),
             clock.clone(),
             cfg.admission.source_bootstrap_requests,
