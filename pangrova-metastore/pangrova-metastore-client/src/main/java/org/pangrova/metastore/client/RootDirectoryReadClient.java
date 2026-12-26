@@ -58,10 +58,10 @@ final class RootDirectoryReadClient {
             var wire = selected.getRoute();
             require(wire.getClusterIncarnation().equals(rootWire.getClusterIncarnation())
                     && wire.getScopeId().equals(scope), "Foreign current route cluster or scope");
-            RegistryReplyCodec.requireLog(selected.getRootApplied());
-            RegistryReplyCodec.requireLog(selected.getGroupMembership());
+            MetaWireCodec.requireLog(selected.getRootApplied());
+            MetaWireCodec.requireLog(selected.getGroupMembership());
             require(selected.getRootApplied().getIndex() != 0
-                    && RegistryReplyCodec.covers(selected.getGroupMembership(), selected.getRootApplied())
+                    && MetaWireCodec.covers(selected.getGroupMembership(), selected.getRootApplied())
                     && wire.hasDirectoryRevision() && wire.getDirectoryRevision() != 0
                     && Long.compareUnsigned(wire.getDirectoryRevision(), selected.getRootApplied().getIndex()) <= 0
                     && wire.hasOwnerEpoch() && wire.getOwnerEpoch() != 0

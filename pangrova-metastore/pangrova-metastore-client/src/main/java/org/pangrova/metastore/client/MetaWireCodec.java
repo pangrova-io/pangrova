@@ -12,6 +12,7 @@ import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 
 import java.io.ByteArrayInputStream;
@@ -50,6 +51,31 @@ public final class MetaWireCodec {
             throw new IllegalArgumentException("Invalid instant");
         }
         return Instant.ofEpochSecond(value.getEpochSecond(), value.getNano());
+    }
+
+    static void requireLog(RaftLogId id) {
+        if (!id.hasTerm() || !id.hasNodeId() || !id.hasIndex()) {
+            throw new IllegalArgumentException("Missing full applied log identity");
+        }
+    }
+
+    /** Same Raft group only. Equal indices must identify the very same entry. */
+    static boolean covers(RaftLogId previous, RaftLogId next) {
+        requireLog(previous);
+        requireLog(next);
+        return previous.equals(next) || later(previous, next);
+    }
+
+    static boolean later(RaftLogId previous, RaftLogId next) {
+        return advances(previous.getTerm(), previous.getNodeId(), previous.getIndex(),
+                next.getTerm(), next.getNodeId(), next.getIndex());
+    }
+
+    // PersistedLogId ordering also applies to the already validated Watch projection.
+    static boolean advances(long priorTerm, long priorNode, long priorIndex, long term, long node, long index) {
+        if (Long.compareUnsigned(index, priorIndex) <= 0) return false;
+        int epoch = Long.compareUnsigned(term, priorTerm);
+        return epoch > 0 || epoch == 0 && Long.compareUnsigned(node, priorNode) >= 0;
     }
 
     /** One bounded dispatch. The supplied descriptor enforces the method's response limit. */

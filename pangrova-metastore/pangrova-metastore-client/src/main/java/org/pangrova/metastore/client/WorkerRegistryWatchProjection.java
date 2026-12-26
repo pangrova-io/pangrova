@@ -432,11 +432,9 @@ public final class WorkerRegistryWatchProjection {
                 && cut.activation() == cursor.activation();
     }
     private static boolean later(LogId old, LogId next) {
-        if (Long.compareUnsigned(next.index(), old.index()) <= 0) return false;
-        int term = Long.compareUnsigned(next.term(), old.term());
-        return term > 0 || term == 0 && Long.compareUnsigned(next.node(), old.node()) >= 0;
+        return MetaWireCodec.advances(old.term(), old.node(), old.index(), next.term(), next.node(), next.index());
     }
-    private static boolean covers(LogId old, LogId next) { return old.equals(next) || later(old, next); }
+    static boolean covers(LogId old, LogId next) { return old.equals(next) || later(old, next); }
     private ClockSample sample(Instant wall) {
         Objects.requireNonNull(wall);
         long ticks = monotonicNanos.getAsLong();

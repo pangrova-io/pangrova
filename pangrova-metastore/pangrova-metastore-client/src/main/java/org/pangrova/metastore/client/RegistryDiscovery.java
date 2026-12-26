@@ -288,7 +288,7 @@ public final class RegistryDiscovery implements AutoCloseable {
             if (!cut.route().equals(view.cut().route())
                     || cut.generation() != view.cut().generation()
                     || cut.activation() != view.cut().activation()
-                    || !LogCoverage.covers(view.cut().applied(), cut.applied())
+                    || !WorkerRegistryWatchProjection.covers(view.cut().applied(), cut.applied())
                     || cut.observedAt().isBefore(view.cut().observedAt())
                     || !lease.fence().equals(current.lease().fence())
                     || lease.staticRevision() != current.lease().staticRevision()
@@ -434,15 +434,6 @@ public final class RegistryDiscovery implements AutoCloseable {
     private synchronized void leave() {
         active = null;
         busy.set(false);
-    }
-
-    private static final class LogCoverage {
-        static boolean covers(LogId old, LogId next) {
-            return old.equals(next) || Long.compareUnsigned(next.index(), old.index()) > 0
-                    && (Long.compareUnsigned(next.term(), old.term()) > 0
-                    || Long.compareUnsigned(next.term(), old.term()) == 0
-                    && Long.compareUnsigned(next.node(), old.node()) >= 0);
-        }
     }
 
     @Override

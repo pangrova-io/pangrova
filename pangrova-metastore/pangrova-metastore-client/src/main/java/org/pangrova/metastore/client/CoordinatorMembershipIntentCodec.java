@@ -145,7 +145,7 @@ final class CoordinatorMembershipIntentCodec {
                 "Different source catalog scope or route");
         WorkerRegistryIntentCodec.requireOpaque(route.getClusterIncarnation());
         WorkerRegistryIntentCodec.requireOpaque(route.getGroupId());
-        RegistryReplyCodec.requireLog(value.getApplied());
+        MetaWireCodec.requireLog(value.getApplied());
         require(Long.compareUnsigned(value.getRegistrationRevision(), value.getApplied().getIndex()) <= 0,
                 "Registration revision exceeds selected catalog state");
         nonzeroDigest(value.getRegistrationSha256());
@@ -153,7 +153,7 @@ final class CoordinatorMembershipIntentCodec {
         if (value.hasNewest()) {
             var newest = value.getNewest();
             RegistryReplyCodec.requirePosition(newest);
-            require(newest.getSequence() > 0 && RegistryReplyCodec.covers(newest.getProducingLog(), value.getApplied()),
+            require(newest.getSequence() > 0 && MetaWireCodec.covers(newest.getProducingLog(), value.getApplied()),
                     "Catalog watermark exceeds selected applied log");
         }
     }
@@ -198,9 +198,9 @@ final class CoordinatorMembershipIntentCodec {
         long to = value.hasTo() ? value.getTo().getSequence() : 0;
         if (value.hasFrom()) {
             RegistryReplyCodec.requirePosition(value.getFrom());
-            require(RegistryReplyCodec.covers(value.getFrom().getProducingLog(), value.getApplied()),
+            require(MetaWireCodec.covers(value.getFrom().getProducingLog(), value.getApplied()),
                     "Future catalog cursor");
-            require(RegistryReplyCodec.covers(value.getFrom().getProducingLog(), value.getTo().getProducingLog())
+            require(MetaWireCodec.covers(value.getFrom().getProducingLog(), value.getTo().getProducingLog())
                     && (from == to ? value.getFrom().equals(value.getTo())
                     : Long.compareUnsigned(value.getFrom().getProducingLog().getIndex(),
                             value.getTo().getProducingLog().getIndex()) < 0), "Diverging catalog cursor");
@@ -239,7 +239,7 @@ final class CoordinatorMembershipIntentCodec {
     }
 
     private static void log(DataOutputStream out, RaftLogId id) throws IOException {
-        RegistryReplyCodec.requireLog(id);
+        MetaWireCodec.requireLog(id);
         out.writeLong(id.getTerm());
         out.writeLong(id.getNodeId());
         out.writeLong(id.getIndex());

@@ -91,8 +91,8 @@ final class CoordinatorCatalogInvalidationClient {
                 RegistryReplyCodec.requirePosition(next);
                 long expected = position == null ? 1 : Math.incrementExact(position.getSequence());
                 require(next.getSequence() == expected
-                        && RegistryReplyCodec.covers(next.getProducingLog(), cut.getApplied())
-                        && (position == null || RegistryReplyCodec.covers(
+                        && MetaWireCodec.covers(next.getProducingLog(), cut.getApplied())
+                        && (position == null || MetaWireCodec.covers(
                                 position.getProducingLog(), next.getProducingLog())
                                 && Long.compareUnsigned(next.getProducingLog().getIndex(),
                                         position.getProducingLog().getIndex()) > 0),

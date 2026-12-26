@@ -281,7 +281,7 @@ public final class ExecutionOwnerClient {
     }
 
     private void requireApplied(org.pangrova.protocol.meta.v1.RaftLogId log) {
-        RegistryReplyCodec.requireLog(log);
+        MetaWireCodec.requireLog(log);
         require(log.getIndex() != 0 && Long.compareUnsigned(log.getIndex(), route.directoryRevision()) >= 0,
                 "Missing or regressed actual persisted execution revision");
     }

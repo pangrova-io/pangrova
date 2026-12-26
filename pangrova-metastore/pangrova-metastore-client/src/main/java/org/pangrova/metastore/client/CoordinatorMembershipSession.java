@@ -178,12 +178,12 @@ public final class CoordinatorMembershipSession {
         var next = result.cut();
         if (!previousCut.getRoute().equals(next.getRoute()) || previousCut.getGeneration() != next.getGeneration()
                 || previousCut.getActivationVersion() != next.getActivationVersion()
-                || !RegistryReplyCodec.covers(previousCut.getApplied(), next.getApplied())) {
+                || !MetaWireCodec.covers(previousCut.getApplied(), next.getApplied())) {
             throw new IllegalStateException("Catalog activation changed; complete resync required");
         }
         for (var event : result.records()) {
             var producing = event.getPosition().getProducingLog();
-            if (!RegistryReplyCodec.covers(previousCut.getApplied(), producing)
+            if (!MetaWireCodec.covers(previousCut.getApplied(), producing)
                     || Long.compareUnsigned(producing.getIndex(), previousCut.getApplied().getIndex()) <= 0) {
                 throw new IllegalStateException("Catalog event was already inside the installed previous cut");
             }

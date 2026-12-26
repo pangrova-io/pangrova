@@ -53,6 +53,11 @@ retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
 A failed response after dispatch cannot establish that a mutation did not commit.
 
+Meta clients compare applied positions within one Raft group. Term, node
+ID and index must all be present. At an equal index the full log ID must
+match. At a higher index the term and node pair may not move backwards.
+All three fields use unsigned comparison.
+
 The Raft read path checks a quorum barrier and the local applied log before
 opening a domain observation. Coordinator reads bind the before and after
 checks to the same certificate, actor registration and live lease. For a

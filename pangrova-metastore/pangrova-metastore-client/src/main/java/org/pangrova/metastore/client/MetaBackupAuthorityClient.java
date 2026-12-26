@@ -394,7 +394,7 @@ public final class MetaBackupAuthorityClient {
         };
         if (minimum != null) {
             requireLog(minimum);
-            if (!minimum.equals(result.getObservedApplied()) && !later(minimum, result.getObservedApplied())) {
+            if (!minimum.equals(result.getObservedApplied()) && !MetaWireCodec.later(minimum, result.getObservedApplied())) {
                 throw invalid("Backup authority observation regressed behind original operation");
             }
         }
@@ -455,8 +455,8 @@ public final class MetaBackupAuthorityClient {
             throw invalid("Original backup admission identity mismatch");
         }
         requireLog(admission.getAdmittedAt());
-        if (!later(admission.getStartedAt(), admission.getAdmittedAt())
-                || !later(observation.getObservedApplied(), admission.getAdmittedAt())) {
+        if (!MetaWireCodec.later(admission.getStartedAt(), admission.getAdmittedAt())
+                || !MetaWireCodec.later(observation.getObservedApplied(), admission.getAdmittedAt())) {
             throw invalid("Original backup admission did not advance full log identity");
         }
         Instant expires = instant(result.getExpiresAt());
@@ -496,7 +496,7 @@ public final class MetaBackupAuthorityClient {
             }
             minimum = admitted.getProviderAdmission().getAdmittedAt();
             requireLog(minimum);
-            if (!later(start.getStartedAt(), minimum)) {
+            if (!MetaWireCodec.later(start.getStartedAt(), minimum)) {
                 throw new IllegalArgumentException("Invalid coverage admission log");
             }
             absolute = instant(reconcile.getAbsoluteDeadline());
@@ -507,7 +507,7 @@ public final class MetaBackupAuthorityClient {
         if (!response.hasRequest() || !response.getRequest().equals(request) || !response.hasObservedApplied()
                 || !response.hasExpiresAt()) throw invalid("Coverage authority exact observation differs");
         requireLog(response.getObservedApplied());
-        if (!minimum.equals(response.getObservedApplied()) && !later(minimum, response.getObservedApplied())) {
+        if (!minimum.equals(response.getObservedApplied()) && !MetaWireCodec.later(minimum, response.getObservedApplied())) {
             throw invalid("Coverage authority regressed behind original operation");
         }
         if (request.hasPreviewStarted()) {
@@ -581,8 +581,8 @@ public final class MetaBackupAuthorityClient {
             throw invalid("Coverage admission original identity differs");
         }
         requireLog(physical.getAdmittedAt());
-        if (!later(start.getStartedAt(), physical.getAdmittedAt())
-                || !later(previewObservation.getObservedApplied(), physical.getAdmittedAt())) {
+        if (!MetaWireCodec.later(start.getStartedAt(), physical.getAdmittedAt())
+                || !MetaWireCodec.later(previewObservation.getObservedApplied(), physical.getAdmittedAt())) {
             throw invalid("Coverage admission did not advance full selected log identity");
         }
         requireDigest(response.getAdmittedProgressSha256());
@@ -640,12 +640,6 @@ public final class MetaBackupAuthorityClient {
         if (!value.hasTerm() || !value.hasNodeId() || !value.hasIndex() || value.getIndex() == 0) {
             throw invalid("Invalid full authority log identity");
         }
-    }
-
-    private static boolean later(RaftLogId earlier, RaftLogId later) {
-        int term = Long.compareUnsigned(later.getTerm(), earlier.getTerm());
-        return Long.compareUnsigned(later.getIndex(), earlier.getIndex()) > 0
-                && (term > 0 || term == 0 && Long.compareUnsigned(later.getNodeId(), earlier.getNodeId()) >= 0);
     }
 
     private static RuntimeException invalid(String message) {

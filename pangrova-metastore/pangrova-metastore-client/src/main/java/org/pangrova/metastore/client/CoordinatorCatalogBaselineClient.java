@@ -143,7 +143,7 @@ public final class CoordinatorCatalogBaselineClient {
                 && cut.getRoute().hasAuthorityEpoch() && cut.getRoute().getAuthorityEpoch() != 0
                 && cut.getRoute().hasOwnerEpoch() && cut.getRoute().getOwnerEpoch() != 0,
                 "Wrong catalog baseline scope or activation");
-        RegistryReplyCodec.requireLog(cut.getApplied());
+        MetaWireCodec.requireLog(cut.getApplied());
         require(cut.getApplied().getIndex() != 0 && Long.compareUnsigned(cut.getRoute().getDirectoryRevision(),
                 cut.getApplied().getIndex()) <= 0, "Catalog route revision exceeds selected applied log");
         Instant observed = MetaWireCodec.decodeInstant(cut.getObservedAt());

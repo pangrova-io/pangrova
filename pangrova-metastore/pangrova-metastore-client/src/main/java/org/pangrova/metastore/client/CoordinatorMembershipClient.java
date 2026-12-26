@@ -264,7 +264,7 @@ public final class CoordinatorMembershipClient {
     }
 
     private static void requireCurrentLog(org.pangrova.protocol.meta.v1.RaftLogId id) {
-        RegistryReplyCodec.requireLog(id);
+        MetaWireCodec.requireLog(id);
         require(id.getIndex() != 0, "missing actual applied Coordinator authority");
     }
 

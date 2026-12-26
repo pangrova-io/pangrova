@@ -190,7 +190,7 @@ final class RegistryClient {
             WorkerRegistryIntentCodec.requireFence(request.getExpected());
             require(request.getExpected().getIdentity().getWorkerId().equals(id), "different expected Worker identity");
         }
-        if (request.hasMinimumApplied()) RegistryReplyCodec.requireLog(request.getMinimumApplied());
+        if (request.hasMinimumApplied()) MetaWireCodec.requireLog(request.getMinimumApplied());
         return unary(GET, request, deadline, response -> RegistryReplyCodec.point(request, response));
     }
 
@@ -201,7 +201,7 @@ final class RegistryClient {
         require(request.hasFresh() && request.hasMaxMembers() && request.hasMaxResponseBytes() && maxRosterMembers > 0,
                 "List must begin with exact fresh bounded roster");
         RegistryReplyCodec.requirePageLimits(request.getMaxMembers(), request.getMaxResponseBytes());
-        if (request.hasMinimumApplied()) RegistryReplyCodec.requireLog(request.getMinimumApplied());
+        if (request.hasMinimumApplied()) MetaWireCodec.requireLog(request.getMinimumApplied());
         return new ListSession(request, deadline, maxRosterMembers);
     }
 
@@ -216,11 +216,11 @@ final class RegistryClient {
         require(cursor.hasRoute() && cursor.getRoute().equals(request.getRoute()) && cursor.hasGeneration()
                 && cursor.getGeneration() != 0 && cursor.hasActivationVersion()
                 && cursor.getActivationVersion() != 0 && cursor.hasApplied(), "invalid prior Watch cursor");
-        RegistryReplyCodec.requireLog(cursor.getApplied());
+        MetaWireCodec.requireLog(cursor.getApplied());
         RegistryReplyCodec.requireToken(cursor.getSealedToken());
         if (cursor.hasAfter()) {
             RegistryReplyCodec.requirePosition(cursor.getAfter());
-            require(RegistryReplyCodec.covers(cursor.getAfter().getProducingLog(), cursor.getApplied()),
+            require(MetaWireCodec.covers(cursor.getAfter().getProducingLog(), cursor.getApplied()),
                     "Watch cursor beyond prior applied cut");
         }
         var call = channel.newCall(WATCH, CallOptions.DEFAULT.withDeadlineAfter(deadline.remainingNanos(),

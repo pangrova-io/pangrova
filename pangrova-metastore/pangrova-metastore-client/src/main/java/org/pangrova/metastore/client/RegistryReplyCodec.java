@@ -210,7 +210,7 @@ final class RegistryReplyCodec {
                 && grant.hasRootEnrollmentRevision() && grant.getRootEnrollmentRevision() != 0
                 && grant.getOriginalLeafSha256().equals(request.getOriginalLeafSha256()),
                 "incomplete or foreign Worker telemetry peer observation");
-        requireLog(grant.getRootApplied());
+        MetaWireCodec.requireLog(grant.getRootApplied());
         require(Long.compareUnsigned(grant.getRootEnrollmentRevision(), grant.getRootApplied().getIndex()) <= 0,
                 "Worker enrollment exceeds current root read");
         requireCut(grant.getCut(), request.getRoute(), request.getAbsoluteDeadline());
@@ -251,7 +251,7 @@ final class RegistryReplyCodec {
                 && member.getCoordinator().equals(expectedCoordinator)
                 && member.getPurposeValue() == request.getPurposeValue(),
                 "foreign private Worker peer purpose, certificate or Coordinator");
-        requireLog(member.getRootApplied());
+        MetaWireCodec.requireLog(member.getRootApplied());
         require(member.getRootApplied().getIndex() != 0
                 && Long.compareUnsigned(member.getRootEnrollmentRevision(), member.getRootApplied().getIndex()) <= 0,
                 "private Worker enrollment exceeds exact root read");
@@ -328,7 +328,7 @@ final class RegistryReplyCodec {
         requireCut(cut, request.getRoute(), request.getAbsoluteDeadline());
         require(observation.getWorkerId().equals(request.getWorkerId()), "different logical Worker observation");
         if (request.hasMinimumApplied()) {
-            require(covers(request.getMinimumApplied(), cut.getApplied()), "stale point cut");
+            require(MetaWireCodec.covers(request.getMinimumApplied(), cut.getApplied()), "stale point cut");
         }
         switch (observation.getValueCase()) {
             case ABSENT -> { }
@@ -359,7 +359,7 @@ final class RegistryReplyCodec {
             var cut = page.getCut();
             requireCut(cut, request.getRoute(), request.getAbsoluteDeadline());
             if (request.hasMinimumApplied()) {
-                require(covers(request.getMinimumApplied(), cut.getApplied()), "stale List cut");
+                require(MetaWireCodec.covers(request.getMinimumApplied(), cut.getApplied()), "stale List cut");
             }
             require(page.getMembersCount() <= request.getMaxMembers(), "List page exceeds requested member count");
             Set<String> ids = new HashSet<>();
@@ -392,10 +392,10 @@ final class RegistryReplyCodec {
             requireCut(cut, request.getRoute(), request.getAbsoluteDeadline());
             requireCursor(previous, cut);
             requireCursor(page.getNext(), cut);
-            require(covers(previous.getApplied(), cut.getApplied()) && page.hasHasMore()
+            require(MetaWireCodec.covers(previous.getApplied(), cut.getApplied()) && page.hasHasMore()
                     && page.getEventsCount() <= request.getMaxEvents(), "invalid Watch selected progress");
             if (previousCut != null) {
-                require(covers(previousCut.getApplied(), cut.getApplied())
+                require(MetaWireCodec.covers(previousCut.getApplied(), cut.getApplied())
                         && !time(cut.getObservedAt()).isBefore(time(previousCut.getObservedAt())),
                         "regressing Watch cut");
             }
@@ -406,8 +406,8 @@ final class RegistryReplyCodec {
                 requirePosition(position);
                 long sequence = after == null ? 0 : after.getSequence();
                 require(sequence != -1L && position.getSequence() == sequence + 1
-                        && later(processed, position.getProducingLog())
-                        && covers(position.getProducingLog(), cut.getApplied())
+                        && MetaWireCodec.later(processed, position.getProducingLog())
+                        && MetaWireCodec.covers(position.getProducingLog(), cut.getApplied())
                         && event.hasRegistrationChanged() && event.hasTransportFenced(),
                         "Watch event gap or invalid producing log");
                 requireLease(event.getLease());
@@ -463,7 +463,7 @@ final class RegistryReplyCodec {
         require(cut.hasRoute() && cut.getRoute().equals(route) && cut.hasGeneration() && cut.getGeneration() != 0
                 && cut.hasActivationVersion() && cut.getActivationVersion() != 0 && cut.hasApplied()
                 && cut.hasObservedAt() && cut.hasExpiresAt(), "invalid exact Registry cut");
-        requireLog(cut.getApplied());
+        MetaWireCodec.requireLog(cut.getApplied());
         require(time(cut.getObservedAt()).isBefore(time(cut.getExpiresAt()))
                 && !time(cut.getExpiresAt()).isAfter(time(deadline)), "Registry cut outside original deadline");
         requireLiveCut(cut);
@@ -479,35 +479,19 @@ final class RegistryReplyCodec {
         require(c.hasRoute() && c.getRoute().equals(cut.getRoute()) && c.hasGeneration()
                 && c.getGeneration() == cut.getGeneration() && c.hasActivationVersion()
                 && c.getActivationVersion() == cut.getActivationVersion() && c.hasApplied()
-                && covers(c.getApplied(), cut.getApplied()), "Watch cursor belongs to another cut");
+                && MetaWireCodec.covers(c.getApplied(), cut.getApplied()), "Watch cursor belongs to another cut");
         requireToken(c.getSealedToken());
         if (c.hasAfter()) {
             requirePosition(c.getAfter());
-            require(covers(c.getAfter().getProducingLog(), c.getApplied()), "Watch position beyond applied cut");
+            require(MetaWireCodec.covers(c.getAfter().getProducingLog(), c.getApplied()), "Watch position beyond applied cut");
         }
     }
 
     static void requirePosition(WorkerWatchPosition position) {
         require(position.hasSequence() && position.getSequence() != 0 && position.hasProducingLog(),
                 "missing Watch position");
-        requireLog(position.getProducingLog());
+        MetaWireCodec.requireLog(position.getProducingLog());
         require(position.getProducingLog().getIndex() != 0, "invalid Watch event index");
-    }
-
-    static void requireLog(RaftLogId id) {
-        require(id.hasTerm() && id.hasNodeId() && id.hasIndex(), "missing full applied log identity");
-    }
-
-    static boolean covers(RaftLogId old, RaftLogId next) {
-        requireLog(old);
-        requireLog(next);
-        return old.equals(next) || later(old, next);
-    }
-
-    private static boolean later(RaftLogId old, RaftLogId next) {
-        int term = Long.compareUnsigned(next.getTerm(), old.getTerm());
-        return Long.compareUnsigned(next.getIndex(), old.getIndex()) > 0
-                && (term > 0 || term == 0 && Long.compareUnsigned(next.getNodeId(), old.getNodeId()) >= 0);
     }
 
     private static Instant time(AnchorInstant time) { return MetaWireCodec.decodeInstant(time); }

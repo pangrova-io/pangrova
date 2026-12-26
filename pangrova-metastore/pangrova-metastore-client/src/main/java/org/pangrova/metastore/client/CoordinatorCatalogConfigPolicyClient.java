@@ -72,7 +72,7 @@ final class CoordinatorCatalogConfigPolicyClient {
             Instant expires = CoordinatorCatalogBaselineClient.requireCut(request.getRegistryRoute(), cut, absolute);
             require(cut.getRoute().equals(selected.getRoute()) && cut.getGeneration() == selected.getGeneration()
                     && cut.getActivationVersion() == selected.getActivationVersion()
-                    && RegistryReplyCodec.covers(selected.getApplied(), cut.getApplied()),
+                    && MetaWireCodec.covers(selected.getApplied(), cut.getApplied()),
                     "Catalog policy differs from the selected fixed source activation");
             workflow.limit(expires);
             workflow.requireLive();
@@ -104,7 +104,7 @@ final class CoordinatorCatalogConfigPolicyClient {
                         current.getAcceptanceSha256())
                 && oldCut.getRoute().equals(newCut.getRoute()) && oldCut.getGeneration() == newCut.getGeneration()
                 && oldCut.getActivationVersion() == newCut.getActivationVersion()
-                && RegistryReplyCodec.covers(oldCut.getApplied(), newCut.getApplied()),
+                && MetaWireCodec.covers(oldCut.getApplied(), newCut.getApplied()),
                 "Catalog config qualification changed during original installation");
     }
 }

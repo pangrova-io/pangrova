@@ -549,7 +549,7 @@ public final class SourceBootstrapCodec {
 
     private static void appendEvidenceObservation(ByteArrayOutputStream out, Pending pending, LogId observedCut,
             SourcePolicy policy) {
-        if (!RegistryReplyCodec.covers(pending.created.wire(), observedCut.wire())) {
+        if (!MetaWireCodec.covers(pending.created.wire(), observedCut.wire())) {
             throw new IllegalArgumentException("Evidence cut does not cover pending creation");
         }
         observedCut.appendPayload(out);

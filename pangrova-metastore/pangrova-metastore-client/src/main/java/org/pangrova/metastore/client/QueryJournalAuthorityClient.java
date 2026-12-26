@@ -559,7 +559,7 @@ public final class QueryJournalAuthorityClient {
                 || !value.getSourceRoute().equals(expected.getSourceRoute())
                 || !value.getCanonicalOriginalAcceptedBody().equals(expected.getCanonicalOriginalAcceptedBody())
                 || value.getPrimaryRevision() != expected.getPrimaryRevision()
-                || !RegistryReplyCodec.covers(expected.getApplied(), value.getApplied())
+                || !MetaWireCodec.covers(expected.getApplied(), value.getApplied())
                 || !value.getAccepted().equals(expected.getAccepted()) || value.hasTerminal() != expected.hasTerminal()
                 || (expected.hasTerminal() && !value.getTerminal().equals(expected.getTerminal()))) throw invalid();
         var cap = readExpiry(value.getExecutionRoute(), value.getApplied(), value.hasPrimaryRevision(),

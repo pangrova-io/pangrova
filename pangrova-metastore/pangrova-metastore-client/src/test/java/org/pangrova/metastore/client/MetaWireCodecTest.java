@@ -4,11 +4,13 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -44,5 +46,36 @@ final class MetaWireCodecTest {
         assertEquals(route.ownerEpoch(), wire.getOwnerEpoch());
         assertEquals(route.directoryRevision(), wire.getDirectoryRevision());
         assertEquals(route.authorityEpoch(), wire.getAuthorityEpoch());
+    }
+
+    @Test
+    void coverageRequiresAnExactEntryOrUnsignedProgressWithinTheSameGroup() {
+        long[] boundary = {0, 1, Long.MAX_VALUE, Long.MIN_VALUE, -1};
+        for (int i = 0; i < boundary.length; i++) {
+            var prior = log(boundary[i], boundary[i], boundary[i]);
+            assertTrue(MetaWireCodec.covers(prior, prior));
+            assertFalse(MetaWireCodec.later(prior, prior));
+            for (int j = 0; j < boundary.length; j++) {
+                var advanced = log(boundary[j], boundary[j], boundary[j]);
+                assertEquals(j >= i, MetaWireCodec.covers(prior, advanced));
+                assertEquals(j > i, MetaWireCodec.later(prior, advanced));
+            }
+        }
+        var prior = log(2, 3, 5);
+        assertFalse(MetaWireCodec.covers(prior, log(2, 4, 5)));
+        assertFalse(MetaWireCodec.covers(prior, log(3, 3, 5)));
+        assertFalse(MetaWireCodec.covers(prior, log(2, 2, 6)));
+        assertFalse(MetaWireCodec.covers(prior, log(1, 4, 6)));
+        assertTrue(MetaWireCodec.covers(prior, log(3, 1, 6)));
+        assertTrue(MetaWireCodec.covers(prior, log(2, 3, 6)));
+        for (var missing : List.of(prior.toBuilder().clearTerm().build(),
+                prior.toBuilder().clearNodeId().build(), prior.toBuilder().clearIndex().build())) {
+            assertThrows(IllegalArgumentException.class, () -> MetaWireCodec.covers(missing, prior));
+            assertThrows(IllegalArgumentException.class, () -> MetaWireCodec.covers(prior, missing));
+        }
+    }
+
+    private static RaftLogId log(long term, long node, long index) {
+        return RaftLogId.newBuilder().setTerm(term).setNodeId(node).setIndex(index).build();
     }
 }
