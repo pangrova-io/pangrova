@@ -194,9 +194,9 @@ fn qualify_execution_domain_fixture<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMac
  let complete=SourceBootstrapIntent{action:SourceBootstrapAction::VerifyComplete(evidence),..intent};
  let cmd=SourceBootstrapCommand::from_intent(&complete,root.route.clone(),time(&root,4),1,Some(empty_evidence(db,SECURITY_SOURCE_PUBLICATION_SCOPE))).unwrap();
  assert!(matches!(apply_replicated(sm,copies,entries,&mut root,TypedCommand::SourceBootstrap(cmd)).await,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::BootstrapComplete{..})));
- let source=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
+ root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,spec(RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60_000,max_members:4,max_retired:8,max_credentials:12,max_bytes:256*1024,members:0,retired:0,credentials:0,bytes:0}),"fixture/coord-archive",31),b"create-coordinator".to_vec()).await;
- let registry=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
+ root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let(journal_provider,journal_evidence)=journal_provider_fixture(provider);
  let task_window=snapshot.supported_features&meta_protocol::task_window_model::FEATURE_TASK_WINDOW!=0;
  let budget=ExecutionOwnerBudget{max_anchors:8,max_protections:16,max_windows:16,max_windows_per_execution:4,max_bytes:1024*1024,max_lease_millis:60_000,anchors:0,protections:0,windows:0,bytes:0,
@@ -207,29 +207,10 @@ fn qualify_execution_domain_fixture<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMac
  let policy_sha256=execution_spec.commitment().unwrap();
  let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,execution_spec,b"create-execution".to_vec()).await;
  qualify_journal_provider_pending(db,sm,copies,entries,&mut root,&pending,policy_sha256,journal_evidence).await;
- let route=root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
+ root::finish_scope_replicated(db,sm,place,copies,entries,member,snapshot,&mut root,pending).await;
  let cert=[13;32];let identity=CoordinatorIdentity{coordinator_id:"execution-coordinator".into(),incarnation:"execution-inc".into()};
- let mut scopes=vec![registry.scope_id.clone(),source.scope_id.clone(),route.scope_id.clone()];scopes.sort();
- let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Coordinator,logical_id:identity.coordinator_id.clone(),process_incarnation:identity.incarnation.clone(),worker_admission_domain_id:None,root_authority_epoch:root.route.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:scopes};
- let intent=RootActorIntent{operation_id:b"enroll-execution-coordinator".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:time(&root,200),change:RootActorChange::Enroll(enrollment)};
- let cmd=RootActorCommand{route:root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:time(&root,4),activation_version:1,archive_evidence:Some(root.evidence.clone())};
- let enroll=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::RootActor(cmd)).await{TypedResponse::RootActor(r)=>r,other=>panic!("actual root Coordinator enrollment {other:?}")};
- let registration=CoordinatorRegistration{identity,host:"coordinator".into(),http_port:9000,capabilities:None};
- let intent=CoordinatorMembershipIntent{operation_id:b"register-coordinator".to_vec(),certificate_sha256:cert,enrollment_revision:enroll.applied_revision,absolute_deadline:time(&root,200),action:CoordinatorMembershipAction::Register{registration:registration.clone(),expected:None,lease_millis:60_000}};
- let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry.clone(),time(&root,4),1,Some(empty_evidence(db,COORDINATOR_REGISTRY_SCOPE))).unwrap();
- let registered=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,other=>panic!("actual registered Coordinator {other:?}")};
- assert_eq!(registered.lifecycle,CoordinatorLifecycle::Registered);
- let applied=id(root.next_index-1);let g=generation(db);
- let roster={let view=db.read_view().unwrap();meta_state_machine::catalog_baseline_scan::scan_current_catalogs(&view,g,applied,apply_limits.scan_bytes,|descriptor,_|{assert_eq!(descriptor.name,"lake");Ok(())}).unwrap()};
- assert_eq!(roster.count,1);
- let wm=meta_protocol::watch_model::WatchWatermark::decode(&value(db,Family::State,&meta_protocol::watch_model::watermark_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap();
- let baseline=CoordinatorCacheBaseline{catalog_route:source,applied,generation:g,activation_version:1,newest:wm.newest,registration_revision:registered.static_revision,registration_sha256:registered.static_sha256,catalog_count:roster.count,catalog_roster_sha256:roster.digest};
- let intent=CoordinatorMembershipIntent{operation_id:b"mark-ready-coordinator".to_vec(),action:CoordinatorMembershipAction::MarkReady{expected:registered.fence.clone(),baseline},..intent};
- let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry,time(&root,4),1,Some(empty_evidence(db,COORDINATOR_REGISTRY_SCOPE))).unwrap();
- let ready=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,other=>panic!("actual qualified Coordinator {other:?}")};
- assert_eq!(ready.lifecycle,CoordinatorLifecycle::Ready);
- for(_,copy)in copies.iter(){assert_eq!(copy.qualification_records().await.unwrap(),sm.qualification_records().await.unwrap());}
- let mut result=QualifiedExecutionFixture{root,route,coordinator:ready.fence,certificate:cert,enrollment_revision:enroll.applied_revision};
+ let mut result=qualify_execution_coordinator(db,sm,copies,entries,root,apply_limits,
+  identity,cert,None,"").await;
  if receipt_count<13{
   // Original official workload expects two ordinary renew slots after
   // initial acquisition. Provision valid real policy (not old min3), then
@@ -247,6 +228,39 @@ fn qualify_execution_domain_fixture<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMac
  }
  result
 })}
+/// Register an independent credential and publish an actual catalog baseline.
+pub(super) async fn qualify_execution_coordinator(
+ db:&GroupDb,sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut StateMachine)],
+ entries:&mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,
+ mut root:QualifiedRootFixture,apply_limits:ApplyLimits,identity:CoordinatorIdentity,
+ cert:[u8;32],expected:Option<CoordinatorFence>,operation_suffix:&str,
+)->QualifiedExecutionFixture{
+ let active=|scope:&[u8]|root.active_scopes.iter().find(|r|r.scope_id==scope).unwrap().clone();
+ let route=active(EXECUTION_OWNER_SCOPE);
+ let registry=active(COORDINATOR_REGISTRY_SCOPE);
+ let source=active(SECURITY_SOURCE_PUBLICATION_SCOPE);
+ let mut scopes=vec![registry.scope_id.clone(),source.scope_id.clone(),route.scope_id.clone()];scopes.sort();
+ let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:route.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Coordinator,logical_id:identity.coordinator_id.clone(),process_incarnation:identity.incarnation.clone(),worker_admission_domain_id:None,root_authority_epoch:root.route.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:scopes};
+ let intent=RootActorIntent{operation_id:format!("enroll-execution-coordinator{operation_suffix}").into_bytes(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:time(&root,200),change:RootActorChange::Enroll(enrollment)};
+ let cmd=RootActorCommand{route:root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:time(&root,4),activation_version:1,archive_evidence:Some(root.evidence.clone())};
+ let enroll=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::RootActor(cmd)).await{TypedResponse::RootActor(r)=>r,other=>panic!("actual root Coordinator enrollment {other:?}")};
+ let registration=CoordinatorRegistration{identity,host:"coordinator".into(),http_port:9000,capabilities:None};
+ let intent=CoordinatorMembershipIntent{operation_id:format!("register-coordinator{operation_suffix}").into_bytes(),certificate_sha256:cert,enrollment_revision:enroll.applied_revision,absolute_deadline:time(&root,200),action:CoordinatorMembershipAction::Register{registration:registration.clone(),expected,lease_millis:60_000}};
+ let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry.clone(),time(&root,4),1,Some(empty_evidence(db,COORDINATOR_REGISTRY_SCOPE))).unwrap();
+ let registered=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,other=>panic!("actual registered Coordinator {other:?}")};
+ assert_eq!(registered.lifecycle,CoordinatorLifecycle::Registered);
+ let applied=id(root.next_index-1);let g=generation(db);
+ let roster={let view=db.read_view().unwrap();meta_state_machine::catalog_baseline_scan::scan_current_catalogs(&view,g,applied,apply_limits.scan_bytes,|descriptor,_|{assert_eq!(descriptor.name,"lake");Ok(())}).unwrap()};
+ assert_eq!(roster.count,1);
+ let wm=meta_protocol::watch_model::WatchWatermark::decode(&value(db,Family::State,&meta_protocol::watch_model::watermark_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap())).unwrap();
+ let baseline=CoordinatorCacheBaseline{catalog_route:source,applied,generation:g,activation_version:1,newest:wm.newest,registration_revision:registered.static_revision,registration_sha256:registered.static_sha256,catalog_count:roster.count,catalog_roster_sha256:roster.digest};
+ let intent=CoordinatorMembershipIntent{operation_id:format!("mark-ready-coordinator{operation_suffix}").into_bytes(),action:CoordinatorMembershipAction::MarkReady{expected:registered.fence.clone(),baseline},..intent};
+ let cmd=CoordinatorMembershipCommand::from_intent(&intent,registry,time(&root,4),1,Some(empty_evidence(db,COORDINATOR_REGISTRY_SCOPE))).unwrap();
+ let ready=match apply_replicated(sm,copies,entries,&mut root,TypedCommand::CoordinatorMembership(cmd)).await{TypedResponse::CoordinatorMembership(r)=>r,other=>panic!("actual qualified Coordinator {other:?}")};
+ assert_eq!(ready.lifecycle,CoordinatorLifecycle::Ready);
+ for(_,copy)in copies.iter(){assert_eq!(copy.qualification_records().await.unwrap(),sm.qualification_records().await.unwrap());}
+ QualifiedExecutionFixture{root,route,coordinator:ready.fence,certificate:cert,enrollment_revision:enroll.applied_revision}
+}
 struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
 #[tokio::test]
 async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal(){

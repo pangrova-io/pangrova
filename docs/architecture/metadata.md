@@ -57,6 +57,12 @@ bounds for reads, writes and snapshot verification. Snapshot validation checks
 each window's complete slot set once. It also verifies that every stored slot
 has a corresponding root and that the total matches the expected slot count.
 
+New task-window actions require the authenticated Coordinator ID and process
+incarnation to match the execution owner. A second Ready Coordinator cannot
+act by copying the current fence. An execution that has never been acquired
+produces a stale-owner rejection. A missing anchor with a surviving matching
+owner index or window root is a storage inconsistency.
+
 The Rust MetaServer also owns the V17 S28 bounded TaskWindow runtime for
 execution-scoped task issuance and recovery. A TaskWindow binds one exact
 execution/window identity, the current per-scope ExecutionAnchor owner fence,

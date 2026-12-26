@@ -391,6 +391,8 @@ async fn issue_dispatch_out_of_order_completion_duplicate_conflict_frontier_and_
 
 #[tokio::test]
 async fn no_release_before_drain_cancel_binding_and_cancel_window() {
+    use meta_protocol::{snapshot_model::SnapshotFamily, task_window_model::task_window_slot_key};
+
     let fixture = Fixture::new();
     let (db, sm, mut execution) = fixture.qualified().await;
     let anchor = acquire(&mut execution, &db, &sm, "execution-b").await;
@@ -433,6 +435,19 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     let settled = receipt(settled);
     assert!(settled.released);
     assert_eq!(budget_from_db(&db).task_window_credits, 0);
+    // Releasing quota retains the window's root and terminal slot. Compare
+    // their original bytes against both the released-only and mixed snapshots.
+    let g = generation(&db);
+    let prefix = state_model::generation_prefix(g).unwrap();
+    let physical_rows = |id: &TaskWindowIdentity| {
+        [task_window_root_key(g, id).unwrap(), task_window_slot_key(g, id, 0).unwrap()].map(|key| {
+            let relative = key.strip_prefix(prefix.as_slice()).unwrap().to_vec();
+            (SnapshotFamily::State, relative, db.read(Family::State, &key).unwrap().unwrap())
+        })
+    };
+    let released_rows = physical_rows(&identity);
+    let released_only = sm.qualification_records().await.unwrap();
+    assert!(released_rows.iter().all(|row| released_only.contains(row)));
     // Wrong exact request binding is always rejected.
     let wrong_request = submit(&mut execution, &db, &sm, b"complete-wrong-request", identity.clone(),
         TaskWindowAction::Complete {
@@ -459,6 +474,8 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     assert_eq!(rejected(expired_reserve), TaskWindowRejection::Expired);
     assert!(!root_from_db(&db, &identity2).released);
     assert_eq!(budget_from_db(&db).task_windows, 1);
+    let mixed = sm.qualification_records().await.unwrap();
+    assert!(released_rows.iter().chain(&physical_rows(&identity2)).all(|row| mixed.contains(row)));
     let cancelled = submit(&mut execution, &db, &sm, b"cancel-c", identity2.clone(),
         TaskWindowAction::Cancel {
             owner_fence: owner.clone(), slot_index: 0, attempt_number: 1, attempt_id: [22; 16],
@@ -470,6 +487,86 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     assert_eq!(cancelled.state, TaskWindowState::Cancelled);
     assert!(cancelled.released);
     assert_eq!(budget_from_db(&db).task_windows, 0);
+}
+
+#[tokio::test]
+async fn ready_coordinator_cannot_issue_against_another_process_anchor() {
+    for replace_process in [false, true] {
+        let fixture = Fixture::new();
+        let (db, sm, mut execution) = fixture.qualified().await;
+        let anchor = acquire(&mut execution, &db, &sm, "execution-owner").await;
+        let owner = owner_fence(&anchor);
+        let id = open_window(&mut execution, &db, &sm, &owner, &owner.execution_id,
+            "original", 1, 1, 2, 50, 4).await;
+        let original = root_from_db(&db, &id);
+        // Vary only one part of the identity at a time. The new process
+        // obtains its own enrollment, current registry fence and Ready proof.
+        let mut other = execution.coordinator.identity.clone();
+        let expected = if replace_process {
+            other.incarnation = "replacement-incarnation".into();
+            Some(execution.coordinator)
+        } else {
+            other.coordinator_id = "other-coordinator".into();
+            None
+        };
+        let mut caller = execution_domain_native::qualify_execution_coordinator(
+            &db, &sm, &[], &mut Vec::new(), execution.root, fixture.apply,
+            other, [23; 32], expected, "-other",
+        ).await;
+        let proposed = task_identity(&owner.execution_id, "another");
+        let action = open_action(&caller, &owner, 1, 1, 2, 50);
+        let response = submit(&mut caller, &db, &sm, b"foreign-open", proposed.clone(), action, 5, 100).await;
+        assert_eq!(rejected(response), TaskWindowRejection::StaleOwnerFence);
+        let response = submit(&mut caller, &db, &sm, b"foreign-reserve", id.clone(),
+            reserve_action(&owner, 0, TaskWindowSinkContract::ExternalWrites, [31; 16], 1), 6, 100,
+        ).await;
+        assert_eq!(rejected(response), TaskWindowRejection::StaleOwnerFence);
+        assert_eq!(root_from_db(&db, &id), original);
+        let key = task_window_root_key(generation(&db), &proposed).unwrap();
+        assert!(db.read(Family::State, &key).unwrap().is_none());
+        assert_eq!(budget_from_db(&db).task_windows, 1);
+    }
+}
+
+#[tokio::test]
+async fn unacquired_execution_rejects_new_windows_but_lost_primary_is_corruption() {
+    use meta_storage::{AtomicBatch, CommitOutcome};
+
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture.qualified().await;
+    let id = task_identity("not-yet-acquired", "window");
+    let proposed = TaskWindowOwnerFence {
+        execution_id: id.execution_id.clone(),
+        owner_id: execution.coordinator.identity.coordinator_id.clone(),
+        owner_incarnation: execution.coordinator.identity.incarnation.clone(),
+        fencing_token: 1,
+    };
+    let action = open_action(&execution, &proposed, 1, 1, 2, 50);
+    let response = submit(&mut execution, &db, &sm, b"before-acquire", id.clone(), action, 4, 100).await;
+    assert_eq!(rejected(response), TaskWindowRejection::StaleOwnerFence);
+    assert_eq!(budget_from_db(&db).task_windows, 0);
+    let owner = owner_fence(&acquire(&mut execution, &db, &sm, &id.execution_id).await);
+    let action = open_action(&execution, &owner, 1, 1, 2, 50);
+    let open = command(&execution, &db, b"after-acquire", id.clone(), action.clone(), 5, 100);
+    let original = receipt(drive(&mut execution, &sm, open.clone()).await);
+    assert_eq!(receipt(drive(&mut execution, &sm, open).await), original);
+
+    // Stage directly against the damaged view. A new operation must surface
+    // the physical error and cannot treat the existing window as unacquired.
+    let TypedCommand::TaskWindow(new) = command(&execution, &db, b"new-open", id.clone(), action, 6, 100)
+        else { panic!() };
+    let g = generation(&db);
+    let key = state_model::authoritative_anchor_key(g, &id.execution_id).unwrap();
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch.delete(Family::State, &key).unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let log = |index| PersistedLogId { term: 1, node_id: 1, index };
+    let next = execution.root.next_index;
+    let error = meta_state_machine::task_window_apply::stage(
+        &db.read_view().unwrap(), g, Some(log(next - 1)), log(next), &new,
+        &mut AtomicBatch::new(fixture.batch), fixture.apply, fixture.snapshot,
+    ).unwrap_err();
+    assert!(error.to_string().contains("task window execution anchor missing"));
 }
 
 #[tokio::test]

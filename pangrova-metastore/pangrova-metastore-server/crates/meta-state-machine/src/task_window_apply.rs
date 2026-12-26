@@ -159,7 +159,12 @@ fn plan_action(
     let identity = &intent.identity;
     let owner_fence = intent.action.owner_fence();
     let anchor_fence = TaskWindowOwnerFence::from_anchor(anchor).map_err(err)?;
-    if owner_fence != &anchor_fence {
+    // The enrolled Coordinator proves who is calling. A copy of another
+    // process's exact anchor fence does not convey its execution ownership.
+    if owner_fence != &anchor_fence
+        || anchor_fence.owner_id != intent.owner.identity.coordinator_id
+        || anchor_fence.owner_incarnation != intent.owner.identity.incarnation
+    {
         return Ok(Err(TaskWindowRejection::StaleOwnerFence));
     }
     let anchor_live = command.observed_at < anchor.anchor.expires_at;
@@ -712,7 +717,21 @@ pub fn stage(
     }
     batch.compare(Family::State, &authority.clock_key, Some(&authority.clock_raw)).map_err(err)?;
     let anchor_key = state_model::authoritative_anchor_key(g, &intent.identity.execution_id).map_err(err)?;
-    let anchor_raw = need(view, Family::State, &anchor_key)?;
+    let Some(anchor_raw) = view.read(Family::State, &anchor_key).map_err(err)? else {
+        // An execution may never have been acquired. A persisted owner index
+        // or window for that execution still requires its primary anchor.
+        let fence = intent.action.owner_fence();
+        let index_key = state_model::authoritative_owner_index_key(
+            g, &fence.owner_id, &fence.owner_incarnation, &fence.execution_id,
+        ).map_err(err)?;
+        let window_key = task_window_root_key(g, &intent.identity).map_err(err)?;
+        if view.read(Family::Auxiliary, &index_key).map_err(err)?.is_some()
+            || view.read(Family::State, &window_key).map_err(err)?.is_some()
+        {
+            return Err(err("task window execution anchor missing for persisted ownership"));
+        }
+        return Ok(reject(TaskWindowRejection::StaleOwnerFence));
+    };
     let (anchor_revision, anchor) = AnchorState::decode(&anchor_raw).map_err(err)?;
     prior(anchor_revision, prev)?;
     if anchor.anchor.execution_id != intent.identity.execution_id {
