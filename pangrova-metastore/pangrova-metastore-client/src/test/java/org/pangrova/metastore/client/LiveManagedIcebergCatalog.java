@@ -9,6 +9,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observ
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 
@@ -143,6 +144,18 @@ final class LiveManagedIcebergCatalog {
         }
         requireNamespaces(coordinator.managedIcebergCatalogAuthority(route),
                 List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
+    }
+
+    static void verifyDrain(MetaClient coordinator, CoordinatorMembershipSession membership, MetaRoute route) {
+        var client = coordinator.managedIcebergCatalogAuthority(route);
+        requireNamespaces(client,
+                List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
+        var draining = membership.beginDrain(Instant.now().plus(LIMIT));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING, draining.getLifecycle());
+        requireDenied(client, PRINCIPAL);
+        var retired = membership.retire(Instant.now().plus(LIMIT));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
+        requireDenied(client, PRINCIPAL);
     }
 
     private static void requireContents(MetaClient coordinator, MetaRoute route) {

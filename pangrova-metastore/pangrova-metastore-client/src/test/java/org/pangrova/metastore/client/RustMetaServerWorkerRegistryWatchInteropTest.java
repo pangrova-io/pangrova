@@ -716,7 +716,23 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     .getIdentity().getWorkerId());
 
             // 9. Restart the real process; old process-local sealed cursor/list state fails closed, durable state survives.
-            WorkerWatchCursor preRestartCursor = toWireCursor(discoveryB.selected().orElseThrow().cursor());
+            WorkerWatchCursor foreignCursor = toWireCursor(discoveryB.selected().orElseThrow().cursor());
+            try (RegistryWatchSession foreign = coordAClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), foreignCursor, 1))) {
+                assertTrue(foreign.nextPage().hasResyncRequired(), "a different Ready member cannot reuse B's seal");
+            }
+            LiveManagedIcebergCatalog.verifyDrain(coordBClient, coordSessionB, sourceRoute);
+            LiveManagedIcebergCatalog.requirePersisted(coordAClient, sourceRoute, publications);
+            // The exact same A cursor must resume before restart and fail after it.
+            WorkerWatchCursor preRestartCursor = toWireCursor(discoveryA.resync(deadline(15)).cursor());
+            alpha.renew(deadline(10));
+            try (RegistryWatchSession sameMember = coordAClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
+                var response = sameMember.nextPage();
+                assertTrue(response.hasPage(), response::toString);
+                assertEquals(1, response.getPage().getEventsCount());
+                sameMember.acknowledge(response.getPage().getNext());
+            }
             coordAClient.close();
             coordBClient.close();
             adminFinal.close();
