@@ -98,6 +98,68 @@ pub(super) fn add_catalog(
     ]);
 }
 
+/// The Java interop host signs these six rows together with the three
+/// tenant records below. The physical key includes the generation, whereas
+/// the shared import vectors and semantic roster use only the relative key.
+#[test]
+fn managed_iceberg_bootstrap_matches_java_signed_roster() {
+    use super::{
+        InitialSourceRoster, ObjectProvider, SqlSessionCell, SqlTenantRoster, TenantAuthority,
+    };
+
+    let mut rows = Vec::new();
+    add_catalog(
+        &mut rows,
+        &CatalogConfigProviderPolicy {
+            provider: ObjectProvider::S3,
+            scope_sha256: [12; 32],
+            key_prefix: "private/catalog-config".into(),
+        },
+        InstantValue {
+            epoch_second: 1_700_000_000,
+            nano: 0,
+        },
+    );
+    let encode = |row: SourceBootstrapCell| row.encode_selected(1, 1).unwrap();
+    let mut records: Vec<_> = rows.into_iter().map(encode).collect();
+    records.sort_unstable();
+    let vectors = include_str!(
+        "../../../../../../pangrova-metastore-client/src/test/resources/bootstrap/managed-iceberg.hex"
+    );
+    assert_eq!(records.len(), 6);
+    assert_eq!(vectors.lines().count(), records.len());
+    for ((key, raw), expected) in records.iter().zip(vectors.lines()) {
+        assert_eq!(format!("{} {}", hex(&key[9..]), hex(raw)), expected);
+    }
+
+    records.extend(
+        [
+            SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1)),
+            SourceBootstrapCell::Acl(AclCell::Tenant(TenantAuthority {
+                tenant: "tenant-a".into(),
+                active: true,
+                allowed_catalogs: vec![],
+                allowed_schemas: vec![],
+            })),
+            SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
+                SqlTenantRoster::empty("tenant-a").unwrap(),
+            )),
+        ]
+        .map(encode),
+    );
+    records.sort_unstable();
+    let mut roster = InitialSourceRoster::new();
+    for (key, raw) in records {
+        roster.observe(&key[9..], &raw).unwrap();
+    }
+    let (digest, count, bytes) = roster.finish();
+    assert_eq!((count, bytes), (9, 2168));
+    assert_eq!(
+        hex(&digest),
+        "c8d2b12859c7a2bbf4fef321af2483732cd2f9c1c1d3b572d2a81922401b680f"
+    );
+}
+
 // "aa" ends the 32-record RocksDB page and "z" begins the next one.
 fn table_names() -> Vec<String> {
     let mut names = vec!["a".into()];

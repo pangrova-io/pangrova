@@ -21,9 +21,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 
-/** Strict single current Meta catalog envelope parser. This verifies a selected
- * immutable descriptor observation, not catalog permission or provider readback.
- */
+/** Strict Meta catalog descriptor parser for baseline observations and signed bootstrap rows. */
 @Internal
 public final class CatalogCellVerifier {
     private static final int SOURCE_CATALOG_KIND = 50;
@@ -141,10 +139,42 @@ public final class CatalogCellVerifier {
                     MAX_PAYLOAD_BYTES);
             byte[] payload = envelope.payload();
             if (payload.length <= 1 || payload[0] != 1) throw invalid();
-            byte[] commitment = digest(DESCRIPTOR_DOMAIN, Arrays.copyOfRange(payload, 1, payload.length));
-            if (!MessageDigest.isEqual(wire.getDescriptorSha256().toByteArray(), commitment)) throw invalid();
-            return descriptor(payload, envelope.revision(), envelope.features(), ByteString.copyFrom(commitment),
-                    wire);
+            Descriptor descriptor = descriptor(envelope);
+            byte[] commitment = descriptor.commitment().toByteArray();
+            if (!MessageDigest.isEqual(wire.getDescriptorSha256().toByteArray(), commitment)
+                    || !wire.getCatalogName().equals(descriptor.name())
+                    || !wire.getCatalogIncarnation().equals(descriptor.incarnation())
+                    || wire.getDescriptorRevision() != descriptor.revision()) throw invalid();
+            return new VerifiedCurrentCatalog(envelope.revision(), descriptor.name(), descriptor.provider(),
+                    descriptor.incarnation(), descriptor.type(), descriptor.state(), descriptor.use(),
+                    descriptor.revision(), descriptor.tenants(), descriptor.storage(), descriptor.owner(),
+                    descriptor.config(), descriptor.fingerprint(), descriptor.receipt(), descriptor.commitment(),
+                    key(descriptor, true));
+        } catch (IOException | IllegalArgumentException malformed) {
+            throw invalid();
+        }
+    }
+
+    private record Descriptor(String name, String provider, String incarnation, CatalogType type, CatalogState state,
+            CatalogUse use, long revision, List<String> tenants, Optional<CatalogStorageContract> storage,
+            Optional<NativeFormatOwner> owner, ObjectRef config, String fingerprint, String receipt,
+            ByteString commitment) {}
+
+    /** A signed import row cannot be used as a live Coordinator observation. */
+    record BootstrapCatalog(boolean current, ByteString revisionKey, ByteString commitment,
+            ObjectRef config, String name, String incarnation, long revision) {}
+
+    static BootstrapCatalog bootstrap(ByteString relative, ByteString raw) {
+        try {
+            var envelope = readEnvelope(raw, SOURCE_CATALOG_KIND, SOURCE_FEATURE, MANAGED_SOURCE_FEATURE,
+                    MAX_PAYLOAD_BYTES);
+            byte tag = envelope.payload()[0];
+            if (envelope.revision() != 1 || (tag != 1 && tag != 2)) throw invalid();
+            Descriptor descriptor = descriptor(envelope);
+            ByteString revisionKey = key(descriptor, false);
+            if (!relative.equals(tag == 1 ? key(descriptor, true) : revisionKey)) throw invalid();
+            return new BootstrapCatalog(tag == 1, revisionKey, descriptor.commitment(), descriptor.config(),
+                    descriptor.name(), descriptor.incarnation(), descriptor.revision());
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid();
         }
@@ -186,8 +216,8 @@ public final class CatalogCellVerifier {
         }
     }
 
-    private static VerifiedCurrentCatalog descriptor(byte[] payload, long recordRevision, long features,
-            ByteString commitment, CoordinatorCatalogRecord wire) throws IOException {
+    private static Descriptor descriptor(VerifiedCatalogEnvelope envelope) throws IOException {
+        byte[] payload = envelope.payload();
         try (var in = new DataInputStream(new ByteArrayInputStream(payload, 1, payload.length - 1))) {
             String name = text(in);
             String provider = text(in);
@@ -196,8 +226,7 @@ public final class CatalogCellVerifier {
             CatalogState state = tag(in, CatalogState.values());
             CatalogUse use = tag(in, CatalogUse.values());
             long revision = in.readLong();
-            if (!name.equals(wire.getCatalogName()) || !incarnation.equals(wire.getCatalogIncarnation())
-                    || revision != wire.getDescriptorRevision() || revision <= 0
+            if (revision <= 0
                     || (use == CatalogUse.PRIVATE_RETAINED_METADATA
                         && (type != CatalogType.CONNECTOR || !provider.equals("paimon")))) {
                 throw invalid();
@@ -211,10 +240,10 @@ public final class CatalogCellVerifier {
             String receipt = hash(in);
             if (in.read() != -1) throw invalid();
             long expectedFeatures = owner == null ? SOURCE_FEATURE : MANAGED_SOURCE_FEATURE;
-            if (features != expectedFeatures) throw invalid();
-            return new VerifiedCurrentCatalog(recordRevision, name, provider, incarnation, type, state, use, revision,
-                    tenants, storage, Optional.ofNullable(owner), config, fingerprint, receipt, commitment,
-                    key(name));
+            if (envelope.features() != expectedFeatures) throw invalid();
+            byte[] commitment = digest(DESCRIPTOR_DOMAIN, Arrays.copyOfRange(payload, 1, payload.length));
+            return new Descriptor(name, provider, incarnation, type, state, use, revision, tenants, storage,
+                    Optional.ofNullable(owner), config, fingerprint, receipt, ByteString.copyFrom(commitment));
         }
     }
 
@@ -280,13 +309,18 @@ public final class CatalogCellVerifier {
         return value;
     }
 
-    private static ByteString key(String name) throws IOException {
+    private static ByteString key(Descriptor descriptor, boolean current) throws IOException {
         try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
             out.writeByte(SOURCE_CATALOG_RELATIVE_TAG);
             out.writeByte(1);
             frame(out, SCOPE);
-            frame(out, new byte[]{1});
-            frame(out, name.getBytes(StandardCharsets.UTF_8));
+            frame(out, new byte[]{(byte) (current ? 1 : 2)});
+            frame(out, descriptor.name().getBytes(StandardCharsets.UTF_8));
+            if (!current) {
+                frame(out, descriptor.incarnation().getBytes(StandardCharsets.UTF_8));
+                out.writeShort(Long.BYTES);
+                out.writeLong(descriptor.revision());
+            }
             return ByteString.copyFrom(bytes.toByteArray());
         }
     }
@@ -315,6 +349,6 @@ public final class CatalogCellVerifier {
     private static byte[] ascii(String value) { return value.getBytes(StandardCharsets.US_ASCII); }
 
     private static IllegalArgumentException invalid() {
-        return new IllegalArgumentException("Invalid exact current Meta catalog descriptor");
+        return new IllegalArgumentException("Invalid exact Meta catalog descriptor");
     }
 }

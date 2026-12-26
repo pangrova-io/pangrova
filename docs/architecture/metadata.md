@@ -800,6 +800,15 @@ and page source/sink resolution; an absent or foreign actor scope fails closed.
 No PostgreSQL `iceberg_tables` connection, metadata/manifest copy into Meta,
 dual write or local catalog fallback is used on this path.
 
+During signed bootstrap, the Java client checks that each ACL identity
+matches its storage key and that each catalog configuration uses the
+authorized provider, scope and object key. A single page must contain
+the complete roster, including the immutable revision for each current
+catalog. For multiple pages, each page must leave enough records for
+every other page and fit the remaining page capacity. A revision may
+arrive on a separate page. MetaServer checks the assembled roster
+before activation.
+
 Namespace lists within a catalog and table lists within a namespace use
 unsigned UTF-8 byte order. Each parent component has a length prefix. The
 final name ends with a zero byte and layout version 2. This keeps names in

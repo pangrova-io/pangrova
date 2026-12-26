@@ -6,7 +6,10 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -14,6 +17,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
 
@@ -72,8 +76,10 @@ public final class SourceBootstrapCodec {
     private static final byte[] ZERO_SIGNATURE = new byte[64];
     private static final int SIGNER_AND_SIGNATURE_BYTES = 32 + ZERO_SIGNATURE.length;
     private static final int MAX_FRAME_BYTES = 65535;
+    private static final int CATALOG_CELL_TAG = 6;
     private static final int ACL_TAG = 30;
     private static final int SESSION_ROSTER_TAG = 36;
+    private static final int ACL_MEMBERSHIP_TAG = 2;
     private static final int ACL_REVISION_TAG = 6;
     private static final int SESSION_ROSTER_FIELD_TAG = 4;
     private static final int ACL_TENANT_FIELD_TAG = 1;
@@ -210,6 +216,14 @@ public final class SourceBootstrapCodec {
 
         @Override public byte[] semanticRosterSha256() { return semanticRosterSha256.clone(); }
         @Override public byte[] originAuthoritySha256() { return originAuthoritySha256.clone(); }
+
+        private void requirePageSize(int count) {
+            long otherPages = pages - 1L;
+            long remaining = records - count;
+            if (remaining < otherPages || remaining > otherPages * MAX_BOOTSTRAP_ROWS) {
+                throw new IllegalArgumentException("Page row count cannot satisfy the initial authority");
+            }
+        }
 
         void append(ByteArrayOutputStream out) {
             manifest.append(out);
@@ -405,6 +419,10 @@ public final class SourceBootstrapCodec {
 
     /** Validate and hash the complete canonical initial source roster. */
     public static RosterSummary rosterSummary(List<Row> input) {
+        return rosterSummary(input, null);
+    }
+
+    private static RosterSummary rosterSummary(List<Row> input, SourcePolicy policy) {
         Objects.requireNonNull(input);
         if (input.isEmpty() || input.size() > MAX_BOOTSTRAP_ROWS) {
             throw new IllegalArgumentException("Invalid bootstrap page row count");
@@ -413,9 +431,10 @@ public final class SourceBootstrapCodec {
         if (rows.isEmpty() || rows.size() > MAX_BOOTSTRAP_ROWS) {
             throw new IllegalArgumentException("Invalid bootstrap page row count");
         }
-        rows.sort(Comparator.comparing(Row::relativeKey, Arrays::compareUnsigned));
+        if (policy != null) policy.initialAuthority.requirePageSize(rows.size());
+        rows.sort(Comparator.comparing(row -> row.relativeKey, Arrays::compareUnsigned));
         for (int i = 1; i < rows.size(); i++) {
-            if (Arrays.equals(rows.get(i - 1).relativeKey(), rows.get(i).relativeKey())) {
+            if (Arrays.equals(rows.get(i - 1).relativeKey, rows.get(i).relativeKey)) {
                 throw new IllegalArgumentException("Duplicate source bootstrap relative key");
             }
         }
@@ -424,10 +443,22 @@ public final class SourceBootstrapCodec {
         long bytes = 0;
         long maxKey = 0;
         long maxValue = 0;
+        var revisions = new HashMap<ByteString, ByteString>();
+        var current = new ArrayList<CatalogCellVerifier.BootstrapCatalog>();
         for (Row row : rows) {
-            byte[] relative = row.relativeKey();
-            byte[] raw = row.value();
-            checkReadableRow(row);
+            byte[] relative = row.relativeKey;
+            byte[] raw = row.value;
+            if (row.cellTag == CATALOG_CELL_TAG) {
+                var descriptor = CatalogCellVerifier.bootstrap(ByteString.copyFrom(relative), ByteString.copyFrom(raw));
+                if (descriptor.current() != row.currentCatalog) {
+                    throw new IllegalArgumentException("Bootstrap catalog row kind mismatch");
+                }
+                if (policy != null) requireProvider(descriptor, policy.catalogConfig);
+                if (descriptor.current()) current.add(descriptor);
+                else revisions.put(descriptor.revisionKey(), descriptor.commitment());
+            } else {
+                checkReadableRow(row);
+            }
             digest.update(u32(relative.length));
             digest.update(relative);
             int end = raw.length - ROW_CHECKSUM_BYTES;
@@ -439,15 +470,34 @@ public final class SourceBootstrapCodec {
             maxKey = Math.max(maxKey, 9L + relative.length);
             maxValue = Math.max(maxValue, raw.length);
         }
+        // Partial pages may have a matching immutable revision on a later page.
+        boolean complete = policy == null || policy.initialAuthority.pages == 1;
+        for (var descriptor : current) {
+            ByteString revision = revisions.get(descriptor.revisionKey());
+            if ((complete || revision != null) && !descriptor.commitment().equals(revision)) {
+                throw new IllegalArgumentException("Missing or inconsistent immutable catalog revision");
+            }
+        }
         digest.update(u64(rows.size()));
         digest.update(u64(bytes));
         return new RosterSummary(digest.digest(), rows.size(), bytes, maxKey, maxValue, rows,
                 rows.get(rows.size() - 1).relativeKey());
     }
 
+    private static void requireProvider(CatalogCellVerifier.BootstrapCatalog descriptor, CatalogConfigPolicy policy) {
+        var config = descriptor.config().revision();
+        String key = policy.keyPrefix + "/" + hex(sha256(utf8(descriptor.name()))) + "/"
+                + hex(sha256(utf8(descriptor.incarnation()))) + "/" + descriptor.revision() + "/"
+                + descriptor.config().contentSha256() + ".json";
+        if (ImmutableRootRefCodec.provider(config.provider()) != policy.provider
+                || !hex(policy.scopeSha256).equals(config.scopeSha256()) || !key.equals(config.objectKey())) {
+            throw new IllegalArgumentException("Bootstrap catalog configuration differs from provider policy");
+        }
+    }
+
     private static void checkReadableRow(Row row) {
-        byte[] raw = row.value();
-        byte[] relative = row.relativeKey();
+        byte[] raw = row.value;
+        byte[] relative = row.relativeKey;
         if (relative.length < 3 || raw.length < ROW_ENVELOPE_BYTES) {
             throw new IllegalArgumentException("Malformed source row");
         }
@@ -460,7 +510,9 @@ public final class SourceBootstrapCodec {
         long features = readU64(raw, FEATURE_OFFSET);
         long revision = readU64(raw, REVISION_OFFSET);
         int len = (int) readU32(raw, PAYLOAD_LENGTH_OFFSET);
-        if (kind != expectedKind || features != FEATURE_SOURCE_PUBLICATION || revision != 1
+        int expectedTag = relative[0] == ACL_TAG ? 1 : SESSION_ROSTER_FIELD_TAG;
+        if (row.currentCatalog || row.cellTag != expectedTag || raw[2] != 0 || raw[3] != 0
+                || kind != expectedKind || features != FEATURE_SOURCE_PUBLICATION || revision != 1
                 || len != raw.length - ROW_ENVELOPE_BYTES) {
             throw new IllegalArgumentException("Malformed source bootstrap row envelope");
         }
@@ -470,9 +522,63 @@ public final class SourceBootstrapCodec {
                 raw.length))) {
             throw new IllegalArgumentException("Source bootstrap row checksum differs");
         }
-        if (relative[1] != 1) {
+        if (relative[1] != 1 || len <= 0) {
             throw new IllegalArgumentException("Malformed source row relative key");
         }
+        if (expectedKind == KIND_SOURCE_ACL) {
+            requireAclIdentity(relative, raw, len);
+        }
+    }
+
+    /** Match the physical key to the logical ACL identity encoded by the original cell. */
+    private static void requireAclIdentity(byte[] relative, byte[] raw, int length) {
+        int start = PAYLOAD_LENGTH_OFFSET + Integer.BYTES;
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
+            int tag = in.readUnsignedByte();
+            if (tag == ACL_MEMBERSHIP_TAG) {
+                byte[] tenant = aclIdentityText(in);
+                byte[] principal = aclIdentityText(in);
+                aclIdentityText(in);
+                if (in.read() != -1) throw new IllegalArgumentException("Trailing ACL membership bytes");
+                // The empty identity frame selects the principal-first physical membership index.
+                writeU16(key, 0);
+                key.write(tag);
+                frame(key, principal);
+                frame(key, tenant);
+            } else {
+                var identity = new ByteArrayOutputStream();
+                identity.write(tag);
+                switch (tag) {
+                    case ACL_TENANT_FIELD_TAG, 3, 4 -> frame(identity, aclIdentityText(in));
+                    case 5 -> {
+                        long parent = in.readLong();
+                        if (parent <= 0) throw new IllegalArgumentException("Invalid grant parent");
+                        writeU64(identity, parent);
+                    }
+                    case ACL_REVISION_TAG -> {
+                        if (in.readLong() <= 0 || in.read() != -1) {
+                            throw new IllegalArgumentException("Invalid ACL revision");
+                        }
+                    }
+                    default -> throw new IllegalArgumentException("Unsupported ACL bootstrap identity");
+                }
+                frame(key, identity.toByteArray());
+            }
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Truncated ACL bootstrap identity", malformed);
+        }
+        if (!Arrays.equals(relative, key.toByteArray())) {
+            throw new IllegalArgumentException("ACL bootstrap key differs from original identity");
+        }
+    }
+
+    private static byte[] aclIdentityText(DataInputStream input) throws IOException {
+        byte[] bytes = utf8(CatalogCellVerifier.text(input));
+        if (bytes.length > MAX_NAME_BYTES) throw new IllegalArgumentException("Oversized ACL identity");
+        return bytes;
     }
 
     /** Encode the complete domain-separated signed body for one bootstrap page. */
@@ -488,8 +594,8 @@ public final class SourceBootstrapCodec {
         var out = new ByteArrayOutputStream();
         out.writeBytes(PAGE_DOMAIN);
         appendPageHeader(out, pending, policy, ordinal);
-        RosterSummary summary = rosterSummary(rows);
-        if (authority.records == summary.records()) {
+        RosterSummary summary = rosterSummary(rows, policy);
+        if (authority.pages == 1) {
             if (!MessageDigest.isEqual(summary.hash(), policy.initialAuthority.semanticRosterSha256)
                     || summary.bytes() != policy.initialAuthority.bytes
                     || summary.maxKeyBytes() != policy.initialAuthority.maxKeyBytes

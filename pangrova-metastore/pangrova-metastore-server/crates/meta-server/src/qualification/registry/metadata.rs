@@ -141,6 +141,8 @@ pub(super) async fn ready(
     let acl = observation(&mut client, request.clone(), deadline, member).await;
     assert_eq!(acl.principal, "alice");
     assert!(!acl.checked && !acl.authorized);
+    assert_eq!(acl.catalogs.len(), 1);
+    assert_eq!(acl.catalogs[0].catalog_name, "lake");
     assert_eq!(acl.membership_role, "MEMBER");
     assert_eq!(acl.direct_roles, ["reader"]);
     assert_eq!(acl.role_grants.len(), 1);
@@ -158,16 +160,15 @@ pub(super) async fn ready(
         let decision = observation(&mut client, target, deadline, member).await;
         assert!(decision.checked);
         assert_eq!(decision.authorized, expected);
-        assert!(decision
-            .catalogs
-            .iter()
-            .any(|catalog| catalog.catalog_name == "lake"));
+        assert_eq!(decision.catalogs.len(), 1);
+        assert_eq!(decision.catalogs[0].catalog_name, "lake");
     }
     for (name, expected) in [("media", true), ("other", false)] {
         let target = profile(request.clone(), None, name);
         let decision = observation(&mut client, target, deadline, member).await;
         assert!(decision.checked);
         assert_eq!(decision.authorized, expected);
+        assert!(decision.catalogs.is_empty());
     }
     let mut stale = request.clone();
     stale.expected_authorization_revision = Some(2);

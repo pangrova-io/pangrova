@@ -2,7 +2,9 @@ package org.pangrova.metastore.client;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPairGenerator;
@@ -24,6 +26,90 @@ final class SourceBootstrapCodecTest {
     private static byte[] fill(int value) { byte[] out = new byte[32]; java.util.Arrays.fill(out, (byte) value); return out; }
     private static String hex(byte[] value) { return HexFormat.of().formatHex(value); }
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
+
+    @Test
+    void rustManagedCatalogMatchesCompleteRosterAndRequiresTheQualifiedProvider() throws IOException {
+        var rows = LiveManagedIcebergCatalog.rows();
+        var summary = SourceBootstrapCodec.rosterSummary(rows);
+        assertEquals("c8d2b12859c7a2bbf4fef321af2483732cd2f9c1c1d3b572d2a81922401b680f", hex(summary.hash()));
+        assertEquals(9, summary.records());
+        assertEquals(2168, summary.bytes());
+        assertEquals(87, summary.maxKeyBytes());
+        assertEquals(494, summary.maxValueBytes());
+        var wrongPrefix = policy(rows, fill(13));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.pageSignedBody(
+                pending(), wrongPrefix, wrongPrefix.initialAuthority(), 0, rows));
+        var split = new SourceBootstrapCodec.SourcePolicy(64, 4 * 1024 * 1024, 128, 64, 262144,
+                new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", 15),
+                new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/catalog-config"),
+                fill(13), fill(14), fill(15), fill(16), policy(rows, fill(15), 2).initialAuthority());
+        assertTrue(SourceBootstrapCodec.pageSignedBody(pending(), split, split.initialAuthority(),
+                0, rows.subList(0, 8)).length > 0);
+        assertTrue(SourceBootstrapCodec.pageSignedBody(pending(), split, split.initialAuthority(),
+                1, List.of(rows.get(8))).length > 0);
+    }
+
+    @Test
+    void singlePageMustIncludeEveryAuthorizedRowBeforeSigning() {
+        var rows = roster(0);
+        var authority = policy(rows, fill(15));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.pageSignedBody(
+                pending(), authority, authority.initialAuthority(), 0, rows.subList(0, rows.size() - 1)));
+    }
+
+    @Test
+    void splitPageMustLeaveRowsForEveryOtherPageBeforeSigning() {
+        var rows = roster(0);
+        var authority = policy(rows, fill(15), 2);
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.pageSignedBody(
+                pending(), authority, authority.initialAuthority(), 1, rows));
+    }
+
+    @Test
+    void bootstrapRejectsMismatchedPhysicalKeysTagsAndUnpairedCurrentCatalog() throws IOException {
+        var rows = LiveManagedIcebergCatalog.rows();
+        for (Row row : rows.subList(3, rows.size())) {
+            byte[] wrongKey = row.relativeKey();
+            wrongKey[wrongKey.length - 1] ^= 1;
+            reject(new Row(wrongKey, row.value(), row.cellTag(), row.currentCatalog()));
+            reject(new Row(row.relativeKey(), row.value(), row.cellTag() == 1 ? 6 : 1, row.currentCatalog()));
+            reject(new Row(row.relativeKey(), row.value(), row.cellTag(), !row.currentCatalog()));
+        }
+        Row current = rows.get(7);
+        Row revision = rows.get(8);
+        reject(current);
+        reject(new Row(current.relativeKey(), revision.value(), 6, false));
+        reject(new Row(revision.relativeKey(), current.value(), 6, true), revision);
+    }
+
+    @Test
+    void bootstrapRejectsEvenChecksummedHistoryDriftAndUntrustedCatalogFeatures()
+            throws IOException, GeneralSecurityException {
+        var rows = LiveManagedIcebergCatalog.rows();
+        Row current = rows.get(7);
+        Row revision = rows.get(8);
+        reject(current, changed(revision, revision.value().length - 33, 1));
+        reject(changed(revision, 10, 8)); // remove the managed format feature bit
+        reject(changed(revision, 19, 3)); // delivery envelope revision must equal one
+        reject(changed(revision, 24, 6)); // config transfer instead of immutable revision
+        byte[] corrupted = revision.value();
+        corrupted[corrupted.length - 1] ^= 1;
+        reject(new Row(revision.relativeKey(), corrupted, 6, false));
+    }
+
+    private static void reject(Row... rows) {
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(rows)));
+    }
+
+    private static Row changed(Row row, int offset, int mask) throws GeneralSecurityException {
+        byte[] raw = row.value();
+        raw[offset] ^= mask;
+        var digest = MessageDigest.getInstance("SHA-256");
+        digest.update(bytes("PANGROVA-META-STORAGE-V1\0"));
+        digest.update(raw, 0, raw.length - 32);
+        System.arraycopy(digest.digest(), 0, raw, raw.length - 32, 32);
+        return new Row(row.relativeKey(), raw, row.cellTag(), row.currentCatalog());
+    }
 
     @Test
     void signerAndRecoveryCommitmentsOwnAllDigestBytes() {
