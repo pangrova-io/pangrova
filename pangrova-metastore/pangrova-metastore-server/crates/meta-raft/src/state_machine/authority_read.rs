@@ -1,7 +1,7 @@
 //! Request-time authority for an internal Coordinator's exact execution read.
 //! No bearer authorization, watch/cache fallback or arbitrary storage lookup.
 use crate::ActualRaft;
-use super::{apply_core::{Inner,Selected},current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor_checked},read::{ReadFailure,TrustedReadClock,with_verified_view,exact_scope,checked_at,deadline_check},read_deadline::{ReadDeadline,DeadlineFailure}};
+use super::{apply_core::{Inner,Selected},current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor_checked},read::{ReadFailure,TrustedReadClock,with_verified_view,exact_scope,deadline_check},read_deadline::{ReadDeadline,DeadlineFailure}};
 use crate::codec::stored_from_library;
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId,worker_model::WORKER_REGISTRY_SCOPE};
 use meta_storage::{Family,ReadView};
@@ -252,39 +252,70 @@ async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaS
 /// assembly; the certificate hash is derived from verified mTLS leaf DER.
 /// This is *not* a generic ACL grant or write authorization.
 pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:AnchorRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->AnchorOutcome{
- if deadline.absolute!=request.absolute_deadline{return AnchorOutcome::Unavailable(ReadFailure::Unavailable)}
- if let Err(e)=deadline_check(deadline,clock.as_ref(),None){return AnchorOutcome::Unavailable(e)}
- let before=match authorize_live(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return AnchorOutcome::Unavailable(e)};
- let descriptor=before.cut.target_group.clone();let after_first=before.observed;
- let answer=read_current_anchor_checked(target,request.clone(),deadline,clock.clone(),move|selected,cluster,group,applied,observed|{
-  if observed<after_first{return Err(ReadFailure::Unavailable)}exact_membership(selected,&descriptor,cluster,group,applied)
- }).await;
- let AnchorOutcome::Observation{observed_at,live,..}=&answer else{return answer};
- let after=match authorize_live(root,registry,request.route,certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return AnchorOutcome::Unavailable(e)};
- if !before.unchanged_at(&after, *observed_at) { return AnchorOutcome::Unavailable(ReadFailure::Unavailable); }
- let final_wall = match checked_at(deadline, clock.as_ref(), Some(after.observed)) {
-     Ok(wall) => wall,
-     Err(error) => return AnchorOutcome::Unavailable(error),
- };
- if let Err(e)=final_lease_check(final_wall,after.authority_expires_at(),live.as_ref().map(|a|a.expires_at)){return AnchorOutcome::Unavailable(e)}
- answer
+    if deadline.absolute != request.absolute_deadline {
+        return Err(ReadFailure::Unavailable);
+    }
+    deadline_check(deadline, clock.as_ref(), None)?;
+    let before = authorize_live(root, registry, request.route.clone(), certificate, deadline, clock.clone()).await?;
+    let descriptor = before.cut.target_group.clone();
+    let after_first = before.observed;
+    let answer = read_current_anchor_checked(
+        target, request.clone(), deadline, clock.clone(),
+        move |selected, cluster, group, applied, observed| {
+            if observed < after_first {
+                return Err(ReadFailure::Unavailable);
+            }
+            exact_membership(selected, &descriptor, cluster, group, applied)
+        },
+    ).await?;
+    let after = authorize_live(root, registry, request.route, certificate, deadline, clock.clone()).await?;
+    if !before.unchanged_at(&after, answer.observed_at) {
+        return Err(ReadFailure::Unavailable);
+    }
+    let publication = super::current_anchor_read::AnchorPublication {
+        actor: super::ReadPublication::new(deadline, after.observed, after.authority_expires_at()),
+        live_expires_at: answer.live.as_ref().map(|a| a.expires_at),
+    };
+    publication.check(clock.as_ref())?;
+    Ok((answer, publication))
 }
 
-
-fn final_lease_check(wall:InstantValue,actor_expires:InstantValue,anchor_expires:Option<InstantValue>)->Result<(),ReadFailure>{
- if wall>=actor_expires{return Err(ReadFailure::PermissionDenied)}
- if anchor_expires.is_some_and(|t|wall>=t){return Err(ReadFailure::Unavailable)}Ok(())
-}
 #[cfg(test)]
 mod tests {
- use super::*;
- #[test]fn final_actor_expiry_never_publishes_live_or_known_absence(){
-  let t=|epoch_second|InstantValue{epoch_second,nano:0};
-  assert_eq!(final_lease_check(t(10),t(10),Some(t(20))),Err(ReadFailure::PermissionDenied));
-  assert_eq!(final_lease_check(t(10),t(10),None),Err(ReadFailure::PermissionDenied));
-  assert_eq!(final_lease_check(t(10),t(20),Some(t(10))),Err(ReadFailure::Unavailable));
-  assert_eq!(final_lease_check(t(10),t(20),None),Ok(()));
- }
+    use super::*;
+    use super::super::{current_anchor_read::AnchorPublication, ReadPublication};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn final_actor_expiry_never_publishes_live_or_known_absence() {
+        struct Clock(InstantValue, AtomicUsize);
+        impl TrustedReadClock for Clock {
+            fn now(&self) -> io::Result<InstantValue> {
+                assert_eq!(self.1.fetch_add(1, Ordering::SeqCst), 0);
+                Ok(self.0)
+            }
+        }
+        let t = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let deadline = ReadDeadline::start(t(8), t(13)).unwrap();
+        let check = |wall, actor, anchor| {
+            let publication = AnchorPublication {
+                actor: ReadPublication::new(deadline, t(9), actor),
+                live_expires_at: anchor,
+            };
+            let clock = Clock(wall, AtomicUsize::new(0));
+            let result = publication.check(&clock);
+            assert_eq!(clock.1.load(Ordering::SeqCst), 1);
+            result
+        };
+        assert_eq!(check(t(10), t(10), Some(t(20))), Err(ReadFailure::PermissionDenied));
+        assert_eq!(check(t(10), t(10), None), Err(ReadFailure::PermissionDenied));
+        assert_eq!(check(t(10), t(20), Some(t(10))), Err(ReadFailure::Unavailable));
+        assert_eq!(check(t(10), t(20), None), Ok(()));
+        assert_eq!(check(t(10), t(20), Some(t(11))), Ok(()));
+        assert_eq!(check(t(10), t(10), Some(t(10))), Err(ReadFailure::PermissionDenied));
+        assert_eq!(check(t(13), t(13), Some(t(13))), Err(ReadFailure::DeadlineExceeded));
+        assert_eq!(check(t(8), t(20), None), Err(ReadFailure::Unavailable));
+    }
 }
 
 /// Transport-only local committed root view, never a user read or permission

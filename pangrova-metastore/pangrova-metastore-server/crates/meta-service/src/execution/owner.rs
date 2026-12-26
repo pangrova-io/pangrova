@@ -83,6 +83,7 @@ pub(super) const ORDINARY_REPLY_BYTES: usize = 16 * 1024;
 pub(super) const BULK_REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub(super) fn receipt(
     v: ExecutionOwnerReceipt,
+    check_publication: impl FnOnce() -> Result<(), ReadFailure>,
 ) -> Result<wire::ExecutionOwnerMutationReceipt, ReadFailure> {
     let bulk = matches!(
         &v.outcome,
@@ -138,6 +139,7 @@ pub(super) fn receipt(
     if wire.encoded_len().checked_add(8).is_none_or(|v| v > bound) {
         return Err(ReadFailure::Unavailable);
     }
+    check_publication()?;
     Ok(wire)
 }
 pub(super) fn rejection(v: ExecutionOwnerRejection) -> wire::ExecutionOwnerRejected {
@@ -216,7 +218,35 @@ mod bulk_wire_tests {
         let exact = raw.len() - overhead;
         assert!(r.encode(exact).is_ok());
         assert!(r.encode(exact - 1).is_err());
-        let result = receipt(r).unwrap();
+        use meta_raft::state_machine::{
+            check_publication, read_deadline::ReadDeadline, TrustedReadClock,
+        };
+        struct Clock(InstantValue);
+        impl TrustedReadClock for Clock {
+            fn now(&self) -> std::io::Result<InstantValue> {
+                Ok(self.0)
+            }
+        }
+        let limit = InstantValue {
+            epoch_second: t.epoch_second + 4,
+            ..t
+        };
+        let status = ReadDeadline::start(t, limit).unwrap();
+        let publish =
+            |value, now| receipt(value, || check_publication(status, &Clock(now), t, expires));
+        // A late receipt cannot be returned under an expired Coordinator
+        // lease. A mutation must still distinguish that from a rejection.
+        let expired = publish(r.clone(), expires).unwrap_err();
+        assert_eq!(expired, ReadFailure::PermissionDenied);
+        assert_eq!(
+            super::super::post_commit_failure(expired),
+            ReadFailure::Unavailable
+        );
+        assert_eq!(
+            super::super::post_commit_failure(publish(r.clone(), limit).unwrap_err()),
+            ReadFailure::DeadlineExceeded
+        );
+        let result = publish(r, t).unwrap();
         let mutation = wire::ExecutionOwnerMutationResponse {
             result: Some(wire::execution_owner_mutation_response::Result::Receipt(
                 result.clone(),
@@ -247,6 +277,6 @@ mod bulk_wire_tests {
                 recovery_drain_state: 2,
             },
         };
-        assert!(receipt(one).unwrap().encoded_len() + 8 <= ORDINARY_REPLY_BYTES);
+        assert!(publish(one, t).unwrap().encoded_len() + 8 <= ORDINARY_REPLY_BYTES);
     }
 }

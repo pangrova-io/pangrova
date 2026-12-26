@@ -19,7 +19,7 @@ pub(in crate::state_machine) fn checked_clock(
     }
     Ok(now)
 }
-pub(in crate::state_machine) fn checked_at(
+fn checked_at(
     deadline: ReadDeadline,
     clock: &dyn TrustedReadClock,
     observed: Option<InstantValue>,
@@ -64,7 +64,20 @@ impl ReadPublication {
     }
 
     pub fn check(self, clock: &dyn TrustedReadClock) -> Result<(), ReadFailure> {
-        check_publication(self.deadline, clock, self.reauthorized_at, self.expires_at)
+        self.checked_at(clock).map(|_| ())
+    }
+
+    /// A result may have an additional, domain-specific lifetime. Compare
+    /// both limits against a single trusted sample, in authorization order.
+    pub(in crate::state_machine) fn checked_at(
+        self,
+        clock: &dyn TrustedReadClock,
+    ) -> Result<InstantValue, ReadFailure> {
+        let wall = checked_at(self.deadline, clock, Some(self.reauthorized_at))?;
+        if wall >= self.expires_at {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        Ok(wall)
     }
 }
 
@@ -77,10 +90,7 @@ pub fn check_publication(
     observed: InstantValue,
     expires: InstantValue,
 ) -> Result<(), ReadFailure> {
-    if checked_at(deadline, clock, Some(observed))? >= expires {
-        return Err(ReadFailure::PermissionDenied);
-    }
-    Ok(())
+    ReadPublication::new(deadline, observed, expires).check(clock)
 }
 #[cfg(test)]
 mod tests {

@@ -7,7 +7,7 @@ mod scope;
 
 pub(super) use barrier::{with_verified_view, PinnedResult};
 pub use clock::{ReadPublication, check_publication, TrustedReadClock};
-pub(super) use clock::{checked_at, checked_clock, deadline_check};
+pub(super) use clock::{checked_clock, deadline_check};
 pub use diagnostics::{install_read_diagnostics, ReadDiagnostic};
 pub(super) use scope::exact_scope;
 

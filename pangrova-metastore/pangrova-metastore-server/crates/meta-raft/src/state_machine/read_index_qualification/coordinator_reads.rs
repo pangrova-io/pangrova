@@ -310,6 +310,34 @@ async fn coordinator_read_case() {
         .await;
         assert_eq!(result.err(), Some(expected));
     }
+    let original = ExecutionOwnerIntent {
+        operation_id: b"unsubmitted-owner".to_vec(),
+        execution_id: "unsubmitted-execution".into(),
+        owner: f.coordinator.clone(),
+        // Resolve can run under a fresh budget after this original deadline.
+        absolute_deadline: shift(expiry, -5),
+        action: ExecutionAction::AcquireFresh { lease_millis: 1_000 },
+    };
+    require_final_lease(expiry, async |deadline, clock| {
+        let (status, publication) = execution_owner_read::resolve(
+            &node, f.route.clone(), original.clone(), original.digest().unwrap(), f.certificate, deadline, clock,
+        )
+        .await?;
+        assert!(matches!(status, execution_owner_read::ExecutionOperationStatus::KnownMissing { .. }));
+        check_delivery(publication, expiry);
+        Ok(())
+    })
+    .await;
+    require_final_lease(expiry, async |deadline, clock| {
+        let (ownership, publication) = execution_owner_read::read_ownership(
+            &node, f.route.clone(), original.execution_id.clone(), f.certificate, deadline, clock,
+        )
+        .await?;
+        assert!(ownership.anchor.is_none());
+        check_delivery(publication, expiry);
+        Ok(())
+    })
+    .await;
     let identity =
         TaskWindowIdentity { execution_id: "execution".into(), window_id: b"window".to_vec(), attempt_number: 1 };
     let intent = TaskWindowIntent {

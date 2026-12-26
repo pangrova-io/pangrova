@@ -264,6 +264,17 @@ Root readiness is a real authenticated read-only application call:
 sh deploy/bare-metal/pangrova-meta/probe-ready.sh root
 ```
 
+Pass the instance name and optionally a nonempty configuration directory.
+The default directory is `/etc/pangrova-meta`. Instance names contain 1 to
+32 lowercase ASCII letters, digits or hyphens and start and end with a
+letter or digit. Extra arguments are rejected. Positive decimal settings
+must have no leading zeros. Double quotes can enclose a value but cannot
+escape embedded quotes, backslashes, dollar signs or backticks.
+
+For a remote instance, `probe-ready.env` accepts only `META_PROBE_KIND=remote`
+and `META_PROBE_TIMEOUT_MS`. Omit every root probe key, including empty
+assignments. The server file supplies the config path, group and process.
+
 The wrapper strictly parses `/etc/pangrova-meta/<instance>/meta-server.env` and
 `probe-ready.env` without sourcing or shell evaluation, rejects unknown/legacy keys,
 malformed values, server keys placed in `probe-ready.env`, probe keys placed in

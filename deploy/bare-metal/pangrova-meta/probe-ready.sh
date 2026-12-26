@@ -5,12 +5,16 @@
 # canonical production binary at /usr/local/bin/meta-server.
 set -eu
 
-instance=${1:-}
-etc_root=${2:-/etc/pangrova-meta}
+instance=${1-}
+etc_root=${2-/etc/pangrova-meta}
+if [ "$#" -gt 2 ] || [ -z "$instance" ] || [ -z "$etc_root" ]; then
+  echo "usage: probe-ready.sh <instance> [etc-root]" >&2
+  exit 2
+fi
 case "$instance" in
-  '') echo "usage: probe-ready.sh <instance> [etc-root]" >&2; exit 2 ;;
-  *[!a-z0-9-]*) echo "invalid instance name" >&2; exit 2 ;;
+  -*|*-|*[!a-z0-9-]*) echo "invalid instance name" >&2; exit 2 ;;
 esac
+[ "${#instance}" -le 32 ] || { echo "invalid instance name" >&2; exit 2; }
 env_dir="$etc_root/$instance"
 [ -d "$env_dir" ] || { echo "missing instance directory: $env_dir" >&2; exit 2; }
 
@@ -34,6 +38,7 @@ META_PROBE_OWNER_EPOCH=
 META_PROBE_DIRECTORY_REVISION=
 META_PROBE_AUTHORITY_EPOCH=
 
+root_probe_key=
 all_seen=" "
 
 load_env() {
@@ -54,7 +59,9 @@ load_env() {
     esac
     case "$kind:$key" in
       server:META_MODE|server:META_CONFIG|server:META_GROUP_HEX|server:META_PROCESS_HEX|server:META_EXTRA_ARGS) ;;
-      probe:META_PROBE_*) ;;
+      probe:META_PROBE_KIND|probe:META_PROBE_TIMEOUT_MS) ;;
+      # A remote probe must reject even an explicitly empty root setting.
+      probe:META_PROBE_*) root_probe_key=$key ;;
       *) echo "unexpected env setting $key for $kind file $file" >&2; exit 2 ;;
     esac
     case "$seen" in
@@ -68,11 +75,10 @@ load_env() {
     case "$value" in
       \"*\")
         value=${value#\"}; value=${value%\"}
-        case "$value" in *\"*) echo "invalid quoting for $key" >&2; exit 2 ;; esac
         ;;
-      *\"*|*\'*|*'$'*|*'\`'*|*\\*) echo "unsupported env syntax for $key" >&2; exit 2 ;;
     esac
     case "$value" in
+      *\"*|*\'*|*'$'*|*'`'*|*\\*) echo "unsupported env syntax for $key" >&2; exit 2 ;;
       *[![:print:]]*) echo "control character in $key" >&2; exit 2 ;;
     esac
     case "$key" in
@@ -128,7 +134,7 @@ require_sha256() {
 require_positive() {
   value=$1; label=$2; limit=$3
   case "$value" in ''|*[!0-9]*) echo "$label must be decimal" >&2; exit 2 ;; esac
-  case "$value" in *[1-9]*) ;; *) echo "$label must be positive" >&2; exit 2 ;; esac
+  case "$value" in 0*) echo "$label must be canonical and positive" >&2; exit 2 ;; esac
   [ "${#value}" -le 20 ] || { echo "$label too long" >&2; exit 2; }
   [ "$value" -ge 1 ] && [ "$value" -le "$limit" ] || { echo "$label out of range" >&2; exit 2; }
 }
@@ -152,24 +158,10 @@ require_positive "$META_PROBE_TIMEOUT_MS" META_PROBE_TIMEOUT_MS 10000
 
 case "$META_PROBE_KIND" in
   remote)
-    for setting in \
-      "META_PROBE_ENDPOINT=$META_PROBE_ENDPOINT" \
-      "META_PROBE_TLS_SERVER_NAME=$META_PROBE_TLS_SERVER_NAME" \
-      "META_PROBE_SERVER_LEAF_SHA256_HEX=$META_PROBE_SERVER_LEAF_SHA256_HEX" \
-      "META_PROBE_CA_PEM=$META_PROBE_CA_PEM" \
-      "META_PROBE_CLIENT_CERT=$META_PROBE_CLIENT_CERT" \
-      "META_PROBE_CLIENT_KEY=$META_PROBE_CLIENT_KEY" \
-      "META_PROBE_CLUSTER_HEX=$META_PROBE_CLUSTER_HEX" \
-      "META_PROBE_GROUP_HEX=$META_PROBE_GROUP_HEX" \
-      "META_PROBE_SCOPE_ID_HEX=$META_PROBE_SCOPE_ID_HEX" \
-      "META_PROBE_OWNER_EPOCH=$META_PROBE_OWNER_EPOCH" \
-      "META_PROBE_DIRECTORY_REVISION=$META_PROBE_DIRECTORY_REVISION" \
-      "META_PROBE_AUTHORITY_EPOCH=$META_PROBE_AUTHORITY_EPOCH"; do
-      case "$setting" in
-        *=) ;;
-        *) echo "remote probe must not declare ${setting%%=*}" >&2; exit 2 ;;
-      esac
-    done
+    if [ -n "$root_probe_key" ]; then
+      echo "remote probe must not declare $root_probe_key" >&2
+      exit 2
+    fi
     exec /usr/local/bin/meta-server probe-remote-ready \
       "$META_CONFIG" "$META_GROUP_HEX" "$META_PROCESS_HEX" "$META_PROBE_TIMEOUT_MS"
     ;;

@@ -20,16 +20,33 @@ pub struct AnchorRequest {
     pub minimum_applied_revision: Option<u64>,
 }
 #[derive(Debug, Eq, PartialEq)]
-pub enum AnchorOutcome {
-    Observation {
-        route: MetaScopeRoute,
-        execution_id: String,
-        applied_revision: u64,
-        observed_at: InstantValue,
-        live: Option<AnchorReceipt>,
-    },
-    Unavailable(ReadFailure),
+pub struct AnchorObservation {
+    pub route: MetaScopeRoute,
+    pub execution_id: String,
+    pub applied_revision: u64,
+    pub observed_at: InstantValue,
+    pub live: Option<AnchorReceipt>,
 }
+
+/// The current anchor can expire before the Coordinator. A live value
+/// lost during encoding is unavailable and never turns into known absence.
+#[derive(Debug)]
+pub struct AnchorPublication {
+    pub(super) actor: super::ReadPublication,
+    pub(super) live_expires_at: Option<InstantValue>,
+}
+impl AnchorPublication {
+    pub fn check(&self, clock: &dyn TrustedReadClock) -> Result<(), ReadFailure> {
+        let wall = self.actor.checked_at(clock)?;
+        if self.live_expires_at.is_some_and(|end| wall >= end) {
+            return Err(ReadFailure::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+pub type AnchorOutcome = Result<(AnchorObservation, AnchorPublication), ReadFailure>;
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -39,7 +56,7 @@ pub(super) async fn read_current_anchor(
     request: AnchorRequest,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> AnchorOutcome {
+) -> Result<AnchorObservation, ReadFailure> {
     read_current_anchor_checked(raft, request, deadline, clock, |_, _, _, _, _| Ok(())).await
 }
 pub(super) async fn read_current_anchor_checked<F>(
@@ -48,7 +65,7 @@ pub(super) async fn read_current_anchor_checked<F>(
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
     verify: F,
-) -> AnchorOutcome
+) -> Result<AnchorObservation, ReadFailure>
 where
     F: FnOnce(&Selected, &[u8], &[u8], PersistedLogId, InstantValue) -> Result<(), ReadFailure>
         + Send
@@ -59,7 +76,7 @@ where
         || request.minimum_applied_revision == Some(0)
         || state_model::anchor_key(1, &request.route.scope_id, &request.execution_id).is_err()
     {
-        return AnchorOutcome::Unavailable(ReadFailure::Unavailable);
+        return Err(ReadFailure::Unavailable);
     }
     let route = request.route.clone();
     let execution_id = request.execution_id.clone();
@@ -117,15 +134,12 @@ where
             Ok(Ok(live))
         },
     )
-    .await;
-    match got {
-        Ok(v) => AnchorOutcome::Observation {
-            route,
-            execution_id,
-            applied_revision: v.applied.index,
-            observed_at: v.observed,
-            live: v.value,
-        },
-        Err(e) => AnchorOutcome::Unavailable(e),
-    }
+    .await?;
+    Ok(AnchorObservation {
+        route,
+        execution_id,
+        applied_revision: got.applied.index,
+        observed_at: got.observed,
+        live: got.value,
+    })
 }

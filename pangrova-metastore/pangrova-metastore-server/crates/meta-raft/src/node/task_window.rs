@@ -13,17 +13,13 @@ use crate::state_machine::{
     ReadFailure, ReadPublication, TrustedReadClock, read_deadline::ReadDeadline,
     execution_owner_read, task_window_read::{self, TaskWindowOperationStatus},
 };
-use super::RunningGroup;
-
-// The clock may be the original archive admission clock, which rejects
-// regression even against samples taken during the actual proposal.
-type TaskWindowResult<T> = Result<(T, ReadPublication, Arc<dyn TrustedReadClock>), ReadFailure>;
+use super::{execution_owner::ExecutionResult, RunningGroup};
 
 impl RunningGroup {
     pub async fn mutate_task_window(
         &self, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-    ) -> TaskWindowResult<TypedResponse> {
+    ) -> ExecutionResult<TypedResponse> {
         if intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest {
             return Err(ReadFailure::PermissionDenied);
         }
@@ -68,7 +64,7 @@ impl RunningGroup {
     pub async fn resolve_task_window(
         &self, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-    ) -> TaskWindowResult<TaskWindowOperationStatus> {
+    ) -> ExecutionResult<TaskWindowOperationStatus> {
         use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state_model::OperationReceipt};
         let (result, publication) = task_window_read::resolve(&self.raft, route.clone(), intent.clone(), digest, certificate, deadline, clock.clone()).await?;
         if !matches!(result, TaskWindowOperationStatus::Unavailable) {

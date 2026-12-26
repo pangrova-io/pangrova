@@ -47,10 +47,6 @@ fn ioerr(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn parse_timeout(text: &str) -> io::Result<Duration> {
     let millis = parse_positive_u64(text, "readiness probe timeout must be 1..10000 ms")?;
     if !(1..=10_000).contains(&millis) {
@@ -204,6 +200,38 @@ fn local_endpoint(mut bind: std::net::SocketAddr, advertised: &str) -> io::Resul
     Ok((Endpoint::from_shared(format!("https://{bind}")).map_err(ioerr)?, host))
 }
 
+/// The root and target are separate logs. A matching root placement alone
+/// cannot replace an authenticated observation from this exact local voter.
+fn local_readiness_cut(
+    result: Result<wire::PeerLocalGroupReadinessResponse, tonic::Status>,
+    original: &wire::PeerLocalGroupReadinessRequest,
+    leaf: [u8; 32],
+    root_applied: PersistedLogId,
+    membership: PersistedLogId,
+    bootstrap: PersistedLogId,
+) -> io::Result<(PersistedLogId, PersistedLogId, InstantValue)> {
+    let reply = result.map_err(|status| match status.code() {
+        tonic::Code::Unimplemented => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer lacks local readiness RPC; upgrade the server and probe together",
+        ),
+        _ => io::Error::other("local target readiness not confirmed"),
+    })?;
+    let root = log_id(reply.root_applied)?;
+    let actual_membership = log_id(reply.group_membership)?;
+    let actual_bootstrap = log_id(reply.bootstrap_committed)?;
+    let applied = log_id(reply.local_applied)?;
+    let observed = observation_time(reply.observed_at)?;
+    if reply.original.as_ref() != Some(original) || reply.responder_certificate_sha256 != leaf
+        || !root_applied.at_or_before(root)
+        || actual_membership != membership || actual_bootstrap != bootstrap
+        || !membership.at_or_before(bootstrap) || !bootstrap.at_or_before(applied)
+    {
+        return Err(invalid("local target observation differs from the qualified placement"));
+    }
+    Ok((root, applied, observed))
+}
+
 /// Both a current root placement and the local voter's durable target
 /// observation are mandatory. A stopped voter retains its root enrollment.
 pub async fn run_remote(args: &[String]) -> io::Result<RemoteReadinessProof> {
@@ -283,6 +311,8 @@ pub(crate) async fn run_remote_with_clock(
         }),
     };
     let expired = || io::Error::new(io::ErrorKind::TimedOut, "remote readiness deadline exceeded");
+    let membership = verified.descriptor.membership_log_id;
+    let bootstrap = verified.qualified.bootstrap_committed;
     let call = async {
         let channel = endpoint.tls_config_with_verifier(tls, pin).map_err(ioerr)?
             .connect_timeout(connect.min(deadline.remaining_monotonic()))
@@ -292,33 +322,17 @@ pub(crate) async fn run_remote_with_clock(
         deadline.check(clock.now()?, Some(now)).map_err(|_| expired())?;
         let mut request = tonic::Request::new(original.clone());
         request.set_timeout(deadline.remaining_monotonic());
-        peer.read_local_group_readiness(request).await.map(|v| v.into_inner())
-            .map_err(|status| match status.code() {
-                tonic::Code::Unimplemented => io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "peer lacks local readiness RPC; upgrade the server and probe together",
-                ),
-                _ => io::Error::other("local target readiness not confirmed"),
-            })
+        let result = peer.read_local_group_readiness(request).await.map(|v| v.into_inner());
+        local_readiness_cut(result, &original, leaf, verified.root_applied, membership, bootstrap)
     };
-    let reply = tokio::time::timeout_at(deadline.monotonic_end(), call).await.map_err(|_| expired())??;
-    let root = log_id(reply.root_applied)?;
-    let membership = log_id(reply.group_membership)?;
-    let bootstrap = log_id(reply.bootstrap_committed)?;
-    let applied = log_id(reply.local_applied)?;
-    let observed = observation_time(reply.observed_at)?;
-    if reply.original.as_ref() != Some(&original) || reply.responder_certificate_sha256 != leaf
-        || !verified.root_applied.at_or_before(root)
-        || membership != verified.descriptor.membership_log_id
-        || bootstrap != verified.qualified.bootstrap_committed
-        || !membership.at_or_before(bootstrap) || !bootstrap.at_or_before(applied)
-        || observed < now || observed >= absolute
-    {
+    let (root, applied, observed) =
+        tokio::time::timeout_at(deadline.monotonic_end(), call).await.map_err(|_| expired())??;
+    if observed < now || observed >= absolute {
         return Err(invalid("local target observation differs from the qualified placement"));
     }
     deadline.check(clock.now()?, Some(observed)).map_err(|_| expired())?;
     Ok(RemoteReadinessProof {
-        group_id_hex: hex_encode(&placement.group_id),
+        group_id_hex: meta_common::hex::encode_lower(&placement.group_id),
         local_applied: applied,
         group_membership: membership,
         bootstrap_committed: bootstrap,
@@ -440,14 +454,81 @@ mod tests {
     #[tokio::test]
     async fn remote_readiness_probe_requires_exact_command_bounds() {
         let clock = Arc::new(SystemReadClock::default());
-        for bad in [
-            vec!["probe-remote-ready".to_string()],
-            vec!["probe-ready".to_string(), "a".into(), "b".into(), "c".into(), "3000".into()],
-            vec!["probe-remote-ready".to_string(), "/missing".into(), "00".into(), "00".into(), "0".into()],
-            vec!["probe-remote-ready".to_string(), "/missing".into(), "00".into(), "00".into(), "10001".into()],
-        ] {
-            assert!(run_remote_with_clock(&bad, clock.clone()).await.is_err(), "{bad:?}");
+        let args = ["probe-remote-ready", "/missing", "0001", "02", "3000"].map(String::from);
+        let mut extra = args.to_vec();
+        extra.push("extra".into());
+        let mut wrong = args.clone();
+        wrong[0] = "probe-ready".into();
+        for bad in [&args[..1], &wrong[..], &extra[..]] {
+            let error = run_remote_with_clock(bad, clock.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), REMOTE_USAGE);
         }
+        // A missing configuration cannot count as an argument rejection.
+        for (field, input, reason) in [
+            (2, "", "invalid canonical scope identity hex length"),
+            (2, "AB", "noncanonical lowercase hex identity"),
+            (3, "1", "invalid canonical scope identity hex length"),
+            (3, "0F", "noncanonical lowercase hex identity"),
+            (4, "0", "readiness probe timeout must be 1..10000 ms"),
+            (4, "10001", "readiness probe timeout must be 1..10000 ms"),
+        ] {
+            let mut bad = args.clone();
+            bad[field] = input.into();
+            let error = run_remote_with_clock(&bad, clock.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn remote_probe_requires_the_local_peer_and_both_exact_log_histories() {
+        use crate::qualification::wire::wire_time;
+        let log = |term, node_id, index| PersistedLogId { term, node_id, index };
+        let root = log(2, 1, 9);
+        let membership = log(0, 0, 0);
+        let bootstrap = log(3, 2, 22);
+        let local = log(3, 2, 24);
+        let leaf = [2; 32];
+        let original = wire::PeerLocalGroupReadinessRequest {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"target".to_vec(),
+            node_id: Some(2),
+            storage_generation: Some(1),
+            process_incarnation: b"target-process".to_vec(),
+            root_applied: Some(wire_log(root)),
+            qualification_sha256: vec![3; 32],
+            absolute_deadline: Some(wire_time(at(105))),
+        };
+        let reply = wire::PeerLocalGroupReadinessResponse {
+            original: Some(original.clone()),
+            responder_certificate_sha256: leaf.to_vec(),
+            root_applied: Some(wire_log(root)),
+            group_membership: Some(wire_log(membership)),
+            bootstrap_committed: Some(wire_log(bootstrap)),
+            local_applied: Some(wire_log(local)),
+            observed_at: Some(wire_time(at(101))),
+        };
+        let check = |result| local_readiness_cut(result, &original, leaf, root, membership, bootstrap);
+        assert_eq!(check(Ok(reply.clone())).unwrap(), (root, local, at(101)));
+        let mut other = reply.clone();
+        other.original.as_mut().unwrap().process_incarnation.push(1);
+        assert!(check(Ok(other)).is_err());
+        let mut other = reply.clone();
+        other.responder_certificate_sha256[0] ^= 1;
+        assert!(check(Ok(other)).is_err());
+        for wrong in [
+            wire::PeerLocalGroupReadinessResponse { root_applied: Some(wire_log(log(2, 2, 9))), ..reply.clone() },
+            wire::PeerLocalGroupReadinessResponse { group_membership: Some(wire_log(log(0, 1, 0))), ..reply.clone() },
+            wire::PeerLocalGroupReadinessResponse { bootstrap_committed: Some(wire_log(log(3, 2, 21))), ..reply.clone() },
+            wire::PeerLocalGroupReadinessResponse { local_applied: Some(wire_log(log(3, 1, 22))), ..reply },
+        ] {
+            assert!(check(Ok(wrong)).is_err());
+        }
+        let absent = check(Err(tonic::Status::unimplemented("old peer"))).unwrap_err();
+        assert_eq!(absent.kind(), io::ErrorKind::Unsupported);
+        let denied = check(Err(tonic::Status::permission_denied("peer detail"))).unwrap_err();
+        assert_eq!(denied.to_string(), "local target readiness not confirmed");
     }
 
     #[test]

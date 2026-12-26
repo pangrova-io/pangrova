@@ -108,21 +108,25 @@ pub(crate) async fn prepare(
     })
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum ExecutionOperationStatus{Receipt(ExecutionOwnerReceipt),KnownMissing{applied:PersistedLogId,observed:InstantValue},Unavailable}
-pub(crate) async fn resolve(root:&ActualRaft,route:MetaScopeRoute,intent:ExecutionOwnerIntent,digest:[u8;32],certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ExecutionOperationStatus,ReadFailure>{
+pub(crate) async fn resolve(root:&ActualRaft,route:MetaScopeRoute,intent:ExecutionOwnerIntent,digest:[u8;32],certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(ExecutionOperationStatus, ReadPublication),ReadFailure>{
  let before=authorization(root,&route,certificate,deadline,clock.clone()).await?;if before.fence!=intent.owner||intent.digest().map_err(|_|ReadFailure::PermissionDenied)?!=digest{return Err(ReadFailure::PermissionDenied)}let r=route.clone();let ctx=before.clone();
  let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{if let Err(e)=check_selected(inner,view,selected,cluster,group,applied,observed,&r,&ctx)?{return Ok(Err(e))}let(_,archive,limits)=selected_archive(inner,view,selected.generation,applied,&r)?;
   let key=state_model::receipt_key(selected.generation,EXECUTION_OWNER_SCOPE,&intent.operation_id).map_err(err)?;let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if archive.count==0{ExecutionOperationStatus::KnownMissing{applied,observed}}else{ExecutionOperationStatus::Unavailable}))};
   let receipt=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;if receipt.operation_id().map_err(err)?!=intent.operation_id||receipt.applied_revision().map_err(err)?>applied.index{return inner.corrupt("execution original receipt key/revision mismatch")}let OperationReceipt::ExecutionOwner(receipt)=receipt else{return Ok(Err(ReadFailure::PermissionDenied))};
   if receipt.intent_sha256!=digest||receipt.require_replay(&intent).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(ExecutionOperationStatus::Receipt(receipt)))
- }).await?;finish(root,&route,certificate,&before,cut.observed,deadline,clock).await?;Ok(cut.value)
+ }).await?;
+ let publication = finish(root,&route,certificate,&before,cut.observed,deadline,clock).await?;
+ Ok((cut.value, publication))
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct ExecutionOwnership{pub applied:PersistedLogId,pub observed:InstantValue,pub anchor:Option<AnchorState>}
-pub(crate) async fn read_ownership(root:&ActualRaft,route:MetaScopeRoute,execution_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ExecutionOwnership,ReadFailure>{
+pub(crate) async fn read_ownership(root:&ActualRaft,route:MetaScopeRoute,execution_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(ExecutionOwnership, ReadPublication),ReadFailure>{
  if state_model::execution_owner_scope(&execution_id).map_err(|_|ReadFailure::PermissionDenied)?!=EXECUTION_OWNER_SCOPE{return Err(ReadFailure::PermissionDenied)}
  let before=authorization(root,&route,certificate,deadline,clock.clone()).await?;let ctx=before.clone();let r=route.clone();let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   if let Err(e)=check_selected(inner,view,selected,cluster,group,applied,observed,&r,&ctx)?{return Ok(Err(e))}
   let key=state_model::authoritative_anchor_key(selected.generation,&execution_id).map_err(err)?;let anchor=if let Some(raw)=view.read(Family::State,&key).map_err(err)?{let(rev,a)=AnchorState::decode(&raw).map_err(err)?;if rev>applied.index||a.anchor.execution_id!=execution_id{return inner.corrupt("execution ownership primary mismatch")}
    let ik=state_model::authoritative_owner_index_key(selected.generation,&a.anchor.owner_id,&a.anchor.owner_incarnation,&execution_id).map_err(err)?;let Some(raw)=view.read(Family::Auxiliary,&ik).map_err(err)?else{return inner.corrupt("execution ownership reverse absent")};let(ir,index)=OwnerIndex::decode(&raw).map_err(err)?;if ir!=rev||ir>applied.index||index.token!=a.anchor.fencing_token||index.version!=a.version{return inner.corrupt("execution ownership reverse mismatch")}Some(a)
   }else{None};Ok(Ok(ExecutionOwnership{applied,observed,anchor}))
- }).await?;finish(root,&route,certificate,&before,cut.observed,deadline,clock).await?;Ok(cut.value)
+ }).await?;
+ let publication = finish(root,&route,certificate,&before,cut.observed,deadline,clock).await?;
+ Ok((cut.value, publication))
 }

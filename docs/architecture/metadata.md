@@ -202,6 +202,16 @@ Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
 
+Execution ownership reads, mutation receipts and resolution responses keep
+the final authorization through response assembly, including a missing
+result and a receipt recovered from the archive. A committed write whose
+reply can no longer be authorized remains unresolved for the caller.
+The client can resolve it using the original operation ID and intent.
+A current execution anchor must also remain live at publication. The
+same clock sample checks the request deadline, the Coordinator lease and
+the anchor expiry, in that order. Worker telemetry uses the same final
+authorization check for observations, missing members and missing samples.
+
 Task windows use the execution owner's validated root and trusted clock.
 They have an independent admission limit. Before publishing an observation,
 receipt or missing result, the service rechecks the original wall and

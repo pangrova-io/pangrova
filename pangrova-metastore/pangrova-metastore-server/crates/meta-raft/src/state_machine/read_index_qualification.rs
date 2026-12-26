@@ -2,7 +2,7 @@
 //! machine. Transport is in-process loopback between three actual Raft nodes;
 //! this is not deployed peer transport or production actor authorization.
 mod coordinator_reads;
-use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor},read::{ReadFailure,TrustedReadClock}};
+use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{AnchorRequest,AnchorObservation,read_current_anchor},read::{ReadFailure,TrustedReadClock}};
 use crate::{codec::{MetaConfig},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
 use meta_protocol::{command_model::{InstantValue,TypedCommand,TypedResponse},entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity,storage_model::{MembershipLimits}};
 use meta_storage::{BatchLimits,GroupDirectory,GroupDb};
@@ -20,11 +20,11 @@ fn shift(t:InstantValue,secs:i64)->InstantValue{InstantValue{epoch_second:t.epoc
 struct FixtureGrant{scope_id:Vec<u8>}
 struct FixtureClock;
 impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{now()}}
-async fn read_current(raft:&Node,request:AnchorRequest,grant:Option<&FixtureGrant>,barriers:&AtomicUsize)->AnchorOutcome{
- let Some(g)=grant else{return AnchorOutcome::Unavailable(ReadFailure::PermissionDenied)};
- if g.scope_id!=request.route.scope_id{return AnchorOutcome::Unavailable(ReadFailure::PermissionDenied)}
- let Ok(start)=now()else{return AnchorOutcome::Unavailable(ReadFailure::Unavailable)};
- let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return AnchorOutcome::Unavailable(ReadFailure::DeadlineExceeded)};
+async fn read_current(raft:&Node,request:AnchorRequest,grant:Option<&FixtureGrant>,barriers:&AtomicUsize)->Result<AnchorObservation,ReadFailure>{
+ let Some(g)=grant else{return Err(ReadFailure::PermissionDenied)};
+ if g.scope_id!=request.route.scope_id{return Err(ReadFailure::PermissionDenied)}
+ let Ok(start)=now()else{return Err(ReadFailure::Unavailable)};
+ let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return Err(ReadFailure::DeadlineExceeded)};
  barriers.fetch_add(1,Ordering::SeqCst);read_current_anchor(raft,request,deadline,Arc::new(FixtureClock)).await
 }
 type FixtureIngress=crate::node::PeerIngress<FixturePeerAuthority>;
@@ -403,14 +403,28 @@ async fn readindex_case(){
  // Actual same-co-located root, registry and target apply state. The same
  // read path performs each fresh quorum barrier, not the test-only grant.
  let auth=|id:&str,cert:[u8;32]|{let request=req(id);let deadline=super::read_deadline::ReadDeadline::start(now().unwrap(),request.absolute_deadline).unwrap();super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,request,cert,deadline,Arc::new(FixtureClock))};
- assert!(matches!(auth("live",current_cert).await,AnchorOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token));
- assert!(matches!(auth("absent",current_cert).await,AnchorOutcome::Observation{live:None,..}));
- for cert in [[11;32],[12;32],[14;32]]{assert_eq!(auth("live",cert).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));}
+ struct DeliveredAt(InstantValue);
+ impl TrustedReadClock for DeliveredAt {
+     fn now(&self) -> io::Result<InstantValue> { Ok(self.0) }
+ }
+ for id in ["live", "absent"] {
+     let (observation, publication) = auth(id, current_cert).await.unwrap();
+     assert_eq!(observation.execution_id, id);
+     if id == "live" {
+         assert!(matches!(observation.live, Some(ref a) if a.fencing_token == live_token));
+     } else {
+         assert!(observation.live.is_none());
+     }
+     assert_eq!(publication.check(&FixtureClock), Ok(()));
+     assert_eq!(publication.check(&DeliveredAt(shift(observation.observed_at, -1))), Err(ReadFailure::Unavailable));
+     assert_eq!(publication.check(&DeliveredAt(shift(observation.observed_at, 6))), Err(ReadFailure::DeadlineExceeded));
+ }
+ for cert in [[11;32],[12;32],[14;32]]{assert_eq!(auth("live",cert).await.unwrap_err(),ReadFailure::PermissionDenied);}
 
- assert_eq!(read_current(&leader,req("live"),None,&calls).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));
- let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
- let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,AnchorOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token&&a.execution_id=="live"));
- for id in ["expired","absent"]{let result=read_current(&leader,req(id),Some(&grant),&calls).await;assert!(matches!(result,AnchorOutcome::Observation{live:None,ref execution_id,..} if execution_id==id));}
+ assert_eq!(read_current(&leader,req("live"),None,&calls).await,Err(ReadFailure::PermissionDenied));
+ let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,Err(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
+ let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,Ok(AnchorObservation{live:Some(ref a),..}) if a.fencing_token==live_token&&a.execution_id=="live"));
+ for id in ["expired","absent"]{let result=read_current(&leader,req(id),Some(&grant),&calls).await;assert!(matches!(result,Ok(AnchorObservation{live:None,ref execution_id,..}) if execution_id==id));}
  // Actual consensus client_write changes the same original live anchor;
  // subsequent fresh ReadIndex must observe the exact durable receipt.
  let accepted=now().unwrap();let intent=ExecutionOwnerIntent{operation_id:b"actual-readindex-renew".to_vec(),execution_id:String::new(),owner,action:ExecutionAction::RenewOwned{lease_millis:60_000},absolute_deadline:shift(accepted,5)};
@@ -447,12 +461,12 @@ async fn readindex_case(){
   assert!(accepted.try_next().await.unwrap().is_none());
  }
  let mut after=req("live");after.minimum_applied_revision=Some(written.log_id().index);
- assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,AnchorOutcome::Observation{live:Some(ref a),applied_revision,..} if a==&renewed&&applied_revision>=written.log_id().index));
- let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::StaleRoute));
- let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::Unavailable));
- let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::DeadlineExceeded));
- blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,AnchorOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
- assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
+ assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,Ok(AnchorObservation{live:Some(ref a),applied_revision,..}) if a==&renewed&&applied_revision>=written.log_id().index));
+ let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,Err(ReadFailure::StaleRoute));
+ let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,Err(ReadFailure::Unavailable));
+ let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,Err(ReadFailure::DeadlineExceeded));
+ blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,Err(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
+ assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,Err(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
  for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
 }
 

@@ -277,18 +277,23 @@ fn run_cold_fixture(first_retirement:bool){
   controlled.objects.set(uploaded).unwrap();
   for(intent,receipt)in [(old_intent,old),second]{
    let digest=intent.digest().unwrap();let now=actual_clock.now().unwrap();
-   let status=group.resolve_execution_owner(route.clone(),intent,digest,f.certificate,ReadDeadline::start(now,shift(now,4)).unwrap(),actual_clock.clone()).await.unwrap();
+   let (status, status_publication, status_clock) = group.resolve_execution_owner(route.clone(),intent,digest,f.certificate,ReadDeadline::start(now,shift(now,4)).unwrap(),actual_clock.clone()).await.unwrap();
+   assert_eq!(status_publication.check(status_clock.as_ref()), Ok(()));
    assert!(matches!(status,super::super::ExecutionOperationStatus::Receipt(r) if r==receipt));
   }
   assert!(controlled.reads.load(Ordering::SeqCst)>=4);
   drop(group);drop(raft);running.shutdown().await.unwrap();nodes.lock().unwrap().clear();return;
  }
  let deadline=||{let now=actual_clock.now().unwrap();ReadDeadline::start(now,shift(now,4)).unwrap()};let digest=old_intent.digest().unwrap();
- let current=group.resolve_execution_owner(route.clone(),old_intent.clone(),digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();assert!(matches!(current,super::super::ExecutionOperationStatus::Receipt(r) if r==old));
+ let (current, current_publication, current_clock) = group.resolve_execution_owner(route.clone(),old_intent.clone(),digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();
+ assert_eq!(current_publication.check(current_clock.as_ref()), Ok(()));
+ assert!(matches!(current,super::super::ExecutionOperationStatus::Receipt(r) if r==old));
  assert_eq!(controlled.reads.load(Ordering::SeqCst),2);
  let before=controlled.reads.load(Ordering::SeqCst);assert!(group.resolve_execution_owner(route.clone(),old_intent.clone(),digest,[99;32],deadline(),actual_clock.clone()).await.is_err());assert_eq!(controlled.reads.load(Ordering::SeqCst),before);
  let mut new_intent=old_intent.clone();new_intent.operation_id=b"cold-new".to_vec();new_intent.absolute_deadline=shift(actual_clock.now().unwrap(),4);let new_digest=new_intent.digest().unwrap();
- let absent=group.resolve_execution_owner(route.clone(),new_intent.clone(),new_digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();assert!(matches!(absent,super::super::ExecutionOperationStatus::KnownMissing{..}));
+ let (absent, absent_publication, absent_clock) = group.resolve_execution_owner(route.clone(),new_intent.clone(),new_digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();
+ assert_eq!(absent_publication.check(absent_clock.as_ref()), Ok(()));
+ assert!(matches!(absent,super::super::ExecutionOperationStatus::KnownMissing{..}));
  assert_eq!(controlled.reads.load(Ordering::SeqCst),before+1);
  controlled.corrupt.store(true,Ordering::SeqCst);assert!(group.resolve_execution_owner(route.clone(),old_intent.clone(),digest,f.certificate,deadline(),actual_clock.clone()).await.is_err());
  controlled.corrupt.store(false,Ordering::SeqCst);
@@ -301,6 +306,15 @@ fn run_cold_fixture(first_retirement:bool){
  assert_eq!(controlled.reads.load(Ordering::SeqCst),before+2,"original range bytes never escape after latest final clock rollback");
  {let mut wall=actual_clock.0.lock().unwrap();*wall=shift(*wall,1);}
  controlled.rollback_at.store(usize::MAX,Ordering::SeqCst);
+ // The two real rollback cases above advanced this source by exactly four
+ // seconds. Neither the original receipt nor the absence proof is still live.
+ let reads = controlled.reads.load(Ordering::SeqCst);
+ // The bare request clock and the provider's accumulated clock have
+ // distinct failure modes at the original deadline. Keep the latter.
+ assert_eq!(current_publication.check(actual_clock.as_ref()), Err(ReadFailure::DeadlineExceeded));
+ assert_eq!(current_publication.check(current_clock.as_ref()), Err(ReadFailure::Unavailable));
+ assert_eq!(absent_publication.check(absent_clock.as_ref()), Err(ReadFailure::Unavailable));
+ assert_eq!(controlled.reads.load(Ordering::SeqCst), reads);
  // Carry the exact completed cold proof's own accumulated clock into
  // the sole actual proposal owner; a rollback above the initial sample
  // but below the final sample must fail before physical append.
@@ -318,7 +332,9 @@ fn run_cold_fixture(first_retirement:bool){
  assert_eq!(running.qualification_capacity().await.unwrap(),physical_before,"rollback after verified cold absence must not append a mutation");
  {let mut wall=actual_clock.0.lock().unwrap();*wall=shift(*wall,1);}
  new_intent.operation_id=b"cold-after-rollback-new".to_vec();new_intent.absolute_deadline=shift(actual_clock.now().unwrap(),4);let new_digest=new_intent.digest().unwrap();
- let result=group.mutate_execution_owner(route,new_intent,new_digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();assert!(matches!(result,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::RenewedOwned{..})));
+ let (result, result_publication, result_clock) = group.mutate_execution_owner(route,new_intent,new_digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();
+ assert_eq!(result_publication.check(result_clock.as_ref()), Ok(()));
+ assert!(matches!(result,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::RenewedOwned{..})));
  // Production SourceAuthority SQL historical read and status resolve cold
  // admission over the same real reverse wire authority and provider bytes.
  let source_open_read=OriginalSqlSessionRead::Open(SqlSessionOpenReadIntent{owner:source_owner.clone(),key_sha256:[32;32],lifetime_ms:1_000,properties:SqlProperties(vec![])});

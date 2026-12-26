@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -477,6 +478,60 @@ class MetaDeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must not supply root readiness probe arguments", result.stderr)
         self.assertFalse((host5 / "etc/pangrova-meta/target-0").exists())
+
+    def test_remote_readiness_exec_forwards_only_the_local_voter_and_rejects_malformed_inputs(self):
+        # Trace only these credential-free fixtures. The actual wrapper must
+        # exec the production binary, even when the local config is missing.
+        instance = self.base / "target-0"
+        instance.mkdir()
+        config = str(instance / "missing.json")
+        group, process = "00746172676574", "7001"
+        server = instance / "meta-server.env"
+        probe = instance / "probe-ready.env"
+        settings = (f"META_MODE=serve\nMETA_CONFIG={config}\nMETA_GROUP_HEX={group}\n"
+                    f"META_PROCESS_HEX={process}\nMETA_EXTRA_ARGS=\n")
+        remote = "META_PROBE_KIND=remote\nMETA_PROBE_TIMEOUT_MS=2000\n"
+
+        def invoke(*extra):
+            result = subprocess.run(
+                ["sh", "-x", str(DEPLOY / "probe-ready.sh"), instance.name, str(self.base), *extra],
+                env={**os.environ, "PS4": "+ "}, text=True, capture_output=True, timeout=30,
+            )
+            commands = [shlex.split(line[2:]) for line in result.stderr.splitlines() if line.startswith("+ exec ")]
+            return result.returncode, commands
+
+        probe.write_text(remote)
+        deployment.validate_env_file(probe, expected_authority="remote", probe_only=True)
+        for mode in ("serve", "fresh-target", "resume-target"):
+            with self.subTest(mode=mode):
+                extra = "" if mode == "serve" else '"/inputs/signed-target-bootstrap 1 2 3"'
+                server.write_text(settings.replace("=serve", "=" + mode).replace("ARGS=", "ARGS=" + extra))
+                deployment.validate_env_file(server, expected_authority="remote")
+                code, commands = invoke()
+                self.assertEqual(commands, [["exec", deployment.CANONICAL_BINARY, "probe-remote-ready",
+                                             config, group, process, "2000"]])
+                # A missing binary is reported as 1 or 127 depending on /bin/sh.
+                # An installed server rejects the missing configuration with 1.
+                self.assertIn(code, (1, 127))
+        server.write_text(settings)
+        with self.subTest(extra_argument=True):
+            self.assertEqual(invoke("unexpected"), (2, []))
+        for bad_server, bad_probe in [
+            (settings, remote + 'META_PROBE_ENDPOINT=""\n'),
+            (settings, remote + "META_PROBE_GROUP_HEX=\n"),
+            (settings, remote.replace("2000", "02000")),
+            (settings.replace(config, '"/inputs/$variable.json"'), remote),
+            (settings.replace(config, "/inputs/`name`.json"), remote),
+            (settings.replace(group, "ABC0"), remote),
+            (settings.replace(process, "123"), remote),
+        ]:
+            with self.subTest(server=bad_server, probe=bad_probe):
+                server.write_text(bad_server)
+                probe.write_text(bad_probe)
+                with self.assertRaises(ValueError):
+                    deployment.validate_env_file(server, expected_authority="remote")
+                    deployment.validate_env_file(probe, expected_authority="remote", probe_only=True)
+                self.assertEqual(invoke(), (2, []))
 
     def test_probe_ready_shell_rejects_invalid_env_before_exec(self):
         script = DEPLOY / "probe-ready.sh"

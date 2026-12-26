@@ -116,13 +116,8 @@ impl wire::task_window_service_server::TaskWindowService for TaskWindowService {
                 .await?;
             match result {
                 TypedResponse::TaskWindow(receipt) => {
-                    // Losing authorization after commit leaves the outcome unknown to
-                    // the caller. It cannot turn a committed command into a rejection.
                     let receipt = reply::receipt(receipt, || publication.check(clock.as_ref()))
-                        .map_err(|error| match error {
-                            ReadFailure::PermissionDenied => ReadFailure::Unavailable,
-                            other => other,
-                        })?;
+                        .map_err(super::post_commit_failure)?;
                     Ok(R::Receipt(receipt))
                 }
                 TypedResponse::TaskWindowRejected { reason, .. } => {

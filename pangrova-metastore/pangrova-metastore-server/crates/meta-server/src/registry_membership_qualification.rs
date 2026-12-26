@@ -3124,6 +3124,14 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         }
         other => panic!("pre-telemetry point read failed: {other:?}"),
     };
+    // No registered member and a live member without a sample both return
+    // an authorized absence. Neither can invent telemetry or advance Raft.
+    for worker_id in ["worker-missing", "worker-a"] {
+        assert_absent(
+            worker_read_soft(&mut registry_client, &worker_route, worker_id, w_deadline()).await,
+            worker_id,
+        );
+    }
     let sample_a2_seq1 = wire_soft_sample(1, 4096);
     let accepted = worker_report_soft(
         &mut worker_a2_client,

@@ -3,46 +3,26 @@
 mod owner;
 mod task_window;
 mod worker;
-pub use task_window::TaskWindowService;
 use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};
 use meta_protocol::rpc as wire;
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
-        read_deadline::ReadDeadline, AnchorOutcome, AnchorRequest, ReadFailure, TrustedReadClock,
-    },
+    state_machine::{read_deadline::ReadDeadline, AnchorRequest, ReadFailure, TrustedReadClock},
 };
 use std::{collections::BTreeMap, io, sync::Arc};
+pub use task_window::TaskWindowService;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
-fn encode(outcome: AnchorOutcome) -> wire::ReadCurrentExecutionAnchorResponse {
-    use wire::{
-        current_anchor_observation::Value, read_current_execution_anchor_response::Result as W,
-    };
-    let result = match outcome {
-        AnchorOutcome::Unavailable(reason) => W::Unavailable(owner::unavailable(reason)),
-        AnchorOutcome::Observation {
-            route,
-            execution_id,
-            applied_revision,
-            observed_at,
-            live,
-        } => W::Observation(wire::CurrentAnchorObservation {
-            route: Some(wire_route(route)),
-            execution_id,
-            applied_revision: Some(applied_revision),
-            observed_at: Some(wire_time(observed_at)),
-            value: Some(match live {
-                None => Value::Absent(wire::CurrentAnchorAbsent {}),
-                Some(a) => Value::Live(owner::anchor(a)),
-            }),
-        }),
-    };
-    wire::ReadCurrentExecutionAnchorResponse {
-        result: Some(result),
+// The proposal already committed. Losing authorization while encoding
+// its receipt cannot turn an unknown outcome into a definite rejection.
+fn post_commit_failure(error: ReadFailure) -> ReadFailure {
+    match error {
+        ReadFailure::PermissionDenied => ReadFailure::Unavailable,
+        other => other,
     }
 }
+
 pub struct ExecutionOwnerService {
     root: Arc<RunningGroup>,
     groups: BTreeMap<Vec<u8>, Arc<RunningGroup>>,
@@ -128,49 +108,60 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         {
             return Err(invalid("invalid exact anchor identity or revision"));
         }
-        let Ok(_permit) = self.admission.try_acquire() else {
-            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
-                ReadFailure::Unavailable,
-            ))));
+        use wire::{
+            current_anchor_observation::Value, read_current_execution_anchor_response::Result as W,
         };
-        let deadline =
-            match ReadDeadline::for_request(self.clock.as_ref(), request.absolute_deadline) {
-                Ok(v) => v,
-                Err(error) => return Ok(Response::new(encode(AnchorOutcome::Unavailable(error)))),
+        let result = async {
+            let _permit = self
+                .admission
+                .try_acquire()
+                .map_err(|_| ReadFailure::Unavailable)?;
+            let deadline =
+                ReadDeadline::for_request(self.clock.as_ref(), request.absolute_deadline)?;
+            let current_registry = self
+                .root
+                .read_directory_scope(
+                    meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec(),
+                    deadline,
+                    self.clock.clone(),
+                )
+                .await?;
+            let registry = self
+                .groups
+                .get(&current_registry.home_group_id)
+                .ok_or(ReadFailure::Unavailable)?;
+            let target = self
+                .groups
+                .get(&route.group_id)
+                .ok_or(ReadFailure::StaleRoute)?;
+            let (observation, publication) = target
+                .read_current_execution_anchor(
+                    &self.root,
+                    registry,
+                    request,
+                    cert,
+                    deadline,
+                    self.clock.clone(),
+                )
+                .await?;
+            let response = wire::CurrentAnchorObservation {
+                route: Some(wire_route(observation.route)),
+                execution_id: observation.execution_id,
+                applied_revision: Some(observation.applied_revision),
+                observed_at: Some(wire_time(observation.observed_at)),
+                value: Some(match observation.live {
+                    None => Value::Absent(wire::CurrentAnchorAbsent {}),
+                    Some(a) => Value::Live(owner::anchor(a)),
+                }),
             };
-        let current_registry = match self
-            .root
-            .read_directory_scope(
-                meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec(),
-                deadline,
-                self.clock.clone(),
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return Ok(Response::new(encode(AnchorOutcome::Unavailable(e)))),
-        };
-        let Some(registry) = self.groups.get(&current_registry.home_group_id) else {
-            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
-                ReadFailure::Unavailable,
-            ))));
-        };
-        let Some(target) = self.groups.get(&route.group_id) else {
-            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
-                ReadFailure::StaleRoute,
-            ))));
-        };
-        let outcome = target
-            .read_current_execution_anchor(
-                &self.root,
-                registry,
-                request,
-                cert,
-                deadline,
-                self.clock.clone(),
-            )
-            .await;
-        Ok(Response::new(encode(outcome)))
+            publication.check(self.clock.as_ref())?;
+            Ok(W::Observation(response))
+        }
+        .await
+        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        Ok(Response::new(wire::ReadCurrentExecutionAnchorResponse {
+            result: Some(result),
+        }))
     }
     async fn mutate_execution_owner(
         &self,
@@ -189,12 +180,16 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let d = ReadDeadline::for_request(self.clock.as_ref(), intent.absolute_deadline)?;
-            match self
+            let (result, publication, clock) = self
                 .root
                 .mutate_execution_owner(route, intent, digest, certificate, d, self.clock.clone())
-                .await?
-            {
-                TypedResponse::ExecutionOwner(r) => Ok(W::Receipt(owner::receipt(r)?)),
+                .await?;
+            match result {
+                TypedResponse::ExecutionOwner(r) => {
+                    let receipt = owner::receipt(r, || publication.check(clock.as_ref()))
+                        .map_err(post_commit_failure)?;
+                    Ok(W::Receipt(receipt))
+                }
                 TypedResponse::ExecutionOwnerRejected { reason, .. } => {
                     Ok(W::Rejected(owner::rejection(reason)))
                 }
@@ -229,21 +224,27 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
-            match self
+            let (result, publication, clock) = self
                 .root
                 .resolve_execution_owner(route, intent, digest, certificate, d, self.clock.clone())
-                .await?
-            {
-                ExecutionOperationStatus::Receipt(r) => Ok(W::Receipt(owner::receipt(r)?)),
+                .await?;
+            match result {
+                ExecutionOperationStatus::Receipt(r) => Ok(W::Receipt(owner::receipt(r, || {
+                    publication.check(clock.as_ref())
+                })?)),
                 ExecutionOperationStatus::KnownMissing {
                     applied: log,
                     observed,
-                } => Ok(W::Missing(wire::ExecutionOwnerMissing {
-                    operation_id,
-                    intent_sha256: digest.to_vec(),
-                    applied: Some(wire_log(log)),
-                    observed_at: Some(wire_time(observed)),
-                })),
+                } => {
+                    let proof = wire::ExecutionOwnerMissing {
+                        operation_id,
+                        intent_sha256: digest.to_vec(),
+                        applied: Some(wire_log(log)),
+                        observed_at: Some(wire_time(observed)),
+                    };
+                    publication.check(clock.as_ref())?;
+                    Ok(W::Missing(proof))
+                }
                 ExecutionOperationStatus::Unavailable => Err(ReadFailure::Unavailable),
             }
         }
@@ -278,7 +279,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
-            let v = self
+            let (v, publication) = self
                 .root
                 .read_execution_ownership(
                     r.clone(),
@@ -296,13 +297,15 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                     recovery_drain_state: Some(a.recovery_drain_state.into()),
                 }),
             };
-            Ok(W::Observation(wire::ExecutionOwnershipObservation {
+            let observation = wire::ExecutionOwnershipObservation {
                 route: Some(wire_route(r)),
                 execution_id,
                 applied: Some(wire_log(v.applied)),
                 observed_at: Some(wire_time(v.observed)),
                 value: Some(value),
-            }))
+            };
+            publication.check(self.clock.as_ref())?;
+            Ok(W::Observation(observation))
         }
         .await
         .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
