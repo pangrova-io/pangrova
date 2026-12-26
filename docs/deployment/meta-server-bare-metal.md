@@ -562,6 +562,12 @@ prerequisite is missing; do not change the profile or advertise the service as r
   already committed before its state apply failed may resolve as the exact original
   receipt after restart; never assume a timeout or error means the operation is absent.
   Resolve the original operation with its original bytes and ID.
+- **Live WAL custody.** Before admitting a write, the group checks the newest
+  regular RocksDB WAL. A missing file, a lower log number, a shorter previously
+  observed prefix of the same log or a changed Unix file identity at the same
+  number quarantines the group. A new log after rotation can be empty.
+  This check compares pre-write observations. It cannot detect every loss
+  between samples, including a truncation back to the last sampled length.
 - **Missing WAL at restart.** The service validates the selected manifest and
   identity before writable recovery. It requires a regular, canonically named
   WAL with a number greater than any synced, closed WAL recorded by the pinned
