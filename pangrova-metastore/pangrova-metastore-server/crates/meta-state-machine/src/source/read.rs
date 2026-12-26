@@ -119,6 +119,26 @@ pub(super) fn live_query_issuer(
         .is_ok()
         && active_tenant_member(selected, &i.actor.owner.tenant, &i.actor.owner.principal)?)
 }
+/// Preserve the actual recovery deadline from this pin. The journal also
+/// uses this selection for the execution scope, including deterministic Apply.
+pub(super) fn selected_floor_deadline(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    now: meta_protocol::command_model::InstantValue,
+    prior: meta_protocol::storage_model::PersistedLogId,
+) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
+    use meta_protocol::group_recovery_floor::{group_recovery_floor_key, GroupRecoveryFloor};
+    let Some(raw) = selected.get(group_recovery_floor_key(selected.generation).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let floor = GroupRecoveryFloor::decode(&raw).map_err(err)?;
+    let permitted = floor
+        .permits_new_effect(route, prior, selected.membership.log_id, now)
+        .map_err(err)?;
+    Ok(permitted.then_some(floor.effective_deadline()))
+}
+
 /// Exact original admitted query under selected current AuthenticationIssuer and
 /// owner. May survive later session SET/close, but never the original admission
 /// expiry, tenant membership removal or current recovery authority cutoff.
@@ -133,7 +153,13 @@ pub fn read_source_query_admission(
     membership: meta_protocol::storage_model::PersistedStoredMembership,
     limits: crate::typed_apply::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<(u64, OriginalQueryAdmission)>> {
+) -> io::Result<
+    Option<(
+        u64,
+        OriginalQueryAdmission,
+        meta_protocol::command_model::InstantValue,
+    )>,
+> {
     let SourceIntent::FreezeQuery(i) = intent else {
         return Ok(None);
     };
@@ -160,22 +186,13 @@ pub fn read_source_query_admission(
     if admission.require_live_intent(i, now).is_err() {
         return Ok(None);
     }
-    let Some(raw) = selected
-        .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
-    else {
+    let Some(floor) = selected_floor_deadline(&mut selected, target, now, applied)? else {
         return Ok(None);
     };
-    if !crate::recovery_horizon::require_current_read(
-        &raw,
-        applied,
-        target,
-        now,
-        selected.membership.log_id,
-    )? || selected.exhausted
-    {
+    if selected.exhausted {
         return Ok(None);
     }
-    Ok(Some((rev, admission)))
+    Ok(Some((rev, admission, floor)))
 }
 fn selected_session_reader(
     selected: &mut Selected<'_, '_>,
@@ -184,8 +201,7 @@ fn selected_session_reader(
     transport: &meta_protocol::source_transport_model::SourceTransportActor,
     now: meta_protocol::command_model::InstantValue,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<bool> {
-    let g = selected.generation;
+) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
     let applied = selected.applied;
     let cert = transport.certificate_sha256;
     if !selected.require_transport_subject(
@@ -197,10 +213,10 @@ fn selected_session_reader(
         applied,
     )? || selected_source_policy(selected, target, now, provider)?.is_none()
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((enrollment, enrollment_revision, root)) = selected.issuer(cert)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let issuer = CurrentSessionIssuer {
         root: &root,
@@ -216,21 +232,58 @@ fn selected_session_reader(
         .is_err()
         || !active_tenant_member(selected, &owner.tenant, &owner.principal)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(raw) = selected
-        .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
-    else {
-        return Ok(false);
-    };
-    Ok(crate::recovery_horizon::require_current_read(
-        &raw,
-        applied,
-        target,
-        now,
-        selected.membership.log_id,
-    )? && !selected.exhausted)
+    let floor = selected_floor_deadline(selected, target, now, applied)?;
+    Ok(floor.filter(|_| !selected.exhausted))
 }
+
+/// A selected outcome carries the authority limit of the same pinned read.
+/// The wire rejection remains the original domain reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceSqlSessionRead {
+    Observed(sql::SqlSessionReadObservation),
+    Rejected {
+        reason: sql::SqlSessionRejection,
+        valid_through: meta_protocol::command_model::InstantValue,
+    },
+    Unavailable,
+    ArchiveRequired(Vec<u8>),
+}
+
+fn bounded_session_read(
+    result: sql::SelectedSqlSessionRead,
+    head: &sql::SqlSessionHead,
+    floor: meta_protocol::command_model::InstantValue,
+) -> io::Result<SourceSqlSessionRead> {
+    use sql::SelectedSqlSessionRead as Domain;
+    Ok(match result {
+        Domain::Observed(mut value) => {
+            // A historical receipt can outlive the session. Preserve the
+            // original session expiry and bound only publication.
+            value.valid_through = value.valid_through.min(floor);
+            SourceSqlSessionRead::Observed(value)
+        }
+        Domain::Rejected(reason) => {
+            // At the replay boundary OPEN changes from conflict to expired.
+            // ReceiptExpired itself remains true after that boundary.
+            let valid_through = match reason {
+                sql::SqlSessionRejection::OpenConflict => {
+                    floor.min(head.replay_until().map_err(err)?)
+                }
+                sql::SqlSessionRejection::ReceiptExpired => floor,
+                _ => return Err(err("unexpected SQL session read rejection")),
+            };
+            SourceSqlSessionRead::Rejected {
+                reason,
+                valid_through,
+            }
+        }
+        Domain::Unavailable => SourceSqlSessionRead::Unavailable,
+        Domain::ArchiveRequired(op) => SourceSqlSessionRead::ArchiveRequired(op),
+    })
+}
+
 enum SqlReceiptLookup {
     Missing,
     ArchiveRequired(Vec<u8>),
@@ -241,13 +294,11 @@ fn archived_sql_receipt(
     target: &MetaScopeRoute,
     operation: &[u8],
     budget: &ReceiptBudget,
-    archive_evidence: Option<
-        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
-    >,
+    archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
 ) -> io::Result<SqlReceiptLookup> {
     use meta_protocol::receipt::archive::{
-        ArchiveRoot, LookupDecision, ReceiptKind, lookup, retention::ArchiveRetentionPolicy,
-        transfer::ArchiveTransferState,
+        lookup, retention::ArchiveRetentionPolicy, transfer::ArchiveTransferState, ArchiveRoot,
+        LookupDecision, ReceiptKind,
     };
     let g = selected.generation;
     let scope = SECURITY_SOURCE_PUBLICATION_SCOPE;
@@ -338,9 +389,7 @@ fn original_sql_receipt(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
     operation: &[u8],
-    archive_evidence: Option<
-        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
-    >,
+    archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
 ) -> io::Result<SqlReceiptLookup> {
     let g = selected.generation;
     let Some(raw) = selected
@@ -383,11 +432,9 @@ pub fn read_source_sql_session(
     membership: meta_protocol::storage_model::PersistedStoredMembership,
     limits: crate::typed_apply::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
-    archive_evidence: Option<
-        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
-    >,
-) -> io::Result<sql::SelectedSqlSessionRead> {
-    use sql::SelectedSqlSessionRead::{ArchiveRequired, Observed, Unavailable};
+    archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
+) -> io::Result<SourceSqlSessionRead> {
+    use SourceSqlSessionRead::{ArchiveRequired, Unavailable};
     if intent.validate().is_err() {
         return Ok(Unavailable);
     }
@@ -403,16 +450,17 @@ pub fn read_source_sql_session(
         membership,
         applied,
     };
-    if !selected_session_reader(
+    let Some(floor) = selected_session_reader(
         &mut selected,
         target,
         &intent.owner,
         transport,
         now,
         provider,
-    )? {
+    )?
+    else {
         return Ok(Unavailable);
-    }
+    };
     let Some((head_rev, SqlSessionCell::Head(head))) =
         selected.session_record(sql::sql_head_key(g, intent.session_id).map_err(err)?)?
     else {
@@ -432,8 +480,8 @@ pub fn read_source_sql_session(
             match sql::SqlSessionReadObservation::from_active(
                 intent, &head, &revision, head_rev, row_rev, now,
             ) {
-                Ok(v) => Observed(v),
-                Err(_) => Unavailable,
+                Ok(v) => sql::SelectedSqlSessionRead::Observed(v),
+                Err(_) => sql::SelectedSqlSessionRead::Unavailable,
             }
         }
         sql::SqlSessionReadPurpose::AssignmentReceipt { operation_id } => {
@@ -470,7 +518,7 @@ pub fn read_source_sql_session(
     if selected.exhausted {
         return Ok(Unavailable);
     }
-    Ok(observation)
+    bounded_session_read(observation, &head, floor)
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogAclCheck {
@@ -835,11 +883,9 @@ pub fn read_source_sql_open_receipt(
     membership: meta_protocol::storage_model::PersistedStoredMembership,
     limits: crate::typed_apply::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
-    archive_evidence: Option<
-        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
-    >,
-) -> io::Result<sql::SelectedSqlSessionRead> {
-    use sql::SelectedSqlSessionRead::{ArchiveRequired, Unavailable};
+    archive_evidence: Option<&meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
+) -> io::Result<SourceSqlSessionRead> {
+    use SourceSqlSessionRead::{ArchiveRequired, Unavailable};
     if intent.validate().is_err() {
         return Ok(Unavailable);
     }
@@ -855,16 +901,17 @@ pub fn read_source_sql_open_receipt(
         membership,
         applied,
     };
-    if !selected_session_reader(
+    let Some(floor) = selected_session_reader(
         &mut selected,
         target,
         &intent.owner,
         transport,
         now,
         provider,
-    )? {
+    )?
+    else {
         return Ok(Unavailable);
-    }
+    };
     let Some(SqlSessionCell::OpenIndex(index)) = selected
         .session(sql::sql_open_index_key(g, &intent.owner, &intent.key_sha256).map_err(err)?)?
     else {
@@ -894,5 +941,5 @@ pub fn read_source_sql_open_receipt(
     if selected.exhausted {
         return Ok(Unavailable);
     }
-    Ok(result)
+    bounded_session_read(result, &head, floor)
 }

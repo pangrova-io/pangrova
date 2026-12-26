@@ -23,7 +23,7 @@ pub(super) async fn read_admission(
     let original = decode(required(w.original, "exact original FreezeQuery")?)?;
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
-        let v = service
+        let (v, publication) = service
             .root
             .read_source_query_admission(original, certificate, d, service.clock.clone())
             .await?;
@@ -32,7 +32,7 @@ pub(super) async fn read_admission(
             .commitment()
             .map_err(|_| ReadFailure::Unavailable)?
             .to_vec();
-        Ok(R::Observation(wire::SourceQueryAdmissionObservation {
+        let result = R::Observation(wire::SourceQueryAdmissionObservation {
             route: Some(wire_route(v.route)),
             applied: Some(crate::codec::wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),
@@ -48,7 +48,9 @@ pub(super) async fn read_admission(
             scoped_request_fingerprint: a.scoped_request_fingerprint.to_vec(),
             effective_properties_sha256: a.effective_properties_sha256.to_vec(),
             admission_sha256,
-        }))
+        });
+        publication.check(service.clock.as_ref())?;
+        Ok(result)
     }
     .await
     .unwrap_or_else(|e| R::Unavailable(failure(e)));
@@ -83,7 +85,7 @@ pub(super) async fn read_actor(
             .root
             .read_current_source_actor(target, role, certificate, d, service.clock.clone())
             .await?;
-        Ok(R::Observation(wire::CurrentSourceActorObservation {
+        let result = R::Observation(wire::CurrentSourceActorObservation {
             route: Some(wire_route(v.route)),
             root_route: Some(wire_route(v.actor.root_route)),
             registry_route: Some(wire_route(v.actor.registry_route)),
@@ -95,7 +97,14 @@ pub(super) async fn read_actor(
             enrollment_revision: Some(v.actor.enrollment_revision),
             enrollment_sha256: v.actor.enrollment_sha256.to_vec(),
             permanent_process_sha256: v.actor.permanent_process_sha256.to_vec(),
-        }))
+        });
+        meta_raft::state_machine::check_publication(
+            d,
+            service.clock.as_ref(),
+            v.observed,
+            v.expires_at,
+        )?;
+        Ok(result)
     }
     .await
     .unwrap_or_else(|e| R::Unavailable(failure(e)));
@@ -195,17 +204,23 @@ pub(super) async fn read_sql_session(
             .read_source_sql_session(target, intent, None, certificate, d, service.clock.clone())
             .await?
         {
-            SelectedSqlSessionObservation::Rejected(reason) => {
-                Ok(R::Rejected(wire::SourceSqlSessionRejected {
+            SelectedSqlSessionObservation::Rejected {
+                reason,
+                publication,
+            } => {
+                let result = R::Rejected(wire::SourceSqlSessionRejected {
                     reason: reason as i32,
-                }))
+                });
+                publication.check(service.clock.as_ref())?;
+                Ok(result)
             }
             SelectedSqlSessionObservation::Observed {
                 selected: v,
                 expires_at,
+                publication,
             } => {
                 let a = v.value;
-                Ok(R::Observation(wire::SourceSqlSessionObservation {
+                let result = R::Observation(wire::SourceSqlSessionObservation {
                     route: Some(wire_route(v.route)),
                     applied: Some(crate::codec::wire_log(v.applied)),
                     observed_at: Some(wire_time(v.observed)),
@@ -218,7 +233,9 @@ pub(super) async fn read_sql_session(
                     expires_at: Some(wire_time(a.expires_at)),
                     row_revision: Some(a.row_revision),
                     purpose: Some(echo),
-                }))
+                });
+                publication.check(service.clock.as_ref())?;
+                Ok(result)
             }
         }
     }

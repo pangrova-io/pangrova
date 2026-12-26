@@ -544,6 +544,15 @@ selected source route, the authenticated session tenant and principal, an
 optional target `SELECT`/`SHOW_SCHEMAS`/`SHOW_TABLES`/`SHOW_COLUMNS` check and
 an optional expected authorization revision.
 
+Before handing a response to the transport, the service rechecks the caller
+deadline and clock for current actors, query admissions and SQL session reads.
+An admission must still be valid under the recovery floor from the same read.
+Historical OPEN and assignment receipts can outlive an active session. Their
+replay horizon, that recovery floor and any shorter archive lookup deadline
+still bound delivery. These checks preserve the original expiry and revision.
+An OPEN conflict cannot be returned after the replay horizon. An explicit
+receipt-expired response remains subject to the recovery floor.
+
 The source service assigns method-specific request and reply limits before
 decoding. Its ten authority methods authenticate the peer and hold a shared
 admission permit through response construction. SQL sessions, file registry

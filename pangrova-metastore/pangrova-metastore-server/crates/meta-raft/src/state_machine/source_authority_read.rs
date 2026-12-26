@@ -201,8 +201,8 @@ pub(super) fn select_cold_source_actor(inner:&Inner,view:&ReadView<'_>,selected:
    };
    let operation=read.operation_id().map_err(err)?;
    match result{
-    meta_protocol::source_sql_session_model::SelectedSqlSessionRead::ArchiveRequired(op) if op==operation=>{},
-    meta_protocol::source_sql_session_model::SelectedSqlSessionRead::Observed(_)|meta_protocol::source_sql_session_model::SelectedSqlSessionRead::Rejected(_)=>{},
+    meta_state_machine::SourceSqlSessionRead::ArchiveRequired(op) if op==operation=>{},
+    meta_state_machine::SourceSqlSessionRead::Observed(_)|meta_state_machine::SourceSqlSessionRead::Rejected{..}=>{},
     _=>return Ok(Err(ReadFailure::PermissionDenied)),
    }
    Ok(Ok(transport_actor_cut(&transport,route.clone())))
@@ -358,13 +358,18 @@ pub(crate) async fn read_catalog_config_transfer(root:&ActualRaft,original:Sourc
   Ok(Ok(SourceSelectedObservation{route:command.route,applied,observed,revision,value}))
  }).await?;Ok(cut.value)
 }
-pub(crate) async fn read_source_query_admission(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source_sql_session_model::OriginalQueryAdmission>,ReadFailure>{
- let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+pub(crate) async fn read_source_query_admission(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(SourceSelectedObservation<meta_protocol::source_sql_session_model::OriginalQueryAdmission>,crate::state_machine::ReadPublication),ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   let command=match select_transport(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let membership=crate::codec::stored_from_library(&selected.applied.1);
-  let Some((revision,value))=meta_state_machine::read_source_query_admission(view,selected.generation,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  Ok(Ok(SourceSelectedObservation{route:command.route,applied,observed,revision,value}))
- }).await?;Ok(cut.value)
+  let Some((revision,value,floor))=meta_state_machine::read_source_query_admission(view,selected.generation,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let end = value.expires_at.min(floor);
+  Ok(Ok((SourceSelectedObservation{route:command.route,applied,observed,revision,value},end)))
+ }).await?;
+ let (selection, end) = cut.value;
+ let publication = super::ReadPublication::new(deadline, cut.observed, end);
+ let latest = publication.checked_at(clock.as_ref())?;
+ Ok((selection, super::ReadPublication::new(deadline, latest, end)))
 }
 
 
@@ -385,8 +390,8 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
  Open(meta_protocol::source_sql_session_model::SqlSessionOpenReadIntent),
 }
 #[derive(Clone,Debug)] pub enum SelectedSqlSessionObservation{
- Observed{selected:SourceSelectedObservation<meta_protocol::source_sql_session_model::SqlSessionReadObservation>,expires_at:InstantValue},
- Rejected(meta_protocol::source_sql_session_model::SqlSessionRejection),
+ Observed{selected:SourceSelectedObservation<meta_protocol::source_sql_session_model::SqlSessionReadObservation>,expires_at:InstantValue,publication:super::ReadPublication},
+ Rejected{reason:meta_protocol::source_sql_session_model::SqlSessionRejection,publication:super::ReadPublication},
 }
 #[derive(Clone,Debug)] pub(crate) enum SourceSqlSessionReadOutcome{
  Selected(SelectedSqlSessionObservation),
@@ -505,25 +510,45 @@ pub(crate) async fn read_file_acl(root:&ActualRaft,route:MetaScopeRoute,tenant:O
  }).await
 }
 pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSqlSessionReadOutcome,ReadFailure>{
- use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
- let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+ use meta_state_machine::SourceSqlSessionRead;
+ let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   let(route,_,actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let membership=crate::codec::stored_from_library(&selected.applied.1);
   let result=match &intent{
    OriginalSqlSessionRead::Known(i)=>meta_state_machine::read_source_sql_session(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?,archive_evidence.as_ref())?,
    OriginalSqlSessionRead::Open(i)=>meta_state_machine::read_source_sql_open_receipt(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?,archive_evidence.as_ref())?,
   };
-  match result{
-   SelectedSqlSessionRead::Observed(value)=>{
-    let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?).min(value.valid_through);
-    if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-    Ok(Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Observed{selected:SourceSelectedObservation{route,applied,observed,revision:value.row_revision,value},expires_at})))
-   },
-   SelectedSqlSessionRead::Rejected(reason)=>Ok(Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Rejected(reason)))),
-   SelectedSqlSessionRead::ArchiveRequired(operation_id)=>Ok(Ok(SourceSqlSessionReadOutcome::Cold{route,intent,operation_id})),
-   SelectedSqlSessionRead::Unavailable=>Ok(Err(ReadFailure::PermissionDenied)),
-  }
- }).await?;Ok(cut.value)
+  if matches!(result,SourceSqlSessionRead::Unavailable){return Ok(Err(ReadFailure::PermissionDenied))}
+  Ok(Ok((route,intent,result)))
+ }).await?;
+ let (route,intent,result)=cut.value;
+ let observed=cut.observed;
+ match result{
+  SourceSqlSessionRead::Observed(value)=>{
+   let (expires_at,publication)=session_publication(deadline,observed,value.valid_through,clock.as_ref())?;
+   let selected=SourceSelectedObservation{route,applied:cut.applied,observed,revision:value.row_revision,value};
+   Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Observed{selected,expires_at,publication}))
+  },
+  SourceSqlSessionRead::Rejected{reason,valid_through}=>{
+   let (_,publication)=session_publication(deadline,observed,valid_through,clock.as_ref())?;
+   Ok(SourceSqlSessionReadOutcome::Selected(SelectedSqlSessionObservation::Rejected{reason,publication}))
+  },
+  SourceSqlSessionRead::ArchiveRequired(operation_id)=>Ok(SourceSqlSessionReadOutcome::Cold{route,intent,operation_id}),
+  SourceSqlSessionRead::Unavailable=>Err(ReadFailure::PermissionDenied),
+ }
+}
+
+// A historical OPEN or assignment can outlive the active session. Keep the
+// selected replay horizon and any shorter deadline from cold admission.
+fn session_publication(
+    deadline: ReadDeadline,
+    observed: InstantValue,
+    valid_through: InstantValue,
+    clock: &dyn TrustedReadClock,
+) -> Result<(InstantValue, super::ReadPublication), ReadFailure> {
+    let limit = deadline.shorten_to(observed, valid_through)
+        .map_err(|_| ReadFailure::DeadlineExceeded)?;
+    Ok((limit.absolute, metadata_publication(limit, observed, clock)?))
 }
 
 #[cfg(test)]
@@ -599,5 +624,28 @@ mod route_tests {
         let publication = metadata_publication(limit, t(10), &Clock(t(12))).unwrap();
         assert_eq!(publication.check(&Clock(t(14))), Ok(()));
         assert_eq!(publication.check(&Clock(t(15))), Err(ReadFailure::DeadlineExceeded));
+    }
+
+    #[test]
+    fn session_delivery_keeps_historical_replay_and_cold_limits_distinct() {
+        struct Clock(InstantValue);
+        impl TrustedReadClock for Clock {
+            fn now(&self) -> io::Result<InstantValue> { Ok(self.0) }
+        }
+        let t = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let d = ReadDeadline::start(t(10), t(15)).unwrap();
+        let active_end = t(11);
+        let replay_end = t(14);
+        assert!(matches!(session_publication(d, t(10), active_end, &Clock(t(11))),
+            Err(ReadFailure::DeadlineExceeded)));
+        let (end, proof) = session_publication(d, t(10), replay_end, &Clock(t(12))).unwrap();
+        assert_eq!(end, replay_end);
+        assert_eq!(proof.check(&Clock(t(11))), Err(ReadFailure::Unavailable));
+        assert_eq!(proof.check(&Clock(t(13))), Ok(()));
+        assert_eq!(proof.check(&Clock(t(14))), Err(ReadFailure::DeadlineExceeded));
+        let cold = d.shorten_to(t(10), t(13)).unwrap();
+        let (end, proof) = session_publication(cold, t(11), replay_end, &Clock(t(12))).unwrap();
+        assert_eq!(end, t(13));
+        assert_eq!(proof.check(&Clock(t(13))), Err(ReadFailure::DeadlineExceeded));
     }
 }

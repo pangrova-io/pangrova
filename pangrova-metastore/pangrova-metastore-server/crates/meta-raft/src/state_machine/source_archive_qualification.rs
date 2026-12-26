@@ -254,16 +254,20 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
  let transport=transport_for(&db,&e,RootActorRole::AuthenticationIssuer,&source,issuer_cert);
  let membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&value(&db,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY),member).unwrap();
  let open_read=SqlSessionOpenReadIntent{owner:owner.clone(),key_sha256:[32;32],lifetime_ms:1_000,properties:SqlProperties(vec![])};
- let read=|evidence:Option<&ArchiveAdmissionEvidence>|{
+ let read=|request:&SqlSessionOpenReadIntent,evidence:Option<&ArchiveAdmissionEvidence>|{
   let view=db.read_view().unwrap();
-  meta_state_machine::read_source_sql_open_receipt(&view,g,applied,&source,&open_read,&transport,t(30),membership.clone(),f.apply,&f.crypto,evidence).unwrap()
+  meta_state_machine::read_source_sql_open_receipt(&view,g,applied,&source,request,&transport,t(30),membership.clone(),f.apply,&f.crypto,evidence).unwrap()
  };
- match read(Some(&archived)){
-  sql::SelectedSqlSessionRead::Observed(v)=>{assert_eq!(v.session_id,[31;16]);assert_eq!(v.revision,0);assert_eq!(v.row_revision,early_receipt.applied_revision);assert_eq!(v.expires_at,t(5));},
+ let valid_through=match read(&open_read,Some(&archived)){
+  meta_state_machine::SourceSqlSessionRead::Observed(v)=>{assert_eq!(v.session_id,[31;16]);assert_eq!(v.revision,0);assert_eq!(v.row_revision,early_receipt.applied_revision);assert_eq!(v.expires_at,t(5));assert!(v.valid_through>t(30) && v.valid_through<=t(200));v.valid_through},
   other=>panic!("exact archived SQL OPEN observation required: {other:?}"),
- }
- assert_eq!(read(None),sql::SelectedSqlSessionRead::ArchiveRequired(early_op.clone()));
- assert_eq!(read(Some(&stale)),sql::SelectedSqlSessionRead::Unavailable);
+ };
+ let changed=SqlSessionOpenReadIntent{lifetime_ms:2_000,..open_read.clone()};
+ assert_eq!(read(&changed,Some(&archived)),meta_state_machine::SourceSqlSessionRead::Rejected{
+   reason:sql::SqlSessionRejection::OpenConflict,valid_through,
+ });
+ assert_eq!(read(&open_read,None),meta_state_machine::SourceSqlSessionRead::ArchiveRequired(early_op.clone()));
+ assert_eq!(read(&open_read,Some(&stale)),meta_state_machine::SourceSqlSessionRead::Unavailable);
  // Archived conflict cannot reissue or become a new operation.
  let archived_conflict=source_command(&db,&e,&source,activation,issuer_cert,SourceIntent::SqlSession(early_open.clone()),early_op.clone(),31,100,Some(archived.clone()));
  assert!(matches!(apply_cmd(&sm,&mut e,archived_conflict).await,TypedResponse::SourceAuthorityRejected{reason:meta_protocol::source_publication_model::SourceAuthorityRejection::Conflict,..}));

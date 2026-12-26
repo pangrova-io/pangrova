@@ -42,7 +42,7 @@ mod file_registry;
 pub use file_registry::read_file_registry;
 pub use source::worker::{WorkerExecutionProofIntent,SelectedWorkerExecutionProof,read_worker_execution_authority};
 pub use source::admission::{qualify_source_transport,prepare_original_task_selection};
-pub use source::read::{read_catalog_config_transfer,read_source_query_admission,read_source_sql_session,read_source_sql_open_receipt,read_catalog_acl,read_managed_iceberg_catalog,read_file_acl,CatalogAclCheck,EffectiveCatalogAcl};
+pub use source::read::{read_catalog_config_transfer,read_source_query_admission,read_source_sql_session,read_source_sql_open_receipt,SourceSqlSessionRead,read_catalog_acl,read_managed_iceberg_catalog,read_file_acl,CatalogAclCheck,EffectiveCatalogAcl};
 pub use meta_protocol::source_acl_model::{FileAclCheck,FileAclObject};
 
 pub mod source_bootstrap_apply;

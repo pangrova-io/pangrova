@@ -1,6 +1,7 @@
 //! Sole selected ApplyCore query journal owner. All physical I/O is outside
 //! deterministic apply; exact START admission is distinct from receipt replay.
 use super::*;
+use super::read::selected_floor_deadline;
 use meta_protocol::{
  query_journal_acceptance::{self as journal,QueryJournalRecord,QueryJournalIdempotency,JournalPairOccupancy},
  query_journal_command::{QueryJournalCommand,QueryJournalIntent,QueryJournalOutcome,QueryJournalReceipt,JournalTransportRole},
@@ -369,13 +370,6 @@ fn selected_index(selected:&mut Selected<'_, '_>,principal:&str,key_sha:[u8;32])
  let(rev,index)=QueryJournalIdempotency::decode(&raw).map_err(err)?;prior(rev,selected.previous)?;
  if principal!=index.principal||key_sha!=index.idempotency_key_sha256{return Err(err("query journal idempotency key body mismatch"))}
  Ok(Some((rev,index)))
-}
-fn selected_floor_deadline(selected:&mut Selected<'_, '_>,route:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue,
- prior_id:PersistedLogId)->io::Result<Option<meta_protocol::command_model::InstantValue>>{
- let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?)?else{return Ok(None)};
- let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&raw).map_err(err)?;
- if !floor.permits_new_effect(route,prior_id,selected.membership.log_id,now).map_err(err)?{return Ok(None)}
- Ok(Some(floor.effective_deadline()))
 }
 fn current_scope_clock(selected:&mut Selected<'_, '_>,scope:&[u8],now:meta_protocol::command_model::InstantValue)->io::Result<bool>{
  let Some(raw)=selected.get(state_model::clock_key(selected.generation,scope).map_err(err)?)?else{return Ok(false)};
