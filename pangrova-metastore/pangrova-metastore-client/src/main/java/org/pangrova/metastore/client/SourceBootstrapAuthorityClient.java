@@ -7,8 +7,12 @@ import io.grpc.MethodDescriptor;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.InstallCatalogConfigQualificationRequest;
-import org.pangrova.protocol.meta.v1.RootRecoveryUnavailable;
+import org.pangrova.protocol.meta.v1.ResolveCatalogConfigQualificationRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapResponse;
+import org.pangrova.protocol.meta.v1.RootRecoveryOperationMissing;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
 import org.pangrova.protocol.meta.v1.SourceBootstrapComplete;
 import org.pangrova.protocol.meta.v1.SourceBootstrapImport;
@@ -19,10 +23,13 @@ import org.pangrova.protocol.meta.v1.SourceBootstrapServiceGrpc;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
+import static org.pangrova.metastore.client.RootRecoveryAuthorityClient.requireMissing;
+import static org.pangrova.metastore.client.RootRecoveryAuthorityClient.requireUnavailable;
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceAuthorityChecks.requireNonzeroDigest;
 
 /**
  * Typed original root-admin source bootstrap and independent catalog-config
@@ -43,7 +50,20 @@ public final class SourceBootstrapAuthorityClient {
             MetaWireCodec.strict(SourceBootstrapServiceGrpc.getMutateSourceBootstrapMethod(),
                     SourceBootstrapMutationResponse.parser(), MAX_RESPONSE);
 
-    public sealed interface Result permits Receipt, Unavailable {}
+    private static final MethodDescriptor<ResolveCatalogConfigQualificationRequest, ResolveSourceBootstrapResponse>
+            RESOLVE_QUALIFICATION = MetaWireCodec.strict(
+            SourceBootstrapServiceGrpc.getResolveCatalogConfigQualificationMethod(),
+            ResolveSourceBootstrapResponse.parser(), MAX_RESPONSE);
+    private static final MethodDescriptor<ResolveSourceBootstrapRequest, ResolveSourceBootstrapResponse> RESOLVE =
+            MetaWireCodec.strict(SourceBootstrapServiceGrpc.getResolveSourceBootstrapMethod(),
+                    ResolveSourceBootstrapResponse.parser(), MAX_RESPONSE);
+
+    public sealed interface Resolution permits Result, Missing {}
+
+    public sealed interface Result extends Resolution permits Receipt, Unavailable {}
+
+    /** Observed absence at this applied cut, never permission to submit a replacement. */
+    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {}
 
     public sealed interface Outcome permits Page, Complete, CatalogConfig {}
 
@@ -100,6 +120,27 @@ public final class SourceBootstrapAuthorityClient {
     public Result installCatalogConfigQualification(MetaRoute targetRoute, byte[] operationId,
             SourceBootstrapCodec.SourcePolicy policy, byte[] signerPublicKey, byte[] acceptanceBody,
             byte[] signature, Instant deadline, MetaCallDeadline workflow) {
+        var request = qualification(targetRoute, operationId, policy, signerPublicKey, acceptanceBody,
+                signature, deadline);
+        return Expected.qualification(request).mutation(unary(INSTALL_QUALIFICATION, request,
+                CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
+    }
+
+    /** Read the receipt for the original independently signed provider qualification. */
+    public Resolution resolveCatalogConfigQualification(MetaRoute targetRoute, byte[] operationId,
+            SourceBootstrapCodec.SourcePolicy policy, byte[] signerPublicKey, byte[] acceptanceBody,
+            byte[] signature, Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
+        var original = qualification(targetRoute, operationId, policy, signerPublicKey, acceptanceBody,
+                signature, originalDeadline);
+        Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
+        var request = ResolveCatalogConfigQualificationRequest.newBuilder()
+                .setOriginal(original).setStatusDeadline(at(status)).build();
+        return Expected.qualification(original).resolution(unary(RESOLVE_QUALIFICATION, request, status, workflow));
+    }
+
+    private InstallCatalogConfigQualificationRequest qualification(MetaRoute targetRoute, byte[] operationId,
+            SourceBootstrapCodec.SourcePolicy policy, byte[] signerPublicKey, byte[] acceptanceBody,
+            byte[] signature, Instant deadline) {
         Objects.requireNonNull(targetRoute);
         Objects.requireNonNull(policy);
         Objects.requireNonNull(signerPublicKey);
@@ -113,7 +154,7 @@ public final class SourceBootstrapAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         byte[] intent = SourceBootstrapCodec.catalogConfigIntentDigest(targetRoute, operationId, chosen, policy,
                 localLeaf.toByteArray(), administratorRevision, signerPublicKey, acceptanceBody, signature);
-        var request = InstallCatalogConfigQualificationRequest.newBuilder()
+        return InstallCatalogConfigQualificationRequest.newBuilder()
                 .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(rootRoute))
                 .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(targetRoute))
                 .setOperationId(ByteString.copyFrom(operationId))
@@ -126,121 +167,152 @@ public final class SourceBootstrapAuthorityClient {
                 .setCanonicalOriginalAcceptance(ByteString.copyFrom(acceptanceBody))
                 .setDetachedSignature(ByteString.copyFrom(signature))
                 .build();
-        requireRequest(request);
-        var response = unary(INSTALL_QUALIFICATION, request, chosen, workflow);
-        return receipt(response, operationId, intent, chosen,
-                SourceBootstrapMutationReceipt.OutcomeCase.CATALOG_QUALIFICATION, policy.commitment());
     }
 
     /** Import one canonical signed initial source bootstrap page at the exact next ordinal. */
     public Result importPage(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, int ordinal, byte[] signedPage, Instant deadline,
             MetaCallDeadline workflow) {
-        Objects.requireNonNull(targetRoute);
-        Objects.requireNonNull(pending);
-        Objects.requireNonNull(policy);
-        if (signedPage == null || signedPage.length == 0 || signedPage.length > MAX_SIGNED_ARTIFACT_BYTES) {
-            throw new IllegalArgumentException("Invalid signed source bootstrap page");
-        }
-        Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
-        byte[] intent = SourceBootstrapCodec.bootstrapIntentDigest(localLeaf.toByteArray(), administratorRevision,
-                chosen, targetRoute, true, signedPage);
-        var request = bootstrapRequest(targetRoute, chosen, intent)
-                .setImportPage(SourceBootstrapImport.newBuilder()
-                        .setSignedCanonicalPage(ByteString.copyFrom(signedPage)))
-                .build();
-        requireRequest(request);
-        var response = unary(MUTATE, request, chosen, workflow);
-        byte[] operation = SourceBootstrapCodec.pageOperationId(pending, policy, ordinal);
-        return receipt(response, operation, intent, chosen, SourceBootstrapMutationReceipt.OutcomeCase.PAGE, null);
+        var request = bootstrapRequest(targetRoute, pending, deadline, true, signedPage);
+        return mutate(request, SourceBootstrapCodec.pageOperationId(pending, policy, ordinal), workflow);
+    }
+
+    /** Query only the exact original signed page under a separately bounded status read. */
+    public Resolution resolveImportPage(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
+            SourceBootstrapCodec.SourcePolicy policy, int ordinal, byte[] signedPage,
+            Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
+        var original = bootstrapRequest(targetRoute, pending, originalDeadline, true, signedPage);
+        return resolve(original, SourceBootstrapCodec.pageOperationId(pending, policy, ordinal),
+                statusDeadline, workflow);
     }
 
     /** Commit the independently signed readback evidence completing the initial source import. */
     public Result verifyComplete(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, byte[] signedEvidence, Instant deadline,
             MetaCallDeadline workflow) {
-        Objects.requireNonNull(targetRoute);
-        Objects.requireNonNull(pending);
-        Objects.requireNonNull(policy);
-        if (signedEvidence == null || signedEvidence.length == 0
-                || signedEvidence.length > MAX_SIGNED_ARTIFACT_BYTES) {
-            throw new IllegalArgumentException("Invalid signed source bootstrap evidence");
+        var request = bootstrapRequest(targetRoute, pending, deadline, false, signedEvidence);
+        return mutate(request, SourceBootstrapCodec.evidenceOperationId(pending, policy), workflow);
+    }
+
+    /** Resolve the exact signed completion evidence without dispatching any new work. */
+    public Resolution resolveVerifyComplete(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
+            SourceBootstrapCodec.SourcePolicy policy, byte[] signedEvidence,
+            Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
+        var original = bootstrapRequest(targetRoute, pending, originalDeadline, false, signedEvidence);
+        return resolve(original, SourceBootstrapCodec.evidenceOperationId(pending, policy), statusDeadline, workflow);
+    }
+
+    private SourceBootstrapMutationRequest bootstrapRequest(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
+            Instant deadline, boolean importPage, byte[] signedArtifact) {
+        if (!pending.route().equals(targetRoute)) throw new IllegalArgumentException("Changed pending source route");
+        if (signedArtifact == null || signedArtifact.length == 0 || signedArtifact.length > MAX_SIGNED_ARTIFACT_BYTES) {
+            throw new IllegalArgumentException("Invalid signed source bootstrap artifact");
         }
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         byte[] intent = SourceBootstrapCodec.bootstrapIntentDigest(localLeaf.toByteArray(), administratorRevision,
-                chosen, targetRoute, false, signedEvidence);
-        var request = bootstrapRequest(targetRoute, chosen, intent)
-                .setVerifyComplete(SourceBootstrapComplete.newBuilder()
-                        .setSignedCanonicalEvidence(ByteString.copyFrom(signedEvidence)))
-                .build();
-        requireRequest(request);
-        var response = unary(MUTATE, request, chosen, workflow);
-        byte[] operation = SourceBootstrapCodec.evidenceOperationId(pending, policy);
-        return receipt(response, operation, intent, chosen, SourceBootstrapMutationReceipt.OutcomeCase.COMPLETE, null);
-    }
-
-    private SourceBootstrapMutationRequest.Builder bootstrapRequest(MetaRoute targetRoute, Instant chosen,
-            byte[] intent) {
-        return SourceBootstrapMutationRequest.newBuilder()
+                chosen, targetRoute, importPage, signedArtifact);
+        var request = SourceBootstrapMutationRequest.newBuilder()
                 .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(rootRoute))
                 .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(targetRoute))
                 .setOriginalAdminCertificateSha256(localLeaf)
                 .setOriginalAdminEnrollmentRevision(administratorRevision)
                 .setAbsoluteDeadline(at(chosen))
                 .setIntentSha256(ByteString.copyFrom(intent));
+        ByteString artifact = ByteString.copyFrom(signedArtifact);
+        if (importPage) {
+            request.setImportPage(SourceBootstrapImport.newBuilder().setSignedCanonicalPage(artifact));
+        } else {
+            request.setVerifyComplete(SourceBootstrapComplete.newBuilder().setSignedCanonicalEvidence(artifact));
+        }
+        return request.build();
     }
 
-    private Result receipt(SourceBootstrapMutationResponse response, byte[] operationId, byte[] intent,
-            Instant chosen, SourceBootstrapMutationReceipt.OutcomeCase expected, byte[] policySha256) {
-        if (response.hasUnavailable()) {
-            return new Unavailable(requireUnavailable(response.getUnavailable()));
+    private Result mutate(SourceBootstrapMutationRequest request, byte[] operation, MetaCallDeadline workflow) {
+        return Expected.bootstrap(request, operation).mutation(unary(MUTATE, request,
+                CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
+    }
+
+    private Resolution resolve(SourceBootstrapMutationRequest original, byte[] operation,
+            Instant statusDeadline, MetaCallDeadline workflow) {
+        Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
+        var request = ResolveSourceBootstrapRequest.newBuilder().setOriginal(original)
+                .setStatusDeadline(at(status)).build();
+        return Expected.bootstrap(original, operation).resolution(unary(RESOLVE, request, status, workflow));
+    }
+
+    private record Expected(ByteString operationId, ByteString intent, AnchorInstant deadline,
+            long directoryRevision, SourceBootstrapMutationReceipt.OutcomeCase expected, ByteString policySha256) {
+        static Expected qualification(InstallCatalogConfigQualificationRequest request) {
+            return new Expected(request.getOperationId(), request.getIntentSha256(), request.getAbsoluteDeadline(),
+                    request.getTargetRoute().getDirectoryRevision(),
+                    SourceBootstrapMutationReceipt.OutcomeCase.CATALOG_QUALIFICATION, request.getScopePolicySha256());
         }
-        if (!response.hasReceipt()) throw invalid("Missing source bootstrap mutation receipt");
-        var receipt = response.getReceipt();
-        if (!receipt.getOperationId().equals(ByteString.copyFrom(operationId))
-                || receipt.getIntentSha256().size() != 32
-                || !receipt.getIntentSha256().equals(ByteString.copyFrom(intent))
-                || !receipt.hasOriginalDeadline()
-                || !receipt.getOriginalDeadline().equals(at(chosen))
-                || !receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
-                || receipt.getOutcomeCase() != expected) {
-            throw invalid("Source bootstrap receipt does not bind the exact original operation");
+
+        static Expected bootstrap(SourceBootstrapMutationRequest request, byte[] operation) {
+            return new Expected(ByteString.copyFrom(operation), request.getIntentSha256(), request.getAbsoluteDeadline(),
+                    request.getTargetRoute().getDirectoryRevision(),
+                    request.hasImportPage() ? SourceBootstrapMutationReceipt.OutcomeCase.PAGE
+                            : SourceBootstrapMutationReceipt.OutcomeCase.COMPLETE, ByteString.EMPTY);
         }
-        Outcome outcome = switch (receipt.getOutcomeCase()) {
-            case PAGE -> {
-                byte[] progress = receipt.getPage().getProgressSha256().toByteArray();
-                requireNonzeroDigest(progress, "page progress SHA-256");
-                yield new Page(progress);
-            }
-            case COMPLETE -> {
-                byte[] complete = receipt.getComplete().getReceiptSha256().toByteArray();
-                requireNonzeroDigest(complete, "complete receipt SHA-256");
-                yield new Complete(complete);
-            }
-            case CATALOG_QUALIFICATION -> {
-                byte[] policy = receipt.getCatalogQualification().getPolicySha256().toByteArray();
-                byte[] acceptance = receipt.getCatalogQualification().getAcceptanceSha256().toByteArray();
-                requireNonzeroDigest(policy, "catalog config policy SHA-256");
-                requireNonzeroDigest(acceptance, "catalog config acceptance SHA-256");
-                if (!Arrays.equals(policy, policySha256)) {
-                    throw invalid("Catalog config qualification policy differs from exact request");
+
+        Result mutation(SourceBootstrapMutationResponse response) {
+            return switch (response.getResultCase()) {
+                case RECEIPT -> receipt(response.getReceipt());
+                case UNAVAILABLE -> new Unavailable(requireUnavailable(response.getUnavailable()));
+                default -> throw invalid("Missing source bootstrap mutation receipt");
+            };
+        }
+
+        Resolution resolution(ResolveSourceBootstrapResponse response) {
+            return switch (response.getResultCase()) {
+                case RECEIPT -> receipt(response.getReceipt());
+                case MISSING -> {
+                    var missing = requireMissing(response.getMissing(), operationId, directoryRevision);
+                    if (!intent.equals(missing.getIntentSha256())) throw invalid("Changed missing bootstrap intent");
+                    yield new Missing(missing);
                 }
-                yield new CatalogConfig(policy, acceptance);
-            }
-            default -> throw invalid("Missing source bootstrap receipt outcome");
-        };
-        return new Receipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
-                CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()),
-                receipt.getAppliedRevision(), outcome);
-    }
-
-    private static RootRecoveryUnavailableReason requireUnavailable(RootRecoveryUnavailable unavailable) {
-        var reason = unavailable.getReason();
-        if (reason == RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED
-                || reason == RootRecoveryUnavailableReason.UNRECOGNIZED) {
-            throw invalid("Unknown source bootstrap rejection");
+                case UNAVAILABLE -> new Unavailable(requireUnavailable(response.getUnavailable()));
+                default -> throw invalid("Missing source bootstrap status");
+            };
         }
-        return reason;
+
+        private Receipt receipt(SourceBootstrapMutationReceipt receipt) {
+            if (!receipt.getOperationId().equals(operationId)
+                    || receipt.getIntentSha256().size() != 32
+                    || !receipt.getIntentSha256().equals(intent)
+                    || !receipt.hasOriginalDeadline()
+                    || !receipt.getOriginalDeadline().equals(deadline)
+                    || !receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
+                    || receipt.getOutcomeCase() != expected) {
+                throw invalid("Source bootstrap receipt does not bind the exact original operation");
+            }
+            Outcome outcome = switch (receipt.getOutcomeCase()) {
+                case PAGE -> {
+                    byte[] progress = receipt.getPage().getProgressSha256().toByteArray();
+                    requireNonzeroDigest(progress, "page progress SHA-256");
+                    yield new Page(progress);
+                }
+                case COMPLETE -> {
+                    byte[] complete = receipt.getComplete().getReceiptSha256().toByteArray();
+                    requireNonzeroDigest(complete, "complete receipt SHA-256");
+                    yield new Complete(complete);
+                }
+                case CATALOG_QUALIFICATION -> {
+                    byte[] policy = receipt.getCatalogQualification().getPolicySha256().toByteArray();
+                    byte[] acceptance = receipt.getCatalogQualification().getAcceptanceSha256().toByteArray();
+                    requireNonzeroDigest(policy, "catalog config policy SHA-256");
+                    requireNonzeroDigest(acceptance, "catalog config acceptance SHA-256");
+                    if (!receipt.getCatalogQualification().getPolicySha256().equals(policySha256)) {
+                        throw invalid("Catalog config qualification policy differs from exact request");
+                    }
+                    yield new CatalogConfig(policy, acceptance);
+                }
+                default -> throw invalid("Missing source bootstrap receipt outcome");
+            };
+            return new Receipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
+                    CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()),
+                    receipt.getAppliedRevision(), outcome);
+        }
     }
 
     private void requireRequest(com.google.protobuf.Message request) {
@@ -253,26 +325,15 @@ public final class SourceBootstrapAuthorityClient {
     private <Q extends com.google.protobuf.Message, S extends com.google.protobuf.Message> S unary(
             MethodDescriptor<Q, S> method, Q request, Instant chosen, MetaCallDeadline workflow) {
         workflow.limit(chosen);
+        requireRequest(request);
         var response = ClientCalls.blockingUnaryCall(selected, method, CallOptions.DEFAULT
                 .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
         workflow.requireLive();
         return response;
     }
 
-    private static void requireNonzeroDigest(byte[] value, String label) {
-        if (value == null || value.length != 32) throw new IllegalArgumentException("Invalid " + label);
-        for (byte b : value) {
-            if (b != 0) return;
-        }
-        throw new IllegalArgumentException("Zero " + label);
-    }
-
-    private static org.pangrova.protocol.meta.v1.AnchorInstant at(Instant value) {
-        return org.pangrova.protocol.meta.v1.AnchorInstant.newBuilder()
+    private static AnchorInstant at(Instant value) {
+        return AnchorInstant.newBuilder()
                 .setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
-    }
-
-    private static IllegalArgumentException invalid(String message) {
-        return new IllegalArgumentException(message);
     }
 }

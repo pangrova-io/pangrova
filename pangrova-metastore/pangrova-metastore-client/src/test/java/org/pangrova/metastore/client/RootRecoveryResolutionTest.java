@@ -1,0 +1,216 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.ManagedChannel;
+import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest;
+import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse;
+import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapResponse;
+import org.pangrova.protocol.meta.v1.RootActorMutationReceipt;
+import org.pangrova.protocol.meta.v1.RootRecoveryControlServiceGrpc;
+import org.pangrova.protocol.meta.v1.RootRecoveryMutationRequest;
+import org.pangrova.protocol.meta.v1.RootRecoveryMutationResponse;
+import org.pangrova.protocol.meta.v1.RootRecoveryOperationMissing;
+import org.pangrova.protocol.meta.v1.RootRecoveryUnavailable;
+import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
+import org.pangrova.protocol.meta.v1.SourceBootstrapMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceBootstrapMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceBootstrapServiceGrpc;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+/** Exercise the generated status RPCs separately from the live Rust process and mTLS interop suite. */
+final class RootRecoveryResolutionTest {
+    private static final ByteString ADMIN = ByteString.copyFromUtf8("a".repeat(32));
+    private static final ByteString TARGET = ByteString.copyFromUtf8("b".repeat(32));
+    private static final ByteString OPERATION = ByteString.copyFromUtf8("revoke-1");
+    private static final Instant ORIGINAL = Instant.ofEpochSecond(10, 123_456_789);
+    private static final MetaRoute ROOT = new MetaRoute(new byte[]{1}, new byte[]{2},
+            ByteString.copyFromUtf8("system/root-directory/v1").toByteArray(), 1, 3, 1);
+    private static final RaftLogId CUT = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(9).build();
+
+    private final Instant status = Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS);
+    private final AtomicLong elapsed = new AtomicLong();
+    private final Duration cap = Duration.ofSeconds(5);
+    private Server server;
+    private ManagedChannel channel;
+    private ResolveRootRecoveryOperationRequest observedRoot;
+    private ResolveSourceBootstrapRequest observedSource;
+    private ResolveRootRecoveryOperationResponse rootReply;
+    private ResolveSourceBootstrapResponse sourceReply;
+    private int reads;
+    private int mutations;
+    private boolean expireOnReply;
+
+    @BeforeEach
+    void start() throws IOException {
+        String name = InProcessServerBuilder.generateName();
+        server = InProcessServerBuilder.forName(name).directExecutor()
+                .addService(new RootRecoveryControlServiceGrpc.RootRecoveryControlServiceImplBase() {
+                    @Override
+                    public void resolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest request,
+                            StreamObserver<ResolveRootRecoveryOperationResponse> observer) {
+                        reads++;
+                        observedRoot = request;
+                        if (expireOnReply) elapsed.set(cap.toNanos());
+                        observer.onNext(rootReply);
+                        observer.onCompleted();
+                    }
+
+                    @Override
+                    public void mutateRootRecovery(RootRecoveryMutationRequest request,
+                            StreamObserver<RootRecoveryMutationResponse> observer) {
+                        mutations++;
+                        observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+                    }
+                })
+                .addService(new SourceBootstrapServiceGrpc.SourceBootstrapServiceImplBase() {
+                    @Override
+                    public void resolveSourceBootstrap(ResolveSourceBootstrapRequest request,
+                            StreamObserver<ResolveSourceBootstrapResponse> observer) {
+                        reads++;
+                        observedSource = request;
+                        observer.onNext(sourceReply);
+                        observer.onCompleted();
+                    }
+
+                    @Override
+                    public void mutateSourceBootstrap(SourceBootstrapMutationRequest request,
+                            StreamObserver<SourceBootstrapMutationResponse> observer) {
+                        mutations++;
+                        observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+                    }
+                }).build().start();
+        channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+    }
+
+    @AfterEach
+    void close() {
+        channel.shutdownNow();
+        server.shutdownNow();
+        assertEquals(0, mutations);
+    }
+
+    private MetaCallDeadline workflow() {
+        Instant now = Instant.now();
+        return MetaCallDeadline.fromOriginalSample(status, cap, now, 0, now, Instant::now, elapsed::get);
+    }
+
+    private RootRecoveryAuthorityClient.Resolution revoke(Instant until, MetaCallDeadline workflow) {
+        return new RootRecoveryAuthorityClient(channel, ROOT, ADMIN, 7)
+                .resolveRevoke(OPERATION.toByteArray(), TARGET.toByteArray(), 5, ORIGINAL, until, workflow);
+    }
+
+    @Test
+    void expiredOriginalKeepsItsAdministratorAndDeadlineAndRequiresTheExactReceipt() {
+        var missing = RootRecoveryOperationMissing.newBuilder().setOperationId(OPERATION)
+                .setIntentSha256(TARGET).setApplied(CUT).build();
+        rootReply = ResolveRootRecoveryOperationResponse.newBuilder().setMissing(missing).build();
+        assertEquals(missing, assertInstanceOf(RootRecoveryAuthorityClient.Missing.class,
+                revoke(status, workflow())).observation());
+        var original = observedRoot.getOriginal();
+        assertEquals(CurrentAnchorReplyCodec.encodeRoute(ROOT), original.getRoute());
+        assertEquals(ADMIN, original.getOriginalAdminCertificateSha256());
+        assertEquals(7, original.getOriginalAdminEnrollmentRevision());
+        assertEquals(TARGET, original.getRevoke().getCertificateSha256());
+        assertEquals(5, original.getRevoke().getExpectedEnrollmentRevision());
+        assertEquals(ORIGINAL.truncatedTo(ChronoUnit.MICROS),
+                CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline()));
+        assertEquals(status, CurrentAnchorReplyCodec.decodeInstant(observedRoot.getStatusDeadline()));
+        var receipt = RootActorMutationReceipt.newBuilder().setOperationId(OPERATION)
+                .setIntentSha256(TARGET).setOriginalDeadline(original.getAbsoluteDeadline())
+                .setAppliedRevision(10).setActive(false).setCertificateSha256(TARGET);
+        rootReply = ResolveRootRecoveryOperationResponse.newBuilder().setActor(receipt).build();
+        assertFalse(assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class,
+                revoke(status, workflow())).active());
+        rootReply = rootReply.toBuilder().setActor(receipt.setActive(true)).build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> revoke(status, workflow())).getStatus().getCode());
+        assertEquals(3, reads);
+    }
+
+    @Test
+    void malformedAbsenceOrExpiredReadNeverProvesNonAdmission() {
+        var missing = RootRecoveryOperationMissing.newBuilder().setOperationId(OPERATION).setIntentSha256(TARGET);
+        rootReply = ResolveRootRecoveryOperationResponse.newBuilder()
+                .setMissing(missing.setApplied(CUT.toBuilder().clearNodeId())).build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> revoke(status, workflow())).getStatus().getCode());
+        rootReply = rootReply.toBuilder().setMissing(missing.setApplied(CUT.toBuilder().setIndex(2))).build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> revoke(status, workflow())).getStatus().getCode());
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                () -> revoke(ORIGINAL, workflow())).getStatus().getCode());
+        assertEquals(2, reads);
+        rootReply = rootReply.toBuilder().setMissing(missing.setApplied(CUT)).build();
+        expireOnReply = true;
+        var originalBudget = workflow();
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                () -> revoke(status, originalBudget)).getStatus().getCode());
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                () -> revoke(status, originalBudget)).getStatus().getCode());
+        assertEquals(3, reads);
+    }
+
+    @Test
+    void signedPageStatusRequiresBothTheOriginalOperationAndItsIntent() {
+        var route = new MetaRoute(ROOT.clusterIncarnation(), ROOT.groupId(),
+                SourceBootstrapCodec.SOURCE_SCOPE.toByteArray(), 1, 9, 1);
+        byte[] hash = TARGET.toByteArray();
+        var pending = new SourceBootstrapCodec.Pending(route,
+                new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), hash);
+        var authority = new SourceBootstrapCodec.InitialAuthority(
+                new SourceBootstrapCodec.ManifestRef(1, hash, "private/acl", "v1", 1, hash),
+                hash, hash, 3, 431, 1, 87, 91, 16, 65536, 1);
+        var policy = new SourceBootstrapCodec.SourcePolicy(64, 1048576, 128, 64, 262144,
+                new SourceBootstrapCodec.FramePolicy(1, hash, "private/frame", 15),
+                new SourceBootstrapCodec.CatalogConfigPolicy(1, hash, "private/config"),
+                hash, hash, hash, hash, authority);
+        var bootstrap = new SourceBootstrapAuthorityClient(channel, ROOT, ADMIN, 7);
+        var page = ByteString.copyFromUtf8("opaque-signed-page");
+        var denied = RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED;
+        sourceReply = ResolveSourceBootstrapResponse.newBuilder()
+                .setUnavailable(RootRecoveryUnavailable.newBuilder().setReason(denied)).build();
+        assertEquals(denied, assertInstanceOf(SourceBootstrapAuthorityClient.Unavailable.class,
+                bootstrap.resolveImportPage(route, pending, policy, 0, page.toByteArray(), ORIGINAL,
+                        status, workflow())).reason());
+        var original = observedSource.getOriginal();
+        assertEquals(page, original.getImportPage().getSignedCanonicalPage());
+        assertEquals(ADMIN, original.getOriginalAdminCertificateSha256());
+        assertEquals(7, original.getOriginalAdminEnrollmentRevision());
+        assertEquals(ORIGINAL.truncatedTo(ChronoUnit.MICROS),
+                CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline()));
+        assertEquals(status, CurrentAnchorReplyCodec.decodeInstant(observedSource.getStatusDeadline()));
+        var missing = RootRecoveryOperationMissing.newBuilder().setApplied(CUT)
+                .setOperationId(ByteString.copyFrom(SourceBootstrapCodec.pageOperationId(pending, policy, 0)))
+                .setIntentSha256(original.getIntentSha256());
+        sourceReply = sourceReply.toBuilder().setMissing(missing).build();
+        assertInstanceOf(SourceBootstrapAuthorityClient.Missing.class,
+                bootstrap.resolveImportPage(route, pending, policy, 0, page.toByteArray(), ORIGINAL, status, workflow()));
+        sourceReply = sourceReply.toBuilder().setMissing(missing.setIntentSha256(TARGET)).build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> bootstrap.resolveImportPage(route, pending, policy, 0,
+                        page.toByteArray(), ORIGINAL, status, workflow())).getStatus().getCode());
+        assertEquals(3, reads);
+    }
+}

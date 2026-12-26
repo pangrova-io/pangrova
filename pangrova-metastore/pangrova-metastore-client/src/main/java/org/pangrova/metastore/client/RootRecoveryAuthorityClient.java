@@ -19,6 +19,8 @@ import org.pangrova.protocol.meta.v1.ReadRootRecoveryActorResponse;
 import org.pangrova.protocol.meta.v1.ReadRootScopeStatusRequest;
 import org.pangrova.protocol.meta.v1.ReadRootScopeStatusResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest;
+import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse;
 import org.pangrova.protocol.meta.v1.RootAcquireRecoveryAnchor;
 import org.pangrova.protocol.meta.v1.RootActorMutationReceipt;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
@@ -28,6 +30,7 @@ import org.pangrova.protocol.meta.v1.RootRecoveryAnchorMutationReceipt;
 import org.pangrova.protocol.meta.v1.RootRecoveryControlServiceGrpc;
 import org.pangrova.protocol.meta.v1.RootRecoveryMutationRequest;
 import org.pangrova.protocol.meta.v1.RootRecoveryMutationResponse;
+import org.pangrova.protocol.meta.v1.RootRecoveryOperationMissing;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailable;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
 import org.pangrova.protocol.meta.v1.RootRevokeActor;
@@ -55,6 +58,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
@@ -72,8 +76,13 @@ public final class RootRecoveryAuthorityClient {
     private static final int PROVISION_SCOPE_FIELD = 12;
     private static final int ADMIN_ENROLLMENT_REVISION_FIELD = 11;
     private static final MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> MUTATE =
-            canonicalMutation(MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
-                    RootRecoveryMutationResponse.parser(), MAX_FRAME));
+            canonicalRequest(MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
+                    RootRecoveryMutationResponse.parser(), MAX_FRAME), RootRecoveryAuthorityClient::prostOrderedMutation);
+    private static final MethodDescriptor<ResolveRootRecoveryOperationRequest, ResolveRootRecoveryOperationResponse>
+            RESOLVE = canonicalRequest(MetaWireCodec.strict(
+                    RootRecoveryControlServiceGrpc.getResolveRootRecoveryOperationMethod(),
+                    ResolveRootRecoveryOperationResponse.parser(), MAX_FRAME),
+                    RootRecoveryAuthorityClient::prostOrderedResolution);
     private static final MethodDescriptor<ReadRootRecoveryActorRequest, ReadRootRecoveryActorResponse> READ_ACTOR =
             MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootRecoveryActorMethod(),
                     ReadRootRecoveryActorResponse.parser(), MAX_FRAME);
@@ -83,6 +92,11 @@ public final class RootRecoveryAuthorityClient {
 
     public sealed interface MutationResult permits ActorReceipt, ScopeReceipt, AnchorReceipt, SnapshotReceipt,
             Unavailable {}
+
+    /** A status read never issues work. Only an explicit absence observation identifies its applied cut. */
+    public sealed interface Resolution permits ActorReceipt, ScopeReceipt, AnchorReceipt, Missing, Unavailable {}
+
+    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {}
 
     public sealed interface ScopeReadResult permits PendingScope, ActiveScope, ScopeUnavailable {}
 
@@ -106,7 +120,7 @@ public final class RootRecoveryAuthorityClient {
     }
 
     public record AnchorReceipt(byte[] operationId, byte[] intentSha256, long appliedRevision,
-            Instant originalDeadline, AnchorFence anchor, long anchorVersion) implements MutationResult {
+            Instant originalDeadline, AnchorFence anchor, long anchorVersion) implements MutationResult, Resolution {
         public AnchorReceipt {
             operationId = operationId.clone();
             intentSha256 = intentSha256.clone();
@@ -140,7 +154,7 @@ public final class RootRecoveryAuthorityClient {
     public sealed interface ReadResult permits Administrator, Unavailable {}
 
     public record ActorReceipt(byte[] operationId, byte[] intentSha256, long appliedRevision,
-            Instant originalDeadline, byte[] certificateSha256, boolean active) implements MutationResult {
+            Instant originalDeadline, byte[] certificateSha256, boolean active) implements MutationResult, Resolution {
         public ActorReceipt {
             operationId = operationId.clone();
             intentSha256 = intentSha256.clone();
@@ -153,7 +167,7 @@ public final class RootRecoveryAuthorityClient {
     }
 
     public record ScopeReceipt(byte[] operationId, byte[] intentSha256, long appliedRevision,
-            Instant originalDeadline, MetaRoute provisionedRoute) implements MutationResult {
+            Instant originalDeadline, MetaRoute provisionedRoute) implements MutationResult, Resolution {
         public ScopeReceipt {
             operationId = operationId.clone();
             intentSha256 = intentSha256.clone();
@@ -164,7 +178,7 @@ public final class RootRecoveryAuthorityClient {
         public byte[] intentSha256() { return intentSha256.clone(); }
     }
 
-    public record Unavailable(RootRecoveryUnavailableReason reason) implements MutationResult, ReadResult {}
+    public record Unavailable(RootRecoveryUnavailableReason reason) implements MutationResult, ReadResult, Resolution {}
 
     public record Administrator(byte[] certificateSha256, long enrollmentRevision, String logicalId,
             String processIncarnation, long appliedIndex, Instant observedAt) implements ReadResult {
@@ -194,62 +208,84 @@ public final class RootRecoveryAuthorityClient {
         this.administratorEnrollmentRevision = administratorEnrollmentRevision;
     }
 
-    /** Enroll one exact root actor; only BackupProvider is admitted before retention release. */
+    /** Enroll one exact root actor. */
     public MutationResult enroll(byte[] operationId, RootEnrollActor actor, Instant deadline,
             MetaCallDeadline workflow) {
-        Objects.requireNonNull(actor, "actor");
-        requireOperationId(operationId);
-        requireActor(actor);
-        var request = base(operationId, deadline)
-                .setEnroll(actor)
-                .build();
-        return mutate(request, deadline, workflow, actor, true);
+        return mutate(enrollment(operationId, actor, deadline), workflow);
+    }
+
+    /** Read the receipt of the exact original enrollment without replaying it. */
+    public Resolution resolveEnroll(byte[] operationId, RootEnrollActor actor, Instant originalDeadline,
+            Instant statusDeadline, MetaCallDeadline workflow) {
+        return resolve(enrollment(operationId, actor, originalDeadline), statusDeadline, workflow);
+    }
+
+    private RootRecoveryMutationRequest enrollment(byte[] operationId, RootEnrollActor actor, Instant deadline) {
+        requireActor(Objects.requireNonNull(actor, "actor"));
+        return base(operationId, deadline).setEnroll(actor).build();
     }
 
     /** Revoke one exact root actor revision. */
     public MutationResult revoke(byte[] operationId, byte[] certificateSha256, long expectedRevision,
             Instant deadline, MetaCallDeadline workflow) {
-        requireOperationId(operationId);
-        requireDigest(certificateSha256, "actor certificate SHA-256");
-        if (expectedRevision <= 0) throw new IllegalArgumentException("Invalid actor enrollment revision");
-        var request = base(operationId, deadline)
-                .setRevoke(RootRevokeActor.newBuilder()
-                        .setCertificateSha256(ByteString.copyFrom(certificateSha256))
-                        .setExpectedEnrollmentRevision(expectedRevision))
-                .build();
-        return mutate(request, deadline, workflow, null, false);
+        return mutate(revocation(operationId, certificateSha256, expectedRevision, deadline), workflow);
     }
 
-    /** Provision one exact new scope route (still pending recovery qualification under root rules). */
+    /** Read the original revocation result under the same administrator enrollment. */
+    public Resolution resolveRevoke(byte[] operationId, byte[] certificateSha256, long expectedRevision,
+            Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
+        return resolve(revocation(operationId, certificateSha256, expectedRevision, originalDeadline),
+                statusDeadline, workflow);
+    }
+
+    private RootRecoveryMutationRequest revocation(byte[] operationId, byte[] certificateSha256,
+            long expectedRevision, Instant deadline) {
+        requireDigest(certificateSha256, "actor certificate SHA-256");
+        if (expectedRevision <= 0) throw new IllegalArgumentException("Invalid actor enrollment revision");
+        return base(operationId, deadline).setRevoke(RootRevokeActor.newBuilder()
+                .setCertificateSha256(ByteString.copyFrom(certificateSha256))
+                .setExpectedEnrollmentRevision(expectedRevision)).build();
+    }
+
+    /** Provision one exact new scope route pending recovery qualification. */
     public MutationResult provisionScope(byte[] operationId, ProvisionRootScope scope, Instant deadline,
             MetaCallDeadline workflow) {
+        return mutate(provision(operationId, scope, deadline), workflow);
+    }
+
+    /** Resolve the original policy, distinct from reading a scope's current recovery status. */
+    public Resolution resolveProvisionScope(byte[] operationId, ProvisionRootScope scope, Instant originalDeadline,
+            Instant statusDeadline, MetaCallDeadline workflow) {
+        return resolve(provision(operationId, scope, originalDeadline), statusDeadline, workflow);
+    }
+
+    private RootRecoveryMutationRequest provision(byte[] operationId, ProvisionRootScope scope, Instant deadline) {
         Objects.requireNonNull(scope, "scope");
-        requireOperationId(operationId);
         if (!scope.hasReceipt() || !scope.hasArchive()
                 || scope.getPolicyCase() == ProvisionRootScope.PolicyCase.POLICY_NOT_SET) {
             throw new IllegalArgumentException("Incomplete root scope provisioning policy");
         }
-        var request = base(operationId, deadline)
-                .setProvisionScope(scope)
-                .build();
-        return mutate(request, deadline, workflow, null, false);
+        return base(operationId, deadline).setProvisionScope(scope).build();
     }
 
     /** Acquire the sole reserved root recovery anchor for bounded provisioning/recovery operations. */
     public MutationResult acquireAnchor(byte[] operationId, long leaseMillis, Instant deadline,
             MetaCallDeadline workflow) {
-        requireOperationId(operationId);
+        return mutate(acquisition(operationId, leaseMillis, deadline), workflow);
+    }
+
+    /** Read the original acquisition receipt. A historical result cannot renew the anchor. */
+    public Resolution resolveAcquireAnchor(byte[] operationId, long leaseMillis, Instant originalDeadline,
+            Instant statusDeadline, MetaCallDeadline workflow) {
+        return resolve(acquisition(operationId, leaseMillis, originalDeadline), statusDeadline, workflow);
+    }
+
+    private RootRecoveryMutationRequest acquisition(byte[] operationId, long leaseMillis, Instant deadline) {
         if (leaseMillis <= 0 || leaseMillis > MAX_ANCHOR_LEASE_MILLIS) {
             throw new IllegalArgumentException("Invalid root recovery anchor lease");
         }
-        Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
-        var request = base(operationId, chosen)
-                .setAcquire(RootAcquireRecoveryAnchor.newBuilder().setLeaseMillis(leaseMillis))
-                .build();
-        var response = send(MUTATE, request, chosen, workflow);
-        if (response.hasUnavailable()) return new Unavailable(requireUnavailable(response.getUnavailable()));
-        if (response.hasAnchor()) return anchorReceipt(request, response.getAnchor());
-        throw invalid("Unexpected root recovery anchor result");
+        return base(operationId, deadline)
+                .setAcquire(RootAcquireRecoveryAnchor.newBuilder().setLeaseMillis(leaseMillis)).build();
     }
 
     /** Issue one ordinary root snapshot role under the exact current recovery anchor. */
@@ -270,7 +306,7 @@ public final class RootRecoveryAuthorityClient {
             change.setExpectedRoleSha256(ByteString.copyFrom(expectedRoleSha256));
         }
         var request = snapshotBase(chosen).setRole(change).build();
-        return snapshotMutation(request, chosen, workflow);
+        return mutate(request, workflow);
     }
 
     /** Issue one pending scope-recovery root snapshot role bound to the exact pending attempt. */
@@ -285,7 +321,7 @@ public final class RootRecoveryAuthorityClient {
                 .setIssueRecovery(RootSnapshotRecoveryRoleIssue.newBuilder().setAttempt(attempt)
                         .setAnchor(anchor.wire()).setExpiresAt(at(expiry)));
         var request = snapshotBase(chosen).setRole(change).build();
-        return snapshotMutation(request, chosen, workflow);
+        return mutate(request, workflow);
     }
 
     /** Issue one ordinary root snapshot grant bound to the exact current role preimage. */
@@ -301,7 +337,7 @@ public final class RootRecoveryAuthorityClient {
         var change = grantChange(targetRoute, expectedRoleSha256, expectedGrantSha256, anchor, target,
                 RootSnapshotGrantIssue.newBuilder().setMaximumTarget(maximumTarget).setExpiresAt(at(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
-        return snapshotMutation(request, chosen, workflow);
+        return mutate(request, workflow);
     }
 
     /** Issue one pending scope-recovery root snapshot grant bound to the exact pending attempt. */
@@ -319,7 +355,7 @@ public final class RootRecoveryAuthorityClient {
                 RootSnapshotRecoveryGrantIssue.newBuilder().setAttempt(attempt)
                         .setMaximumTarget(maximumTarget).setExpiresAt(at(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
-        return snapshotMutation(request, chosen, workflow);
+        return mutate(request, workflow);
     }
 
     /** Exact current pending or active root scope recovery observation through one pinned read. */
@@ -449,12 +485,9 @@ public final class RootRecoveryAuthorityClient {
         return builder;
     }
 
-    private MutationResult snapshotMutation(RootRecoveryMutationRequest request, Instant chosen,
-            MetaCallDeadline workflow) {
-        var response = send(MUTATE, request, chosen, workflow);
-        if (response.hasUnavailable()) return new Unavailable(requireUnavailable(response.getUnavailable()));
-        if (!response.hasSnapshot()) throw invalid("Unexpected root snapshot mutation result");
-        RootSnapshotControlReceipt receipt = response.getSnapshot();
+    private static SnapshotReceipt snapshotReceipt(RootRecoveryMutationRequest request,
+            RootSnapshotControlReceipt receipt) {
+        if (!request.hasRole() && !request.hasGrant()) throw invalid("Unexpected root snapshot receipt");
         if (!receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
                 || !receipt.hasRecordRevision() || receipt.getRecordRevision() == 0
                 || receipt.getRecordSha256().size() != 32 || isZero(receipt.getRecordSha256())
@@ -467,7 +500,7 @@ public final class RootRecoveryAuthorityClient {
 
     private AnchorReceipt anchorReceipt(RootRecoveryMutationRequest request,
             RootRecoveryAnchorMutationReceipt receipt) {
-        if (!receipt.getOperationId().equals(request.getOperationId())
+        if (!request.hasAcquire() || !receipt.getOperationId().equals(request.getOperationId())
                 || receipt.getIntentSha256().size() != 32 || isZero(receipt.getIntentSha256())
                 || !receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
                 || !receipt.hasOriginalDeadline()
@@ -476,7 +509,8 @@ public final class RootRecoveryAuthorityClient {
             throw invalid("Root recovery anchor receipt does not bind the original operation");
         }
         CurrentExecutionAnchor wire = receipt.getAnchor();
-        if (!wire.hasFencingToken() || wire.getFencingToken() <= 0
+        if (!"system/root-recovery/v1".equals(wire.getExecutionId())
+                || !wire.hasFencingToken() || wire.getFencingToken() <= 0
                 || !wire.hasAcquiredAt() || !wire.hasExpiresAt()) {
             throw invalid("Incomplete root recovery anchor receipt");
         }
@@ -555,6 +589,7 @@ public final class RootRecoveryAuthorityClient {
     }
 
     private RootRecoveryMutationRequest.Builder base(byte[] operationId, Instant deadline) {
+        requireOperationId(operationId);
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         return RootRecoveryMutationRequest.newBuilder()
                 .setRoute(route)
@@ -564,27 +599,55 @@ public final class RootRecoveryAuthorityClient {
                 .setOriginalAdminEnrollmentRevision(administratorEnrollmentRevision);
     }
 
-    private MutationResult mutate(RootRecoveryMutationRequest request, Instant deadline,
-            MetaCallDeadline workflow, RootEnrollActor enrolled, boolean enroll) {
-        Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
-        workflow.limit(chosen);
+    private MutationResult mutate(RootRecoveryMutationRequest request, MetaCallDeadline workflow) {
+        workflow.limit(CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()));
         var response = unary(MUTATE, request, workflow);
-        if (response.hasUnavailable()) {
-            return new Unavailable(requireUnavailable(response.getUnavailable()));
-        }
-        if (response.hasActor()) {
-            return actorReceipt(request, response.getActor(), enrolled, enroll);
-        }
-        if (response.hasScope()) {
-            return scopeReceipt(request, response.getScope());
-        }
-        throw invalid("Unexpected root recovery mutation result");
+        return switch (response.getResultCase()) {
+            case ACTOR -> actorReceipt(request, response.getActor());
+            case SCOPE -> scopeReceipt(request, response.getScope());
+            case ANCHOR -> anchorReceipt(request, response.getAnchor());
+            case SNAPSHOT -> snapshotReceipt(request, response.getSnapshot());
+            case UNAVAILABLE -> new Unavailable(requireUnavailable(response.getUnavailable()));
+            default -> throw invalid("Unexpected root recovery mutation result");
+        };
     }
 
-    private static ActorReceipt actorReceipt(RootRecoveryMutationRequest request, RootActorMutationReceipt receipt,
-            RootEnrollActor enrolled, boolean enroll) {
+    private Resolution resolve(RootRecoveryMutationRequest original, Instant statusDeadline,
+            MetaCallDeadline workflow) {
+        Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
+        workflow.limit(status);
+        var request = ResolveRootRecoveryOperationRequest.newBuilder()
+                .setOriginal(original).setStatusDeadline(at(status)).build();
+        var response = unary(RESOLVE, request, workflow);
+        return switch (response.getResultCase()) {
+            case ACTOR -> actorReceipt(original, response.getActor());
+            case SCOPE -> scopeReceipt(original, response.getScope());
+            case ANCHOR -> anchorReceipt(original, response.getAnchor());
+            case MISSING -> new Missing(requireMissing(response.getMissing(), original.getOperationId(),
+                    original.getRoute().getDirectoryRevision()));
+            case UNAVAILABLE -> new Unavailable(requireUnavailable(response.getUnavailable()));
+            default -> throw invalid("Absent root recovery operation status");
+        };
+    }
+
+    static RootRecoveryOperationMissing requireMissing(RootRecoveryOperationMissing missing, ByteString operationId,
+            long directoryRevision) {
+        // The root reconstructs the intent from the authenticated administrator at this ReadIndex.
+        var applied = missing.getApplied();
+        if (!missing.getOperationId().equals(operationId) || missing.getIntentSha256().size() != 32
+                || isZero(missing.getIntentSha256()) || !missing.hasApplied()
+                || !applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex()
+                || Long.compareUnsigned(applied.getIndex(), directoryRevision) < 0) {
+            throw invalid("Invalid root recovery absence observation");
+        }
+        return missing;
+    }
+
+    private static ActorReceipt actorReceipt(RootRecoveryMutationRequest request, RootActorMutationReceipt receipt) {
+        boolean enroll = request.hasEnroll();
+        if (!enroll && !request.hasRevoke()) throw invalid("Unexpected root actor receipt");
         byte[] expectedCertificate = enroll
-                ? enrolled.getCertificateSha256().toByteArray()
+                ? request.getEnroll().getCertificateSha256().toByteArray()
                 : request.getRevoke().getCertificateSha256().toByteArray();
         if (!receipt.getOperationId().equals(request.getOperationId())
                 || receipt.getIntentSha256().size() != 32 || isZero(receipt.getIntentSha256())
@@ -603,7 +666,7 @@ public final class RootRecoveryAuthorityClient {
 
     private static ScopeReceipt scopeReceipt(RootRecoveryMutationRequest request,
             RootScopeProvisionReceipt receipt) {
-        if (!receipt.getOperationId().equals(request.getOperationId())
+        if (!request.hasProvisionScope() || !receipt.getOperationId().equals(request.getOperationId())
                 || receipt.getIntentSha256().size() != 32 || isZero(receipt.getIntentSha256())
                 || !receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
                 || !receipt.hasOriginalDeadline()
@@ -611,13 +674,20 @@ public final class RootRecoveryAuthorityClient {
                 || !receipt.hasProvisionedRoute()) {
             throw invalid("Root scope receipt does not bind the original operation");
         }
+        ByteString expectedScope = switch (request.getProvisionScope().getPolicyCase()) {
+            case COORDINATOR -> ByteString.copyFromUtf8("system/coordinator-registry/v1");
+            case WORKER -> ByteString.copyFromUtf8("system/worker-registry/v1");
+            case EXECUTION_OWNER -> ByteString.copyFromUtf8("system/execution-owner/v1");
+            case SECURITY_SOURCE_PUBLICATION -> SourceBootstrapCodec.SOURCE_SCOPE;
+            default -> throw invalid("Absent scope provisioning policy");
+        };
         ReadRoute provisioned = receipt.getProvisionedRoute();
         if (!provisioned.getClusterIncarnation().equals(request.getRoute().getClusterIncarnation())
                 || !provisioned.getGroupId().equals(request.getRoute().getGroupId())
-                || provisioned.getScopeId().isEmpty() || provisioned.getScopeId().size() > MAX_ID_BYTES
-                || !provisioned.hasOwnerEpoch() || provisioned.getOwnerEpoch() == 0
-                || !provisioned.hasDirectoryRevision() || provisioned.getDirectoryRevision() == 0
-                || !provisioned.hasAuthorityEpoch() || provisioned.getAuthorityEpoch() == 0) {
+                || !provisioned.getScopeId().equals(expectedScope)
+                || !provisioned.hasOwnerEpoch() || provisioned.getOwnerEpoch() != 1
+                || !provisioned.hasDirectoryRevision() || provisioned.getDirectoryRevision() != receipt.getAppliedRevision()
+                || !provisioned.hasAuthorityEpoch() || provisioned.getAuthorityEpoch() != 1) {
             throw invalid("Changed provisioned root scope route");
         }
         MetaRoute route = new MetaRoute(provisioned.getClusterIncarnation().toByteArray(),
@@ -628,7 +698,7 @@ public final class RootRecoveryAuthorityClient {
                 CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()), route);
     }
 
-    private static RootRecoveryUnavailableReason requireUnavailable(RootRecoveryUnavailable unavailable) {
+    static RootRecoveryUnavailableReason requireUnavailable(RootRecoveryUnavailable unavailable) {
         var reason = unavailable.getReason();
         if (reason == RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED
                 || reason == RootRecoveryUnavailableReason.UNRECOGNIZED) {
@@ -638,7 +708,7 @@ public final class RootRecoveryAuthorityClient {
     }
 
     private static void requireOperationId(byte[] operationId) {
-        if (operationId == null || operationId.length == 0 || operationId.length > 512) {
+        if (operationId == null || operationId.length == 0 || operationId.length > MAX_ID_BYTES) {
             throw new IllegalArgumentException("Invalid root recovery operation identity");
         }
     }
@@ -705,21 +775,30 @@ public final class RootRecoveryAuthorityClient {
      * generated messages and only serialize this request in the server's
      * canonical field order.
      */
-    private static MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> canonicalMutation(
-            MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> method) {
-        return method.toBuilder(new MethodDescriptor.Marshaller<RootRecoveryMutationRequest>() {
-            @Override public InputStream stream(RootRecoveryMutationRequest value) {
-                return new ByteArrayInputStream(prostOrderedMutation(value));
-            }
+    private static <Q extends Message, S extends Message> MethodDescriptor<Q, S> canonicalRequest(
+            MethodDescriptor<Q, S> method, Function<Q, byte[]> encoder) {
+        return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
+            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(encoder.apply(value)); }
 
-            @Override public RootRecoveryMutationRequest parse(InputStream stream) {
-                try {
-                    return RootRecoveryMutationRequest.parseFrom(stream);
-                } catch (IOException failure) {
-                    throw new IllegalArgumentException("Malformed root recovery mutation", failure);
-                }
+            @Override public Q parse(InputStream stream) {
+                return method.getRequestMarshaller().parse(stream);
             }
         }, method.getResponseMarshaller()).build();
+    }
+
+    private static byte[] prostOrderedResolution(ResolveRootRecoveryOperationRequest request) {
+        try {
+            var bytes = new ByteArrayOutputStream(request.getSerializedSize());
+            var out = CodedOutputStream.newInstance(bytes);
+            out.writeByteArray(ResolveRootRecoveryOperationRequest.ORIGINAL_FIELD_NUMBER,
+                    prostOrderedMutation(request.getOriginal()));
+            out.writeMessage(ResolveRootRecoveryOperationRequest.STATUS_DEADLINE_FIELD_NUMBER,
+                    request.getStatusDeadline());
+            out.flush();
+            return bytes.toByteArray();
+        } catch (IOException failure) {
+            throw new IllegalStateException("Root recovery resolution serialization failed", failure);
+        }
     }
 
     private static byte[] prostOrderedMutation(RootRecoveryMutationRequest request) {
@@ -755,6 +834,7 @@ public final class RootRecoveryAuthorityClient {
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
             MetaCallDeadline workflow) {
+        MetaWireCodec.requireKnown(request);
         if (request.getSerializedSize() > MAX_FRAME) {
             throw new IllegalArgumentException("Root recovery request exceeds frame bound");
         }
@@ -762,12 +842,5 @@ public final class RootRecoveryAuthorityClient {
                 .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
         workflow.requireLive();
         return response;
-    }
-
-    private RootRecoveryMutationResponse send(MethodDescriptor<RootRecoveryMutationRequest,
-            RootRecoveryMutationResponse> method, RootRecoveryMutationRequest request, Instant chosen,
-            MetaCallDeadline workflow) {
-        workflow.limit(chosen);
-        return unary(method, request, workflow);
     }
 }

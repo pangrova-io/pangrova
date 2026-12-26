@@ -109,14 +109,24 @@ copied binary from another worktree in place of the approved release artifact.
      (`MetaClient.rootRecoveryAuthority`): `readAdministrator` returns the exact applied
      enrollment revision, `enroll`/`revoke` manage actor identities, and
      `provisionScope` creates new scope routes pending recovery qualification. Scope
-     policies are immutable once committed: retrying the same operation ID returns the
-     exact original receipt, while a different operation ID for an existing scope
-     conflicts. An invalid, overflowing or locally unrepresentable budget is rejected
-     as a typed capacity/authority outcome and must not be retried as a different scope
-     policy until corrected. Before root retention release, only the BackupProvider
-     role may be enrolled; other roles require their scope route to be provisioned and
-     recovery-qualified first. Keep the original operation ID and deadline when
-     retrying an operator mutation so MetaServer returns the exact committed receipt.
+     policies are immutable once committed. A different operation ID for an
+     existing scope conflicts. Correct invalid, overflowing or locally
+     unrepresentable budgets before submitting another request. Before root
+     retention release, only the BackupProvider role may be enrolled. Other roles
+     require their scope route to be provisioned and recovery-qualified first.
+   - If a reply is lost, keep the exact original operation ID, administrator
+     enrollment, route, action and mutation deadline. Use the corresponding
+     read-only method on the same authenticated client. Root operations support
+     `resolveEnroll`, `resolveRevoke`, `resolveAcquireAnchor` and
+     `resolveProvisionScope`. For source bootstrap, preserve the original signed
+     bytes and use `MetaClient.sourceBootstrapAuthority` with
+     `resolveCatalogConfigQualification`, `resolveImportPage` or
+     `resolveVerifyComplete`. Supply a live status deadline within the remaining
+     read budget, even if the original mutation deadline has passed. A receipt
+     records the original result and grants no new lease. A missing receipt
+     establishes absence only at the reported applied revision. A timeout or
+     unavailable response leaves the outcome unknown. Do not resubmit the
+     mutation to determine whether it committed.
    - Enroll a separate read-only probe actor (for example BackupProvider role with
      root-directory scope) before enabling root readiness; do not use administrator or
      provider-control credentials for `probe-ready`.

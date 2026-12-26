@@ -263,9 +263,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     .addAllowedScopeIds(ROOT_SCOPE).setRegistryAuthorityEpoch(1).build(),
                     "enroll-backup-provider", deadline(10));
             Instant anchorDeadline = deadline(10);
+            byte[] anchorOperation = "acquire-root-recovery-anchor".getBytes(StandardCharsets.UTF_8);
             var anchor = assertInstanceOf(AnchorReceipt.class, rootAdminOne.acquireAnchor(
-                    "acquire-root-recovery-anchor".getBytes(StandardCharsets.UTF_8), 300_000, anchorDeadline,
-                    call(anchorDeadline)));
+                    anchorOperation, 300_000, anchorDeadline, call(anchorDeadline)));
+            Instant status = deadline(10);
+            var savedAnchor = assertInstanceOf(AnchorReceipt.class, rootAdminOne.resolveAcquireAnchor(
+                    anchorOperation, 300_000, anchorDeadline, status, call(status)));
+            assertEquals(anchor.anchor(), savedAnchor.anchor());
+            assertEquals(anchor.appliedRevision(), savedAnchor.appliedRevision());
+            assertArrayEquals(anchor.intentSha256(), savedAnchor.intentSha256());
+            var conflict = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                    rootAdminOne.resolveAcquireAnchor(anchorOperation, 299_999, anchorDeadline, status, call(status)));
+            assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
+                    conflict.reason());
             var anchorFence = anchor.anchor();
             Instant recoveryExpiry = truncate(anchorFence.expiresAt().minusSeconds(2));
             var rootTarget = RootSnapshotTarget.newBuilder().setClusterIncarnation(ByteString.copyFrom(CLUSTER))
@@ -315,29 +325,51 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] catalogSignature = sign(catalogKeys.getPrivate(), acceptanceBody);
             Instant bootstrapDeadline = deadline(10);
             var bootstrap = adminTwo.sourceBootstrapAuthority(rootRoute, adminRev);
+            byte[] qualificationId = "catalog-config-qualification".getBytes(StandardCharsets.UTF_8);
             var qualification = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
-                    bootstrap.installCatalogConfigQualification(sourceRoute,
-                            "catalog-config-qualification".getBytes(StandardCharsets.UTF_8), sourcePolicy, catalogPub,
+                    bootstrap.installCatalogConfigQualification(sourceRoute, qualificationId, sourcePolicy, catalogPub,
                             acceptanceBody, catalogSignature, bootstrapDeadline, call(bootstrapDeadline)));
             var catalogOutcome = assertInstanceOf(SourceBootstrapAuthorityClient.CatalogConfig.class,
                     qualification.outcome());
             assertArrayEquals(sourcePolicy.commitment(), catalogOutcome.policySha256());
+            Instant qualificationStatus = deadline(10);
+            var savedQualification = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveCatalogConfigQualification(sourceRoute, qualificationId, sourcePolicy, catalogPub,
+                            acceptanceBody, catalogSignature, bootstrapDeadline, qualificationStatus,
+                            call(qualificationStatus)));
+            assertEquals(qualification.appliedRevision(), savedQualification.appliedRevision());
+            assertArrayEquals(catalogOutcome.acceptanceSha256(), assertInstanceOf(
+                    SourceBootstrapAuthorityClient.CatalogConfig.class, savedQualification.outcome()).acceptanceSha256());
             byte[] pageBody = SourceBootstrapCodec.pageSignedBody(pendingState, sourcePolicy,
                     sourcePolicy.initialAuthority(), 0, sourceRows);
             byte[] signedPage = SourceBootstrapCodec.encodePage(pendingState, sourcePolicy,
                     sourcePolicy.initialAuthority(), 0, sourceRows, sourcePub, sign(sourceKeys.getPrivate(), pageBody));
-            assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+            Instant pageDeadline = deadline(10);
+            var importedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
                     bootstrap.importPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
-                            deadline(10), call(deadline(10))));
+                            pageDeadline, call(pageDeadline)));
+            Instant pageStatus = deadline(10);
+            var savedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveImportPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
+                            pageDeadline, pageStatus, call(pageStatus)));
+            assertEquals(importedPage.appliedRevision(), savedPage.appliedRevision());
+            assertArrayEquals(importedPage.intentSha256(), savedPage.intentSha256());
             var observedCut = new SourceBootstrapCodec.LogId(sourcePending.created().getTerm(),
                     sourcePending.created().getNodeId(), sourcePending.created().getIndex());
             byte[] evidenceBody = SourceBootstrapCodec.evidenceSignedBody(pendingState, observedCut, sourcePolicy,
                     sourcePolicy.initialAuthority());
             byte[] signedEvidence = SourceBootstrapCodec.encodeEvidence(pendingState, observedCut, sourcePolicy,
                     sourcePolicy.initialAuthority(), sourcePub, sign(sourceKeys.getPrivate(), evidenceBody));
-            assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+            Instant completeDeadline = deadline(10);
+            var complete = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
                     bootstrap.verifyComplete(sourceRoute, pendingState, sourcePolicy, signedEvidence,
-                            deadline(10), call(deadline(10))));
+                            completeDeadline, call(completeDeadline)));
+            Instant completeStatus = deadline(10);
+            var savedComplete = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveVerifyComplete(sourceRoute, pendingState, sourcePolicy, signedEvidence,
+                            completeDeadline, completeStatus, call(completeStatus)));
+            assertEquals(complete.appliedRevision(), savedComplete.appliedRevision());
+            assertArrayEquals(complete.intentSha256(), savedComplete.intentSha256());
             // Stage the source recovery role/grant; production root-recover activates it through real backup.
             stageRecovery(rootAdmin, SOURCE_SCOPE, sourceRoute, sourcePending.created(), anchorFence,
                     recoveryExpiry, rootTarget, maximumTarget);
@@ -781,6 +813,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         var receipt = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, () -> "enroll " + operation + ": " + result);
         assertTrue(receipt.active());
         assertArrayEquals(actor.getCertificateSha256().toByteArray(), receipt.certificateSha256());
+        Instant status = deadline(10);
+        var saved = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class,
+                admin.resolveEnroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, status, call(status)));
+        assertEquals(receipt.appliedRevision(), saved.appliedRevision());
+        assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
     }
 
     private static void stageRecovery(RootRecoveryAuthorityClient admin, ByteString pendingScopeId,
@@ -812,8 +849,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         else if (policy instanceof RootCoordinatorScopePolicy coordinator) scope.setCoordinator(coordinator);
         else throw new IllegalArgumentException("Unsupported provision scope policy");
         Instant d = deadline(10);
-        var result = admin.provisionScope(operation.getBytes(StandardCharsets.UTF_8), scope.build(), d, call(d));
-        return assertInstanceOf(ScopeReceipt.class, result, () -> "provision " + operation + ": " + result);
+        byte[] id = operation.getBytes(StandardCharsets.UTF_8);
+        var original = scope.build();
+        var result = admin.provisionScope(id, original, d, call(d));
+        var receipt = assertInstanceOf(ScopeReceipt.class, result, () -> "provision " + operation + ": " + result);
+        Instant status = deadline(10);
+        var saved = assertInstanceOf(ScopeReceipt.class, admin.resolveProvisionScope(id, original, d, status,
+                call(status)));
+        assertEquals(receipt.provisionedRoute(), saved.provisionedRoute());
+        assertEquals(receipt.appliedRevision(), saved.appliedRevision());
+        assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
+        return receipt;
     }
 
     private static RootSecuritySourceScopePolicy sourcePolicyProto(SourceBootstrapCodec.SourcePolicy policy) {

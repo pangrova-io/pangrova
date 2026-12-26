@@ -14,7 +14,24 @@ import java.util.HexFormat;
 
 /** Shared original source-authority response checks, not a metadata or permission cache. */
 final class SourceAuthorityChecks {
+    private static final byte[] ZERO_DIGEST = new byte[32];
+
     private SourceAuthorityChecks() {}
+
+    static void requireNonzeroDigest(byte[] value, String label) {
+        requireDigestSize(value, label);
+        rejectZeroDigest(value, label);
+    }
+
+    private static void requireDigestSize(byte[] value, String label) {
+        if (value == null || value.length != ZERO_DIGEST.length) {
+            throw new IllegalArgumentException("Invalid " + label);
+        }
+    }
+
+    private static void rejectZeroDigest(byte[] value, String label) {
+        if (MessageDigest.isEqual(value, ZERO_DIGEST)) throw new IllegalArgumentException("Zero " + label);
+    }
 
     static boolean digestMatches(String expected, ByteString actual) {
         return actual.size() == 32 && MessageDigest.isEqual(SourceCatalogIntentCodec.digestBytes(expected),
