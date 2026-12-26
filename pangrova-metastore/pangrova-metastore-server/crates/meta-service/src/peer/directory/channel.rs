@@ -3,6 +3,7 @@
 mod dial;
 
 use super::{denied, unavailable, Client, RemoteDirectoryClient, RootDirectorySeed};
+use crate::task::TaskGroup;
 use crate::transport::PinnedPeerVerifier;
 use meta_raft::replica::ReadDeadline;
 use rustls::pki_types::UnixTime;
@@ -11,15 +12,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    sync::oneshot,
-    time::{timeout_at, Instant},
-};
+use tokio::{sync::oneshot, time::Instant};
 
 pub(super) struct Seed {
     pub(super) pin: RootDirectorySeed,
     dial: dial::Dial,
     current: Arc<Mutex<Option<Cached>>>,
+    tasks: TaskGroup,
 }
 
 struct Transport {
@@ -106,11 +105,12 @@ impl RequestChannel<'_> {
 }
 
 impl Seed {
-    pub(super) fn new(pin: RootDirectorySeed) -> Self {
+    pub(super) fn new(pin: RootDirectorySeed, tasks: TaskGroup) -> Self {
         Self {
             pin,
             dial: dial::Dial::default(),
             current: Arc::default(),
+            tasks,
         }
     }
 
@@ -141,25 +141,40 @@ impl Seed {
         });
         // Only weak references survive a sleep. Even with no subsequent
         // request the idle socket, TLS configuration and session cache go away.
-        tokio::spawn(async move {
-            while timeout_at(end, &mut retired).await.is_err() {
-                let Some(slot) = slot.upgrade() else { break };
-                let Ok(mut current) = slot.lock() else { break };
-                let Some(entry) = current.as_ref() else { break };
-                if generation.as_ptr() != Arc::as_ptr(&entry.transport) {
-                    break;
+        self.tasks
+            .spawn("peer_directory_idle", move |mut cancellation| async move {
+                loop {
+                    let sleep = tokio::time::sleep_until(end);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.stopped() => break,
+                        _ = &mut retired => break,
+                        _ = &mut sleep => {
+                            let Some(slot) = slot.upgrade() else { break };
+                            let Ok(mut current) = slot.lock() else { break };
+                            let Some(entry) = current.as_ref() else { break };
+                            if generation.as_ptr() != Arc::as_ptr(&entry.transport) {
+                                break;
+                            }
+                            let now = Instant::now();
+                            if entry.idle_until > now {
+                                end = entry.idle_until;
+                            } else if Arc::strong_count(&entry.transport) > 1 {
+                                end = now + idle;
+                            } else {
+                                current.take();
+                                break;
+                            }
+                        }
+                    }
                 }
-                let now = Instant::now();
-                if entry.idle_until > now {
-                    end = entry.idle_until;
-                } else if Arc::strong_count(&entry.transport) > 1 {
-                    end = now + idle;
-                } else {
+            })
+            .inspect_err(|_| {
+                if let Ok(mut current) = self.current.lock() {
                     current.take();
-                    break;
                 }
-            }
-        });
+            })?;
         Ok(())
     }
 }

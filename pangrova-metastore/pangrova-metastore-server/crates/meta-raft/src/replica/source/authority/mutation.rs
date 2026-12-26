@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     replica::{
-        authority::selection::require_live_ordinary_floor, read::with_verified_view, ReadDeadline,
-        ReadFailure, ReadPublication, TrustedReadClock,
+        archive::admission::transport_actor_cut, authority::selection::require_live_ordinary_floor,
+        read::with_verified_view, ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock,
     },
     ActualRaft,
 };
@@ -62,6 +62,8 @@ pub(crate) enum SourceAuthorityPrepared {
     Cold {
         original: SourceAuthorityOriginal,
         registration: Option<OriginalTaskSelectionRequest>,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
     },
 }
 
@@ -184,6 +186,8 @@ pub(crate) async fn prepare(
                 Err(e) => return Ok(Err(e)),
             }
             if archive.count != 0 && evidence.is_none() {
+                let actor = transport_actor_cut(&command.transport_actor, command.route.clone());
+                let activation_version = command.activation_version;
                 let original = SourceAuthorityOriginal {
                     route: command.route,
                     operation_id: command.operation_id,
@@ -195,6 +199,8 @@ pub(crate) async fn prepare(
                 return finish(SourceAuthorityPrepared::Cold {
                     original,
                     registration,
+                    actor,
+                    activation_version,
                 });
             }
             let (decision, evidence) = resolve_archive_admission(

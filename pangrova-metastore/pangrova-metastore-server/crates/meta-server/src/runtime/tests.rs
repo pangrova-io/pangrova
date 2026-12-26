@@ -111,6 +111,7 @@ fn peer_host() -> RunningHost {
         provider_budget: None,
         activation_config: None,
         activation_task: None,
+        tasks: meta_service::task::TaskGroup::new(),
     }
 }
 
@@ -272,4 +273,23 @@ impl RunningUserHost {
         assert_ne!(*admin, credential);
         supervisor.run(credential, deadline).await
     }
+}
+
+#[tokio::test]
+async fn host_shutdown_cancels_and_joins_owned_tasks() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let host = RunningHost::new(LIMIT, LIMIT);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let observed = stopped.clone();
+    host.tasks
+        .spawn("runtime_test_task", move |mut cancellation| async move {
+            cancellation.stopped().await;
+            observed.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    host.shutdown().await.unwrap();
+    assert!(stopped.load(Ordering::SeqCst));
 }

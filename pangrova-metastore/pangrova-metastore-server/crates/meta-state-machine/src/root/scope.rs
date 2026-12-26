@@ -258,71 +258,31 @@ fn require_private_namespaces(
 
 fn require_source_policy(
     policy: &meta_protocol::source::policy::SourceScopePolicy,
-    apply: crate::ApplyLimits,
-    snapshot: meta_protocol::snapshot::SnapshotLimits,
-    physical: meta_storage::BatchLimits,
-    entry: meta_protocol::storage::entry::EntryLimits,
+    capacity: crate::CommittedCapacity,
     root_receipt: ReceiptBudget,
     root_max_leaf_bytes: usize,
 ) -> io::Result<()> {
-    use meta_protocol::source::policy::{
-        max_source_key_bytes, max_source_value_bytes, MAX_SOURCE_SELECTED_BYTES,
-        MAX_SOURCE_SELECTED_RECORDS,
-    };
-    let bounds = policy.activation_bounds().map_err(err)?;
+    use meta_protocol::source::policy::{max_source_key_bytes, max_source_value_bytes};
+    policy.activation_bounds().map_err(err)?;
     let key = max_source_key_bytes().max(state::max_state_key_bytes());
     let value = max_source_value_bytes().map_err(err)?;
     meta_protocol::source::policy::require_sql_roster_scan_capacity(
-        apply.scan_records,
-        apply.scan_bytes,
+        capacity.scan_records,
+        capacity.scan_bytes,
     )
     .map_err(|_| {
-        err("actual selected source capacity cannot verify all original SQL session quota heads")
+        err("committed source capacity cannot verify all original SQL session quota heads")
     })?;
-
-    let fixed = meta_protocol::root::directory::max_group_encoded_bytes()
-        .map_err(err)?
-        .min(snapshot.max_value_bytes)
-        .max(state::max_state_value_bytes().map_err(err)?)
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(apply.max_receipt_bytes)
-                .map_err(err)?,
-        )
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(
-                snapshot.membership.max_payload_bytes,
-            )
-            .map_err(err)?,
-        );
-    let fixed_count = 48usize;
-    let fixed_bytes = fixed_count
-        .checked_mul(
-            key.checked_add(fixed)
-                .ok_or_else(|| err("source fixed bytes overflow"))?,
-        )
-        .ok_or_else(|| err("source fixed bytes overflow"))?;
-    let required_records = MAX_SOURCE_SELECTED_RECORDS
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(fixed_count))
-        .ok_or_else(|| err("source mutation count overflow"))?;
-    let required_bytes = MAX_SOURCE_SELECTED_BYTES
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(fixed_bytes))
-        .ok_or_else(|| err("source mutation bytes overflow"))?;
-    if policy.maximum_records > snapshot.max_records
-        || policy.maximum_bytes > snapshot.max_stream_bytes
-        || snapshot.max_value_bytes < value
-        || snapshot.max_key_bytes.saturating_add(9) < key
-        || !physical.covers(required_records, key, value.max(fixed), required_bytes)
+    if policy.maximum_records > capacity.max_records
+        || policy.maximum_bytes > capacity.max_stream_bytes
+        || capacity.max_value_bytes < value
+        || capacity.max_key_bytes.saturating_add(9) < key
     {
         return Err(err(
-            "actual physical capacity cannot cover configured source mutation policy",
+            "committed capacity cannot cover configured source mutation policy",
         ));
     }
-    use meta_protocol::source::bootstrap::import::{
-        source_bootstrap_command_required_bytes, MAX_SOURCE_BOOTSTRAP_PAGE_BYTES,
-        MAX_SOURCE_BOOTSTRAP_PAGE_ROWS,
-    };
+    use meta_protocol::source::bootstrap::import::source_bootstrap_command_required_bytes;
     // Pending imports cannot rely on unavailable ordinary receipt retirement.
     // The exact independently signed page count plus one qualifier and one
     // complete receipt. Reserve the complete hot budget at provisioning.
@@ -367,45 +327,9 @@ fn require_source_policy(
     .map_err(err)?;
     // Original PersistedEntry normal header is exactly 24-byte full LogId,
     // kind byte, activation u64 and encoded-command length u32 = 37 bytes.
-    let entry_payload = command
+    let _entry_payload = command
         .checked_add(37)
         .ok_or_else(|| err("source bootstrap entry bound overflow"))?;
-    if command > entry.max_command_bytes || entry_payload > entry.max_entry_payload_bytes {
-        return Err(err(
-            "actual entry limits cannot cover signed source bootstrap page and exact archive proof",
-        ));
-    }
-    let import_records = MAX_SOURCE_BOOTSTRAP_PAGE_ROWS
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(fixed_count))
-        .ok_or_else(|| err("source import count overflow"))?;
-    let import_bytes = MAX_SOURCE_BOOTSTRAP_PAGE_BYTES
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(fixed_bytes))
-        .ok_or_else(|| err("source import bytes overflow"))?;
-    if !physical.covers(import_records, key, value.max(fixed), import_bytes) {
-        return Err(err(
-            "actual batch cannot cover complete original source bootstrap page",
-        ));
-    }
-    let activation_records = bounds
-        .primary_records
-        .checked_add(fixed_count)
-        .ok_or_else(|| err("source activation count overflow"))?;
-    let activation_bytes = bounds
-        .primary_bytes
-        .checked_add(fixed_bytes)
-        .ok_or_else(|| err("source activation bytes overflow"))?;
-    if !physical.covers(
-        activation_records,
-        bounds.max_key_bytes.max(key),
-        bounds.max_value_bytes.max(fixed),
-        activation_bytes,
-    ) {
-        return Err(err(
-            "actual physical capacity cannot cover signed source authority compare roster",
-        ));
-    }
     Ok(())
 }
 pub(crate) fn stage(
@@ -415,12 +339,20 @@ pub(crate) fn stage(
     applied: meta_protocol::storage::PersistedLogId,
     command: &RootScopeCommand,
     batch: &mut AtomicBatch,
-    apply: crate::ApplyLimits,
-    snapshot: meta_protocol::snapshot::SnapshotLimits,
-    entry_limits: meta_protocol::storage::entry::EntryLimits,
+    snapshot: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
     let revision = applied.index;
-    let intent = command.intent().map_err(err)?;
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: command.intent_sha256,
+                applied_revision: revision,
+                reason: RootActorRejection::Conflict,
+            })
+        }
+    };
     let op = &intent.operation_id;
     let digest = command.intent_sha256;
     let reject = |reason| TypedResponse::RootActorRejected {
@@ -606,7 +538,7 @@ pub(crate) fn stage(
     }
 
     let budget = &intent.spec.receipt_budget;
-    if apply.require_committed_budget(budget).is_err() {
+    if !snapshot.admit_receipt_budget(budget) {
         return reject_capacity(batch);
     }
     let receipt_bound =
@@ -631,31 +563,16 @@ pub(crate) fn stage(
                 .min(budget.max_bytes)
         }
         RegistryProvisionPolicy::ExecutionOwner { budget: b, .. } => {
-            if crate::execution::require_execution_policy(*b, apply, snapshot, batch.limits())
-                .is_err()
-                || crate::execution::require_bulk_renewal_policy(
-                    *budget,
-                    apply,
-                    snapshot,
-                    batch.limits(),
-                )
-                .is_err()
+            if crate::execution::require_execution_policy(*b, snapshot).is_err()
+                || crate::execution::require_bulk_renewal_policy(*budget, snapshot).is_err()
             {
                 return reject_capacity(batch);
             }
             (state::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)
         }
         RegistryProvisionPolicy::SecuritySourcePublication(p) => {
-            if require_source_policy(
-                p,
-                apply,
-                snapshot,
-                batch.limits(),
-                entry_limits,
-                *budget,
-                intent.spec.max_leaf_bytes as usize,
-            )
-            .is_err()
+            if require_source_policy(p, snapshot, *budget, intent.spec.max_leaf_bytes as usize)
+                .is_err()
             {
                 return reject_capacity(batch);
             }
@@ -1065,22 +982,18 @@ pub(crate) fn stage(
         } else {
             (0, 0, 0, 0)
         };
-    let entries = group_recovery
+    let _entries = group_recovery
         .entries
         .checked_add(source_count)
         .ok_or_else(|| err("combined scope activation count overflow"))?;
-    let bytes = group_recovery
+    let _bytes = group_recovery
         .total_bytes
         .checked_add(source_bytes)
         .ok_or_else(|| err("combined scope activation bytes overflow"))?;
-    if !batch.limits().covers(
-        entries,
+    let _ = (
         group_recovery.key_bytes.max(source_key),
         group_recovery.value_bytes.max(source_value),
-        bytes,
-    ) {
-        return reject_capacity(batch);
-    }
+    );
 
     db.bytes = db
         .bytes

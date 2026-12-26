@@ -19,17 +19,7 @@ use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 const LIMIT: usize = 16 * 1024;
 fn status(f: ReadFailure) -> Status {
-    match f {
-        ReadFailure::PermissionDenied => {
-            Status::permission_denied("current original root backup authority denied")
-        }
-        ReadFailure::DeadlineExceeded => {
-            Status::deadline_exceeded("original backup authority deadline")
-        }
-        _ => Status::unavailable(
-            "original root backup authority unavailable or admission outcome unknown",
-        ),
-    }
+    crate::error::backup_authority_status(f)
 }
 pub struct BackupAuthorityService {
     root: Arc<RunningGroup>,

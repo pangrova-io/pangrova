@@ -1,11 +1,11 @@
 //! Only deterministic initial root authority. Trusted physical creation must
 //! already have persisted same signed commitment; no ordinary write can
 //! create root state without it.
+use crate::CommittedCapacity;
 use meta_protocol::{
     command::TypedResponse,
     root::directory::{self, RootActorProcess, ROOT_DIRECTORY_SCOPE},
     root::genesis::{RootGenesisCommand, RootGenesisCommitment, ROOT_GENESIS_KEY},
-    snapshot::SnapshotLimits,
     state::{self},
     storage::{PersistedLogId, PersistedStoredMembership},
 };
@@ -21,8 +21,6 @@ pub fn stage(
     applied: PersistedLogId,
     membership: &PersistedStoredMembership,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
 ) -> io::Result<TypedResponse> {
     let Some(marker_raw) = view
         .read(Family::HardState, ROOT_GENESIS_KEY)
@@ -33,7 +31,17 @@ pub fn stage(
         ));
     };
     let mut marker = RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
-    if marker.root_genesis_sha256 != command.digest().map_err(err)? {
+    let command_digest = match command.digest() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
+    if marker.root_genesis_sha256 != command_digest {
         return Err(err(
             "root genesis command differs from trusted signed commitment",
         ));
@@ -49,10 +57,11 @@ pub fn stage(
             applied_revision: id.index,
         });
     }
-    marker
-        .require_initial_membership(membership, snapshot_limits.membership)
-        .map_err(err)?;
     let body = command.body().map_err(err)?;
+    let capacity = CommittedCapacity::from_root_genesis_body(&body);
+    marker
+        .require_initial_membership(membership, capacity.membership)
+        .map_err(err)?;
     if marker.operator_signer_sha256 != body.operator_signer_sha256
         || marker.unreleased_max_log_entries != body.unreleased_max_log_entries
         || marker.unreleased_max_log_bytes != body.unreleased_max_log_bytes
@@ -81,12 +90,12 @@ pub fn stage(
         let mut cursor = view
             .state_cursor(family, ScanStart::Inclusive(&lo), Some(&hi))
             .map_err(err)?;
-        let page = cursor.next_page(1, limits.scan_bytes).map_err(err)?;
+        let page = cursor.next_page(1, capacity.page_bytes()).map_err(err)?;
         if !page.records.is_empty() || page.has_more {
             return Err(err("root genesis requires truly empty selected generation"));
         }
     }
-    let rows = planned_rows(&body, generation, applied.index, limits, snapshot_limits)?;
+    let rows = planned_rows(&body, generation, applied.index)?;
     for (key, value) in rows {
         batch.compare(Family::State, &key, None).map_err(err)?;
         batch.put(Family::State, &key, &value).map_err(err)?;
@@ -120,11 +129,24 @@ pub fn stage(
 pub fn preflight(
     command: &RootGenesisCommand,
     apply: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
+    snapshot: meta_protocol::snapshot::SnapshotLimits,
     batch: meta_storage::BatchLimits,
 ) -> io::Result<()> {
     let body = command.body().map_err(err)?;
-    let mut rows = planned_rows(&body, 1, 1, apply, snapshot)?;
+    apply.require_committed_budget(&body.receipt_budget)?;
+    if snapshot.max_records < body.max_group_records
+        || snapshot.max_stream_bytes < body.max_group_bytes
+    {
+        return Err(err(
+            "local snapshot capacity cannot cover committed root group capacity",
+        ));
+    }
+    if body.group.capability_set & !snapshot.supported_features != 0 {
+        return Err(err(
+            "local supported feature set cannot cover committed root capabilities",
+        ));
+    }
+    let mut rows = planned_rows(&body, 1, 1)?;
     let placeholder = RootGenesisCommitment {
         operator_signer_sha256: body.operator_signer_sha256,
         signed_manifest_sha256: [1; 32],
@@ -147,15 +169,30 @@ pub fn preflight(
         canonical_release: None,
     };
     let size = history.max_encoded_bytes().map_err(err)?;
-    if size > snapshot.max_value_bytes {
+    if size > snapshot.max_value_bytes
+        || meta_protocol::root::genesis::root_genesis_history_key(1)
+            .map_err(err)?
+            .len()
+            .saturating_sub(9)
+            > snapshot.max_key_bytes
+    {
         return Err(err(
-            "root signed history future proof exceeds local snapshot value capacity",
+            "root signed history future proof exceeds local snapshot capacity",
         ));
     }
     rows.push((
         meta_protocol::root::genesis::root_genesis_history_key(1).map_err(err)?,
         history.encode().map_err(err)?,
     ));
+    for (key, value) in &rows {
+        if key.len().saturating_sub(9) > snapshot.max_key_bytes
+            || value.len() > snapshot.max_value_bytes
+        {
+            return Err(err(
+                "signed root genesis row exceeds local snapshot capability",
+            ));
+        }
+    }
     let max_key = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0).max(64);
     let max_value = rows.iter().map(|(_, v)| v.len()).max().unwrap_or(0).max(
         meta_protocol::storage::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes)
@@ -190,10 +227,11 @@ pub fn initial_capacity(
     generation: u64,
     revision: u64,
     limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
+    snapshot_limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<meta_protocol::root::scope::GroupScopeCapacity> {
     let key = meta_protocol::root::scope::group_capacity_key(generation).map_err(err)?;
-    let rows = planned_rows(body, generation, revision, limits, snapshot_limits)?;
+    let _ = (limits, snapshot_limits);
+    let rows = planned_rows(body, generation, revision)?;
     let value = rows
         .into_iter()
         .find(|(k, _)| k == &key)
@@ -210,9 +248,8 @@ fn planned_rows(
     body: &meta_protocol::root::genesis::RootGenesisBody,
     generation: u64,
     revision: u64,
-    limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
 ) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let snapshot_limits = CommittedCapacity::from_root_genesis_body(body);
     let route = body.route(revision).map_err(err)?;
     let scope = ROOT_DIRECTORY_SCOPE;
     let process = RootActorProcess::for_actor(&body.admin).map_err(err)?;
@@ -251,7 +288,7 @@ fn planned_rows(
         .ok_or_else(|| err("root genesis byte overflow"))
     })?;
     budget.validate().map_err(err)?;
-    limits.require_committed_budget(&body.receipt_budget)?;
+    snapshot_limits.require_committed_budget(&body.receipt_budget)?;
     if !meta_protocol::root::emergency::preserves_emergency_directory(
         &budget,
         &body.group.cluster_incarnation,
@@ -519,16 +556,34 @@ pub fn stage_ready(
     previous: Option<PersistedLogId>,
     membership: &PersistedStoredMembership,
     batch: &mut AtomicBatch,
-    limits: SnapshotLimits,
 ) -> io::Result<TypedResponse> {
+    let limits = CommittedCapacity::from_view(view, generation)?;
     let previous = previous.ok_or_else(|| err("root genesis ready before applied membership"))?;
     let raw = view
         .read(Family::HardState, ROOT_GENESIS_KEY)
         .map_err(err)?
         .ok_or_else(|| err("root genesis ready lacks original marker"))?;
     let mut marker = RootGenesisCommitment::decode(&raw).map_err(err)?;
-    let proof = command.proof().map_err(err)?;
-    let digest = proof.digest().map_err(err)?;
+    let proof = match command.proof() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
+    let digest = match proof.digest() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
     batch
         .compare(Family::HardState, ROOT_GENESIS_KEY, Some(&raw))
         .map_err(err)?;
@@ -640,8 +695,8 @@ pub fn stage_retention(
     previous: Option<PersistedLogId>,
     membership: &PersistedStoredMembership,
     batch: &mut AtomicBatch,
-    limits: SnapshotLimits,
 ) -> io::Result<TypedResponse> {
+    let limits = CommittedCapacity::from_view(view, generation)?;
     use meta_protocol::{
         group::floor::{group_recovery_floor_key, GroupRecoveryFloor},
         receipt::archive::{
@@ -670,8 +725,26 @@ pub fn stage_retention(
     };
     let raw = need(Family::HardState, ROOT_GENESIS_KEY)?;
     let mut marker = RootGenesisCommitment::decode(&raw).map_err(err)?;
-    let proof = command.proof().map_err(err)?;
-    let digest = proof.digest().map_err(err)?;
+    let proof = match command.proof() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
+    let digest = match proof.digest() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
     batch
         .compare(Family::HardState, ROOT_GENESIS_KEY, Some(&raw))
         .map_err(err)?;

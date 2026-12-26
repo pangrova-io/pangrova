@@ -3,6 +3,7 @@
 pub mod backup;
 mod codec;
 pub mod directory;
+pub mod error;
 pub mod execution;
 pub mod group;
 pub mod peer;
@@ -10,4 +11,5 @@ pub mod query;
 pub mod registry;
 pub mod root;
 pub mod source;
+pub mod task;
 pub mod transport;

@@ -5,6 +5,7 @@ mod channel;
 #[cfg(test)]
 use super::transport_fixture;
 use super::Client;
+use crate::task::TaskGroup;
 use crate::{codec::wire_time, transport::ClientIdentity};
 use channel::Seed;
 use meta_protocol::{
@@ -65,13 +66,7 @@ fn unavailable() -> io::Error {
     io::Error::other("fresh current remote root placement unavailable")
 }
 fn rpc_failure(status: tonic::Status) -> io::Error {
-    match status.code() {
-        tonic::Code::Unavailable
-        | tonic::Code::DeadlineExceeded
-        | tonic::Code::ResourceExhausted
-        | tonic::Code::Cancelled => unavailable(),
-        _ => denied(),
-    }
+    crate::error::remote_directory_rpc_failure(&status)
 }
 fn required<T>(v: Option<T>) -> io::Result<T> {
     v.ok_or_else(denied)
@@ -277,6 +272,35 @@ impl RemoteDirectoryClient {
         seed_timeout: Duration,
         admission: Arc<tokio::sync::Semaphore>,
     ) -> io::Result<Self> {
+        Self::new_with_tasks(
+            seeds,
+            identity,
+            chain,
+            process,
+            roots,
+            crypto,
+            clock,
+            connect_timeout,
+            seed_timeout,
+            admission,
+            TaskGroup::new(),
+        )
+    }
+    /// Construct a directory client whose idle timers are owned by the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tasks(
+        seeds: Vec<RootDirectorySeed>,
+        identity: Identity,
+        chain: Arc<[CertificateDer<'static>]>,
+        process: Vec<u8>,
+        roots: Arc<RootCertStore>,
+        crypto: Arc<CryptoProvider>,
+        clock: Arc<dyn TrustedReadClock>,
+        connect_timeout: Duration,
+        seed_timeout: Duration,
+        admission: Arc<tokio::sync::Semaphore>,
+        tasks: TaskGroup,
+    ) -> io::Result<Self> {
         let identity = ClientIdentity::new(identity, chain, roots.clone(), crypto.clone())
             .map_err(|_| denied())?;
         let certificate = identity.leaf();
@@ -308,7 +332,10 @@ impl RemoteDirectoryClient {
             }
         }
         let max_response = max_directory_response_bytes()?;
-        let seeds = seeds.into_iter().map(Seed::new).collect();
+        let seeds = seeds
+            .into_iter()
+            .map(|pin| Seed::new(pin, tasks.clone()))
+            .collect();
         Ok(Self {
             seeds,
             identity,

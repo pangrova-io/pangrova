@@ -1,7 +1,8 @@
-//! Sole selected generation retirement stage candidate. No provider request,
-//! independent transaction/commit, or separate progress authority. It is not
-//! wired until authenticated original archive actor, retention watermark and
-//! every hot-miss proof admission have been integrated in the same FSM.
+//! Sole selected generation retirement stage. No provider request,
+//! independent transaction/commit, or separate progress authority. The
+//! authenticated archive control transition invokes this stage only after its
+//! selected archive actor, retention watermark and hot-miss proof admissions
+//! have been verified on the same pinned view.
 use meta_common::digest::sha256 as sha;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},

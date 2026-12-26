@@ -258,6 +258,7 @@ impl RunningHost {
             cfg.admission.worker_list_sessions,
             cfg.admission.worker_scan_bytes,
             seal.clone(),
+            self.tasks.clone(),
         )?;
         let coordinators = meta_service::registry::CoordinatorMembershipService::new(
             root.clone(),
@@ -269,6 +270,7 @@ impl RunningHost {
             cfg.admission.catalog_capture_bytes,
             cfg.admission.catalog_total_bytes,
             cfg.admission.catalog_workflow_millis,
+            self.tasks.clone(),
         )?;
         let journal = meta_service::query::QueryJournalService::new(
             root.clone(),

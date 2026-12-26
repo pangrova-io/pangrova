@@ -26,7 +26,7 @@ use std::{
     path::Path,
 };
 
-pub const USAGE: &str = "meta-server prepare-genesis <spec.json> <genesis-out> <manifest-body-out>";
+pub const USAGE: &str = crate::cli::PREPARE_GENESIS_USAGE;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,15 +305,18 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
 }
 
 pub fn run(args: &[String]) -> io::Result<[u8; 32]> {
-    if args.len() != 4 || args.iter().any(|v| v.len() > 4096) || args[0] != "prepare-genesis" {
-        return Err(invalid(USAGE));
-    }
-    let spec = read_local(Path::new(&args[1]), CONFIG_MAX, false)?;
+    let args = crate::cli::parse_prepare_genesis(args)?;
+    execute(&args)
+}
+
+/// Execute one already parsed `prepare-genesis` command.
+pub fn execute(args: &crate::cli::PrepareGenesisArgs) -> io::Result<[u8; 32]> {
+    let spec = read_local(Path::new(&args.spec), CONFIG_MAX, false)?;
     let (genesis, manifest, digest) = build_bundle(&spec)?;
     write_bundle(
-        Path::new(&args[2]),
+        Path::new(&args.genesis_out),
         &genesis,
-        Path::new(&args[3]),
+        Path::new(&args.manifest_out),
         &manifest,
     )?;
     Ok(digest)

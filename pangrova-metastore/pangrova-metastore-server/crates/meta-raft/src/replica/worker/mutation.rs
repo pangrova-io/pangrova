@@ -31,6 +31,23 @@ use std::{io, sync::Arc};
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
+fn actor_cut(
+    current: &WorkerMutationCut,
+    route: &MetaScopeRoute,
+) -> meta_protocol::receipt::admission::ReceiptAdmissionActorCut {
+    use meta_protocol::receipt::admission::ReceiptAdmissionActorCut;
+    let a = &current.authority;
+    ReceiptAdmissionActorCut {
+        certificate_sha256: a.certificate_sha256,
+        enrollment_revision: a.enrollment_revision,
+        enrollment_sha256: a.enrollment_sha256,
+        permanent_process_sha256: a.permanent_process_sha256,
+        root_route: current.root_route.clone(),
+        registry_route: route.clone(),
+        scope_route: route.clone(),
+        coordinator: None,
+    }
+}
 struct WorkerMutationCut {
     root_route: MetaScopeRoute,
     qualified_worker_pool_id: Option<String>,
@@ -300,7 +317,7 @@ pub(in crate::replica) fn select_cold_worker_actor(
     mutation: bool,
     deadline: ReadDeadline,
 ) -> io::Result<Result<ColdWorkerActor, ReadFailure>> {
-    use meta_protocol::receipt::admission::{ReceiptAdmissionActorCut, ReceiptAdmissionIntent};
+    use meta_protocol::receipt::admission::ReceiptAdmissionIntent;
     let current = match selected_worker_actor(
         inner,
         view,
@@ -334,17 +351,7 @@ pub(in crate::replica) fn select_cold_worker_actor(
             return Ok(Err(e));
         }
     }
-    let a = &current.authority;
-    let facts = ReceiptAdmissionActorCut {
-        certificate_sha256: a.certificate_sha256,
-        enrollment_revision: a.enrollment_revision,
-        enrollment_sha256: a.enrollment_sha256,
-        permanent_process_sha256: a.permanent_process_sha256,
-        root_route: current.root_route,
-        registry_route: route.clone(),
-        scope_route: route.clone(),
-        coordinator: None,
-    };
+    let facts = actor_cut(&current, route);
     Ok(Ok(ColdWorkerActor {
         facts,
         identity: current.identity,
@@ -358,6 +365,7 @@ pub(crate) struct WorkerPreparedMutation {
     pub activation: u64,
     pub observed: InstantValue,
     pub evidence: Option<ArchiveAdmissionEvidence>,
+    pub cold_actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
 }
 pub(crate) async fn prepare_worker_mutation(
     root: &ActualRaft,
@@ -401,12 +409,14 @@ pub(crate) async fn prepare_worker_mutation(
             } else {
                 None
             };
+            let cold_actor = actor_cut(&current, &route);
             Ok(Ok(WorkerPreparedMutation {
                 identity: current.identity,
                 authority: current.authority,
                 activation: current.revision.activation_version,
                 observed,
                 evidence,
+                cold_actor,
             }))
         },
     )
@@ -419,6 +429,12 @@ pub enum WorkerOperationStatus {
     KnownMissing { revision: WorkerReadRevision },
     Unavailable,
 }
+pub(crate) struct WorkerResolveOutcome {
+    pub status: WorkerOperationStatus,
+    pub publication: crate::replica::ReadPublication,
+    pub actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+    pub activation_version: u64,
+}
 pub(crate) async fn resolve_worker_operation(
     root: &ActualRaft,
     route: MetaScopeRoute,
@@ -427,7 +443,7 @@ pub(crate) async fn resolve_worker_operation(
     intent_sha256: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<WorkerOperationStatus, ReadFailure> {
+) -> Result<WorkerResolveOutcome, ReadFailure> {
     let cut = with_verified_view(
         root,
         deadline,
@@ -448,47 +464,65 @@ pub(crate) async fn resolve_worker_operation(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let actor = actor_cut(&current, &route);
+            let activation_version = current.revision.activation_version;
+            let expires = current.revision.expires_at;
             let key = state::receipt_key(selected.generation, WORKER_REGISTRY_SCOPE, &operation_id)
                 .map_err(err)?;
-            let Some(raw) = view.read(Family::Auxiliary, &key).map_err(err)? else {
-                return Ok(Ok(if current.archive_root.count == 0 {
-                    WorkerOperationStatus::KnownMissing {
-                        revision: current.revision,
+            let status = match view.read(Family::Auxiliary, &key).map_err(err)? {
+                None => {
+                    if current.archive_root.count == 0 {
+                        WorkerOperationStatus::KnownMissing {
+                            revision: current.revision,
+                        }
+                    } else {
+                        WorkerOperationStatus::Unavailable
                     }
-                } else {
-                    WorkerOperationStatus::Unavailable
-                }));
+                }
+                Some(raw) => {
+                    let receipt = state::decode_operation_receipt(
+                        &raw,
+                        current.archive_limits.max_receipt_payload,
+                        current.archive_limits.max_roster_anchors,
+                    )
+                    .map_err(err)?;
+                    if receipt.operation_id().map_err(err)? != operation_id
+                        || receipt.applied_revision().map_err(err)? > applied.index
+                    {
+                        return inner.corrupt("worker receipt key/revision mismatch");
+                    };
+                    let OperationReceipt::Worker(receipt) = receipt else {
+                        return Ok(Err(ReadFailure::PermissionDenied));
+                    };
+                    if receipt.identity != current.identity
+                        || receipt.intent_sha256 != intent_sha256
+                    {
+                        return Ok(Err(ReadFailure::PermissionDenied));
+                    }
+                    if receipt
+                        .require_qualified_pool(current.qualified_worker_pool_id.as_deref())
+                        .is_err()
+                    {
+                        return inner.corrupt(
+                            "worker receipt qualified pool differs from permanent enrollment",
+                        );
+                    };
+                    if receipt.outcome == WorkerOutcome::NotAdmitted {
+                        return inner
+                            .corrupt("ephemeral Worker NotAdmitted in original durable receipt");
+                    };
+                    WorkerOperationStatus::Receipt(receipt)
+                }
             };
-            let receipt = state::decode_operation_receipt(
-                &raw,
-                current.archive_limits.max_receipt_payload,
-                current.archive_limits.max_roster_anchors,
-            )
-            .map_err(err)?;
-            if receipt.operation_id().map_err(err)? != operation_id
-                || receipt.applied_revision().map_err(err)? > applied.index
-            {
-                return inner.corrupt("worker receipt key/revision mismatch");
-            };
-            let OperationReceipt::Worker(receipt) = receipt else {
-                return Ok(Err(ReadFailure::PermissionDenied));
-            };
-            if receipt.identity != current.identity || receipt.intent_sha256 != intent_sha256 {
-                return Ok(Err(ReadFailure::PermissionDenied));
-            }
-            if receipt
-                .require_qualified_pool(current.qualified_worker_pool_id.as_deref())
-                .is_err()
-            {
-                return inner
-                    .corrupt("worker receipt qualified pool differs from permanent enrollment");
-            };
-            if receipt.outcome == WorkerOutcome::NotAdmitted {
-                return inner.corrupt("ephemeral Worker NotAdmitted in original durable receipt");
-            };
-            Ok(Ok(WorkerOperationStatus::Receipt(receipt)))
+            Ok(Ok((status, expires, actor, activation_version)))
         },
     )
     .await?;
-    Ok(cut.value)
+    let (status, expires, actor, activation_version) = cut.value;
+    Ok(WorkerResolveOutcome {
+        status,
+        publication: crate::replica::ReadPublication::new(deadline, cut.observed, expires),
+        actor,
+        activation_version,
+    })
 }

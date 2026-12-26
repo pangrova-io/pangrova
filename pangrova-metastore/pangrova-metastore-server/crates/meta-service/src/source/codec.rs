@@ -298,25 +298,9 @@ pub(super) fn receipt(
         outcome: Some(outcome),
     })
 }
-pub(super) fn unavailable(reason: i32) -> wire::SourceAuthorityUnavailable {
-    wire::SourceAuthorityUnavailable { reason }
-}
 pub(super) fn failure(f: ReadFailure) -> wire::SourceAuthorityUnavailable {
-    unavailable(match f {
-        ReadFailure::NoQuorum => 7,
-        ReadFailure::StaleRoute => 1,
-        ReadFailure::PermissionDenied => 2,
-        ReadFailure::DeadlineExceeded => 8,
-        ReadFailure::Unavailable => 10,
-    })
+    crate::error::source_authority_unavailable(f)
 }
 pub(super) fn rejected(r: SourceAuthorityRejection) -> wire::SourceAuthorityUnavailable {
-    unavailable(match r {
-        SourceAuthorityRejection::StaleRoute => 1,
-        SourceAuthorityRejection::PermissionDenied => 2,
-        SourceAuthorityRejection::Conflict => 3,
-        SourceAuthorityRejection::Capacity => 4,
-        SourceAuthorityRejection::Unsupported => 5,
-        SourceAuthorityRejection::ClockRegression => 6,
-    })
+    crate::error::source_authority_rejection(r)
 }

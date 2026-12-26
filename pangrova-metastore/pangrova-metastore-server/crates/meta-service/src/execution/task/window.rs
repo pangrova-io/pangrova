@@ -121,10 +121,12 @@ impl wire::task_window_service_server::TaskWindowService for TaskWindowService {
                 TypedResponse::TaskWindowRejected { reason, .. } => {
                     Ok(R::Unavailable(reply::rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(reply::unavailable(4))),
-                TypedResponse::ArchiveUnavailable { .. } => {
-                    Ok(R::Unavailable(reply::unavailable(14)))
-                }
+                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(reply::unavailable(
+                    wire::task_window_unavailable::Reason::Capacity,
+                ))),
+                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(reply::unavailable(
+                    wire::task_window_unavailable::Reason::Unavailable,
+                ))),
                 _ => Err(ReadFailure::Unavailable),
             }
         }

@@ -278,32 +278,14 @@ pub(super) fn observation(
     }
     Ok(wire)
 }
-pub(super) fn unavailable(reason: i32) -> wire::TaskWindowUnavailable {
-    wire::TaskWindowUnavailable { reason }
+pub(super) fn unavailable(
+    reason: wire::task_window_unavailable::Reason,
+) -> wire::TaskWindowUnavailable {
+    crate::error::task_window_reason(reason)
 }
 pub(super) fn rejection(value: TaskWindowRejection) -> wire::TaskWindowUnavailable {
-    unavailable(match value {
-        TaskWindowRejection::PermissionDenied => 2,
-        TaskWindowRejection::StaleRoute => 1,
-        TaskWindowRejection::StaleOwnerFence => 5,
-        TaskWindowRejection::StaleScopeFence => 6,
-        TaskWindowRejection::ClockRegression => 7,
-        TaskWindowRejection::Conflict => 3,
-        TaskWindowRejection::Capacity => 4,
-        TaskWindowRejection::DrainUnproven => 8,
-        TaskWindowRejection::UnknownOutcome => 9,
-        TaskWindowRejection::WindowClosed => 10,
-        TaskWindowRejection::Expired => 11,
-        TaskWindowRejection::ArchiveUnavailable => 14,
-        TaskWindowRejection::StaleAttempt => 15,
-    })
+    crate::error::task_window_rejection(value)
 }
 pub(super) fn failure(value: ReadFailure) -> wire::TaskWindowUnavailable {
-    unavailable(match value {
-        ReadFailure::NoQuorum => 12,
-        ReadFailure::StaleRoute => 1,
-        ReadFailure::PermissionDenied => 2,
-        ReadFailure::DeadlineExceeded => 13,
-        ReadFailure::Unavailable => 14,
-    })
+    crate::error::task_window_unavailable(value)
 }

@@ -18,6 +18,8 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<
         (
             ReadDeadline,
@@ -48,6 +50,8 @@ impl RunningGroup {
             },
             deadline,
             clock,
+            expected_actor,
+            expected_activation,
         )
         .await
     }
@@ -82,10 +86,23 @@ impl RunningGroup {
                 observed,
                 proof,
             } => (activation, observed, proof),
-            bootstrap::SourceBootstrapPrepared::Cold(cold) => {
+            bootstrap::SourceBootstrapPrepared::Cold {
+                intent: cold,
+                actor,
+                activation_version,
+            } => {
                 let target_route = cold.target_route.clone();
                 let (bounded, accumulated, evidence) = self
-                    .cold_source_bootstrap(target_route, cold, false, certificate, deadline, clock)
+                    .cold_source_bootstrap(
+                        target_route,
+                        cold,
+                        false,
+                        certificate,
+                        deadline,
+                        clock,
+                        &actor,
+                        activation_version,
+                    )
                     .await?;
                 deadline = bounded;
                 clock = accumulated;
@@ -108,7 +125,7 @@ impl RunningGroup {
                         observed,
                         proof,
                     } => (activation, observed, proof),
-                    bootstrap::SourceBootstrapPrepared::Cold(_) => {
+                    bootstrap::SourceBootstrapPrepared::Cold { .. } => {
                         return Err(ReadFailure::Unavailable)
                     }
                 }
@@ -143,10 +160,23 @@ impl RunningGroup {
         .await?
         {
             bootstrap::SourceBootstrapResolved::Status(status) => Ok(status),
-            bootstrap::SourceBootstrapResolved::Cold(cold) => {
+            bootstrap::SourceBootstrapResolved::Cold {
+                intent: cold,
+                actor,
+                activation_version,
+            } => {
                 let target_route = cold.target_route.clone();
                 let (bounded, accumulated, evidence) = match self
-                    .cold_source_bootstrap(target_route, cold, true, certificate, deadline, clock)
+                    .cold_source_bootstrap(
+                        target_route,
+                        cold,
+                        true,
+                        certificate,
+                        deadline,
+                        clock,
+                        &actor,
+                        activation_version,
+                    )
                     .await
                 {
                     Ok(v) => v,
@@ -167,7 +197,7 @@ impl RunningGroup {
                 .await?
                 {
                     bootstrap::SourceBootstrapResolved::Status(status) => Ok(status),
-                    bootstrap::SourceBootstrapResolved::Cold(_) => {
+                    bootstrap::SourceBootstrapResolved::Cold { .. } => {
                         Ok(bootstrap::SourceBootstrapStatus::Unavailable)
                     }
                 }
@@ -194,9 +224,21 @@ impl RunningGroup {
         )
         .await?
         {
-            bootstrap::CatalogConfigPrepared::Cold(cold) => {
+            bootstrap::CatalogConfigPrepared::Cold {
+                original: cold,
+                actor,
+                activation_version,
+            } => {
                 let (bounded, accumulated, evidence) = self
-                    .cold_source_qualification(&cold, false, certificate, deadline, clock)
+                    .cold_source_qualification(
+                        &cold,
+                        false,
+                        certificate,
+                        deadline,
+                        clock,
+                        &actor,
+                        activation_version,
+                    )
                     .await?;
                 deadline = bounded;
                 clock = accumulated;
@@ -220,7 +262,7 @@ impl RunningGroup {
                 self.submit_root_control_command(TypedCommand::SourceAuthority(c), deadline, clock)
                     .await
             }
-            bootstrap::CatalogConfigPrepared::Cold(_) => Err(ReadFailure::Unavailable),
+            bootstrap::CatalogConfigPrepared::Cold { .. } => Err(ReadFailure::Unavailable),
         }
     }
     pub async fn resolve_catalog_config_qualification(
@@ -242,9 +284,21 @@ impl RunningGroup {
         .await?
         {
             bootstrap::CatalogConfigResolved::Status(status) => Ok(status),
-            bootstrap::CatalogConfigResolved::Cold(cold) => {
+            bootstrap::CatalogConfigResolved::Cold {
+                original: cold,
+                actor,
+                activation_version,
+            } => {
                 let (bounded, accumulated, evidence) = match self
-                    .cold_source_qualification(&cold, true, certificate, deadline, clock)
+                    .cold_source_qualification(
+                        &cold,
+                        true,
+                        certificate,
+                        deadline,
+                        clock,
+                        &actor,
+                        activation_version,
+                    )
                     .await
                 {
                     Ok(v) => v,
@@ -266,7 +320,7 @@ impl RunningGroup {
                 .await?
                 {
                     bootstrap::CatalogConfigResolved::Status(status) => Ok(status),
-                    bootstrap::CatalogConfigResolved::Cold(_) => {
+                    bootstrap::CatalogConfigResolved::Cold { .. } => {
                         Ok(bootstrap::SourceBootstrapStatus::Unavailable)
                     }
                 }

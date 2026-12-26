@@ -39,7 +39,7 @@ impl RunningHost {
         operation: Duration,
         shutdown: Duration,
     ) -> Self {
-        let mut host = Self::new(shutdown, recovery.recovery_timeout);
+        let mut host = Self::new_with_tasks(shutdown, recovery.recovery_timeout, assembly.tasks());
         host.witness_spool = Some(assembly.witness_spool());
         #[cfg(test)]
         {
@@ -83,6 +83,9 @@ impl RunningHost {
         let task = self.monitor.spawn("group_activation_exited", async move {
             let mut previous = None;
             loop {
+                // Cancellation wakes the fixed poll immediately. The activation
+                // itself is a committed root-log state; there is no separate
+                // notification channel that the read does not itself perturb.
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,

@@ -199,13 +199,26 @@ impl<C: RaftTypeConfig, K: LogCodec<C>> RaftLogStore<C, K> {
                     }
                     return None;
                 }
-                let last = page.last().expect("nonempty page").log_id_parts().1;
+                let Some(last) = page.last() else {
+                    st.done = true;
+                    return Some((
+                        Err(err("log stream page lost its tail identity").into()),
+                        st,
+                    ));
+                };
+                let last = last.log_id_parts().1;
                 st.range = st.range.and_then(|(_, end)| {
                     last.checked_add(1).filter(|n| *n <= end).map(|n| (n, end))
                 });
                 st.buffer = page.into();
             }
-            let e = st.buffer.pop_front().expect("nonempty page");
+            let Some(e) = st.buffer.pop_front() else {
+                st.done = true;
+                return Some((
+                    Err(err("log stream buffer empty after a nonempty page").into()),
+                    st,
+                ));
+            };
             // The blocking job may return before this future is polled again.
             // Recheck the live publication sequence synchronously, with no
             // subsequent await before handing out the buffered item.

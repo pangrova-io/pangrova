@@ -610,15 +610,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         max_endpoint_bytes: 1024,
         max_payload_bytes: 32768,
     };
-    let snapshot_limits = meta_protocol::snapshot::SnapshotLimits {
-        membership: membership_limits,
-        supported_features: u64::MAX,
-        max_manifest_bytes: 65536,
-        max_records: 4096,
-        max_stream_bytes: 16 * 1024 * 1024,
-        max_key_bytes: 4096,
-        max_value_bytes: 128 * 1024,
-    };
+    let snapshot_limits = crate::CommittedCapacity::protocol_defaults();
     let crypto = rustls::crypto::aws_lc_rs::default_provider();
     let mut b = AtomicBatch::new(limits);
     b.put(Family::State, &jqkey, &future_jq.encode().unwrap())
@@ -643,7 +635,6 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             incoming,
             &command,
             &mut b,
-            selected_limits,
             snapshot_limits,
             &crypto,
         )
@@ -669,7 +660,6 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             incoming,
             &journal,
             &mut b,
-            selected_limits,
             snapshot_limits,
             &crypto,
         )
@@ -835,6 +825,47 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         .unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
     assert!(!verify(cfg_cert, 8));
+    // Malformed committed command content is a deterministic rejection, not
+    // selected-state corruption; no staged write or quarantine occurs.
+    let view = db.read_view().unwrap();
+    let mut malformed = command.clone();
+    malformed.observed_at = malformed.absolute_deadline;
+    let mut rejected_batch = AtomicBatch::new(limits);
+    let response = stage_source_authority(
+        &view,
+        1,
+        Some(prior_id),
+        incoming,
+        &malformed,
+        &mut rejected_batch,
+        crate::CommittedCapacity::protocol_defaults(),
+        &crypto,
+    )
+    .unwrap();
+    assert!(matches!(
+        response,
+        TypedResponse::SourceAuthorityRejected {
+            reason: SourceAuthorityRejection::Conflict,
+            ..
+        }
+    ));
+    let mut malformed_journal = journal.clone();
+    malformed_journal.observed_at = malformed_journal.absolute_deadline;
+    let response = journal::stage_query_journal(
+        &view,
+        1,
+        Some(prior_id),
+        incoming,
+        &malformed_journal,
+        &mut rejected_batch,
+        crate::CommittedCapacity::protocol_defaults(),
+        &crypto,
+    )
+    .unwrap();
+    assert!(matches!(response, TypedResponse::ArchiveUnavailable { .. }));
+    assert!(db.check_healthy().is_ok());
+    drop(view);
+    drop(rejected_batch);
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }

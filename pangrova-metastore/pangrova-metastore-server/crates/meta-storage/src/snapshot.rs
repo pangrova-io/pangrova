@@ -553,16 +553,16 @@ impl ArtifactStore {
                 ));
             }
             Self::require_file_identity(&stage.file, &fs::symlink_metadata(&stage.path)?)?;
-            match fs::hard_link(&stage.path, &path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            let linked = match fs::hard_link(&stage.path, &path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
                 Err(e) => return Err(e),
-            }
-            registry
+            };
+            let reserved = registry
                 .stages
                 .get_mut(&stage.path)
-                .expect("validated reservation")
-                .linked = true;
+                .ok_or_else(|| invalid("snapshot stage reservation missing during seal"))?;
+            reserved.linked = linked;
             // Pin the immutable file under the same registry lock as GC,
             // then release the lock for potentially long full verification.
             (

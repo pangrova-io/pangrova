@@ -106,7 +106,7 @@ struct Settings {
 #[derive(Clone)]
 pub struct BackupProviderClient(Arc<Settings>);
 fn invalid() -> io::Error {
-    io::Error::other("original provider transport rejected or outcome unknown")
+    crate::error::provider_error(io::ErrorKind::Other)
 }
 fn required<T>(v: Option<T>) -> io::Result<T> {
     v.ok_or_else(invalid)
@@ -128,11 +128,43 @@ impl BackupProviderClient {
         connect_timeout: Duration,
         max_object: u64,
     ) -> io::Result<Self> {
+        Self::new_with_tasks(
+            https,
+            dns,
+            identity,
+            roots,
+            crypto,
+            resolver,
+            connect_timeout,
+            max_object,
+            crate::task::TaskGroup::new(),
+        )
+    }
+    /// Construct a provider client whose idle timer is owned by the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tasks(
+        https: String,
+        dns: String,
+        identity: ClientIdentity,
+        roots: Arc<RootCertStore>,
+        crypto: Arc<CryptoProvider>,
+        resolver: Arc<RootProviderResolver>,
+        connect_timeout: Duration,
+        max_object: u64,
+        tasks: crate::task::TaskGroup,
+    ) -> io::Result<Self> {
         if max_object == 0 {
             return Err(invalid());
         }
-        let transport =
-            ProviderTransport::new(https, dns, identity, roots, crypto, connect_timeout)?;
+        let transport = ProviderTransport::new_with_tasks(
+            https,
+            dns,
+            identity,
+            roots,
+            crypto,
+            connect_timeout,
+            tasks,
+        )?;
         Ok(Self(Arc::new(Settings {
             transport,
             resolver,
@@ -207,7 +239,7 @@ impl BackupProviderClient {
             let out = c
                 .preflight_backup_target(req)
                 .await
-                .map_err(|_| invalid())?
+                .map_err(|status| crate::error::provider_rpc_failure(&status))?
                 .into_inner();
             let observed = full_id(required(out.observed_applied.as_ref())?)?;
             let sampled = time(required(out.observed_at)?).map_err(|_| invalid())?;
@@ -227,7 +259,7 @@ impl BackupProviderClient {
             Ok(out)
         })
         .await
-        .map_err(|_| invalid())?
+        .map_err(|_| crate::error::provider_timeout())?
     }
     /// Called exactly once after actual durable START. The provider independently
     /// performs the one-use durable admission before its one SDK PUT.
@@ -359,7 +391,7 @@ impl BackupProviderClient {
             let out = c
                 .verify_reserved_backup(req)
                 .await
-                .map_err(|_| invalid())?
+                .map_err(|status| crate::error::provider_rpc_failure(&status))?
                 .into_inner();
             let target = required(required(input.original.as_ref())?.target.as_ref())?;
             let minimum = time(required(input.required_through)?).map_err(|_| invalid())?;
@@ -378,7 +410,7 @@ impl BackupProviderClient {
             Ok(out)
         })
         .await
-        .map_err(|_| invalid())?
+        .map_err(|_| crate::error::provider_timeout())?
     }
     /// One strictly bounded range and its original immutable retention
     /// observation. No bytes escape before exact terminal + EOF + current role.
@@ -498,14 +530,19 @@ impl BackupProviderClient {
                     .max_encoding_message_size(super::spool::CAPTURED_CONTROL)
                     .read_captured_archive_range(req)
                     .await;
-                (stream.map_err(|_| invalid())?.into_inner(), Some(producer))
+                (
+                    stream
+                        .map_err(|status| crate::error::provider_rpc_failure(&status))?
+                        .into_inner(),
+                    Some(producer),
+                )
             } else {
                 let mut req = Request::new(input);
                 req.set_timeout(deadline.remaining_monotonic());
                 (
                     c.read_exact_backup_range(req)
                         .await
-                        .map_err(|_| invalid())?
+                        .map_err(|status| crate::error::provider_rpc_failure(&status))?
                         .into_inner(),
                     None,
                 )
@@ -516,7 +553,15 @@ impl BackupProviderClient {
             let mut sha = Sha256::new();
             loop {
                 check(clock, deadline)?;
-                match required(required(stream.message().await.map_err(|_| invalid())?)?.value)? {
+                match required(
+                    required(
+                        stream
+                            .message()
+                            .await
+                            .map_err(|status| crate::error::provider_rpc_failure(&status))?,
+                    )?
+                    .value,
+                )? {
                     Value::Chunk(chunk) => {
                         if chunk.offset != Some(offset + data.len() as u64)
                             || chunk.data.is_empty()
@@ -543,7 +588,11 @@ impl BackupProviderClient {
                             || retained <= observed
                             || observed > clock.now()?
                             || observed.nano % 1000 != 0
-                            || stream.message().await.map_err(|_| invalid())?.is_some()
+                            || stream
+                                .message()
+                                .await
+                                .map_err(|status| crate::error::provider_rpc_failure(&status))?
+                                .is_some()
                         {
                             return Err(invalid());
                         }
@@ -559,7 +608,7 @@ impl BackupProviderClient {
             }
         })
         .await
-        .map_err(|_| invalid())?
+        .map_err(|_| crate::error::provider_timeout())?
     }
 }
 

@@ -28,6 +28,7 @@ use meta_raft::{
 use meta_service::{
     backup::RootBackupRunResult,
     peer::{CommittedPeerResolver, PeerEndpointResolver, PeerNetworkFactory, PeerService},
+    task::TaskGroup,
     transport::ClientIdentity,
 };
 use monitor::HostState;
@@ -203,9 +204,14 @@ pub struct RunningHost {
     provider_budget: Option<Arc<Semaphore>>,
     activation_config: Option<GroupActivationConfig>,
     activation_task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    pub(super) tasks: TaskGroup,
 }
 impl RunningHost {
+    #[cfg(test)]
     fn new(shutdown: Duration, recovery_operation: Duration) -> Self {
+        Self::new_with_tasks(shutdown, recovery_operation, TaskGroup::new())
+    }
+    fn new_with_tasks(shutdown: Duration, recovery_operation: Duration, tasks: TaskGroup) -> Self {
         Self {
             monitor: HostMonitor::new(),
             groups: BTreeMap::new(),
@@ -219,6 +225,7 @@ impl RunningHost {
             provider_budget: None,
             activation_config: None,
             activation_task: None,
+            tasks,
         }
     }
 
@@ -307,6 +314,9 @@ impl RunningHost {
             }
         }
         self.activation_config = None;
+        if let Err(error) = self.tasks.shutdown(end).await {
+            problem = Some(error);
+        }
         let tracked: Vec<std::sync::Weak<RunningGroup>> =
             self.groups.values().map(Arc::downgrade).collect();
         let mut tasks = tokio::task::JoinSet::new();
@@ -364,19 +374,7 @@ impl RunningHost {
 }
 
 fn absolute_after(now: InstantValue, cap: Duration) -> io::Result<InstantValue> {
-    let n = u64::from(now.nano) + u64::from(cap.subsec_nanos());
-    let seconds = cap
-        .as_secs()
-        .checked_add(n / 1_000_000_000)
-        .and_then(|v| i64::try_from(v).ok())
-        .ok_or_else(|| fail("absolute deadline overflow"))?;
-    Ok(InstantValue {
-        epoch_second: now
-            .epoch_second
-            .checked_add(seconds)
-            .ok_or_else(|| fail("absolute deadline overflow"))?,
-        nano: (n % 1_000_000_000) as u32,
-    })
+    crate::clock::add_duration(now, cap).ok_or_else(|| fail("absolute deadline overflow"))
 }
 
 #[cfg(test)]

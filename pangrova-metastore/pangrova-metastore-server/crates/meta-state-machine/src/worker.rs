@@ -5,13 +5,8 @@ mod snapshot;
 pub use apply::{verify_inventory, WorkerApplyLimits};
 pub use snapshot::{require_member, require_retired_relationship, WorkerSnapshotProof};
 
-use crate::ApplyLimits;
 use apply::{err, ioerr};
-use meta_protocol::{
-    command::TypedResponse,
-    storage::{MembershipLimits, PersistedLogId},
-    worker::WorkerCommand,
-};
+use meta_protocol::{command::TypedResponse, storage::PersistedLogId, worker::WorkerCommand};
 use meta_storage::{AtomicBatch, ReadView};
 use std::io;
 
@@ -24,9 +19,9 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     cmd: &WorkerCommand,
     batch: &mut AtomicBatch,
-    limits: ApplyLimits,
-    membership: MembershipLimits,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
+    let membership = capacity.membership;
     let revision = applied.index;
     let previous = previous_id.map(|v| v.index);
     let worker_authority = match apply::authorize(
@@ -73,9 +68,7 @@ pub(crate) fn stage(
         applied,
         previous_id,
         batch,
-        WorkerApplyLimits {
-            max_receipt_payload: limits.max_receipt_bytes,
-        },
+        capacity,
         worker_authority,
     )
     .map(TypedResponse::Worker)

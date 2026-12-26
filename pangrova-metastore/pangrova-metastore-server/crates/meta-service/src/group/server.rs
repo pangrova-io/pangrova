@@ -1,6 +1,7 @@
 //! Separate bounded typed group admin service, same root listener/authentication.
 //! No public activation proof or general directory mutation.
 use super::{hash, MAX_RESPONSE_BYTES};
+use crate::error::{root_actor_rejection, root_recovery_reason, root_recovery_unavailable};
 use crate::{
     codec::{invalid, required, route, time, wire_log, wire_time},
     transport::certificate,
@@ -11,7 +12,6 @@ use meta_protocol::{
         GroupBootstrapRefresh, GroupProvisionWitness, RootGroupAction, RootGroupIntent,
         RootGroupOutcome, RootGroupReceipt, SignedGroupBootstrap, MAX_ROOT_GROUP_RPC_BYTES,
     },
-    root::actor::RootActorRejection,
     rpc as wire,
 };
 use meta_raft::{
@@ -73,17 +73,8 @@ fn receipt(r: RootGroupReceipt) -> wire::RootGroupMutationReceipt {
         },
     }
 }
-fn unavailable(reason: i32) -> wire::RootRecoveryUnavailable {
-    wire::RootRecoveryUnavailable { reason }
-}
 fn failure(f: ReadFailure) -> wire::RootRecoveryUnavailable {
-    unavailable(match f {
-        ReadFailure::NoQuorum => 1,
-        ReadFailure::StaleRoute => 2,
-        ReadFailure::PermissionDenied => 3,
-        ReadFailure::DeadlineExceeded => 4,
-        ReadFailure::Unavailable => 8,
-    })
+    root_recovery_unavailable(f)
 }
 pub struct RootGroupProvisionService {
     root: Arc<RunningGroup>,
@@ -139,16 +130,14 @@ impl wire::root_group_provision_service_server::RootGroupProvisionService
             {
                 TypedResponse::RootGroup(r) => Ok(R::Receipt(receipt(r))),
                 TypedResponse::RootActorRejected { reason, .. } => {
-                    Ok(R::Unavailable(unavailable(match reason {
-                        RootActorRejection::PermissionDenied => 3,
-                        RootActorRejection::StaleRoute => 2,
-                        RootActorRejection::ClockRegression => 8,
-                        RootActorRejection::Conflict => 5,
-                        RootActorRejection::Capacity => 6,
-                    })))
+                    Ok(R::Unavailable(root_actor_rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(6))),
-                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(7))),
+                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::Capacity,
+                ))),
+                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(
+                    root_recovery_reason(wire::RootRecoveryUnavailableReason::ArchiveUnavailable),
+                )),
                 _ => Err(ReadFailure::Unavailable),
             }
         }
@@ -194,7 +183,9 @@ impl wire::root_group_provision_service_server::RootGroupProvisionService
                         applied: Some(wire_log(applied)),
                     }))
                 }
-                RootGroupStatus::Unavailable => Ok(R::Unavailable(unavailable(7))),
+                RootGroupStatus::Unavailable => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::ArchiveUnavailable,
+                ))),
             }
         }
         .await

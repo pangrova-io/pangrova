@@ -160,7 +160,9 @@ pub(in crate::log_store) fn selected(
             continue;
         }
         let TypedCommand::ArchiveControl(c) = command else {
-            unreachable!()
+            return Err(err(
+                "receipt reservation selected scope lacks archive control command",
+            ));
         };
         let (actor, action) = c.decode_for_policy(limits).map_err(err)?;
         if !core(&action)

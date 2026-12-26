@@ -7,6 +7,7 @@ use crate::{
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
 use meta_service::peer::{PeerNetworkFactory, PeerService};
+use openraft::async_runtime::WatchReceiver;
 use rustls::crypto::CryptoProvider;
 use std::{
     io,
@@ -66,6 +67,7 @@ impl BootstrappingHost {
         use meta_raft::node::RootBootstrapStatus;
         let end = end_after(timeout)?;
         let mut last_error: Option<String> = None;
+        let mut metrics = self.root.metrics();
         loop {
             if timeout_at(end, self.is_ready())
                 .await
@@ -112,7 +114,10 @@ impl BootstrappingHost {
                     }))
                 })?
                 .min(Duration::from_millis(50));
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = metrics.changed() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     }
     #[cfg(test)]
@@ -298,6 +303,7 @@ pub async fn start_root(
         .next()
         .ok_or_else(|| fail("missing local root"))?;
     let tls = trust(validated.tls)?;
+    let tasks = meta_service::task::TaskGroup::new();
     let assembly = super::provider::RootProviderAssembly::new(
         backup_provider,
         &tls,
@@ -309,6 +315,7 @@ pub async fn start_root(
         validated.recovery_operation,
         validated.ack_persistence,
         validated.provider_io_workers,
+        tasks,
     )?;
     let recovery = assembly.context(spec.placement.clone());
     let mut running = RunningHost::for_root(
@@ -451,6 +458,7 @@ pub async fn start_root(
             // explicit recovery checks durable local state, never blindly retries.
             initializer.initialize(clock.now()?).await?;
         }
+        let mut metrics = group.metrics();
         loop {
             if !running.peer_running() {
                 return Err(fail("root peer listener exited before initialization"));
@@ -458,7 +466,10 @@ pub async fn start_root(
             if group.initial_membership_applied().await? {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = metrics.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
         Ok::<_, io::Error>(())
     };
@@ -528,6 +539,7 @@ pub async fn start_existing_root(
     let backup_provider = validated.take_root_provider()?;
     let spec = validated.groups.remove(root_index);
     let tls = trust(validated.tls)?;
+    let tasks = meta_service::task::TaskGroup::new();
     let assembly = super::provider::RootProviderAssembly::new(
         backup_provider,
         &tls,
@@ -539,6 +551,7 @@ pub async fn start_existing_root(
         validated.recovery_operation,
         validated.ack_persistence,
         validated.provider_io_workers,
+        tasks,
     )?;
     let recovery = assembly.context(spec.placement.clone());
     let mut running = RunningHost::for_root(

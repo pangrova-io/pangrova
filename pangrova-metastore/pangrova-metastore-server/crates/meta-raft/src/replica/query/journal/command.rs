@@ -152,7 +152,9 @@ fn select_command(
             let role = match role {
                 JournalTransportRole::Coordinator => RootActorRole::Coordinator,
                 JournalTransportRole::JournalProvider => RootActorRole::QueryJournalProvider,
-                JournalTransportRole::Administrator => unreachable!(),
+                JournalTransportRole::Administrator => {
+                    return Ok(Err(ReadFailure::PermissionDenied));
+                }
             };
             let (_, activation, transport) = match select_actor(
                 inner,
@@ -516,7 +518,10 @@ pub(crate) async fn prepare(
 }
 pub(crate) enum QueryJournalResolve {
     Known(QueryJournalReceipt),
-    Cold,
+    Cold {
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
     Missing,
 }
 pub(crate) async fn resolve(
@@ -550,7 +555,13 @@ pub(crate) async fn resolve(
             let status = match known_receipt(inner, view, selected, applied, &command, limits)? {
                 Ok(Some(r)) => QueryJournalResolve::Known(r),
                 Ok(None) if archive.count == 0 => QueryJournalResolve::Missing,
-                Ok(None) => QueryJournalResolve::Cold,
+                Ok(None) => QueryJournalResolve::Cold {
+                    actor: crate::replica::archive::admission::transport_actor_cut(
+                        &command.transport,
+                        command.route.clone(),
+                    ),
+                    activation_version: command.activation_version,
+                },
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok((status, expires)))

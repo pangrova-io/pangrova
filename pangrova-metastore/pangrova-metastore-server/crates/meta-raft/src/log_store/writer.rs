@@ -248,7 +248,8 @@ impl<C: RaftTypeConfig, K: LogCodec<C>> RaftLogStorage<C> for RaftLogStore<C, K>
                 // Official Suite delete_logs_after_11 requires a beyond-tail no-op.
                 if last.index()>tail.index(){return Ok(());}
             }
-            let first=m.first.as_ref().expect("anchor validated").index();
+            let Some(first)=m.first.as_ref() else{return Err(err("log store metadata missing first anchor"));};
+            let first=first.index();
             let start=last.as_ref().and_then(|l|l.index().checked_add(1)).unwrap_or(0).max(first);
             // The state machine can lag save_committed. Until it catches
             // up these entries are the only source of committed replay.

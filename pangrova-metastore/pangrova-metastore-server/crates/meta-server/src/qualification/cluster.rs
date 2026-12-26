@@ -313,7 +313,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release() {
     match denied {
         Err(e) => assert_eq!(
             e.to_string(),
-            "local physical snapshot cannot cover original backup/floor authority"
+            "snapshot configuration cannot cover canonical admitted state and complete uniqueness proof"
         ),
         Ok(_) => panic!("undersized local root snapshot unexpectedly started"),
     }

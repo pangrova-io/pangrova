@@ -1,7 +1,8 @@
 //! Offline operator transport for the original signed emergency intent.
 //! Does not open local Raft/storage or mint an administrator identity.
-use super::transport::{endpoint, parse_timeout};
+use super::transport::endpoint;
 use crate::{
+    cli::{self, EmergencyArgs},
     clock::SystemReadClock,
     config::input::{invalid, read_local},
 };
@@ -12,7 +13,7 @@ use meta_protocol::{
 };
 use meta_raft::replica::{DeadlineFailure, ReadDeadline, TrustedReadClock};
 use std::{io, path::Path, time::Duration};
-pub const USAGE: &str = "meta-server <submit-root-emergency|resolve-root-emergency> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <new-admin.pem> <new-admin.key> <canonical-intent.bin> <raw-operator-public-key> <detached-signature> <timeout-ms>";
+pub const USAGE: &str = cli::ROOT_EMERGENCY_USAGE;
 fn ioerr(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -37,10 +38,8 @@ fn operator_deadline(
     cap: Duration,
     submission: Option<(InstantValue, InstantValue)>,
 ) -> io::Result<ReadDeadline> {
-    let millis =
-        i64::try_from(cap.as_millis()).map_err(|_| invalid("operator deadline overflow"))?;
-    let mut until = meta_protocol::state::plus_millis(now, millis)
-        .map_err(|_| invalid("invalid operator deadline"))?;
+    let mut until =
+        crate::clock::add_duration(now, cap).ok_or_else(|| invalid("invalid operator deadline"))?;
     if let Some((not_before, expires)) = submission {
         if now < not_before {
             return Err(invalid(
@@ -148,27 +147,34 @@ pub(crate) async fn run_with_clock(
     args: &[String],
     clock: &dyn TrustedReadClock,
 ) -> io::Result<Vec<u8>> {
-    if args.len() != 11
-        || args.iter().any(|v| v.len() > 4096)
-        || !matches!(
-            args[0].as_str(),
-            "submit-root-emergency" | "resolve-root-emergency"
-        )
-    {
-        return Err(invalid(USAGE));
-    }
-    let cap = parse_timeout(&args[10])?;
+    let (submit, args) = cli::parse_emergency(args)?;
+    run_parsed(submit, args, clock).await
+}
+
+/// Execute one already parsed root emergency helper invocation.
+pub async fn execute(submit: bool, args: EmergencyArgs) -> io::Result<Vec<u8>> {
+    run_parsed(submit, args, &SystemReadClock::default()).await
+}
+async fn run_parsed(
+    submit: bool,
+    args: EmergencyArgs,
+    clock: &dyn TrustedReadClock,
+) -> io::Result<Vec<u8>> {
+    let cap = args.timeout;
     let original = wire::SignedRootEmergencyIntent {
-        canonical_body: read_local(Path::new(&args[7]), MAX_EMERGENCY_BODY_BYTES, false)?,
-        operator_public_key: read_local(Path::new(&args[8]), 32, false)?,
-        detached_signature: read_local(Path::new(&args[9]), 64, false)?,
+        canonical_body: read_local(
+            Path::new(&args.canonical_intent),
+            MAX_EMERGENCY_BODY_BYTES,
+            false,
+        )?,
+        operator_public_key: read_local(Path::new(&args.operator_public_key), 32, false)?,
+        detached_signature: read_local(Path::new(&args.detached_signature), 64, false)?,
     };
     if original.operator_public_key.len() != 32 || original.detached_signature.len() != 64 {
         return Err(invalid("invalid exact signed emergency dimensions"));
     }
     let intent = RootEmergencyIntent::decode(&original.canonical_body).map_err(ioerr)?;
-    let endpoint = endpoint(&args[1..7])?;
-    let submit = args[0] == "submit-root-emergency";
+    let endpoint = endpoint(&args.transport)?;
     let limit = operator_deadline(
         clock.now()?,
         cap,
@@ -223,6 +229,7 @@ pub(crate) async fn run_with_clock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operator::limits::parse_operator_timeout as parse_timeout;
     #[test]
     fn exact_operator_timeout_bound() {
         for bad in ["0", "5001", "-1", "+1", "no", "", "18446744073709551616"] {

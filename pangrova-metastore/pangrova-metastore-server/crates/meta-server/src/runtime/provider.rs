@@ -10,6 +10,7 @@ use meta_service::{
         BackupProviderClient, RootArchiveAuthority, RootBackupSupervisor, RootProviderResolver,
     },
     peer::RootRecoveryPeerClient,
+    task::TaskGroup,
     transport::ClientIdentity,
 };
 use rustls::crypto::CryptoProvider;
@@ -30,6 +31,7 @@ pub(super) struct RootProviderAssembly {
     recovery: Duration,
     ack: Duration,
     spool: Arc<meta_service::backup::WitnessSpoolPool>,
+    tasks: TaskGroup,
 }
 impl RootProviderAssembly {
     #[allow(clippy::too_many_arguments)]
@@ -44,6 +46,7 @@ impl RootProviderAssembly {
         recovery: Duration,
         ack: Duration,
         workers: usize,
+        tasks: TaskGroup,
     ) -> io::Result<Self> {
         let admin = trust(config.admin)?;
         if admin.leaf == peer.leaf
@@ -87,7 +90,11 @@ impl RootProviderAssembly {
             recovery,
             ack,
             spool: config.spool,
+            tasks,
         })
+    }
+    pub fn tasks(&self) -> TaskGroup {
+        self.tasks.clone()
     }
     pub fn context(
         &self,
@@ -120,7 +127,7 @@ impl RootProviderAssembly {
             self.clock.clone(),
         )?);
         let make = |identity| {
-            BackupProviderClient::new(
+            BackupProviderClient::new_with_tasks(
                 self.https.clone(),
                 self.dns.clone(),
                 identity,
@@ -129,6 +136,7 @@ impl RootProviderAssembly {
                 resolver.clone(),
                 self.connect,
                 self.limits.max_stream_bytes,
+                self.tasks.clone(),
             )
         };
         let admin = ClientIdentity::new(

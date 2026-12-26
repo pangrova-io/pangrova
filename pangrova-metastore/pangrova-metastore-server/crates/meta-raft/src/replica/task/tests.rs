@@ -1245,9 +1245,6 @@ async fn unacquired_execution_rejects_new_windows_but_lost_primary_is_corruption
         log(next),
         Some(log(next - 1)),
         &mut AtomicBatch::new(fixture.batch),
-        fixture.apply,
-        fixture.snapshot,
-        fixture.entry,
         &fixture.crypto,
     )
     .unwrap_err();

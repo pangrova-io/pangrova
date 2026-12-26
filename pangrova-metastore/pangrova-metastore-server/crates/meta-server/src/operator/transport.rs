@@ -4,30 +4,15 @@ use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
 };
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{io, path::Path, sync::Arc};
 use tonic::transport::{ClientTlsConfig, Endpoint, Identity};
 fn ioerr(_: impl std::fmt::Display) -> io::Error {
     invalid("invalid operator endpoint or TLS configuration")
 }
-pub(super) fn parse_timeout(text: &str) -> io::Result<Duration> {
-    if text.len() > 20 || !text.bytes().all(|v| v.is_ascii_digit()) {
-        return Err(invalid("operator RPC timeout must be decimal milliseconds"));
-    }
-    let millis = text
-        .parse::<u64>()
-        .map_err(|_| invalid("invalid operator RPC timeout"))?;
-    if !(1..=5000).contains(&millis) {
-        return Err(invalid("operator RPC timeout must be 1..5000 ms"));
-    }
-    Ok(Duration::from_millis(millis))
-}
 /// All operator commands use a single explicitly pinned endpoint. The caller
 /// starts one deadline before connecting. No fallback seeds or automatic retries.
-pub(super) fn endpoint(args: &[String]) -> io::Result<Endpoint> {
-    if args.len() != 6 {
-        return Err(invalid("operator connection requires six arguments"));
-    }
-    let endpoint = Endpoint::from_shared(args[0].clone()).map_err(ioerr)?;
+pub(super) fn endpoint(args: &crate::cli::TransportArgs) -> io::Result<Endpoint> {
+    let endpoint = Endpoint::from_shared(args.endpoint.clone()).map_err(ioerr)?;
     if endpoint.uri().scheme_str() != Some("https")
         || endpoint
             .uri()
@@ -37,19 +22,19 @@ pub(super) fn endpoint(args: &[String]) -> io::Result<Endpoint> {
             .uri()
             .path_and_query()
             .is_some_and(|v| v.as_str() != "/")
-        || args[1].is_empty()
+        || args.tls_server_name.is_empty()
     {
         return Err(invalid(
             "explicit private HTTPS endpoint and TLS server name required",
         ));
     }
-    let expected_leaf: [u8; 32] = hex(&args[2])?
+    let expected_leaf: [u8; 32] = hex(&args.server_leaf_sha256)?
         .try_into()
         .map_err(|_| invalid("exact server leaf pin required"))?;
     if expected_leaf == [0; 32] {
         return Err(invalid("nonzero exact server leaf pin required"));
     }
-    let ca = read_local(Path::new(&args[3]), TLS_FILE_MAX, false)?;
+    let ca = read_local(Path::new(&args.ca), TLS_FILE_MAX, false)?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&ca) {
         roots.add(cert.map_err(ioerr)?).map_err(ioerr)?;
@@ -60,10 +45,10 @@ pub(super) fn endpoint(args: &[String]) -> io::Result<Endpoint> {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )?;
     let tls = ClientTlsConfig::new()
-        .domain_name(&args[1])
+        .domain_name(&args.tls_server_name)
         .identity(Identity::from_pem(
-            read_local(Path::new(&args[4]), TLS_FILE_MAX, false)?,
-            read_local(Path::new(&args[5]), TLS_FILE_MAX, true)?,
+            read_local(Path::new(&args.certificate), TLS_FILE_MAX, false)?,
+            read_local(Path::new(&args.key), TLS_FILE_MAX, true)?,
         ));
 
     endpoint.tls_config_with_verifier(tls, pin).map_err(ioerr)

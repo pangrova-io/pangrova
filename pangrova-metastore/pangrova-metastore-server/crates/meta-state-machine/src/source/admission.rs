@@ -522,7 +522,7 @@ pub fn qualify_source_transport(
         }
         // Dedicated pending root-admin entry is not an ordinary status/prepare.
         SourceIntent::ManagedFormat(i) => {
-            if format::select(&mut selected, i, target, now)?.is_none() {
+            if !format::select(&mut selected, i, target, now)? {
                 no!()
             }
             SourceAuthorization { expires_at: None }

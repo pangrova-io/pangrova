@@ -186,6 +186,7 @@ impl CoordinatorMembershipService {
         max_capture_bytes: u64,
         max_total_bytes: u64,
         workflow_cap_millis: u64,
+        tasks: crate::task::TaskGroup,
     ) -> std::io::Result<Self> {
         let catalog = CatalogBaselineService::new(
             root.clone(),
@@ -197,6 +198,7 @@ impl CoordinatorMembershipService {
             max_capture_bytes,
             max_total_bytes,
             workflow_cap_millis,
+            tasks,
         )?;
         Ok(Self {
             root,

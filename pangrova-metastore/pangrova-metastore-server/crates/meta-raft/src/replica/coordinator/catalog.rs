@@ -657,7 +657,8 @@ pub(crate) async fn capture_invalidation(
                     || descriptor.revision != revision
                     || descriptor.commitment().map_err(err)? != commitment
                 {
-                    return inner.corrupt("catalog current cell differs from final committed event");
+                    return inner
+                        .corrupt("catalog current cell differs from final committed event");
                 }
                 let next = charged
                     .checked_add(raw.len())

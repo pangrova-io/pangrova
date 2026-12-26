@@ -1,7 +1,6 @@
 //! Exercise the selected state and physical comparisons independently of Raft.
 //! The native suite drives full admission, replay, receipts and snapshot restore.
 use super::{selection::select_anchor, transition::plan_action};
-use crate::ApplyLimits;
 use meta_protocol::{
     command::{AnchorReceipt, InstantValue, MetaScopeRoute},
     coordinator::{CoordinatorFence, CoordinatorIdentity},
@@ -172,12 +171,7 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
             authority_epoch: 1,
             directory_revision: 1,
         };
-        let apply = ApplyLimits {
-            max_anchors: 8,
-            max_receipt_bytes: 32768,
-            scan_records: 1,
-            scan_bytes: 32768,
-        };
+        let apply = crate::CommittedCapacity::protocol_defaults();
         // Use the production planner and the actual selected preimages. A
         // refusal must leave the previous revision available to the next step.
         let advance = |revision: u64, now: i64, lease: &AnchorState, action| {

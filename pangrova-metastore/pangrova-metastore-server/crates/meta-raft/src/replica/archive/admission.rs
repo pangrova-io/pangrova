@@ -95,7 +95,62 @@ pub struct ReceiptAdmissionSelection {
     provider_logical_id: Option<String>,
     provider_process: Option<String>,
 }
+/// Shared bounded proof that a cold continuation was admitted under the
+/// same full original actor cut (certificate, enrollment revision and digest,
+/// permanent process, root/registry/scope routes and coordinator cut) and the
+/// same archive activation as the preceding domain selection. Any change to
+/// any encoded field is a denied continuation, never a silently partial match.
+pub fn require_cold_continuation(
+    purpose: ReceiptAdmissionPurpose,
+    actual_actor: &ReceiptAdmissionActorCut,
+    actual_activation: u64,
+    expected_actor: &ReceiptAdmissionActorCut,
+    expected_activation: u64,
+) -> Result<(), ReadFailure> {
+    let expected = expected_actor
+        .commitment(purpose)
+        .map_err(|_| ReadFailure::PermissionDenied)?;
+    let actual = actual_actor
+        .commitment(purpose)
+        .map_err(|_| ReadFailure::PermissionDenied)?;
+    if expected != actual || actual_activation != expected_activation {
+        return Err(ReadFailure::PermissionDenied);
+    }
+    Ok(())
+}
+/// Identity cut for a non-Coordinator source transport actor under one
+/// already selected scope route. Domain callers supply the transport facts.
+pub(crate) fn transport_actor_cut(
+    actor: &meta_protocol::source::transport::SourceTransportActor,
+    scope_route: MetaScopeRoute,
+) -> ReceiptAdmissionActorCut {
+    ReceiptAdmissionActorCut {
+        certificate_sha256: actor.certificate_sha256,
+        enrollment_revision: actor.enrollment_revision,
+        enrollment_sha256: actor.enrollment_sha256,
+        permanent_process_sha256: actor.permanent_process_sha256,
+        root_route: actor.root_route.clone(),
+        registry_route: actor.registry_route.clone(),
+        scope_route,
+        coordinator: None,
+    }
+}
 impl ReceiptAdmissionSelection {
+    /// Verify this earlier/later cold selection still matches the original
+    /// domain selection's full actor commitment and activation version.
+    pub fn require_cold_continuation(
+        &self,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
+    ) -> Result<(), ReadFailure> {
+        require_cold_continuation(
+            self.request.intent.purpose(),
+            &self.actor,
+            self.archive.activation_version,
+            expected_actor,
+            expected_activation,
+        )
+    }
     pub fn same_current(&self, other: &Self) -> bool {
         self.request.route == other.request.route
             && self.request.user_certificate == other.request.user_certificate
@@ -289,6 +344,16 @@ pub struct ReceiptAdmissionResult {
     pub(crate) clock: Arc<OperationClock>,
 }
 impl ReceiptAdmissionResult {
+    /// Verify the cold admission completed under the same full original actor
+    /// cut and activation as the calling domain selection.
+    pub fn require_cold_continuation(
+        &self,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
+    ) -> Result<(), ReadFailure> {
+        self.selected
+            .require_cold_continuation(expected_actor, expected_activation)
+    }
     /// Keep the actual accumulated source through the original proposal owner;
     /// narrowing the existing deadline never reanchors the observation clock.
     pub(crate) fn finish_timing(
@@ -1005,6 +1070,99 @@ mod tests {
         assert_eq!(proof.check(clock.as_ref()), Err(ReadFailure::Unavailable));
         *source.0.lock().unwrap() = t(13);
         assert_eq!(proof.check(clock.as_ref()), Err(ReadFailure::Unavailable));
+    }
+    fn test_actor(route: &MetaScopeRoute) -> ReceiptAdmissionActorCut {
+        ReceiptAdmissionActorCut {
+            certificate_sha256: [1; 32],
+            enrollment_revision: 7,
+            enrollment_sha256: [2; 32],
+            permanent_process_sha256: [3; 32],
+            root_route: MetaScopeRoute {
+                scope_id: meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE.to_vec(),
+                cluster_incarnation: route.cluster_incarnation.clone(),
+                group_id: route.group_id.clone(),
+                owner_epoch: route.owner_epoch,
+                directory_revision: route.directory_revision,
+                authority_epoch: route.authority_epoch,
+            },
+            registry_route: route.clone(),
+            scope_route: route.clone(),
+            coordinator: None,
+        }
+    }
+    fn test_route(scope: &[u8]) -> MetaScopeRoute {
+        MetaScopeRoute {
+            cluster_incarnation: b"cold-continuation-cluster".to_vec(),
+            group_id: b"cold-continuation-group".to_vec(),
+            scope_id: scope.to_vec(),
+            owner_epoch: 3,
+            directory_revision: 5,
+            authority_epoch: 7,
+        }
+    }
+    #[test]
+    fn cold_continuation_compares_full_actor_commitment_and_activation() {
+        let route = test_route(meta_protocol::worker::WORKER_REGISTRY_SCOPE);
+        let actor = test_actor(&route);
+        let purpose = ReceiptAdmissionPurpose::WorkerMutation;
+        assert_eq!(
+            require_cold_continuation(purpose, &actor, 4, &actor, 4),
+            Ok(())
+        );
+        // Every actor field is part of the commitment, so tampering with any
+        // enrollment, process, route or coordinator detail is rejected.
+        let mut tampered = actor.clone();
+        tampered.enrollment_revision += 1;
+        assert_eq!(
+            require_cold_continuation(purpose, &tampered, 4, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        let mut tampered = actor.clone();
+        tampered.enrollment_sha256[0] ^= 1;
+        assert_eq!(
+            require_cold_continuation(purpose, &actor, 4, &tampered, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        let mut tampered = actor.clone();
+        tampered.permanent_process_sha256[0] ^= 1;
+        assert_eq!(
+            require_cold_continuation(purpose, &tampered, 4, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        let mut tampered = actor.clone();
+        tampered.root_route.group_id = b"foreign".to_vec();
+        assert_eq!(
+            require_cold_continuation(purpose, &tampered, 4, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        let mut tampered = actor.clone();
+        tampered.registry_route.authority_epoch += 1;
+        assert_eq!(
+            require_cold_continuation(purpose, &tampered, 4, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        let mut tampered = actor.clone();
+        tampered.scope_route.owner_epoch += 1;
+        assert_eq!(
+            require_cold_continuation(purpose, &tampered, 4, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        assert_eq!(
+            require_cold_continuation(purpose, &actor, 5, &actor, 4),
+            Err(ReadFailure::PermissionDenied)
+        );
+        // A mismatched purpose/route pairing is inconsistent, never accepted.
+        let wrong_route = test_route(meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE);
+        assert_eq!(
+            require_cold_continuation(
+                ReceiptAdmissionPurpose::SourceAuthorityMutation,
+                &actor,
+                4,
+                &test_actor(&wrong_route),
+                4
+            ),
+            Err(ReadFailure::PermissionDenied)
+        );
     }
     #[test]
     fn original_mutation_bounds_provider_deadline_and_latest_context_clock() {

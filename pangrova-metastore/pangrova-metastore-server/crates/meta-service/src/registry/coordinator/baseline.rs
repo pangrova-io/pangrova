@@ -169,6 +169,7 @@ impl CatalogBaselineService {
         max_capture_bytes: u64,
         max_total_bytes: u64,
         workflow_cap_millis: u64,
+        tasks: crate::task::TaskGroup,
     ) -> io::Result<Self> {
         // Actual bounded memory: raw compact cell bytes plus identity overhead
         // ≤ conservative 3× raw + 512 bytes/record, globally pre-admitted.
@@ -189,19 +190,24 @@ impl CatalogBaselineService {
         let sessions = Arc::new(Mutex::new(BTreeMap::<[u8; 32], Saved>::new()));
         let weak = Arc::downgrade(&sessions);
         let trusted = clock.clone();
-        let _reaper = tokio::runtime::Handle::try_current()
-            .map_err(|_| io::Error::other("catalog session reaper runtime unavailable"))?
-            .spawn(async move {
+        tasks.spawn(
+            "catalog_session_reaper",
+            move |mut cancellation| async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
-                    interval.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.stopped() => break,
+                        _ = interval.tick() => {}
+                    }
                     let Some(active) = weak.upgrade() else { break };
                     if let Ok(mut m) = active.lock() {
                         // A failed sample has already released every retained capture.
                         let _ = Self::clean(trusted.as_ref(), &mut m);
                     };
                 }
-            });
+            },
+        )?;
         Ok(Self {
             root,
             clock,

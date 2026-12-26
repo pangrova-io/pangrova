@@ -12,7 +12,7 @@ use crate::replica::{
     ReadFailure, ReceiptAdmissionRequest, TrustedReadClock,
 };
 use meta_protocol::command::{MetaScopeRoute, TypedCommand, TypedResponse};
-use meta_protocol::receipt::admission::ReceiptAdmissionIntent;
+use meta_protocol::receipt::admission::{ReceiptAdmissionActorCut, ReceiptAdmissionIntent};
 use meta_protocol::receipt::archive::retention::{AdmissionDecision, ArchiveAdmissionEvidence};
 use meta_protocol::source::bootstrap::command::SourceBootstrapIntent;
 use meta_protocol::source::publication::SourceIntentPreimage;
@@ -28,6 +28,8 @@ impl RunningGroup {
         intent: ReceiptAdmissionIntent,
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<
         (
             ReadDeadline,
@@ -45,6 +47,7 @@ impl RunningGroup {
             .cold_receipt_admission(request, deadline, clock)
             .await?;
         let (bounded, accumulated, _) = result.finish_timing(deadline)?;
+        result.require_cold_continuation(expected_actor, expected_activation)?;
         if matches!(result.decision, AdmissionDecision::Conflict) {
             return Err(ReadFailure::PermissionDenied);
         }
@@ -57,6 +60,8 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<
         (
             ReadDeadline,
@@ -87,6 +92,8 @@ impl RunningGroup {
             },
             deadline,
             clock,
+            expected_actor,
+            expected_activation,
         )
         .await
     }
@@ -98,6 +105,8 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<
         (
             ReadDeadline,
@@ -115,6 +124,8 @@ impl RunningGroup {
             },
             deadline,
             clock,
+            expected_actor,
+            expected_activation,
         )
         .await
     }
@@ -126,6 +137,8 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<
         (
             ReadDeadline,
@@ -156,6 +169,8 @@ impl RunningGroup {
             ReceiptAdmissionIntent::SourceAuthorityHistory { read },
             deadline,
             clock,
+            expected_actor,
+            expected_activation,
         )
         .await
     }
@@ -226,10 +241,20 @@ impl RunningGroup {
             SourceAuthorityPrepared::Cold {
                 mut original,
                 registration,
+                actor,
+                activation_version,
             } => {
                 let limit = publication.continuation(clock.as_ref())?;
                 let (bounded, accumulated, evidence) = self
-                    .cold_source_authority_original(&original, false, certificate, limit, clock)
+                    .cold_source_authority_original(
+                        &original,
+                        false,
+                        certificate,
+                        limit,
+                        clock,
+                        &actor,
+                        activation_version,
+                    )
                     .await?;
                 clock = accumulated;
                 let next = match registration {
@@ -275,10 +300,22 @@ impl RunningGroup {
         let (result, publication) =
             authority::resolve(&self.raft, original, certificate, deadline, clock.clone()).await?;
         let (result, publication) = match result {
-            SourceAuthorityResolved::Cold(mut cold) => {
+            SourceAuthorityResolved::Cold {
+                original: mut cold,
+                actor,
+                activation_version,
+            } => {
                 let limit = publication.continuation(clock.as_ref())?;
                 let (bounded, accumulated, evidence) = match self
-                    .cold_source_authority_original(&cold, true, certificate, limit, clock.clone())
+                    .cold_source_authority_original(
+                        &cold,
+                        true,
+                        certificate,
+                        limit,
+                        clock.clone(),
+                        &actor,
+                        activation_version,
+                    )
                     .await
                 {
                     Ok(value) => value,
@@ -295,7 +332,7 @@ impl RunningGroup {
         };
         let status = match result {
             SourceAuthorityResolved::Status(status) => status,
-            SourceAuthorityResolved::Cold(_) => SourceAuthorityStatus::Unavailable,
+            SourceAuthorityResolved::Cold { .. } => SourceAuthorityStatus::Unavailable,
         };
         Ok((status, publication, clock))
     }
@@ -446,8 +483,10 @@ impl RunningGroup {
                 route,
                 intent,
                 operation_id,
+                actor,
+                activation_version,
             } => {
-                let (bounded, accumulated, evidence) = match self
+                let (bounded, accumulated, evidence) = self
                     .cold_source_history(
                         route.clone(),
                         &intent,
@@ -455,15 +494,10 @@ impl RunningGroup {
                         certificate,
                         deadline,
                         clock,
+                        &actor,
+                        activation_version,
                     )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(ReadFailure::Unavailable | ReadFailure::NoQuorum) => {
-                        return Err(ReadFailure::PermissionDenied)
-                    }
-                    Err(e) => return Err(e),
-                };
+                    .await?;
                 match authority::read_source_sql_session(
                     &self.raft,
                     route,
@@ -476,7 +510,7 @@ impl RunningGroup {
                 .await?
                 {
                     SourceSqlSessionReadOutcome::Selected(selected) => Ok(selected),
-                    SourceSqlSessionReadOutcome::Cold { .. } => Err(ReadFailure::PermissionDenied),
+                    SourceSqlSessionReadOutcome::Cold { .. } => Err(ReadFailure::Unavailable),
                 }
             }
         }

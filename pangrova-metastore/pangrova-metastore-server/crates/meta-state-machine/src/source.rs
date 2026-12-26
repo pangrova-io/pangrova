@@ -1,5 +1,6 @@
 //! Same original security/source authority and storage batch. No detached
 //! ACL precheck, copied grants, external I/O or independent commit.
+use crate::CommittedCapacity;
 pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
@@ -467,11 +468,9 @@ pub(crate) fn stage_source_authority(
     applied: meta_protocol::storage::PersistedLogId,
     cmd: &SourceAuthorityCommand,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot_limits: meta_protocol::snapshot::SnapshotLimits,
+    snapshot_limits: crate::CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
-    cmd.validate().map_err(err)?;
     let revision = applied.index;
     let previous = previous_id.map(|v| v.index);
     let reject = |reason| TypedResponse::SourceAuthorityRejected {
@@ -480,6 +479,17 @@ pub(crate) fn stage_source_authority(
         applied_revision: revision,
         reason,
     };
+    if cmd.validate().is_err() {
+        return Ok(reject(SourceAuthorityRejection::Conflict));
+    }
+    if matches!(
+        cmd.intent,
+        SourceIntent::ManagedFormat(_)
+            | SourceIntent::QualifyCatalogConfig(_)
+            | SourceIntent::QualifyNativeProofPolicy(_)
+    ) {
+        return Ok(reject(SourceAuthorityRejection::Unsupported));
+    }
     let unavailable = || TypedResponse::ArchiveUnavailable {
         operation_id: cmd.operation_id.clone(),
         intent_sha256: cmd.intent_sha256,
@@ -497,7 +507,7 @@ pub(crate) fn stage_source_authority(
     )
     .map_err(err)?;
     let prior_id = previous_id.ok_or_else(|| err("source transport lacks applied log identity"))?;
-    let mut selected = Selected::at_prior(view, g, prior_id, membership, limits);
+    let mut selected = Selected::at_prior_committed(view, g, prior_id, membership, snapshot_limits);
     let Some((route, activation)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?
     else {
         selected.compare(batch)?;
@@ -691,7 +701,9 @@ pub(crate) fn stage_source_authority(
         .ok_or_else(|| err("original source receipt budget unavailable"))?;
     let (br, budget) = ReceiptBudget::decode(&budget_raw).map_err(err)?;
     prior(br, prev)?;
-    limits.require_committed_budget(&budget)?;
+    if !snapshot_limits.admit_receipt_budget(&budget) {
+        return Ok(reject(SourceAuthorityRejection::Capacity));
+    }
     batch
         .compare(Family::State, &clock_key, Some(&clock_raw))
         .map_err(err)?;

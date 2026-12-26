@@ -13,15 +13,7 @@ use meta_protocol::{
 use meta_raft::replica::{QueryJournalOriginal, ReadFailure, SelectedJournalClaim};
 use tonic::Status;
 pub(super) fn failure(f: ReadFailure) -> wire::SourceAuthorityUnavailable {
-    wire::SourceAuthorityUnavailable {
-        reason: match f {
-            ReadFailure::NoQuorum => 7,
-            ReadFailure::StaleRoute => 1,
-            ReadFailure::PermissionDenied => 2,
-            ReadFailure::DeadlineExceeded => 8,
-            ReadFailure::Unavailable => 10,
-        },
-    }
+    crate::error::source_authority_unavailable(f)
 }
 pub(super) fn hash(v: Vec<u8>) -> Result<[u8; 32], Status> {
     let h: [u8; 32] = v.try_into().map_err(|_| invalid("exact journal SHA"))?;

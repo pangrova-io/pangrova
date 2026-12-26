@@ -1,6 +1,7 @@
 //! Root-owned group provisioning. Pending and qualified witnesses share one
 //! directory budget; only the authenticated internal collector emits Activate.
 use crate::preimage::{err, need, prior};
+use crate::CommittedCapacity;
 use meta_protocol::{
     command::TypedResponse,
     group::provision::{
@@ -10,7 +11,6 @@ use meta_protocol::{
     receipt::archive::{retention::AdmissionDecision, ReceiptKind},
     root::actor::RootActorRejection,
     root::directory::{self, DirectoryBudget, ROOT_DIRECTORY_SCOPE},
-    snapshot::SnapshotLimits,
     state::{self, OperationReceipt, ReceiptBudget},
     storage::{PersistedLogId, PersistedStoredMembership},
 };
@@ -24,11 +24,21 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     command: &RootGroupAccepted,
     batch: &mut AtomicBatch,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
     let revision = applied.index;
-    let intent = command.intent().map_err(err)?;
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: command.intent_sha256,
+                applied_revision: revision,
+                reason: RootActorRejection::Conflict,
+            })
+        }
+    };
     let op = &intent.operation_id;
     let digest = command.intent_sha256;
     let reject = |reason| TypedResponse::RootActorRejected {
@@ -250,11 +260,15 @@ pub(crate) fn stage(
             let Ok((w, d)) = GroupProvisionWitness::qualify(p, proof, applied) else {
                 return Ok(reject(RootActorRejection::PermissionDenied));
             };
+            let proof_digest = match proof.digest() {
+                Ok(v) => v,
+                Err(_) => return Ok(reject(RootActorRejection::PermissionDenied)),
+            };
             (
                 w,
                 Some(d.encode(revision).map_err(err)?),
                 p.created,
-                proof.digest().map_err(err)?,
+                proof_digest,
                 RootGroupOutcome::Activated,
             )
         }
@@ -398,8 +412,6 @@ pub fn stage_target(
     membership: &PersistedStoredMembership,
     placement: &state::GroupPlacementIdentity,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
 ) -> io::Result<TypedResponse> {
     use meta_protocol::{
         group::provision::{GroupBootstrapBody, GroupBootstrapMarker, GROUP_BOOTSTRAP_KEY},
@@ -422,7 +434,17 @@ pub fn stage_target(
     batch
         .compare(Family::HardState, GROUP_BOOTSTRAP_KEY, Some(&raw))
         .map_err(err)?;
-    let body = GroupBootstrapBody::decode(canonical).map_err(err)?;
+    let body = match GroupBootstrapBody::decode(canonical) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::NotAdmitted {
+                operation_id: Vec::new(),
+                intent_sha256: [0; 32],
+                applied_revision: applied.index,
+            })
+        }
+    };
+    let snapshot = CommittedCapacity::from_target_body(&body);
     if body.target_group_id != placement.group_id
         || body.root_route.cluster_incarnation != placement.cluster_incarnation
         || body.digest().map_err(err)? != marker.body_sha256
@@ -453,7 +475,7 @@ pub fn stage_target(
         let mut cursor = view
             .state_cursor(family, ScanStart::Inclusive(&lo), Some(&hi))
             .map_err(err)?;
-        let page = cursor.next_page(1, limits.scan_bytes).map_err(err)?;
+        let page = cursor.next_page(1, snapshot.page_bytes()).map_err(err)?;
         if !page.records.is_empty() || page.has_more {
             return Err(err(
                 "nonroot bootstrap requires truly empty selected generation",

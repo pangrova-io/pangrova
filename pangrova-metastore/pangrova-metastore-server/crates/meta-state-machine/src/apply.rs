@@ -82,6 +82,61 @@ impl ApplyLimits {
         Ok(())
     }
 }
+
+/// Pure command-content validation shared by proposal admission and apply.
+/// Returns a deterministic error for malformed or inconsistent command bytes
+/// without consulting local limits or selected state.
+pub fn validate_command(command: &TypedCommand) -> Result<(), &'static str> {
+    fn invalid<E>(_: E) -> &'static str {
+        "malformed committed typed command"
+    }
+    match command {
+        TypedCommand::QueryJournal(c) => c.validate().map_err(invalid),
+        TypedCommand::FloorAdvance(c) => c.details().map(|_| ()).map_err(invalid),
+        TypedCommand::Worker(c) => c.validate().map_err(invalid),
+        TypedCommand::ArchiveControl(c) => {
+            c.route.validate().map_err(invalid)?;
+            c.observed_at.validate().map_err(invalid)?;
+            Ok(())
+        }
+        TypedCommand::RootActor(c) => c.validate().map_err(invalid),
+        TypedCommand::RootGenesis(c) => c.body().map(|_| ()).map_err(invalid),
+        TypedCommand::RootGenesisReady(c) => c.proof().map(|_| ()).map_err(invalid),
+        TypedCommand::RootGenesisRetention(c) => c.proof().map(|_| ()).map_err(invalid),
+        TypedCommand::SnapshotInstallGrant(c) => c.details().map(|_| ()).map_err(invalid),
+        TypedCommand::SnapshotArchiveAdminRole(c) => c.details().map(|_| ()).map_err(invalid),
+        TypedCommand::RootScope(c) => c.intent().map(|_| ()).map_err(invalid),
+        TypedCommand::CoordinatorMembership(c) => c.intent().map(|_| ()).map_err(invalid),
+        TypedCommand::RootRecoveryAnchor(c) => c.intent().map(|_| ()).map_err(invalid),
+        TypedCommand::ExecutionOwner(c) => c
+            .intent()
+            .and_then(|intent| intent.validate())
+            .map_err(invalid),
+        TypedCommand::ScopeRecoveryRelease(c) => c
+            .proof()
+            .and_then(|proof| proof.digest().map(|_| ()))
+            .map_err(invalid),
+        TypedCommand::RootEmergency(c) => c
+            .intent()
+            .and_then(|intent| intent.digest().map(|_| ()))
+            .map_err(invalid),
+        TypedCommand::SourceAuthority(c) => c.validate().map_err(invalid),
+        TypedCommand::SourceBootstrap(c) => c.intent().map(|_| ()).map_err(invalid),
+        TypedCommand::RootGroup(c) => match c {
+            RootGroupCommand::Root(c) => c.intent().map(|_| ()).map_err(invalid),
+            RootGroupCommand::TargetBootstrap { canonical_body } => {
+                meta_protocol::group::provision::GroupBootstrapBody::decode(canonical_body)
+                    .map(|_| ())
+                    .map_err(invalid)
+            }
+        },
+        TypedCommand::TaskWindow(c) => c
+            .intent()
+            .and_then(|intent| intent.validate())
+            .map_err(invalid),
+    }
+}
+
 pub fn stage(
     view: &ReadView<'_>,
     generation: u64,
@@ -89,206 +144,204 @@ pub fn stage(
     applied: PersistedLogId,
     previous_id: Option<PersistedLogId>,
     batch: &mut AtomicBatch,
-    limits: ApplyLimits,
-    snapshot_limits: meta_protocol::snapshot::SnapshotLimits,
-    entry_limits: meta_protocol::storage::entry::EntryLimits,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<TypedResponse> {
-    limits.validate()?;
+) -> Result<TypedResponse, crate::ApplyError> {
+    use crate::ApplyError;
+    fn corrupt(result: io::Result<TypedResponse>) -> Result<TypedResponse, ApplyError> {
+        result.map_err(ApplyError::Corrupt)
+    }
+    let capacity =
+        crate::CommittedCapacity::from_view(view, generation).map_err(ApplyError::Corrupt)?;
     match command {
-        TypedCommand::FloorAdvance(c) => crate::recovery::floor::stage(
+        TypedCommand::FloorAdvance(c) => corrupt(crate::recovery::floor::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits,
-        ),
+            capacity,
+        )),
         TypedCommand::QueryJournal(c) => {
             if matches!(
                 &c.intent,
                 meta_protocol::journal::command::QueryJournalIntent::QualifyProvider { .. }
             ) {
-                return crate::source::journal::stage_pending_qualification(
+                return corrupt(crate::source::journal::stage_pending_qualification(
                     view,
                     generation,
                     previous_id,
                     applied,
                     c,
                     batch,
-                    snapshot_limits,
+                    capacity,
                     provider,
-                );
+                ));
             }
-            crate::source::journal::stage_query_journal(
+            corrupt(crate::source::journal::stage_query_journal(
                 view,
                 generation,
                 previous_id,
                 applied,
                 c,
                 batch,
-                limits,
-                snapshot_limits,
+                capacity,
                 provider,
-            )
+            ))
         }
-        TypedCommand::ExecutionOwner(c) => crate::execution::stage(
+        TypedCommand::ExecutionOwner(c) => corrupt(crate::execution::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            limits,
-            snapshot_limits,
-        ),
-        TypedCommand::TaskWindow(c) => crate::task::window::stage(
+            capacity,
+        )),
+        TypedCommand::TaskWindow(c) => corrupt(crate::task::window::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            limits,
-            snapshot_limits,
-        ),
-        TypedCommand::RootRecoveryAnchor(c) => crate::root::recovery_anchor::stage(
+            capacity,
+        )),
+        TypedCommand::RootRecoveryAnchor(c) => corrupt(crate::root::recovery_anchor::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
-        ),
-        TypedCommand::CoordinatorMembership(c) => crate::coordinator::membership::stage(
+            capacity,
+        )),
+        TypedCommand::CoordinatorMembership(c) => corrupt(crate::coordinator::membership::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
-            limits.scan_bytes,
-        ),
-        TypedCommand::RootScope(c) => crate::root::scope::stage(
+            capacity,
+        )),
+        TypedCommand::RootScope(c) => corrupt(crate::root::scope::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            limits,
-            snapshot_limits,
-            entry_limits,
-        ),
-        TypedCommand::RootActor(c) => crate::root::actor::stage(
+            capacity,
+        )),
+        TypedCommand::RootActor(c) => corrupt(crate::root::actor::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
-        ),
-        TypedCommand::SnapshotInstallGrant(c) => crate::snapshot::admin::stage_grant(
+            capacity,
+        )),
+        TypedCommand::SnapshotInstallGrant(c) => corrupt(crate::snapshot::admin::stage_grant(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
-        ),
-        TypedCommand::SnapshotArchiveAdminRole(c) => crate::snapshot::admin::stage_role(
+            capacity,
+        )),
+        TypedCommand::SnapshotArchiveAdminRole(c) => corrupt(crate::snapshot::admin::stage_role(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
-        ),
-        TypedCommand::ArchiveControl(c) => crate::archive::control::stage(
+            capacity,
+        )),
+        TypedCommand::ArchiveControl(c) => corrupt(crate::archive::control::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            limits,
-            snapshot_limits,
-        ),
+            capacity,
+        )),
         TypedCommand::SourceAuthority(c) => {
             if matches!(
                 &c.intent,
                 meta_protocol::source::publication::SourceIntent::QualifyCatalogConfig(_)
             ) {
-                return crate::source::bootstrap::root::stage_catalog_qualification(
+                return corrupt(crate::source::bootstrap::root::stage_catalog_qualification(
                     view,
                     generation,
                     previous_id,
                     applied,
                     c,
                     batch,
-                    snapshot_limits,
+                    capacity,
                     provider,
-                );
+                ));
             }
-            crate::source::stage_source_authority(
+            corrupt(crate::source::stage_source_authority(
                 view,
                 generation,
                 previous_id,
                 applied,
                 c,
                 batch,
-                limits,
-                snapshot_limits,
+                capacity,
                 provider,
-            )
+            ))
         }
-        TypedCommand::SourceBootstrap(c) => crate::source::bootstrap::root::stage(
+        TypedCommand::SourceBootstrap(c) => corrupt(crate::source::bootstrap::root::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits,
+            capacity,
             provider,
-        ),
-        TypedCommand::RootEmergency(c) => crate::root::emergency::stage(
+        )),
+        TypedCommand::RootEmergency(c) => corrupt(crate::root::emergency::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits.membership,
+            capacity,
             provider,
-        ),
-        TypedCommand::RootGroup(RootGroupCommand::Root(c)) => crate::root::group::stage(
+        )),
+        TypedCommand::RootGroup(RootGroupCommand::Root(c)) => corrupt(crate::root::group::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            snapshot_limits,
+            capacity,
             provider,
-        ),
+        )),
         TypedCommand::ScopeRecoveryRelease(c) => {
             let raw = view
                 .read(Family::HardState, state::APPLIED_MEMBERSHIP_KEY)
-                .map_err(ioerr)?
-                .ok_or_else(|| err("scope release requires exact applied membership"))?;
+                .map_err(ioerr)
+                .map_err(ApplyError::Corrupt)?
+                .ok_or_else(|| {
+                    ApplyError::corrupt("scope release requires exact applied membership")
+                })?;
             let membership = meta_protocol::storage::PersistedStoredMembership::decode(
                 &raw,
-                snapshot_limits.membership,
+                capacity.membership,
             )
-            .map_err(ioerr)?;
-            crate::scope::recovery::stage(
+            .map_err(ioerr)
+            .map_err(ApplyError::Corrupt)?;
+            corrupt(crate::scope::recovery::stage(
                 view,
                 generation,
                 c,
@@ -296,28 +349,63 @@ pub fn stage(
                 previous_id,
                 &membership,
                 batch,
-                snapshot_limits,
+                capacity,
                 provider,
-            )
+            ))
         }
-
-        TypedCommand::Worker(c) => crate::worker::stage(
+        TypedCommand::Worker(c) => corrupt(crate::worker::stage(
             view,
             generation,
             previous_id,
             applied,
             c,
             batch,
-            limits,
-            snapshot_limits.membership,
-        ),
+            capacity,
+        )),
         // The Raft adapter handles genesis and target bootstrap against the
         // dedicated membership position, outside normal command dispatch.
         TypedCommand::RootGenesis(_)
         | TypedCommand::RootGenesisReady(_)
         | TypedCommand::RootGenesisRetention(_)
-        | TypedCommand::RootGroup(RootGroupCommand::TargetBootstrap { .. }) => {
-            Err(err("control unexpectedly entered normal planner"))
-        }
+        | TypedCommand::RootGroup(RootGroupCommand::TargetBootstrap { .. }) => Err(
+            ApplyError::internal("control unexpectedly entered normal planner"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod command_validation_tests {
+    use super::validate_command;
+    use meta_protocol::command::{InstantValue, TypedCommand};
+    use meta_protocol::root::genesis::{RootGenesisReadyCommand, RootGenesisRetentionCommand};
+
+    #[test]
+    fn malformed_committed_command_content_is_rejected_pure() {
+        assert_eq!(
+            validate_command(&TypedCommand::RootGenesisReady(RootGenesisReadyCommand {
+                canonical_proof: Vec::new(),
+            })),
+            Err("malformed committed typed command")
+        );
+        assert_eq!(
+            validate_command(&TypedCommand::RootGenesisRetention(
+                RootGenesisRetentionCommand {
+                    canonical_proof: Vec::new(),
+                    observed_at: InstantValue {
+                        epoch_second: 1,
+                        nano: 0,
+                    },
+                }
+            )),
+            Err("malformed committed typed command")
+        );
+        assert_eq!(
+            validate_command(&TypedCommand::RootGroup(
+                meta_protocol::group::provision::RootGroupCommand::TargetBootstrap {
+                    canonical_body: Vec::new(),
+                }
+            )),
+            Err("malformed committed typed command")
+        );
     }
 }

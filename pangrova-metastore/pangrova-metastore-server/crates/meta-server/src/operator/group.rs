@@ -1,16 +1,15 @@
 //! Provision or refresh a group, resolve its original receipt or inspect current state.
-use super::transport::{endpoint, parse_timeout};
+use super::transport::endpoint;
 use crate::{
+    cli::{self, RootGroupOperation},
     clock::SystemReadClock,
-    config::input::{invalid, read_local},
+    config::input::read_local,
 };
 use meta_common::hex::encode_lower;
 use meta_protocol::group::provision::MAX_ROOT_GROUP_RPC_BYTES;
 use meta_service::group::{GroupCommand, GroupOperation, GroupReply, GroupState, GroupStatus};
 use serde_json::{json, Value};
 use std::{io, path::Path};
-const USAGE: &str = "meta-server <submit-root-group|resolve-root-group|read-root-group> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>";
-
 pub enum Output {
     Receipt(Vec<u8>),
     Observation(Value),
@@ -46,21 +45,29 @@ fn observation(status: GroupStatus) -> Value {
 }
 
 pub async fn run(args: &[String]) -> io::Result<Output> {
-    if args.len() != 9 || args.iter().any(|a| a.len() > 4096) {
-        return Err(invalid(USAGE));
-    }
-    let operation = match args[0].as_str() {
-        "submit-root-group" => GroupOperation::Submit,
-        "resolve-root-group" => GroupOperation::Resolve,
-        "read-root-group" => GroupOperation::Read,
-        _ => return Err(invalid(USAGE)),
+    let (operation, args) = cli::parse_root_group(args)?;
+    execute(operation, args).await
+}
+
+/// Execute one already parsed root-group operator command.
+pub async fn execute(
+    operation: RootGroupOperation,
+    args: crate::cli::RootGroupArgs,
+) -> io::Result<Output> {
+    let operation = match operation {
+        RootGroupOperation::Submit => GroupOperation::Submit,
+        RootGroupOperation::Resolve => GroupOperation::Resolve,
+        RootGroupOperation::Read => GroupOperation::Read,
     };
-    let cap = parse_timeout(&args[8])?;
-    let original = read_local(Path::new(&args[7]), MAX_ROOT_GROUP_RPC_BYTES, false)?;
+    let original = read_local(
+        Path::new(&args.original_intent),
+        MAX_ROOT_GROUP_RPC_BYTES,
+        false,
+    )?;
     let request = GroupCommand::prepare(operation, &original)?;
-    let endpoint = endpoint(&args[1..7])?;
+    let endpoint = endpoint(&args.transport)?;
     let reply = request
-        .execute(endpoint, &SystemReadClock::default(), cap)
+        .execute(endpoint, &SystemReadClock::default(), args.timeout)
         .await?;
     Ok(match reply {
         GroupReply::Receipt(raw) => Output::Receipt(raw),

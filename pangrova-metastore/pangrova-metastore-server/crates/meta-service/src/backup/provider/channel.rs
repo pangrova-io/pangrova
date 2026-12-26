@@ -2,6 +2,7 @@
 //! A checkout is exclusive. Failure, cancellation or uncertain submission
 //! drops that socket and its TLS state without affecting a later generation.
 use super::{check, invalid, Client, ProviderIdentity, TrustedReadClock, WIRE};
+use crate::task::{TaskCancellation, TaskGroup};
 use crate::transport::{ClientIdentity, PinnedPeerVerifier};
 use meta_raft::replica::ReadDeadline;
 use rustls::{crypto::CryptoProvider, pki_types::UnixTime, RootCertStore};
@@ -10,10 +11,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::{
-    sync::oneshot,
-    time::{timeout_at, Instant},
-};
+use tokio::{sync::oneshot, time::Instant};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 #[cfg(test)]
@@ -27,6 +25,7 @@ pub(super) struct ProviderTransport {
     crypto: Arc<CryptoProvider>,
     connect_timeout: Duration,
     state: Arc<Mutex<State>>,
+    tasks: TaskGroup,
 }
 
 pub(super) struct Connection {
@@ -53,6 +52,7 @@ struct State {
 }
 
 impl ProviderTransport {
+    #[cfg(test)]
     pub(super) fn new(
         https: String,
         dns: String,
@@ -60,6 +60,25 @@ impl ProviderTransport {
         roots: Arc<RootCertStore>,
         crypto: Arc<CryptoProvider>,
         connect_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::new_with_tasks(
+            https,
+            dns,
+            local,
+            roots,
+            crypto,
+            connect_timeout,
+            TaskGroup::new(),
+        )
+    }
+    pub(super) fn new_with_tasks(
+        https: String,
+        dns: String,
+        local: ClientIdentity,
+        roots: Arc<RootCertStore>,
+        crypto: Arc<CryptoProvider>,
+        connect_timeout: Duration,
+        tasks: TaskGroup,
     ) -> io::Result<Self> {
         let endpoint = Endpoint::from_shared(https).map_err(|_| invalid())?;
         let uri = endpoint.uri();
@@ -81,6 +100,7 @@ impl ProviderTransport {
             crypto,
             connect_timeout,
             state: Arc::default(),
+            tasks,
         })
     }
 
@@ -205,7 +225,10 @@ impl ProviderTransport {
         if state.timer.is_none() {
             let (shutdown, stopped) = oneshot::channel();
             state.timer = Some(shutdown);
-            tokio::spawn(expire(Arc::downgrade(&self.state), stopped, until));
+            let weak = Arc::downgrade(&self.state);
+            self.tasks.spawn("provider_idle", move |cancellation| {
+                expire(weak, stopped, until, cancellation)
+            })?;
         }
         Ok(())
     }
@@ -248,17 +271,31 @@ impl State {
 }
 
 /// At most one timer per client. It never owns a channel or the host during
-/// sleep. Reuse updates the idle deadline without spawning a task per range.
-async fn expire(state: Weak<Mutex<State>>, mut stopped: oneshot::Receiver<()>, mut until: Instant) {
-    while timeout_at(until, &mut stopped).await.is_err() {
-        let Some(owner) = state.upgrade() else { break };
-        let Ok(mut current) = owner.lock() else { break };
-        match &current.idle {
-            Some((_, end)) if *end > Instant::now() => until = *end,
-            _ => {
-                current.idle.take();
-                current.timer.take();
-                break;
+/// sleep and is cancelled by the host task group on shutdown.
+async fn expire(
+    state: Weak<Mutex<State>>,
+    mut stopped: oneshot::Receiver<()>,
+    mut until: Instant,
+    mut cancellation: TaskCancellation,
+) {
+    loop {
+        let sleep = tokio::time::sleep_until(until);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            _ = cancellation.stopped() => break,
+            _ = &mut stopped => break,
+            _ = &mut sleep => {
+                let Some(owner) = state.upgrade() else { break };
+                let Ok(mut current) = owner.lock() else { break };
+                match &current.idle {
+                    Some((_, end)) if *end > Instant::now() => until = *end,
+                    _ => {
+                        current.idle.take();
+                        current.timer.take();
+                        break;
+                    }
+                }
             }
         }
     }

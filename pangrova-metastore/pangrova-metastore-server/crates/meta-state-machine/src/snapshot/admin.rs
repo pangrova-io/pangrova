@@ -382,13 +382,17 @@ pub(crate) fn stage_role(
     applied: PersistedLogId,
     c: &ScopedAdminRoleCommand,
     batch: &mut AtomicBatch,
-    membership_limits: MembershipLimits,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
+    let membership_limits = capacity.membership;
     let rev = applied.index;
+    let (i, now) = match c.details() {
+        Ok(v) => v,
+        Err(_) => return Ok(deny(rev)),
+    };
     let Some(prior) = previous else {
         return Ok(deny(rev));
     };
-    let (i, now) = c.details().map_err(err)?;
     if matches!(
         &i.action,
         RoleAction::IssueRecovery { .. } | RoleAction::IssueFloorAdvance { .. }
@@ -595,13 +599,17 @@ pub(crate) fn stage_grant(
     applied: PersistedLogId,
     c: &GrantSnapshotInstallCommand,
     batch: &mut AtomicBatch,
-    membership_limits: MembershipLimits,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
+    let membership_limits = capacity.membership;
     let rev = applied.index;
+    let (i, now) = match c.details() {
+        Ok(v) => v,
+        Err(_) => return Ok(deny(rev)),
+    };
     let Some(prior) = previous else {
         return Ok(deny(rev));
     };
-    let (i, now) = c.details().map_err(err)?;
     if matches!(
         &i.action,
         role::GrantAction::IssueRecovery { .. } | role::GrantAction::IssueFloorAdvance { .. }

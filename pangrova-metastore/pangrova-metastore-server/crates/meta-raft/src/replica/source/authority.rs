@@ -3,6 +3,7 @@
 //! and original action qualification before any receipt disclosure.
 mod mutation;
 pub(crate) mod worker;
+use crate::replica::archive::admission::transport_actor_cut;
 use crate::replica::ReadPublication;
 use crate::replica::{
     apply::{Inner, Selected},
@@ -485,7 +486,11 @@ fn known_receipt(
 }
 pub(crate) enum SourceAuthorityResolved {
     Status(SourceAuthorityStatus),
-    Cold(SourceAuthorityOriginal),
+    Cold {
+        original: SourceAuthorityOriginal,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
 }
 fn source_root_route(
     inner: &Inner,
@@ -510,22 +515,7 @@ fn source_root_route(
     }
     Ok(Some(directory.binding().map_err(err)?))
 }
-fn transport_actor_cut(
-    a: &SourceTransportActor,
-    scope_route: MetaScopeRoute,
-) -> meta_protocol::receipt::admission::ReceiptAdmissionActorCut {
-    meta_protocol::receipt::admission::ReceiptAdmissionActorCut {
-        certificate_sha256: a.certificate_sha256,
-        enrollment_revision: a.enrollment_revision,
-        enrollment_sha256: a.enrollment_sha256,
-        permanent_process_sha256: a.permanent_process_sha256,
-        root_route: a.root_route.clone(),
-        registry_route: a.registry_route.clone(),
-        scope_route,
-        coordinator: None,
-    }
-}
-fn root_actor_cut(
+pub(in crate::replica) fn root_actor_cut(
     a: &crate::replica::root::control::CurrentRootActor,
     scope_route: MetaScopeRoute,
 ) -> meta_protocol::receipt::admission::ReceiptAdmissionActorCut {
@@ -890,7 +880,14 @@ pub(crate) async fn resolve(
                         ));
                     }
                     if original.archive_evidence.is_none() {
-                        return finish(SourceAuthorityResolved::Cold(original));
+                        return finish(SourceAuthorityResolved::Cold {
+                            original,
+                            actor: transport_actor_cut(
+                                &command.transport_actor,
+                                command.route.clone(),
+                            ),
+                            activation_version: command.activation_version,
+                        });
                     }
                     let (decision, _) = resolve_archive_admission(
                         view,
@@ -1164,6 +1161,8 @@ pub(crate) enum SourceSqlSessionReadOutcome {
         route: MetaScopeRoute,
         intent: OriginalSqlSessionRead,
         operation_id: Vec<u8>,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
     },
 }
 #[derive(Clone, Debug)]
@@ -1429,7 +1428,7 @@ pub(crate) async fn read_source_sql_session(
         deadline,
         clock.clone(),
         move |inner, view, selected, cluster, group, applied, observed| {
-            let (route, _, actor) = match select_actor(
+            let (route, activation_version, actor) = match select_actor(
                 inner,
                 view,
                 selected,
@@ -1445,6 +1444,7 @@ pub(crate) async fn read_source_sql_session(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let actor_cut = transport_actor_cut(&actor, route.clone());
             let membership = crate::codec::stored_from_library(&selected.applied.1);
             let result = match &intent {
                 OriginalSqlSessionRead::Known(i) => {
@@ -1479,13 +1479,13 @@ pub(crate) async fn read_source_sql_session(
                 }
             };
             if matches!(result, SourceSqlSessionRead::Unavailable) {
-                return Ok(Err(ReadFailure::PermissionDenied));
+                return Ok(Err(ReadFailure::Unavailable));
             }
-            Ok(Ok((route, intent, result)))
+            Ok(Ok((route, intent, result, actor_cut, activation_version)))
         },
     )
     .await?;
-    let (route, intent, result) = cut.value;
+    let (route, intent, result, actor_cut, activation_version) = cut.value;
     let observed = cut.observed;
     match result {
         SourceSqlSessionRead::Observed(value) => {
@@ -1524,9 +1524,11 @@ pub(crate) async fn read_source_sql_session(
                 route,
                 intent,
                 operation_id,
+                actor: actor_cut,
+                activation_version,
             })
         }
-        SourceSqlSessionRead::Unavailable => Err(ReadFailure::PermissionDenied),
+        SourceSqlSessionRead::Unavailable => Err(ReadFailure::Unavailable),
     }
 }
 

@@ -2,6 +2,7 @@
 //! selected immutable prior floor, original root actor & all voter grants.
 //! No object I/O, separate commit, or historical authority promotion before
 //! exact all-voter current provider proof.
+use crate::CommittedCapacity;
 use crate::{
     preimage::{err, need, prior},
     snapshot::AdminPreimages,
@@ -28,7 +29,6 @@ use meta_protocol::{
     scope::recovery::slots::{RecoveryGrantSlots, RecoveryRoleSlots, RecoveryVersionUse},
     snapshot::grant,
     snapshot::role::{self, RootAdminFacts, INSTALL, RETENTION},
-    snapshot::SnapshotLimits,
     state::{self, AnchorState, OwnerIndex, ReceiptBudget},
     storage::PersistedLogId,
 };
@@ -504,7 +504,7 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     cmd: &FloorAdvanceCommand,
     batch: &mut AtomicBatch,
-    limits: SnapshotLimits,
+    limits: CommittedCapacity,
 ) -> io::Result<TypedResponse> {
     let denied = |reason| TypedResponse::RootRetentionRejected {
         applied_revision: applied.index,
@@ -513,7 +513,10 @@ pub(crate) fn stage(
     let Some(prior_id) = previous else {
         return Ok(denied(Reject::NotReady));
     };
-    let (authority, action) = cmd.details().map_err(err)?;
+    let (authority, action) = match cmd.details() {
+        Ok(v) => v,
+        Err(_) => return Ok(denied(Reject::StaleProof)),
+    };
     let now = cmd.observed_at;
     let mut pre = AdminPreimages::default();
     let rk = state::route_key(g, ROOT_DIRECTORY_SCOPE).map_err(err)?;
@@ -818,7 +821,10 @@ pub(crate) fn stage(
             })
         }
         FloorAdvanceAction::Release(proof) => {
-            let digest = proof.digest().map_err(err)?;
+            let digest = match proof.digest() {
+                Ok(v) => v,
+                Err(_) => return Ok(denied(Reject::StaleProof)),
+            };
             if pending_raw.is_none()
                 && old.advanced_from.as_ref().is_some_and(|v| {
                     v.prior == proof.pending.prior

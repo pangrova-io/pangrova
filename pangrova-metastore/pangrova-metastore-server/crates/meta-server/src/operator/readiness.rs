@@ -6,7 +6,7 @@ use crate::{
     config::input::{hex, invalid, read_local, TLS_FILE_MAX},
 };
 use meta_protocol::{
-    command::InstantValue, root::directory::ROOT_DIRECTORY_SCOPE, rpc as wire, state::plus_millis,
+    command::InstantValue, root::directory::ROOT_DIRECTORY_SCOPE, rpc as wire,
     storage::PersistedLogId,
 };
 use meta_raft::replica::TrustedReadClock;
@@ -20,8 +20,8 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tonic::transport::{ClientTlsConfig, Endpoint, Identity};
 
-pub const USAGE: &str = "meta-server probe-ready <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <client.pem> <client.key> <cluster-hex> <group-hex> <scope-id-hex> <owner-epoch> <directory-rev> <authority-epoch> <timeout-ms>";
-pub const REMOTE_USAGE: &str = "meta-server probe-remote-ready <config.json> <group-id-hex> <process-incarnation-hex> <timeout-ms>";
+pub const USAGE: &str = crate::cli::PROBE_READY_USAGE;
+pub const REMOTE_USAGE: &str = crate::cli::PROBE_REMOTE_READY_USAGE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadinessProof {
@@ -56,24 +56,8 @@ fn ioerr(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn parse_timeout(text: &str) -> io::Result<Duration> {
-    let millis = parse_positive_u64(text, "readiness probe timeout must be 1..10000 ms")?;
-    if !(1..=10_000).contains(&millis) {
-        return Err(invalid("readiness probe timeout must be 1..10000 ms"));
-    }
-    Ok(Duration::from_millis(millis))
-}
-
-fn parse_positive_u64(text: &str, name: &'static str) -> io::Result<u64> {
-    if text.len() > 20 || !text.bytes().all(|value| value.is_ascii_digit()) {
-        return Err(invalid(name));
-    }
-    let value = text.parse::<u64>().map_err(|_| invalid(name))?;
-    if value == 0 {
-        return Err(invalid(name));
-    }
-    Ok(value)
-}
+#[cfg(test)]
+use super::limits::parse_probe_timeout as parse_timeout;
 
 fn log_id(value: Option<wire::RaftLogId>) -> io::Result<PersistedLogId> {
     let id = value.ok_or_else(|| invalid("missing readiness log id"))?;
@@ -171,6 +155,11 @@ fn verify_response(
 
 pub async fn run(args: &[String]) -> io::Result<ReadinessProof> {
     run_with_clock(args, &SystemReadClock::default()).await
+}
+
+/// Execute one already parsed `probe-ready` command.
+pub async fn execute(args: crate::cli::ProbeReadyArgs) -> io::Result<ReadinessProof> {
+    run_probe_ready(args, &SystemReadClock::default()).await
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -295,18 +284,29 @@ pub async fn run_remote(args: &[String]) -> io::Result<RemoteReadinessProof> {
     run_remote_with_clock(args, Arc::new(SystemReadClock::default())).await
 }
 
+/// Execute one already parsed `probe-remote-ready` command.
+pub async fn execute_remote(
+    args: crate::cli::ProbeRemoteReadyArgs,
+) -> io::Result<RemoteReadinessProof> {
+    run_remote_parsed(args, Arc::new(SystemReadClock::default())).await
+}
+
 pub(crate) async fn run_remote_with_clock(
     args: &[String],
     clock: Arc<dyn TrustedReadClock>,
 ) -> io::Result<RemoteReadinessProof> {
-    if args.len() != 5 || args.iter().any(|v| v.len() > 4096) || args[0] != "probe-remote-ready" {
-        return Err(invalid(REMOTE_USAGE));
-    }
-    let cap = parse_timeout(&args[4])?;
-    let group = hex(&args[2])?;
-    let process = hex(&args[3])?;
-    let operator = crate::config::OperatorConfig::load(Path::new(&args[1]))?;
-    crate::runtime::require_local_group(&operator, &args[2])?;
+    let args = crate::cli::parse_probe_remote_ready(args)?;
+    run_remote_parsed(args, clock).await
+}
+async fn run_remote_parsed(
+    args: crate::cli::ProbeRemoteReadyArgs,
+    clock: Arc<dyn TrustedReadClock>,
+) -> io::Result<RemoteReadinessProof> {
+    let cap = args.timeout;
+    let group = hex(&args.group_hex)?;
+    let process = hex(&args.process_hex)?;
+    let operator = crate::config::OperatorConfig::load(Path::new(&args.config))?;
+    crate::runtime::require_local_group(&operator, &args.group_hex)?;
     let mut validated = operator.validate()?;
     let remote = validated.take_remote_authority()?;
     let crate::config::ValidatedHost {
@@ -339,8 +339,12 @@ pub(crate) async fn run_remote_with_clock(
         Arc::new(Semaphore::new(root_directory_requests)),
     )?;
     let now = clock.now()?;
-    let absolute = plus_millis(now, cap.as_millis().min(5000) as i64)
-        .map_err(|_| invalid("invalid remote readiness deadline"))?;
+    let bounded = Duration::from_millis(
+        u64::try_from(cap.as_millis().min(5000))
+            .map_err(|_| invalid("invalid remote readiness deadline"))?,
+    );
+    let absolute = crate::clock::add_duration(now, bounded)
+        .ok_or_else(|| invalid("invalid remote readiness deadline"))?;
     let deadline = meta_raft::replica::ReadDeadline::start(now, absolute)
         .map_err(|error| ioerr(format!("remote readiness deadline rejected: {error:?}")))?;
     let verified = tokio::time::timeout_at(
@@ -447,10 +451,14 @@ pub(crate) async fn run_with_clock(
     args: &[String],
     clock: &dyn TrustedReadClock,
 ) -> io::Result<ReadinessProof> {
-    if args.len() != 14 || args.iter().any(|v| v.len() > 4096) || args[0] != "probe-ready" {
-        return Err(invalid(USAGE));
-    }
-    let endpoint = Endpoint::from_shared(args[1].clone()).map_err(ioerr)?;
+    let args = crate::cli::parse_probe_ready(args)?;
+    run_probe_ready(args, clock).await
+}
+async fn run_probe_ready(
+    args: crate::cli::ProbeReadyArgs,
+    clock: &dyn TrustedReadClock,
+) -> io::Result<ReadinessProof> {
+    let endpoint = Endpoint::from_shared(args.transport.endpoint.clone()).map_err(ioerr)?;
     if endpoint.uri().scheme_str() != Some("https")
         || endpoint.uri().authority().is_none()
         || endpoint
@@ -461,19 +469,19 @@ pub(crate) async fn run_with_clock(
             .uri()
             .path_and_query()
             .is_some_and(|v| v.as_str() != "/")
-        || args[2].is_empty()
+        || args.transport.tls_server_name.is_empty()
     {
         return Err(invalid(
             "explicit HTTPS endpoint and TLS server name required",
         ));
     }
-    let expected_leaf: [u8; 32] = hex(&args[3])?
+    let expected_leaf: [u8; 32] = hex(&args.transport.server_leaf_sha256)?
         .try_into()
         .map_err(|_| invalid("exact server leaf pin required"))?;
     if expected_leaf == [0; 32] {
         return Err(invalid("nonzero exact server leaf pin required"));
     }
-    let ca = read_local(Path::new(&args[4]), TLS_FILE_MAX, false)?;
+    let ca = read_local(Path::new(&args.transport.ca), TLS_FILE_MAX, false)?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&ca) {
         roots.add(cert.map_err(ioerr)?).map_err(ioerr)?;
@@ -484,21 +492,21 @@ pub(crate) async fn run_with_clock(
         Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )?;
     let tls = ClientTlsConfig::new()
-        .domain_name(&args[2])
+        .domain_name(&args.transport.tls_server_name)
         .identity(Identity::from_pem(
-            read_local(Path::new(&args[5]), TLS_FILE_MAX, false)?,
-            read_local(Path::new(&args[6]), TLS_FILE_MAX, true)?,
+            read_local(Path::new(&args.transport.certificate), TLS_FILE_MAX, false)?,
+            read_local(Path::new(&args.transport.key), TLS_FILE_MAX, true)?,
         ));
-    let cluster = hex(&args[7])?;
-    let group = hex(&args[8])?;
-    let scope = hex(&args[9])?;
-    let owner_epoch = parse_positive_u64(&args[10], "positive owner_epoch required")?;
-    let directory_rev = parse_positive_u64(&args[11], "positive directory_rev required")?;
-    let authority_epoch = parse_positive_u64(&args[12], "positive authority_epoch required")?;
-    let cap = parse_timeout(&args[13])?;
+    let cluster = hex(&args.cluster_hex)?;
+    let group = hex(&args.group_hex)?;
+    let scope = hex(&args.scope_id_hex)?;
+    let owner_epoch = args.owner_epoch;
+    let directory_rev = args.directory_revision;
+    let authority_epoch = args.authority_epoch;
+    let cap = args.timeout;
     let end = tokio::time::Instant::now() + cap;
-    let deadline = plus_millis(clock.now()?, cap.as_millis() as i64)
-        .map_err(|_| invalid("invalid readiness deadline"))?;
+    let deadline = crate::clock::add_duration(clock.now()?, cap)
+        .ok_or_else(|| invalid("invalid readiness deadline"))?;
     let expected = wire::ReadRoute {
         cluster_incarnation: cluster,
         group_id: group,

@@ -1,12 +1,12 @@
 //! Dedicated bounded large-page ingress, same actual root mTLS and proposal
 //! owner. No ordinary user endpoints or generic command bytes.
+use crate::error::{root_actor_rejection, root_recovery_reason, root_recovery_unavailable};
 use crate::{
     codec::{invalid, required, route, time, wire_time},
     transport::certificate,
 };
 use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
-    root::actor::RootActorRejection,
     rpc as wire,
     source::bootstrap::command::SourceBootstrapIntent,
     source::bootstrap::import::{
@@ -139,17 +139,8 @@ fn receipt(r: SourceAuthorityReceipt) -> Result<wire::SourceBootstrapMutationRec
         outcome: Some(outcome),
     })
 }
-fn unavailable(reason: i32) -> wire::RootRecoveryUnavailable {
-    wire::RootRecoveryUnavailable { reason }
-}
 fn failed(e: ReadFailure) -> wire::RootRecoveryUnavailable {
-    unavailable(match e {
-        ReadFailure::NoQuorum => 1,
-        ReadFailure::StaleRoute => 2,
-        ReadFailure::PermissionDenied => 3,
-        ReadFailure::DeadlineExceeded => 4,
-        ReadFailure::Unavailable => 8,
-    })
+    root_recovery_unavailable(e)
 }
 pub struct SourceBootstrapService {
     root: Arc<RunningGroup>,
@@ -209,16 +200,14 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
             {
                 TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
                 TypedResponse::RootActorRejected { reason, .. } => {
-                    Ok(R::Unavailable(unavailable(match reason {
-                        RootActorRejection::PermissionDenied => 3,
-                        RootActorRejection::StaleRoute => 2,
-                        RootActorRejection::ClockRegression => 8,
-                        RootActorRejection::Conflict => 5,
-                        RootActorRejection::Capacity => 6,
-                    })))
+                    Ok(R::Unavailable(root_actor_rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(6))),
-                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(7))),
+                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::Capacity,
+                ))),
+                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(
+                    root_recovery_reason(wire::RootRecoveryUnavailableReason::ArchiveUnavailable),
+                )),
                 _ => Err(ReadFailure::Unavailable),
             }
         }
@@ -268,7 +257,9 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
                         applied: Some(crate::codec::wire_log(applied)),
                     }))
                 }
-                SourceBootstrapStatus::Unavailable => Ok(R::Unavailable(unavailable(7))),
+                SourceBootstrapStatus::Unavailable => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::ArchiveUnavailable,
+                ))),
             }
         }
         .await
@@ -297,16 +288,14 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
             {
                 TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
                 TypedResponse::RootActorRejected { reason, .. } => {
-                    Ok(R::Unavailable(unavailable(match reason {
-                        RootActorRejection::PermissionDenied => 3,
-                        RootActorRejection::StaleRoute => 2,
-                        RootActorRejection::ClockRegression => 8,
-                        RootActorRejection::Conflict => 5,
-                        RootActorRejection::Capacity => 6,
-                    })))
+                    Ok(R::Unavailable(root_actor_rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(6))),
-                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(7))),
+                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::Capacity,
+                ))),
+                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(
+                    root_recovery_reason(wire::RootRecoveryUnavailableReason::ArchiveUnavailable),
+                )),
                 _ => Err(ReadFailure::Unavailable),
             }
         }
@@ -358,7 +347,9 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
                         applied: Some(crate::codec::wire_log(applied)),
                     }))
                 }
-                SourceBootstrapStatus::Unavailable => Ok(R::Unavailable(unavailable(7))),
+                SourceBootstrapStatus::Unavailable => Ok(R::Unavailable(root_recovery_reason(
+                    wire::RootRecoveryUnavailableReason::ArchiveUnavailable,
+                ))),
             }
         }
         .await

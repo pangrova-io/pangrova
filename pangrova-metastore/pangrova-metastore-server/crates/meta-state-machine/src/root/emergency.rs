@@ -197,29 +197,83 @@ pub fn read_post_release_authority_cut(
         maintenance_role_expires_at: expires,
     })
 }
-pub(crate) fn stage(
+/// Deterministic emergency decision shared by proposal preflight and apply.
+/// A `None` batch performs the exact same validation with no staged writes.
+enum EmergencyDecision {
+    Rejected(Reject),
+    ArchiveUnavailable,
+    ExactReplay(RootEmergencyReceipt),
+    Applied(RootEmergencyReceipt),
+}
+
+fn stage_compare(
+    batch: &mut Option<&mut AtomicBatch>,
+    family: Family,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> io::Result<()> {
+    if let Some(b) = batch.as_deref_mut() {
+        b.compare(family, key, value).map_err(err)?;
+    }
+    Ok(())
+}
+fn stage_put(
+    batch: &mut Option<&mut AtomicBatch>,
+    family: Family,
+    key: &[u8],
+    value: &[u8],
+) -> io::Result<()> {
+    if let Some(b) = batch.as_deref_mut() {
+        b.put(family, key, value).map_err(err)?;
+    }
+    Ok(())
+}
+fn stage_delete(
+    batch: &mut Option<&mut AtomicBatch>,
+    family: Family,
+    key: &[u8],
+) -> io::Result<()> {
+    if let Some(b) = batch.as_deref_mut() {
+        b.delete(family, key).map_err(err)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_emergency(
     view: &ReadView<'_>,
     g: u64,
     previous: Option<PersistedLogId>,
-    applied: PersistedLogId,
+    proposed_applied: Option<PersistedLogId>,
     command: &RootEmergencyCommand,
-    batch: &mut AtomicBatch,
+    intent: &meta_protocol::root::emergency::RootEmergencyIntent,
+    operation_digest: [u8; 32],
+    authenticated_new_leaf: Option<[u8; 32]>,
     membership_limits: MembershipLimits,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<TypedResponse> {
-    let intent = command.intent().map_err(err)?;
+    mut batch: Option<&mut AtomicBatch>,
+) -> io::Result<EmergencyDecision> {
     let op = &intent.operation_id;
-    let operation_digest = intent.digest().map_err(err)?;
-    let revision = applied.index;
-    let rejected = |reason| TypedResponse::RootActorRejected {
-        operation_id: op.clone(),
-        intent_sha256: operation_digest,
-        applied_revision: revision,
-        reason,
-    };
+    if let Some(leaf) = authenticated_new_leaf {
+        if intent.new_administrator.certificate_sha256 != leaf {
+            return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
+        }
+    }
     let Some(before) = previous else {
-        return Ok(rejected(Reject::StaleRoute));
+        return Ok(EmergencyDecision::Rejected(Reject::StaleRoute));
     };
+    let applied = match proposed_applied {
+        Some(v) => v,
+        None => PersistedLogId {
+            term: before.term,
+            node_id: before.node_id,
+            index: before
+                .index
+                .checked_add(1)
+                .ok_or_else(|| err("emergency prospective applied index overflow"))?,
+        },
+    };
+    let revision = applied.index;
     let prev = before.index;
     let marker_raw = need(view, Family::HardState, ROOT_GENESIS_KEY)?;
     let marker = RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
@@ -228,10 +282,10 @@ pub(crate) fn stage(
         .as_ref()
         .is_none_or(|r| !r.ready_at.at_or_before(before))
     {
-        return Ok(rejected(Reject::PermissionDenied));
+        return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
     }
     if command.verify(&marker, provider).is_err() {
-        return Ok(rejected(Reject::PermissionDenied));
+        return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
     }
     let root_key = directory::scope_key(g, ROOT_DIRECTORY_SCOPE).map_err(err)?;
     let root_raw = need(view, Family::State, &root_key)?;
@@ -241,7 +295,7 @@ pub(crate) fn stage(
         || root.transfer_id.is_some()
         || root.binding().map_err(err)? != intent.route
     {
-        return Ok(rejected(Reject::StaleRoute));
+        return Ok(EmergencyDecision::Rejected(Reject::StaleRoute));
     }
     let route = &intent.route;
     let scope = ROOT_DIRECTORY_SCOPE;
@@ -258,14 +312,14 @@ pub(crate) fn stage(
             .require_current_membership(&membership, before)
             .is_err()
     {
-        return Ok(rejected(Reject::StaleRoute));
+        return Ok(EmergencyDecision::Rejected(Reject::StaleRoute));
     }
     let physical_key = state::route_key(g, scope).map_err(err)?;
     let physical_raw = need(view, Family::State, &physical_key)?;
     let (pr, physical, activation) = state::decode_route(&physical_raw).map_err(err)?;
     prior(pr, prev)?;
     if physical != *route || activation != 1 {
-        return Ok(rejected(Reject::StaleRoute));
+        return Ok(EmergencyDecision::Rejected(Reject::StaleRoute));
     }
     let clock_key = state::clock_key(g, scope).map_err(err)?;
     let clock_raw = need(view, Family::State, &clock_key)?;
@@ -273,17 +327,20 @@ pub(crate) fn stage(
     prior(cr, prev)?;
     let now = command.observed_at;
     if now < floor {
-        return Ok(rejected(Reject::ClockRegression));
+        return Ok(EmergencyDecision::Rejected(Reject::ClockRegression));
     }
-    batch
-        .compare(Family::HardState, ROOT_GENESIS_KEY, Some(&marker_raw))
-        .map_err(err)?;
+    stage_compare(
+        &mut batch,
+        Family::HardState,
+        ROOT_GENESIS_KEY,
+        Some(&marker_raw),
+    )?;
     for (k, v) in [
         (root_key.as_slice(), root_raw.as_slice()),
         (group_key.as_slice(), group_raw.as_slice()),
         (physical_key.as_slice(), physical_raw.as_slice()),
     ] {
-        batch.compare(Family::State, k, Some(v)).map_err(err)?;
+        stage_compare(&mut batch, Family::State, k, Some(v))?;
     }
 
     // Exact shared receipt replay is allowed only with the original signed
@@ -300,7 +357,7 @@ pub(crate) fn stage(
             intent_sha256: operation_digest,
         },
         command.archive_evidence.as_ref(),
-        Some(batch),
+        batch.as_deref_mut(),
     )?;
     let new_key = directory::actor_enrollment_key(g, intent.new_administrator.certificate_sha256)
         .map_err(err)?;
@@ -311,7 +368,7 @@ pub(crate) fn stage(
     match decision {
         AdmissionDecision::ExactReplay(OperationReceipt::RootEmergency(r)) => {
             let Some(raw) = new_raw.as_ref() else {
-                return Ok(rejected(Reject::PermissionDenied));
+                return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
             };
             let (nr, a) = RootActorEnrollment::decode(raw).map_err(err)?;
             prior(nr, prev)?;
@@ -330,38 +387,30 @@ pub(crate) fn stage(
                 || r.anchor.owner_incarnation != a.process_incarnation
                 || r.absolute_deadline != intent.absolute_deadline
             {
-                return Ok(rejected(Reject::PermissionDenied));
+                return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
             }
-            batch
-                .compare(Family::State, &new_key, Some(raw))
-                .map_err(err)?;
-            batch
-                .compare(Family::State, &new_process_key, Some(p))
-                .map_err(err)?;
-            return Ok(TypedResponse::RootEmergency(r));
+            stage_compare(&mut batch, Family::State, &new_key, Some(raw))?;
+            stage_compare(&mut batch, Family::State, &new_process_key, Some(p))?;
+            return Ok(EmergencyDecision::ExactReplay(r));
         }
         AdmissionDecision::ExactReplay(_) => {
             return Err(err("root emergency original receipt kind mismatch"))
         }
-        AdmissionDecision::Conflict => return Ok(rejected(Reject::Conflict)),
+        AdmissionDecision::Conflict => return Ok(EmergencyDecision::Rejected(Reject::Conflict)),
         AdmissionDecision::NotAdmittedUnavailable => {
-            return Ok(TypedResponse::ArchiveUnavailable {
-                operation_id: op.clone(),
-                intent_sha256: operation_digest,
-                applied_revision: revision,
-            })
+            return Ok(EmergencyDecision::ArchiveUnavailable)
         }
         AdmissionDecision::ProvenNewOperation => (),
     }
     if marker.retention_released.is_some() != intent.post_release.is_some() {
-        return Ok(rejected(Reject::PermissionDenied));
+        return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
     }
     if new_raw.is_some() || new_process_raw.is_some() {
-        return Ok(rejected(Reject::Conflict));
+        return Ok(EmergencyDecision::Rejected(Reject::Conflict));
     }
     let old_key = directory::actor_enrollment_key(g, intent.old_certificate).map_err(err)?;
     let Some(old_raw) = view.read(Family::State, &old_key).map_err(err)? else {
-        return Ok(rejected(Reject::PermissionDenied));
+        return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
     };
     let (or, mut old) = RootActorEnrollment::decode(&old_raw).map_err(err)?;
     prior(or, prev)?;
@@ -377,12 +426,12 @@ pub(crate) fn stage(
         .require_old(or, &old, &old_raw, &old_process_raw)
         .is_err()
     {
-        return Ok(rejected(Reject::PermissionDenied));
+        return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
     }
     let role_key = role::role_key(g, scope).map_err(err)?;
     let role_raw = view.read(Family::State, &role_key).map_err(err)?;
     if role_raw.as_deref().map(digest) != intent.old_scope_role_sha256 {
-        return Ok(rejected(Reject::Conflict));
+        return Ok(EmergencyDecision::Rejected(Reject::Conflict));
     }
     // Preserve the original transfer and backup rows byte-for-byte, including
     // any durable provider-admitted UNKNOWN. Exact signatures cannot clear
@@ -407,7 +456,7 @@ pub(crate) fn stage(
     if digest(&transfer_raw) != intent.transfer_sha256
         || digest(&backup_raw) != intent.backup_transfer_sha256
     {
-        return Ok(rejected(Reject::Conflict));
+        return Ok(EmergencyDecision::Rejected(Reject::Conflict));
     }
     let anchor_key = state::authoritative_anchor_key(g, ROOT_RECOVERY_EXECUTION_ID).map_err(err)?;
     let anchor_raw = view.read(Family::State, &anchor_key).map_err(err)?;
@@ -447,7 +496,7 @@ pub(crate) fn stage(
         .map_err(err)?
         .is_some()
     {
-        return Ok(rejected(Reject::Conflict));
+        return Ok(EmergencyDecision::Rejected(Reject::Conflict));
     }
     let token_key = owner::token_key(g).map_err(err)?;
     let token_raw = need(view, Family::State, &token_key)?;
@@ -479,11 +528,11 @@ pub(crate) fn stage(
     };
     let (next_token, issued) = match highwater.issue() {
         Ok(v) => v,
-        Err(_) => return Ok(rejected(Reject::Capacity)),
+        Err(_) => return Ok(EmergencyDecision::Rejected(Reject::Capacity)),
     };
     let next = match intent.next_anchor(&old, current, issued, now) {
         Ok(v) => v,
-        Err(_) => return Ok(rejected(Reject::Conflict)),
+        Err(_) => return Ok(EmergencyDecision::Rejected(Reject::Conflict)),
     };
     old.active = false;
     let old_value = old.encode(revision).map_err(err)?;
@@ -510,7 +559,7 @@ pub(crate) fn stage(
             .checked_add(db.reserved_group_bytes)
             .is_none_or(|n| n > db.max_bytes)
     {
-        return Ok(rejected(Reject::Capacity));
+        return Ok(EmergencyDecision::Rejected(Reject::Capacity));
     }
     let maintenance = if let Some(post) = &intent.post_release {
         if read_post_release_authority_cut(
@@ -521,14 +570,14 @@ pub(crate) fn stage(
             &group,
             &group_raw,
             post.maintenance_role_expires_at,
-            Some(batch),
+            batch.as_deref_mut(),
         )? != *post
             || post.maintenance_role_expires_at > next.anchor.expires_at
         {
-            return Ok(rejected(Reject::Conflict));
+            return Ok(EmergencyDecision::Rejected(Reject::Conflict));
         }
         let Some(raw) = role_raw.as_ref() else {
-            return Ok(rejected(Reject::PermissionDenied));
+            return Ok(EmergencyDecision::Rejected(Reject::PermissionDenied));
         };
         let slots =
             meta_protocol::scope::recovery::slots::RecoveryRoleSlots::decode(raw).map_err(err)?;
@@ -540,7 +589,7 @@ pub(crate) fn stage(
         if old.record.credential_sha256 != intent.old_certificate
             || old.record.actor.fencing_token >= issued
         {
-            return Ok(rejected(Reject::Conflict));
+            return Ok(EmergencyDecision::Rejected(Reject::Conflict));
         }
         let epoch = slots
             .current
@@ -609,84 +658,77 @@ pub(crate) fn stage(
     )
     .map_err(err)?;
     let Some(budget) = budget.admit_encoded_bytes(count).map_err(err)? else {
-        return Ok(rejected(Reject::Capacity));
+        return Ok(EmergencyDecision::Rejected(Reject::Capacity));
     };
-    for (k, v) in [
-        (clock_key.as_slice(), Some(clock_raw.as_slice())),
-        (old_key.as_slice(), Some(old_raw.as_slice())),
-        (old_process_key.as_slice(), Some(old_process_raw.as_slice())),
-        (new_key.as_slice(), None),
-        (new_process_key.as_slice(), None),
-        (role_key.as_slice(), role_raw.as_deref()),
-        (transfer_key.as_slice(), Some(transfer_raw.as_slice())),
-        (backup_key.as_slice(), Some(backup_raw.as_slice())),
-        (anchor_key.as_slice(), anchor_raw.as_deref()),
-        (token_key.as_slice(), Some(token_raw.as_slice())),
-        (db_key.as_slice(), Some(db_raw.as_slice())),
-        (budget_key.as_slice(), Some(budget_raw.as_slice())),
-    ] {
-        batch.compare(Family::State, k, v).map_err(err)?
-    }
-    batch
-        .compare(Family::Auxiliary, &old_index_key, old_index_raw.as_deref())
-        .map_err(err)?;
-    batch
-        .compare(Family::Auxiliary, &new_index_key, None)
-        .map_err(err)?;
-    batch
-        .compare(Family::Auxiliary, &receipt_key, None)
-        .map_err(err)?;
-    if let Some(role) = maintenance {
-        crate::recovery::horizon::invalidate_selected(view, g, before, applied, batch)?;
-        batch.put(Family::State, &role_key, &role).map_err(err)?;
-    }
-    batch
-        .put(Family::State, &old_key, &old_value)
-        .map_err(err)?;
-    batch
-        .put(Family::State, &new_key, &new_value)
-        .map_err(err)?;
-    batch
-        .put(Family::State, &new_process_key, &process_value)
-        .map_err(err)?;
-    batch
-        .put(
+    if batch.is_some() {
+        for (k, v) in [
+            (clock_key.as_slice(), Some(clock_raw.as_slice())),
+            (old_key.as_slice(), Some(old_raw.as_slice())),
+            (old_process_key.as_slice(), Some(old_process_raw.as_slice())),
+            (new_key.as_slice(), None),
+            (new_process_key.as_slice(), None),
+            (role_key.as_slice(), role_raw.as_deref()),
+            (transfer_key.as_slice(), Some(transfer_raw.as_slice())),
+            (backup_key.as_slice(), Some(backup_raw.as_slice())),
+            (anchor_key.as_slice(), anchor_raw.as_deref()),
+            (token_key.as_slice(), Some(token_raw.as_slice())),
+            (db_key.as_slice(), Some(db_raw.as_slice())),
+            (budget_key.as_slice(), Some(budget_raw.as_slice())),
+        ] {
+            stage_compare(&mut batch, Family::State, k, v)?
+        }
+        stage_compare(
+            &mut batch,
+            Family::Auxiliary,
+            &old_index_key,
+            old_index_raw.as_deref(),
+        )?;
+        stage_compare(&mut batch, Family::Auxiliary, &new_index_key, None)?;
+        stage_compare(&mut batch, Family::Auxiliary, &receipt_key, None)?;
+        if let Some(role) = maintenance {
+            if let Some(b) = batch.as_deref_mut() {
+                crate::recovery::horizon::invalidate_selected(view, g, before, applied, b)?;
+            }
+            stage_put(&mut batch, Family::State, &role_key, &role)?;
+        }
+        stage_put(&mut batch, Family::State, &old_key, &old_value)?;
+        stage_put(&mut batch, Family::State, &new_key, &new_value)?;
+        stage_put(&mut batch, Family::State, &new_process_key, &process_value)?;
+        stage_put(
+            &mut batch,
             Family::State,
             &anchor_key,
             &next.encode(revision).map_err(err)?,
-        )
-        .map_err(err)?;
-    batch
-        .put(
+        )?;
+        stage_put(
+            &mut batch,
             Family::State,
             &token_key,
             &next_token.encode(revision).map_err(err)?,
-        )
-        .map_err(err)?;
-    batch
-        .put(Family::State, &db_key, &db.encode(revision).map_err(err)?)
-        .map_err(err)?;
-    batch
-        .put(
+        )?;
+        stage_put(
+            &mut batch,
+            Family::State,
+            &db_key,
+            &db.encode(revision).map_err(err)?,
+        )?;
+        stage_put(
+            &mut batch,
             Family::State,
             &budget_key,
             &budget.encode(revision).map_err(err)?,
-        )
-        .map_err(err)?;
-    batch
-        .put(
+        )?;
+        stage_put(
+            &mut batch,
             Family::State,
             &clock_key,
             &state::encode_clock(now, revision).map_err(err)?,
-        )
-        .map_err(err)?;
-    if old_index_raw.is_some() {
-        batch
-            .delete(Family::Auxiliary, &old_index_key)
-            .map_err(err)?
-    }
-    batch
-        .put(
+        )?;
+        if old_index_raw.is_some() {
+            stage_delete(&mut batch, Family::Auxiliary, &old_index_key)?
+        }
+        stage_put(
+            &mut batch,
             Family::Auxiliary,
             &new_index_key,
             &OwnerIndex {
@@ -695,21 +737,85 @@ pub(crate) fn stage(
             }
             .encode(revision)
             .map_err(err)?,
-        )
-        .map_err(err)?;
-    batch
-        .put(
+        )?;
+        stage_put(
+            &mut batch,
             Family::Auxiliary,
             &receipt_key,
             &receipt
+                .clone()
                 .encode(budget.max_receipt_payload as usize)
                 .map_err(err)?,
-        )
-        .map_err(err)?;
+        )?;
+    }
     let OperationReceipt::RootEmergency(receipt) = receipt else {
         return Err(err("emergency exact receipt construction failed"));
     };
-    Ok(TypedResponse::RootEmergency(receipt))
+    Ok(EmergencyDecision::Applied(receipt))
+}
+
+pub(crate) fn stage(
+    view: &ReadView<'_>,
+    g: u64,
+    previous: Option<PersistedLogId>,
+    applied: PersistedLogId,
+    command: &RootEmergencyCommand,
+    batch: &mut AtomicBatch,
+    capacity: crate::CommittedCapacity,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<TypedResponse> {
+    let revision = applied.index;
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: digest(&command.canonical_body),
+                applied_revision: revision,
+                reason: Reject::Conflict,
+            })
+        }
+    };
+    let operation_digest = match intent.digest() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: digest(&command.canonical_body),
+                applied_revision: revision,
+                reason: Reject::Conflict,
+            })
+        }
+    };
+    let decision = decide_emergency(
+        view,
+        g,
+        previous,
+        Some(applied),
+        command,
+        &intent,
+        operation_digest,
+        None,
+        capacity.membership,
+        provider,
+        Some(batch),
+    )?;
+    Ok(match decision {
+        EmergencyDecision::Rejected(reason) => TypedResponse::RootActorRejected {
+            operation_id: intent.operation_id.clone(),
+            intent_sha256: operation_digest,
+            applied_revision: revision,
+            reason,
+        },
+        EmergencyDecision::ArchiveUnavailable => TypedResponse::ArchiveUnavailable {
+            operation_id: intent.operation_id.clone(),
+            intent_sha256: operation_digest,
+            applied_revision: revision,
+        },
+        EmergencyDecision::ExactReplay(receipt) | EmergencyDecision::Applied(receipt) => {
+            TypedResponse::RootEmergency(receipt)
+        }
+    })
 }
 
 /// Selected original signed recovery admission. ReadyForProposal is not a
@@ -722,275 +828,43 @@ pub enum EmergencyPreflight {
     Rejected(Reject),
     ArchiveUnavailable,
 }
-/// Read-only, selected current cut. No fake future applied index or write
-/// batch, and no external provider I/O under the selected state guard.
+/// Read-only, selected current cut. ReadyForProposal is not a successful
+/// mutation or authority grant; the sole shared deterministic decision
+/// revalidates the exact same signed/selected facts and capacity for apply.
 pub fn prepare_current_emergency(
     view: &ReadView<'_>,
     g: u64,
     before: PersistedLogId,
     command: &RootEmergencyCommand,
     authenticated_new_leaf: [u8; 32],
-    membership_limits: MembershipLimits,
+    _membership_limits: MembershipLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<EmergencyPreflight> {
-    use EmergencyPreflight::*;
-    let intent = command.intent().map_err(err)?;
-    let op = &intent.operation_id;
-    let scope = ROOT_DIRECTORY_SCOPE;
-    let route = &intent.route;
-    let prev = before.index;
-    if intent.new_administrator.certificate_sha256 != authenticated_new_leaf {
-        return Ok(Rejected(Reject::PermissionDenied));
-    }
-    let marker = RootGenesisCommitment::decode(&need(view, Family::HardState, ROOT_GENESIS_KEY)?)
-        .map_err(err)?;
-    if marker
-        .ready
-        .as_ref()
-        .is_none_or(|r| !r.ready_at.at_or_before(before))
-        || command.verify(&marker, provider).is_err()
-    {
-        return Ok(Rejected(Reject::PermissionDenied));
-    }
-    let root_key = directory::scope_key(g, scope).map_err(err)?;
-    let root_raw = need(view, Family::State, &root_key)?;
-    let root = ScopeRoute::decode(&root_raw).map_err(err)?;
-    prior(root.directory_revision, prev)?;
-    if root.state != RouteState::Active
-        || root.transfer_id.is_some()
-        || root.binding().map_err(err)? != *route
-    {
-        return Ok(Rejected(Reject::StaleRoute));
-    }
-    let group_key = directory::group_key(g, &route.group_id).map_err(err)?;
-    let group_raw = need(view, Family::State, &group_key)?;
-    let (gr, group) = GroupDescriptor::decode(&group_raw).map_err(err)?;
-    prior(gr, prev)?;
-    let membership = PersistedStoredMembership::decode(
-        &need(view, Family::HardState, state::APPLIED_MEMBERSHIP_KEY)?,
-        membership_limits,
-    )
-    .map_err(err)?;
-    if group.cluster_incarnation != route.cluster_incarnation
-        || group.group_id != route.group_id
-        || group
-            .require_current_membership(&membership, before)
-            .is_err()
-    {
-        return Ok(Rejected(Reject::StaleRoute));
-    }
-    let pk = state::route_key(g, scope).map_err(err)?;
-    let (pr, physical, activation) =
-        state::decode_route(&need(view, Family::State, &pk)?).map_err(err)?;
-    prior(pr, prev)?;
-    if physical != *route || activation != 1 {
-        return Ok(Rejected(Reject::StaleRoute));
-    }
-    let ck = state::clock_key(g, scope).map_err(err)?;
-    let (cr, floor) = state::decode_clock(&need(view, Family::State, &ck)?).map_err(err)?;
-    prior(cr, prev)?;
-    let now = command.observed_at;
-    if now < floor {
-        return Ok(Rejected(Reject::ClockRegression));
-    }
-    let decision = crate::archive::admission::decide_selected(
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => return Ok(EmergencyPreflight::Rejected(Reject::Conflict)),
+    };
+    let operation_digest = match intent.digest() {
+        Ok(v) => v,
+        Err(_) => return Ok(EmergencyPreflight::Rejected(Reject::Conflict)),
+    };
+    let decision = decide_emergency(
         view,
         g,
-        prev,
-        crate::archive::admission::OperationIdentity {
-            scope,
-            operation: op,
-            kind: ReceiptKind::RootEmergency,
-            intent_sha256: intent.digest().map_err(err)?,
-        },
-        command.archive_evidence.as_ref(),
+        Some(before),
+        None,
+        command,
+        &intent,
+        operation_digest,
+        Some(authenticated_new_leaf),
+        crate::PROTOCOL_MEMBERSHIP_LIMITS,
+        provider,
         None,
     )?;
-    let new_key = directory::actor_enrollment_key(g, intent.new_administrator.certificate_sha256)
-        .map_err(err)?;
-    let new_raw = view.read(Family::State, &new_key).map_err(err)?;
-    let new_process = RootActorProcess::for_actor(&intent.new_administrator).map_err(err)?;
-    let new_process_key = new_process.key(g).map_err(err)?;
-    let new_process_raw = view.read(Family::State, &new_process_key).map_err(err)?;
-    match decision {
-        AdmissionDecision::ExactReplay(OperationReceipt::RootEmergency(r)) => {
-            let Some(raw) = new_raw.as_ref() else {
-                return Ok(Rejected(Reject::PermissionDenied));
-            };
-            let (nr, a) = RootActorEnrollment::decode(raw).map_err(err)?;
-            prior(nr, prev)?;
-            let Some(raw) = new_process_raw.as_ref() else {
-                return Err(err("emergency replay missing permanent new process"));
-            };
-            let (pr, index) = RootActorProcess::decode(raw).map_err(err)?;
-            prior(pr, prev)?;
-            if a != intent.new_administrator
-                || index != new_process
-                || nr != r.applied_revision
-                || r.previous_certificate != intent.old_certificate
-                || r.new_certificate != a.certificate_sha256
-                || r.previous_enrollment_revision != intent.old_enrollment_revision
-                || r.anchor.owner_id != a.logical_id
-                || r.anchor.owner_incarnation != a.process_incarnation
-                || r.absolute_deadline != intent.absolute_deadline
-            {
-                return Ok(Rejected(Reject::PermissionDenied));
-            }
-            return Ok(ExactReplay(r));
-        }
-        AdmissionDecision::ExactReplay(_) => {
-            return Err(err("root emergency original receipt kind mismatch"))
-        }
-        AdmissionDecision::Conflict => return Ok(Rejected(Reject::Conflict)),
-        AdmissionDecision::NotAdmittedUnavailable => return Ok(ArchiveUnavailable),
-        AdmissionDecision::ProvenNewOperation => (),
-    }
-    if marker.retention_released.is_some() != intent.post_release.is_some() {
-        return Ok(Rejected(Reject::PermissionDenied));
-    }
-    if new_raw.is_some() || new_process_raw.is_some() {
-        return Ok(Rejected(Reject::Conflict));
-    }
-    let old_key = directory::actor_enrollment_key(g, intent.old_certificate).map_err(err)?;
-    let Some(old_raw) = view.read(Family::State, &old_key).map_err(err)? else {
-        return Ok(Rejected(Reject::PermissionDenied));
-    };
-    let (or, old) = RootActorEnrollment::decode(&old_raw).map_err(err)?;
-    prior(or, prev)?;
-    let old_process = RootActorProcess::for_actor(&old).map_err(err)?;
-    let pk = old_process.key(g).map_err(err)?;
-    let process_raw = need(view, Family::State, &pk)?;
-    let (pr, index) = RootActorProcess::decode(&process_raw).map_err(err)?;
-    prior(pr, prev)?;
-    if index != old_process {
-        return Err(err("old root administrator permanent process mismatch"));
-    }
-    if intent
-        .require_old(or, &old, &old_raw, &process_raw)
-        .is_err()
-    {
-        return Ok(Rejected(Reject::PermissionDenied));
-    }
-    let rk = role::role_key(g, scope).map_err(err)?;
-    let role_raw = view.read(Family::State, &rk).map_err(err)?;
-    if role_raw.as_deref().map(digest) != intent.old_scope_role_sha256 {
-        return Ok(Rejected(Reject::Conflict));
-    }
-    let pk = state::archive_retention_key(g, scope).map_err(err)?;
-    let (pr, policy) =
-        ArchiveRetentionPolicy::decode(&need(view, Family::State, &pk)?).map_err(err)?;
-    prior(pr, prev)?;
-    if policy.scope_id != scope {
-        return Err(err("root emergency policy mismatch"));
-    }
-    let tk = state::archive_transfer_key(g, scope).map_err(err)?;
-    let tr = need(view, Family::State, &tk)?;
-    let (trv, transfer) =
-        ArchiveTransferState::decode(&tr, policy.max_object_bytes).map_err(err)?;
-    prior(trv, prev)?;
-    let bk = root_backup_key(g).map_err(err)?;
-    let br = need(view, Family::State, &bk)?;
-    let (brev, backup) = RootBackupTransfer::decode(&br).map_err(err)?;
-    backup.require_applied(brev, before).map_err(err)?;
-    backup.require_owner(&transfer).map_err(err)?;
-    if digest(&tr) != intent.transfer_sha256 || digest(&br) != intent.backup_transfer_sha256 {
-        return Ok(Rejected(Reject::Conflict));
-    }
-    let ak = state::authoritative_anchor_key(g, ROOT_RECOVERY_EXECUTION_ID).map_err(err)?;
-    let anchor_raw = view.read(Family::State, &ak).map_err(err)?;
-    let anchor = anchor_raw
-        .as_ref()
-        .map(|raw| {
-            let (ar, a) = AnchorState::decode(raw).map_err(err)?;
-            prior(ar, prev)?;
-            Ok::<_, io::Error>((ar, a))
-        })
-        .transpose()?;
-    let ik = state::authoritative_owner_index_key(
-        g,
-        &old.logical_id,
-        &old.process_incarnation,
-        ROOT_RECOVERY_EXECUTION_ID,
-    )
-    .map_err(err)?;
-    let ir = view.read(Family::Auxiliary, &ik).map_err(err)?;
-    let index = ir
-        .as_ref()
-        .map(|r| {
-            let (rev, v) = OwnerIndex::decode(r).map_err(err)?;
-            prior(rev, prev)?;
-            Ok::<_, io::Error>((rev, v))
-        })
-        .transpose()?;
-    let nik = state::authoritative_owner_index_key(
-        g,
-        &intent.new_administrator.logical_id,
-        &intent.new_administrator.process_incarnation,
-        ROOT_RECOVERY_EXECUTION_ID,
-    )
-    .map_err(err)?;
-    if view.read(Family::Auxiliary, &nik).map_err(err)?.is_some() {
-        return Ok(Rejected(Reject::Conflict));
-    }
-    let tk = owner::token_key(g).map_err(err)?;
-    let (tr, highwater) =
-        ExecutionTokenHighwater::decode(&need(view, Family::State, &tk)?).map_err(err)?;
-    prior(tr, prev)?;
-    if let Some((_, a)) = &anchor {
-        highwater
-            .require_issued(a.anchor.fencing_token)
-            .map_err(err)?;
-    }
-    let current = match (anchor.as_ref(), anchor_raw.as_deref(), index, ir.as_deref()) {
-        (None, None, None, None) => None,
-        (Some((ar, a)), Some(raw), Some((rr, index)), Some(ir)) => {
-            if *ar != rr {
-                return Err(err(
-                    "root emergency original anchor/index outer revision mismatch",
-                ));
-            }
-            Some((a, raw, index, ir))
-        }
-        _ => return Err(err("root emergency original anchor/index closure mismatch")),
-    };
-    let (_, issued) = match highwater.issue() {
-        Ok(v) => v,
-        Err(_) => return Ok(Rejected(Reject::Capacity)),
-    };
-    let next = match intent.next_anchor(&old, current, issued, now) {
-        Ok(v) => v,
-        Err(_) => return Ok(Rejected(Reject::Conflict)),
-    };
-    if let Some(post) = &intent.post_release {
-        if read_post_release_authority_cut(
-            view,
-            g,
-            before,
-            route,
-            &group,
-            &group_raw,
-            post.maintenance_role_expires_at,
-            None,
-        )? != *post
-            || post.maintenance_role_expires_at > next.anchor.expires_at
-        {
-            return Ok(Rejected(Reject::Conflict));
-        }
-        let Some(raw) = role_raw.as_ref() else {
-            return Ok(Rejected(Reject::PermissionDenied));
-        };
-        let slots =
-            meta_protocol::scope::recovery::slots::RecoveryRoleSlots::decode(raw).map_err(err)?;
-        let old = slots
-            .ordinary
-            .as_ref()
-            .or(slots.current.as_ref())
-            .ok_or_else(|| err("emergency original root role absent"))?;
-        if old.record.credential_sha256 != intent.old_certificate
-            || old.record.actor.fencing_token >= issued
-        {
-            return Ok(Rejected(Reject::Conflict));
-        }
-    }
-    Ok(ReadyForProposal)
+    Ok(match decision {
+        EmergencyDecision::Rejected(reason) => EmergencyPreflight::Rejected(reason),
+        EmergencyDecision::ArchiveUnavailable => EmergencyPreflight::ArchiveUnavailable,
+        EmergencyDecision::ExactReplay(receipt) => EmergencyPreflight::ExactReplay(receipt),
+        EmergencyDecision::Applied(_) => EmergencyPreflight::ReadyForProposal,
+    })
 }

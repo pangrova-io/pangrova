@@ -1,5 +1,6 @@
 //! Original root-only backup attempt, staged by the one existing ArchiveControl
 //! and selected ApplyCore. No provider I/O, alternate commit or raw setter.
+use crate::CommittedCapacity;
 use meta_common::digest::sha256 as sha;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedResponse},
@@ -15,7 +16,6 @@ use meta_protocol::{
     root::genesis::{self, RootGenesisBody, RootGenesisCommitment, RootGenesisHistory},
     snapshot::grant,
     snapshot::role::{RootAdminFacts, SnapshotArchiveAdminRole},
-    snapshot::SnapshotLimits,
     state::{self, AnchorState},
     storage::PersistedLogId,
 };
@@ -56,7 +56,7 @@ pub(crate) fn stage(
     clock_key: &[u8],
     anchor_raw: Option<(&Vec<u8>, &Vec<u8>)>,
     batch: &mut AtomicBatch,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
     max_archive_object: u64,
 ) -> io::Result<TypedResponse> {
     use ArchiveControlRejection::*;
@@ -137,7 +137,7 @@ pub(crate) fn stage(
                 manifest,
                 *content_sha256,
                 *required_through,
-                snapshot,
+                snapshot.protocol_snapshot_limits(),
                 &route.cluster_incarnation,
                 &route.group_id,
             )
@@ -309,7 +309,7 @@ pub(crate) fn stage(
                 manifest,
                 *content_sha256,
                 *required_through,
-                snapshot,
+                snapshot.protocol_snapshot_limits(),
                 &route.cluster_incarnation,
                 &route.group_id,
             ) {
@@ -621,7 +621,7 @@ pub(crate) fn stage(
                 manifest,
                 proof.clone(),
                 applied,
-                snapshot,
+                snapshot.protocol_snapshot_limits(),
                 &route.group_id,
                 max_archive_object,
             ) {

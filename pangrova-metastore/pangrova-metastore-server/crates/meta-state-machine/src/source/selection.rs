@@ -23,6 +23,27 @@ impl<'a, 'b> Selected<'a, 'b> {
         }
     }
 
+    pub(super) fn at_prior_committed(
+        view: &'a ReadView<'b>,
+        generation: u64,
+        prior: meta_protocol::storage::PersistedLogId,
+        membership: meta_protocol::storage::PersistedStoredMembership,
+        capacity: crate::CommittedCapacity,
+    ) -> Self {
+        Self {
+            view,
+            generation,
+            previous: prior.index,
+            raw: BTreeMap::new(),
+            bytes: 0,
+            max_records: capacity.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+            max_bytes: capacity.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+            exhausted: false,
+            membership,
+            applied: prior,
+        }
+    }
+
     pub(super) fn get(&mut self, key: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
         self.get_family(Family::State, key)
     }

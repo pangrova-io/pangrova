@@ -440,13 +440,16 @@ impl SnapshotOwner {
                         && !matches!(&rec.value,RelativeValue::Worker(worker) if !matches!(&worker.value,WorkerRelativeValue::Budget(_))){
                         future_records=future_records.checked_add(1).ok_or_else(||err("snapshot future record count overflow"))?;
                         let value_bound=match &rec.value{
-                            RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root::directory::DirectoryRelativeValue::GenesisHistory(_))=>match &row.value{meta_protocol::root::directory::DirectoryRelativeValue::GenesisHistory(history)=>history.max_encoded_bytes().map_err(ioerr)?,_=>unreachable!()},
+                            RelativeValue::Directory(directory) => match &directory.value {
+                                meta_protocol::root::directory::DirectoryRelativeValue::GenesisHistory(history) => history.max_encoded_bytes().map_err(ioerr)?,
+                                meta_protocol::root::directory::DirectoryRelativeValue::GroupRecoveryFloor(_) => meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?,
+                                _ => row.value.len(),
+                            },
                             RelativeValue::QueryJournal(_)=>max_encoded_envelope_bytes(meta_protocol::journal::provider::MAX_JOURNAL_PROVIDER_POLICY_BYTES).map_err(ioerr)?,
                             RelativeValue::ArchiveRoot(_)=>max_encoded_envelope_bytes(meta_protocol::object::MAX_ROOT_REF_BYTES+256).map_err(ioerr)?,
                             RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
                             RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
                             RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(if self.limits.supported_features&meta_protocol::root::directory::FEATURE_ROOT_DIRECTORY!=0{meta_protocol::receipt::archive::safety::MAX_BARRIER_BYTES}else{32*1024}).map_err(ioerr)?,
-                            RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root::directory::DirectoryRelativeValue::GroupRecoveryFloor(_))=>meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::RootBackup(_)=>meta_protocol::receipt::archive::backup::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Watermark(_))=>max_encoded_envelope_bytes(128).map_err(ioerr)?,
                             _=>row.value.len(),

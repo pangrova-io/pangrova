@@ -2,6 +2,7 @@
 //! owner; network role authority is supplied by the committed directory.
 pub mod authority;
 pub mod bootstrap;
+pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod observability;

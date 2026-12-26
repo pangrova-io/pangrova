@@ -2,7 +2,8 @@
 //! Each planner chooses the admission point only after its current authority
 //! checks. A replay can return the original receipt, never another state delta.
 use super::*;
-use meta_protocol::{snapshot::SnapshotLimits, storage::PersistedLogId};
+use crate::CommittedCapacity;
+use meta_protocol::storage::PersistedLogId;
 
 mod catalog_mutation;
 mod file_registry;
@@ -30,7 +31,7 @@ pub(super) struct Transition<'a> {
     pub(super) config: &'a ConfigQualification,
     pub(super) provider: &'a rustls::crypto::CryptoProvider,
     pub(super) batch: &'a mut AtomicBatch,
-    pub(super) snapshot_limits: SnapshotLimits,
+    pub(super) snapshot_limits: CommittedCapacity,
     pub(super) format_domain: SourceDomainBudget,
     pub(super) native_reserve: Option<(u64, u64)>,
     pub(super) catalog_watch: Option<(String, String, u64, [u8; 32])>,
@@ -100,17 +101,10 @@ impl Transition<'_> {
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
-            SourceIntent::ManagedFormat(i) => self.managed_format(selected, i),
-            SourceIntent::QualifyCatalogConfig(_) => Err(PlanError::Denied),
-            SourceIntent::QualifyNativeProofPolicy(i) => {
-                let _signature_only = proof_policy::verify_signature_cut(
-                    selected,
-                    i,
-                    &self.cmd.route,
-                    self.cmd.observed_at,
-                    self.provider,
-                )?;
-                Err(PlanError::Denied)
+            SourceIntent::ManagedFormat(_)
+            | SourceIntent::QualifyCatalogConfig(_)
+            | SourceIntent::QualifyNativeProofPolicy(_) => {
+                Err(PlanError::Rejected(SourceAuthorityRejection::Unsupported))
             }
             SourceIntent::Qualify(i) => self.qualify(selected, i),
             SourceIntent::Catalog(i) => self.catalog(selected, i),

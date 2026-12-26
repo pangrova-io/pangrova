@@ -11,7 +11,7 @@ use meta_protocol::{
     },
     root::directory::ROOT_DIRECTORY_SCOPE,
     state::{self, AnchorState, OperationReceipt, OwnerIndex, ReceiptBudget},
-    storage::{MembershipLimits, PersistedLogId},
+    storage::PersistedLogId,
 };
 use meta_storage::{AtomicBatch, Family, ReadView};
 use std::io;
@@ -22,12 +22,23 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     command: &RootRecoveryAnchorCommand,
     batch: &mut AtomicBatch,
-    membership_limits: MembershipLimits,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
-    let intent = command.intent().map_err(err)?;
+    let membership_limits = capacity.membership;
+    let revision = applied.index;
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: command.intent_sha256,
+                applied_revision: revision,
+                reason: Reject::Conflict,
+            })
+        }
+    };
     let op = &intent.operation_id;
     let digest = command.intent_sha256;
-    let revision = applied.index;
     let reject = |reason| TypedResponse::RootActorRejected {
         operation_id: op.clone(),
         intent_sha256: digest,

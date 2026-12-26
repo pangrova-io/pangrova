@@ -1,5 +1,6 @@
 //! Sole deterministic pending-scope activation. No ordinary route changes
 //! or physical retention movement before exact all-voter recoverable proof.
+use crate::CommittedCapacity;
 pub(crate) mod roster;
 pub use roster::{
     read_current_floor_roster, read_group_recovery_roster, SelectedFloorRoster,
@@ -23,7 +24,6 @@ use meta_protocol::{
     scope::recovery::release::{
         scope_recovery_qualified_key, ScopeRecoveryQualified, ScopeRecoveryReleaseCommand,
     },
-    snapshot::SnapshotLimits,
     state,
     storage::{PersistedLogId, PersistedStoredMembership},
 };
@@ -37,7 +37,7 @@ pub(crate) fn stage(
     previous: Option<PersistedLogId>,
     membership: &PersistedStoredMembership,
     batch: &mut AtomicBatch,
-    limits: SnapshotLimits,
+    limits: CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
     let rejected = |reason| TypedResponse::RootRetentionRejected {
@@ -47,8 +47,14 @@ pub(crate) fn stage(
     let Some(previous) = previous else {
         return Ok(rejected(Reject::NotReady));
     };
-    let proof = command.proof().map_err(err)?;
-    let digest = proof.digest().map_err(err)?;
+    let proof = match command.proof() {
+        Ok(v) => v,
+        Err(_) => return Ok(rejected(Reject::StaleProof)),
+    };
+    let digest = match proof.digest() {
+        Ok(v) => v,
+        Err(_) => return Ok(rejected(Reject::StaleProof)),
+    };
     let now = command.observed_at;
     let marker_raw = need(view, Family::HardState, ROOT_GENESIS_KEY)?;
     let marker = RootGenesisCommitment::decode(&marker_raw).map_err(err)?;

@@ -6,6 +6,7 @@ use crate::replica::{
     read::deadline::ReadDeadline,
     read::{with_verified_view, ReadFailure, TrustedReadClock},
     root::control::{select_root_actor, CurrentRootActor, RootActorSelection},
+    source::authority::root_actor_cut,
 };
 use crate::ActualRaft;
 use meta_protocol::{
@@ -173,11 +174,19 @@ pub(crate) enum SourceBootstrapPrepared {
         proof: Option<ArchiveAdmissionEvidence>,
     },
     Known(SourceAuthorityReceipt),
-    Cold(SourceBootstrapIntent),
+    Cold {
+        intent: SourceBootstrapIntent,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
 }
 pub(crate) enum SourceBootstrapResolved {
     Status(SourceBootstrapStatus),
-    Cold(SourceBootstrapIntent),
+    Cold {
+        intent: SourceBootstrapIntent,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
 }
 /// Resolve exact selected hot/archived bootstrap operation admission. Missing
 /// or unverifiable proof for a nonempty archive is explicit unavailable, never
@@ -227,7 +236,7 @@ pub(crate) async fn prepare(
             deadline,
             clock,
             move |inner, view, selected, cluster, group, applied, observed| {
-                let (actor, root, limits, _) = match select_pending_domain(
+                let (actor, root, limits, activation_version) = match select_pending_domain(
                     inner,
                     view,
                     selected,
@@ -246,6 +255,7 @@ pub(crate) async fn prepare(
                     Ok(v) => v,
                     Err(e) => return Ok(Err(e)),
                 };
+                let cold_actor = root_actor_cut(&actor, intent.target_route.clone());
                 let g = selected.generation;
                 let op = intent.operation_id().map_err(err)?;
                 let digest = intent.digest().map_err(err)?;
@@ -286,7 +296,11 @@ pub(crate) async fn prepare(
                     archive_evidence.as_ref(),
                 )?;
                 if root.count != 0 && archive_evidence.is_none() {
-                    return Ok(Ok(SourceBootstrapPrepared::Cold(intent.clone())));
+                    return Ok(Ok(SourceBootstrapPrepared::Cold {
+                        intent: intent.clone(),
+                        actor: cold_actor,
+                        activation_version,
+                    }));
                 }
                 match decision {
                     AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r)) => {
@@ -411,7 +425,7 @@ pub(crate) async fn resolve(
         deadline,
         clock,
         move |inner, view, selected, cluster, group, applied, observed| {
-            let (_, root, limits, _) = match select_pending_domain(
+            let (actor, root, limits, activation_version) = match select_pending_domain(
                 inner,
                 view,
                 selected,
@@ -430,6 +444,7 @@ pub(crate) async fn resolve(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let cold_actor = root_actor_cut(&actor, intent.target_route.clone());
             let operation = intent.operation_id().map_err(err)?;
             let digest = intent.digest().map_err(err)?;
             let key = state::receipt_key(
@@ -471,7 +486,11 @@ pub(crate) async fn resolve(
                 )));
             }
             if archive_evidence.is_none() {
-                return Ok(Ok(SourceBootstrapResolved::Cold(intent)));
+                return Ok(Ok(SourceBootstrapResolved::Cold {
+                    intent,
+                    actor: cold_actor,
+                    activation_version,
+                }));
             }
             let (decision, _) = archive_admission(
                 view,
@@ -568,11 +587,19 @@ fn qualifier_receipt_matches(r: &SourceAuthorityReceipt, cmd: &SourceAuthorityCo
 pub(crate) enum CatalogConfigPrepared {
     Known(SourceAuthorityReceipt),
     New(SourceAuthorityCommand),
-    Cold(CatalogConfigQualificationOriginal),
+    Cold {
+        original: CatalogConfigQualificationOriginal,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
 }
 pub(crate) enum CatalogConfigResolved {
     Status(SourceBootstrapStatus),
-    Cold(CatalogConfigQualificationOriginal),
+    Cold {
+        original: CatalogConfigQualificationOriginal,
+        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
+        activation_version: u64,
+    },
 }
 pub(crate) async fn prepare_qualification(
     root: &ActualRaft,
@@ -607,6 +634,7 @@ pub(crate) async fn prepare_qualification(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let cold_actor = root_actor_cut(&actor, original.route.clone());
             let mut cmd = match accepted_qualification(&original, actor, activation, observed, None)
             {
                 Ok(v) => v,
@@ -646,7 +674,11 @@ pub(crate) async fn prepare_qualification(
                 original.archive_evidence.as_ref(),
             )?;
             if archive.count != 0 && original.archive_evidence.is_none() {
-                return Ok(Ok(CatalogConfigPrepared::Cold(original.clone())));
+                return Ok(Ok(CatalogConfigPrepared::Cold {
+                    original: original.clone(),
+                    actor: cold_actor,
+                    activation_version: activation,
+                }));
             }
             match decision {
                 AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r)) => {
@@ -723,6 +755,7 @@ pub(crate) async fn resolve_qualification(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let cold_actor = root_actor_cut(&actor, original.route.clone());
             let cmd = match accepted_qualification(&original, actor, activation, observed, None) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
@@ -761,7 +794,11 @@ pub(crate) async fn resolve_qualification(
                 )));
             }
             if original.archive_evidence.is_none() {
-                return Ok(Ok(CatalogConfigResolved::Cold(original)));
+                return Ok(Ok(CatalogConfigResolved::Cold {
+                    original,
+                    actor: cold_actor,
+                    activation_version: activation,
+                }));
             }
             let (decision, _) = archive_admission(
                 view,

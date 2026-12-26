@@ -225,6 +225,7 @@ pub(crate) struct PreparedExecution {
     pub activation: u64,
     pub evidence: Option<ArchiveAdmissionEvidence>,
     pub publication: ReadPublication,
+    pub cold_actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
 }
 
 pub(crate) async fn prepare(
@@ -295,6 +296,7 @@ pub(crate) async fn prepare(
         activation: cut.value.0,
         evidence: cut.value.1,
         publication,
+        cold_actor: cold_execution_facts(&after).map_err(|_| ReadFailure::PermissionDenied)?,
     })
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

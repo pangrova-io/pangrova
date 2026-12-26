@@ -6,7 +6,6 @@ use super::{
     Plan,
 };
 use crate::preimage::err;
-use crate::ApplyLimits;
 use meta_protocol::{
     state::AnchorState,
     task::window::{
@@ -50,7 +49,7 @@ pub(super) fn plan_action(
     command: &TaskWindowCommand,
     intent: &TaskWindowIntent,
     anchor: &AnchorState,
-    limits: ApplyLimits,
+    capacity: crate::CommittedCapacity,
 ) -> Plan<Prepared> {
     let identity = &intent.identity;
     let owner_fence = intent.action.owner_fence();
@@ -82,8 +81,8 @@ pub(super) fn plan_action(
         g,
         identity,
         previous,
-        limits.scan_records,
-        limits.scan_bytes,
+        capacity.page_records(),
+        capacity.page_bytes(),
         update_slot,
     )?;
     match &intent.action {

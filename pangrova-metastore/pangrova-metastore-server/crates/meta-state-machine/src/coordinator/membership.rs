@@ -104,11 +104,22 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     cmd: &CoordinatorMembershipCommand,
     batch: &mut AtomicBatch,
-    membership_limits: meta_protocol::storage::MembershipLimits,
-    scan_bytes: usize,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
-    let intent = cmd.intent().map_err(err)?;
+    let membership_limits = capacity.membership;
+    let scan_bytes = capacity.page_bytes();
     let revision = applied.index;
+    let intent = match cmd.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::CoordinatorMembershipRejected {
+                operation_id: Vec::new(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: revision,
+                reason: Reject::Conflict,
+            })
+        }
+    };
     let op = &intent.operation_id;
     let digest = cmd.intent_sha256;
     let reject = |reason| TypedResponse::CoordinatorMembershipRejected {

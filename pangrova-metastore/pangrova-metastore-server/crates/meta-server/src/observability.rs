@@ -61,10 +61,20 @@ impl Diagnostics {
     fn report_held(&self, operation: &str, error: &io::Error, previous: &mut Option<&'static str>) {
         let class = error_class(error);
         if *previous != Some(class) {
+            let legacy = format!("{operation} held: {class}");
+            let record = json!({
+                "event": "operation_held",
+                "component": "meta-server",
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "operation": operation,
+                "error_class": class,
+                "message": legacy,
+            });
             // Each task already checks for progress on its own schedule.
             // A full queue must not silence every later tick of this failure.
             *previous = self
-                .enqueue(Output::Event(format!("{operation} held: {class}")))
+                .enqueue(Output::Event(record.to_string()))
                 .then_some(class);
         }
     }
@@ -141,6 +151,43 @@ pub fn diagnostic(line: String) {
     if let Some(output) = DIAGNOSTICS.get() {
         output.enqueue(Output::Event(line));
     }
+}
+
+/// Terminal process error record. Keeps the legacy `Error:` marker inside the
+/// JSON message while making every stderr record structured.
+fn process_failed_record(error: &io::Error) -> Value {
+    let message = format!("Error: {error:?}");
+    json!({
+        "event": "process_failed",
+        "component": "meta-server",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "error_class": error_class(error),
+        "message": message,
+    })
+}
+
+pub fn process_failed(error: &io::Error) {
+    diagnostic(process_failed_record(error).to_string());
+}
+
+fn release_committed_record(applied_index: u64) -> Value {
+    let message = format!("root recovery release committed at {applied_index}");
+    json!({
+        "event": "root_recovery_release_committed",
+        "component": "meta-server",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "result": "ok",
+        "applied_index": applied_index,
+        "message": message,
+    })
+}
+
+/// Root recovery release marker consumed by the Java live-server fixture. The
+/// JSON record preserves the legacy phrase in `message` for compatibility.
+pub fn release_committed(applied_index: u64) {
+    diagnostic(release_committed_record(applied_index).to_string());
 }
 
 pub(crate) fn report_held(operation: &str, error: &io::Error, previous: &mut Option<&'static str>) {
@@ -264,7 +311,8 @@ pub(crate) fn report_metrics(
 
 pub fn error_class(error: &io::Error) -> &'static str {
     match error.kind() {
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_input",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::InvalidData => "invalid_argument",
         io::ErrorKind::PermissionDenied => "permission_denied",
         io::ErrorKind::TimedOut => "deadline_exceeded",
         io::ErrorKind::WouldBlock => "unavailable",
@@ -274,28 +322,53 @@ pub fn error_class(error: &io::Error) -> &'static str {
     }
 }
 
-/// RocksDB and typed storage owners report OS allocation/denial failures as
-/// generic `io::Error::other` messages. Keep their real operator-visible
-/// classification instead of collapsing genuine ENOSPC/quota/read-only
-/// conditions into `runtime_error`.
+/// Typed OS errno classification for allocation/denial failures. Values are
+/// shared across Linux and macOS except EDQUOT.
+#[cfg(target_os = "macos")]
+const EDQUOT: i32 = 69;
+#[cfg(not(target_os = "macos"))]
+const EDQUOT: i32 = 122;
+const ENOSPC: i32 = 28;
+const EFBIG: i32 = 27;
+const EROFS: i32 = 30;
+const EACCES: i32 = 13;
+const EPERM: i32 = 1;
+
 fn storage_os_error_class(error: &io::Error) -> &'static str {
-    let message = error.to_string();
-    if message.contains("No space left on device")
-        || message.contains("Disk quota exceeded")
-        || message.contains("Quota exceeded")
-        || message.contains("File too large")
-        || message.contains("Disk is full")
-        || message.contains("disk is full")
-        || message.contains("snapshot artifact quota exhausted")
-        || message.contains("capacity exhausted")
-    {
-        return "capacity_exhausted";
+    if let Some(code) = error.raw_os_error() {
+        return match code {
+            ENOSPC | EFBIG | EDQUOT => "capacity_exhausted",
+            EROFS | EACCES | EPERM => "permission_denied",
+            _ => "runtime_error",
+        };
     }
-    if message.contains("Read-only file system")
-        || message.contains("Permission denied")
-        || message.contains("Operation not permitted")
+    // RocksDB stringifies the underlying OS error before meta-storage wraps
+    // it in `io::Error::other`, so no typed errno survives that boundary.
+    // Keep the exact known classes only for those opaque RocksDB I/O errors;
+    // arbitrary runtime messages remain `runtime_error`.
+    let message = error.to_string();
+    if message.starts_with("RocksDB I/O outcome uncertain:")
+        || message.starts_with("IO error:")
+        || message.starts_with("group storage directory I/O:")
     {
-        return "permission_denied";
+        if message.contains("No space left on device")
+            || message.contains("Disk quota exceeded")
+            || message.contains("Quota exceeded")
+            || message.contains("File too large")
+            || message.contains("Disk is full")
+            || message.contains("disk is full")
+        {
+            return "capacity_exhausted";
+        }
+        if message.contains("Read-only file system")
+            || message.contains("Permission denied")
+            || message.contains("Operation not permitted")
+        {
+            return "permission_denied";
+        }
+    }
+    if message == "snapshot artifact quota exhausted" || message == "capacity exhausted" {
+        return "capacity_exhausted";
     }
     "runtime_error"
 }
@@ -324,7 +397,10 @@ mod tests {
 
         output.report_held("root maintenance", &held, &mut previous);
         assert!(matches!(receiver.try_recv(), Ok(Output::Event(line))
-            if line == "root maintenance held: permission_denied"));
+            if serde_json::from_str::<Value>(&line).is_ok_and(|event|
+                event["event"] == "operation_held"
+                    && event["error_class"] == "permission_denied"
+                    && event["message"] == "root maintenance held: permission_denied")));
         output.report_held("root maintenance", &held, &mut previous);
         assert!(matches!(
             receiver.try_recv(),
@@ -343,7 +419,10 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Output::Event(line)) if line == "later event"));
         output.report_held("root maintenance", &held, &mut previous);
         assert!(matches!(receiver.try_recv(), Ok(Output::Event(line))
-            if line == "root maintenance held: permission_denied"));
+            if serde_json::from_str::<Value>(&line).is_ok_and(|event|
+                event["event"] == "operation_held"
+                    && event["error_class"] == "permission_denied"
+                    && event["message"] == "root maintenance held: permission_denied")));
         assert_eq!(output.counters()["queue_dropped_total"], 2);
     }
 
@@ -397,6 +476,10 @@ mod tests {
             "invalid_input"
         );
         assert_eq!(
+            error_class(&io::Error::new(io::ErrorKind::InvalidData, "malformed")),
+            "invalid_argument"
+        );
+        assert_eq!(
             error_class(&io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
             "permission_denied"
         );
@@ -415,6 +498,36 @@ mod tests {
         assert_eq!(error_class(&io::Error::other("other")), "runtime_error");
         // Exact production error shape observed from real bounded-filesystem
         // fresh-root startup and RocksDB WAL append failures.
+        // Typed OS errno classification is the primary path.
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(ENOSPC)),
+            "capacity_exhausted"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(EFBIG)),
+            "capacity_exhausted"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(EDQUOT)),
+            "capacity_exhausted"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(EROFS)),
+            "permission_denied"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(EACCES)),
+            "permission_denied"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(EPERM)),
+            "permission_denied"
+        );
+        assert_eq!(
+            error_class(&io::Error::from_raw_os_error(2)),
+            "runtime_error"
+        );
+        // RocksDB stringifies errno before wrapping; retain its exact class.
         let enospc = io::Error::other(
             "RocksDB I/O outcome uncertain: IO error: No space left on device: \
              While appending to file: /tmp/node-0/group-root/000000.dbtmp: No space left on device",
@@ -443,5 +556,24 @@ mod tests {
             )),
             "permission_denied"
         );
+    }
+    #[test]
+    fn lifecycle_records_are_json_and_keep_legacy_consumer_substrings() {
+        let release = release_committed_record(42);
+        let line = release.to_string();
+        assert!(serde_json::from_str::<Value>(&line).is_ok());
+        assert_eq!(release["event"], "root_recovery_release_committed");
+        assert_eq!(release["applied_index"], 42);
+        assert!(line.contains("root recovery release committed at 42"));
+        let failure = process_failed_record(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rejected configuration",
+        ));
+        let line = failure.to_string();
+        assert!(serde_json::from_str::<Value>(&line).is_ok());
+        assert_eq!(failure["event"], "process_failed");
+        assert_eq!(failure["error_class"], "invalid_input");
+        assert!(line.contains("Error:"));
+        assert!(line.contains("rejected configuration"));
     }
 }

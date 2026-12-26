@@ -60,20 +60,13 @@ impl RunningGroup {
             let (bounded, accumulated, latest) = resolved.finish_timing(deadline)?;
             deadline = bounded;
             clock = accumulated;
+            resolved.require_cold_continuation(&prepared.cold_actor, prepared.activation)?;
             if let AdmissionDecision::ExactReplay(OperationReceipt::Worker(receipt)) =
                 resolved.decision
             {
                 return Ok(meta_protocol::command::TypedResponse::Worker(receipt));
             }
             if !matches!(resolved.decision, AdmissionDecision::ProvenNewOperation) {
-                return Err(ReadFailure::PermissionDenied);
-            }
-            if resolved.selected.actor.enrollment_revision != prepared.authority.enrollment_revision
-                || resolved.selected.actor.enrollment_sha256 != prepared.authority.enrollment_sha256
-                || resolved.selected.actor.permanent_process_sha256
-                    != prepared.authority.permanent_process_sha256
-                || resolved.selected.archive.activation_version != prepared.activation
-            {
                 return Err(ReadFailure::PermissionDenied);
             }
             prepared.observed = latest;
@@ -104,7 +97,14 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: crate::replica::ReadDeadline,
         clock: Arc<dyn crate::replica::TrustedReadClock>,
-    ) -> Result<crate::replica::WorkerOperationStatus, crate::replica::ReadFailure> {
+    ) -> Result<
+        (
+            crate::replica::WorkerOperationStatus,
+            crate::replica::ReadPublication,
+            Arc<dyn crate::replica::TrustedReadClock>,
+        ),
+        crate::replica::ReadFailure,
+    > {
         if route.group_id != self.placement.group_id
             || route.cluster_incarnation != self.placement.cluster_incarnation
             || digest == [0; 32]
@@ -113,12 +113,12 @@ impl RunningGroup {
             return Err(crate::replica::ReadFailure::PermissionDenied);
         }
         {
-            use crate::replica::{ReadFailure, WorkerOperationStatus};
+            use crate::replica::{ReadFailure, ReadPublication, WorkerOperationStatus};
             use meta_protocol::{
                 receipt::admission::ReceiptAdmissionIntent,
                 receipt::archive::retention::AdmissionDecision, state::OperationReceipt,
             };
-            let status = crate::replica::worker::mutation::resolve_worker_operation(
+            let hot = crate::replica::worker::mutation::resolve_worker_operation(
                 &self.raft,
                 route.clone(),
                 certificate,
@@ -128,8 +128,8 @@ impl RunningGroup {
                 clock.clone(),
             )
             .await?;
-            if !matches!(status, WorkerOperationStatus::Unavailable) {
-                return Ok(status);
+            if !matches!(hot.status, WorkerOperationStatus::Unavailable) {
+                return Ok((hot.status, hot.publication, clock));
             }
             let request = crate::replica::ReceiptAdmissionRequest {
                 route: route.clone(),
@@ -142,12 +142,14 @@ impl RunningGroup {
             let result = self
                 .cold_receipt_admission(request, deadline, clock)
                 .await?;
-            result.finish_timing(deadline)?;
-            match result.decision {
+            let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
+            result.require_cold_continuation(&hot.actor, hot.activation_version)?;
+            let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
+            let status = match result.decision {
                 AdmissionDecision::ExactReplay(OperationReceipt::Worker(r)) => {
-                    Ok(WorkerOperationStatus::Receipt(r))
+                    WorkerOperationStatus::Receipt(r)
                 }
-                AdmissionDecision::ProvenNewOperation => Ok(WorkerOperationStatus::KnownMissing {
+                AdmissionDecision::ProvenNewOperation => WorkerOperationStatus::KnownMissing {
                     revision: crate::replica::WorkerReadRevision {
                         route,
                         activation_version: result.selected.archive.activation_version,
@@ -156,10 +158,75 @@ impl RunningGroup {
                         observed_at: result.selected.observed,
                         expires_at: result.selected.expires_at,
                     },
-                }),
-                AdmissionDecision::Conflict => Err(ReadFailure::PermissionDenied),
-                _ => Ok(WorkerOperationStatus::Unavailable),
-            }
+                },
+                AdmissionDecision::Conflict => return Err(ReadFailure::PermissionDenied),
+                _ => WorkerOperationStatus::Unavailable,
+            };
+            Ok((status, publication, accumulated))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::replica::{
+        OperationClock, ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock,
+    };
+    use meta_protocol::command::InstantValue;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    fn at(epoch_second: i64) -> InstantValue {
+        InstantValue {
+            epoch_second,
+            nano: 0,
+        }
+    }
+
+    struct FrozenClock {
+        now: Mutex<InstantValue>,
+        regressed: AtomicBool,
+    }
+
+    impl crate::replica::TrustedReadClock for FrozenClock {
+        fn now(&self) -> std::io::Result<InstantValue> {
+            if self.regressed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("clock regressed"));
+            }
+            Ok(*self.now.lock().unwrap())
+        }
+    }
+
+    // The service rechecks the publication returned by resolve before it
+    // constructs the reply. A frozen or expired clock must reject both the
+    // replayed receipt and the known-missing proof.
+    #[test]
+    fn worker_resolve_publication_expires_under_a_frozen_clock() {
+        let source = Arc::new(FrozenClock {
+            now: Mutex::new(at(10)),
+            regressed: AtomicBool::new(false),
+        });
+        let deadline = ReadDeadline::start(at(10), at(15)).unwrap();
+        let clock = OperationClock::new(source.clone(), deadline, at(10)).unwrap();
+        *source.now.lock().unwrap() = at(11);
+        let latest = clock.now().unwrap();
+        let expiry = at(13);
+        let bounded = deadline.shorten_to(latest, expiry).unwrap();
+        let publication = ReadPublication::new(bounded, latest, expiry);
+        // Live sample passes; a frozen clock at the exact expiry fails closed.
+        assert_eq!(publication.check(clock.as_ref()), Ok(()));
+        *source.now.lock().unwrap() = expiry;
+        assert_eq!(
+            publication.check(clock.as_ref()),
+            Err(ReadFailure::DeadlineExceeded)
+        );
+        // Replacing the accumulated source would silently accept this
+        // regression; the service uses the same accumulated clock for the
+        // cold resolve reply.
+        *source.now.lock().unwrap() = at(12);
+        assert_eq!(publication.check(source.as_ref()), Ok(()));
+        assert_eq!(
+            publication.check(clock.as_ref()),
+            Err(ReadFailure::Unavailable)
+        );
     }
 }

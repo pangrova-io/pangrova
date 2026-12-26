@@ -47,11 +47,7 @@ fn denied() -> io::Error {
     )
 }
 fn peer_error(e: io::Error) -> Status {
-    match e.kind() {
-        io::ErrorKind::PermissionDenied => Status::permission_denied("peer authority denied"),
-        io::ErrorKind::InvalidData => Status::invalid_argument("invalid peer frame"),
-        _ => Status::unavailable("peer operation unavailable"),
-    }
+    crate::error::peer_error(e)
 }
 #[derive(Clone)]
 struct ClaimedRoute {
@@ -328,6 +324,8 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         let max = self.wire_max;
+        let max_streams = u32::try_from(self.max_per_connection)
+            .map_err(|_| io::Error::other("peer stream admission capacity"))?;
         let incoming = bounded_incoming(listener, self.max_connections, metrics, on_failure)?;
         let tls = ServerTlsConfig::new()
             .identity(identity)
@@ -335,7 +333,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             .client_auth_optional(false);
         let router = Server::builder()
             .concurrency_limit_per_connection(self.max_per_connection)
-            .max_concurrent_streams(Some(self.max_per_connection as u32))
+            .max_concurrent_streams(Some(max_streams))
             .tls_config(tls)
             .map_err(|_| io::Error::other("peer TLS configuration rejected"))?
             .add_service(

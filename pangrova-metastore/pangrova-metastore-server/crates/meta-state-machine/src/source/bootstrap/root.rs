@@ -32,7 +32,7 @@ pub(crate) fn pending_root(
     admin_revision: u64,
     observed: meta_protocol::command::InstantValue,
     batch: &mut AtomicBatch,
-    snapshot: meta_protocol::snapshot::SnapshotLimits,
+    snapshot: crate::CommittedCapacity,
 ) -> io::Result<
     Result<
         (
@@ -131,13 +131,33 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     cmd: &SourceBootstrapCommand,
     batch: &mut AtomicBatch,
-    snapshot: meta_protocol::snapshot::SnapshotLimits,
+    snapshot: crate::CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
-    let intent = cmd.intent().map_err(err)?;
-    let op = intent.operation_id().map_err(err)?;
-    let digest = cmd.intent_sha256;
     let revision = applied.index;
+    let intent = match cmd.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: revision,
+                reason: RootActorRejection::Conflict,
+            })
+        }
+    };
+    let op = match intent.operation_id() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::RootActorRejected {
+                operation_id: Vec::new(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: revision,
+                reason: RootActorRejection::Conflict,
+            })
+        }
+    };
+    let digest = cmd.intent_sha256;
     let reject = |reason| TypedResponse::RootActorRejected {
         operation_id: op.clone(),
         intent_sha256: digest,
@@ -315,14 +335,10 @@ pub(crate) fn stage_catalog_qualification(
     applied: PersistedLogId,
     cmd: &meta_protocol::source::publication::SourceAuthorityCommand,
     batch: &mut AtomicBatch,
-    snapshot: meta_protocol::snapshot::SnapshotLimits,
+    snapshot: crate::CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
     use meta_protocol::{root::directory::ROOT_DIRECTORY_SCOPE, source::publication::SourceIntent};
-    cmd.validate().map_err(err)?;
-    let SourceIntent::QualifyCatalogConfig(intent) = &cmd.intent else {
-        return Err(err("wrong catalog config qualification action"));
-    };
     let op = &cmd.operation_id;
     let digest = cmd.intent_sha256;
     let revision = applied.index;
@@ -331,6 +347,12 @@ pub(crate) fn stage_catalog_qualification(
         intent_sha256: digest,
         applied_revision: revision,
         reason,
+    };
+    if cmd.validate().is_err() {
+        return Ok(reject(RootActorRejection::Conflict));
+    }
+    let SourceIntent::QualifyCatalogConfig(intent) = &cmd.intent else {
+        return Ok(reject(RootActorRejection::Conflict));
     };
     let root_raw = need(
         view,

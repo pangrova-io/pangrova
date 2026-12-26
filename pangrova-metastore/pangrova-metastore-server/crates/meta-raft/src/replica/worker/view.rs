@@ -675,7 +675,11 @@ impl WorkerList<'_, '_, '_> {
             ));
         }
         self.finished = !page.has_more;
-        let row = page.records.into_iter().next().unwrap();
+        let Some(row) = page.records.into_iter().next() else {
+            return Err(WorkerReadError::Corrupt(
+                "worker cursor returned an empty page after progress check",
+            ));
+        };
         let r = WorkerRegistrationRecord::decode(&row.value).map_err(corrupt)?;
         let g = self.session.revision.generation;
         let s = &self.session.revision.route.scope_id;

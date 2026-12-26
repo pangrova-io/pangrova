@@ -704,7 +704,7 @@ pub(in crate::log_store) fn selected(
             let meta_protocol::source::publication::SourceIntent::QualifyCatalogConfig(intent) =
                 &c.intent
             else {
-                unreachable!()
+                return Err(denied());
             };
             if config.is_some() || c.route != pending.route {
                 return Err(denied());
@@ -911,7 +911,7 @@ fn source_repair(
             }
             (SourceRepairKind::Emergency, i.operation_id)
         }
-        _ => unreachable!(),
+        _ => return Err(denied()),
     };
     // A known original receipt is status/replay, never another retained
     // physical reserved command. Missing merely permits the separate

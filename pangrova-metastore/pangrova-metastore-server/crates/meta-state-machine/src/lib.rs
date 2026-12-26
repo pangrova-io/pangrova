@@ -2,8 +2,10 @@
 //! Raft, time sampling, external I/O and commit remain outside this crate.
 mod apply;
 pub mod archive;
+mod capacity;
 pub mod catalog;
 pub mod coordinator;
+mod error;
 mod execution;
 mod preimage;
 pub mod recovery;
@@ -15,4 +17,10 @@ pub mod task;
 mod watch;
 pub mod worker;
 
-pub use apply::{stage, ApplyLimits};
+pub use apply::{stage, validate_command, ApplyLimits};
+pub use capacity::{
+    protocol_max_key_bytes, protocol_max_value_bytes, CommittedCapacity,
+    PROTOCOL_MEMBERSHIP_LIMITS, PROTOCOL_SELECTED_BYTES, PROTOCOL_SELECTED_RECORDS,
+    PROTOCOL_SUPPORTED_FEATURES,
+};
+pub use error::ApplyError;

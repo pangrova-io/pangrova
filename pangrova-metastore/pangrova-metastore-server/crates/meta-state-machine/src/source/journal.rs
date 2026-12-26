@@ -13,7 +13,6 @@ use meta_protocol::{
     },
     journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
     root::directory::EXECUTION_OWNER_SCOPE,
-    snapshot::SnapshotLimits,
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 use sha2::{Digest, Sha256};
@@ -290,26 +289,27 @@ pub fn stage_query_journal(
     applied: PersistedLogId,
     cmd: &QueryJournalCommand,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
+    snapshot_limits: CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
-    cmd.validate().map_err(err)?;
-    let prior_id = previous.ok_or_else(|| err("query journal before applied baseline"))?;
-    let prev = prior_id.index;
     let revision = applied.index;
     let unavailable = || TypedResponse::ArchiveUnavailable {
         operation_id: cmd.operation_id.clone(),
         intent_sha256: cmd.intent_sha256,
         applied_revision: revision,
     };
+    if cmd.validate().is_err() {
+        return Ok(unavailable());
+    }
+    let prior_id = previous.ok_or_else(|| err("query journal before applied baseline"))?;
+    let prev = prior_id.index;
     let membership_raw = view
         .read(Family::HardState, state::APPLIED_MEMBERSHIP_KEY)
         .map_err(err)?
         .ok_or_else(|| err("missing applied membership"))?;
     let membership = PersistedStoredMembership::decode(&membership_raw, snapshot_limits.membership)
         .map_err(err)?;
-    let mut selected = Selected::at_prior(view, g, prior_id, membership, limits);
+    let mut selected = Selected::at_prior_committed(view, g, prior_id, membership, snapshot_limits);
     macro_rules! deny {
         () => {{
             selected.compare(batch)?;
@@ -668,7 +668,7 @@ pub fn stage_pending_qualification(
     applied: PersistedLogId,
     cmd: &QueryJournalCommand,
     batch: &mut AtomicBatch,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
     use crate::root::admin;
@@ -676,7 +676,14 @@ pub fn stage_pending_qualification(
         root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
         root::scope::scope_recovery_pending_key,
     };
-    cmd.validate().map_err(err)?;
+    let unavailable = || TypedResponse::ArchiveUnavailable {
+        operation_id: cmd.operation_id.clone(),
+        intent_sha256: cmd.intent_sha256,
+        applied_revision: applied.index,
+    };
+    if cmd.validate().is_err() {
+        return Ok(unavailable());
+    }
     let QueryJournalIntent::QualifyProvider {
         scope_policy_sha256,
         created,
@@ -685,12 +692,7 @@ pub fn stage_pending_qualification(
         evidence,
     } = &cmd.intent
     else {
-        return Err(err("wrong query journal root qualification action"));
-    };
-    let unavailable = || TypedResponse::ArchiveUnavailable {
-        operation_id: cmd.operation_id.clone(),
-        intent_sha256: cmd.intent_sha256,
-        applied_revision: applied.index,
+        return Ok(unavailable());
     };
     let Some(before) = previous else {
         return Err(err("query journal qualification before baseline"));

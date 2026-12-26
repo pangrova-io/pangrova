@@ -1,7 +1,8 @@
 //! Submit an original source operation or resolve its exact receipt.
-use super::codec::{decode, failure, receipt, rejected, unavailable};
+use super::codec::{decode, failure, receipt, rejected};
 use super::SourceAuthorityService;
 use crate::codec::{required, time, wire_time};
+use crate::error::source_authority_reason;
 use meta_protocol::command::TypedResponse;
 use meta_protocol::rpc as wire;
 use meta_raft::replica::ReadDeadline;
@@ -44,8 +45,14 @@ pub(super) async fn mutate(
             TypedResponse::SourceAuthorityRejected { reason, .. } => {
                 Ok(R::Unavailable(rejected(reason)))
             }
-            TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(4))),
-            TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(9))),
+            TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(source_authority_reason(
+                wire::source_authority_unavailable::Reason::Capacity,
+            ))),
+            TypedResponse::ArchiveUnavailable { .. } => {
+                Ok(R::Unavailable(source_authority_reason(
+                    wire::source_authority_unavailable::Reason::ArchiveUnavailable,
+                )))
+            }
             _ => Err(ReadFailure::Unavailable),
         }?;
         // A late response may follow a committed append. Never report
@@ -93,7 +100,9 @@ pub(super) async fn resolve(
                     observed_at: Some(wire_time(observed)),
                 }))
             }
-            SourceAuthorityStatus::Unavailable => Ok(R::Unavailable(unavailable(9))),
+            SourceAuthorityStatus::Unavailable => Ok(R::Unavailable(source_authority_reason(
+                wire::source_authority_unavailable::Reason::ArchiveUnavailable,
+            ))),
         }?;
         publication.check(clock.as_ref())?;
         Ok(reply)

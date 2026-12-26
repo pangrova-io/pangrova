@@ -283,7 +283,9 @@ pub(in crate::replica) fn closure(
                             || !proof.backup.applied().at_or_before(origin.prior.floor)
                             || origin.prior.floor.index >= floor.floor().index
                         {
-                            return Err(err("maintenance floor differs from original root lineage"));
+                            return Err(err(
+                                "maintenance floor differs from original root lineage",
+                            ));
                         }
                     }
                     _ => return Err(err("ambiguous recovery floor lineage")),
@@ -870,13 +872,16 @@ impl Accounting {
             match b {
                 None if used.iter().all(|v| *v == 0) => (),
                 Some((actual, max)) if actual == used => {
-                    for v in &max[..max.len() - 1] {
+                    let (last, counts) = max
+                        .split_last()
+                        .ok_or_else(|| err("authority capacity list empty"))?;
+                    for v in counts {
                         caps[0] = caps[0]
                             .checked_add(*v)
                             .ok_or_else(|| err("authority capacity count overflow"))?
                     }
                     caps[1] = caps[1]
-                        .checked_add(*max.last().unwrap())
+                        .checked_add(*last)
                         .ok_or_else(|| err("authority capacity bytes overflow"))?;
                 }
                 _ => return Err(err("authority committed quota differs from actual records")),

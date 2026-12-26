@@ -33,10 +33,10 @@ pub(crate) fn stage(
     applied: meta_protocol::storage::PersistedLogId,
     cmd: &RootActorCommand,
     batch: &mut AtomicBatch,
-    membership_limits: meta_protocol::storage::MembershipLimits,
+    capacity: crate::CommittedCapacity,
 ) -> io::Result<TypedResponse> {
+    let membership_limits = capacity.membership;
     let revision = applied.index;
-    cmd.validate().map_err(err)?;
     let op = &cmd.intent.operation_id;
     let digest = cmd.intent_sha256;
     let deadline = cmd.intent.absolute_deadline;
@@ -46,6 +46,9 @@ pub(crate) fn stage(
         applied_revision: revision,
         reason,
     };
+    if cmd.validate().is_err() {
+        return Ok(reject(RootActorRejection::Conflict));
+    }
 
     let current = match crate::root::admin::authorize(
         view,
@@ -319,9 +322,13 @@ pub(crate) fn stage(
             .checked_add(u64::try_from(target_key.len()).map_err(err)?)
             .ok_or_else(|| err("root actor key occupancy overflow"))?;
     } else {
+        let old_len = target_raw
+            .as_ref()
+            .ok_or_else(|| err("root actor old occupancy absent"))?
+            .len();
         budget.bytes = budget
             .bytes
-            .checked_sub(u64::try_from(target_raw.as_ref().unwrap().len()).map_err(err)?)
+            .checked_sub(u64::try_from(old_len).map_err(err)?)
             .ok_or_else(|| err("root actor old occupancy underflow"))?;
     }
     budget.bytes = budget

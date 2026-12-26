@@ -2,6 +2,7 @@
 //! root global token, exact Coordinator authority and shared receipt ledger.
 //! No storage I/O/provider call or detached approval during deterministic apply.
 use super::transition;
+use crate::CommittedCapacity;
 
 use crate::preimage::{err, need, prior};
 use meta_protocol::{
@@ -22,7 +23,6 @@ use meta_protocol::{
         EXECUTION_OWNER_SCOPE, ROOT_DIRECTORY_SCOPE,
     },
     root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
-    snapshot::SnapshotLimits,
     state::{self, AnchorState, OperationReceipt, OwnerIndex, ReceiptBudget},
     storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
 };
@@ -277,7 +277,7 @@ fn windows(
     previous: u64,
     protection: Option<&ExecutionProtection>,
     budget: ExecutionOwnerBudget,
-    limits: crate::ApplyLimits,
+    capacity: CommittedCapacity,
     batch: &mut AtomicBatch,
 ) -> io::Result<WindowProof> {
     let (lo, hi) = model::window_index_range(g, execution).map_err(err)?;
@@ -287,7 +287,7 @@ fn windows(
     let mut rows = Vec::new();
     loop {
         let page = cursor
-            .next_page(limits.scan_records, limits.scan_bytes)
+            .next_page(capacity.page_records(), capacity.page_bytes())
             .map_err(err)?;
         if page.records.is_empty() && page.has_more {
             return Err(err("execution original read-window range made no progress"));
@@ -342,60 +342,18 @@ fn windows(
     }
     Ok(proof)
 }
-/// Local placement must cover the entire original bounded window roster plus
-/// fixed current actor/anchor/receipt and outer progress compares. This is a
-/// local qualification failure, never a differing replicated business result.
+/// Deterministic committed policy capacity check. Physical batch/snapshot
+/// coverage is validated once at claim/startup, never inside apply.
 pub(crate) fn require_execution_policy(
     budget: ExecutionOwnerBudget,
-    apply: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
-    physical: meta_storage::BatchLimits,
+    capacity: CommittedCapacity,
 ) -> io::Result<()> {
-    if budget.future_records().map_err(err)? > snapshot.max_records
-        || budget.future_bytes().map_err(err)? > snapshot.max_stream_bytes
+    if budget.future_records().map_err(err)? > capacity.max_records
+        || budget.future_bytes().map_err(err)? > capacity.max_stream_bytes
     {
         return Err(err(
-            "execution committed policy exceeds actual local snapshot capability",
+            "execution committed policy exceeds committed group capacity",
         ));
-    }
-    let key = state::max_state_key_bytes()
-        .max(model::max_window_key_bytes())
-        .max(meta_protocol::journal::acceptance::max_journal_key_bytes());
-    let fixed = meta_protocol::root::directory::max_group_encoded_bytes()
-        .map_err(err)?
-        .min(snapshot.max_value_bytes)
-        .max(state::max_state_value_bytes().map_err(err)?)
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(apply.max_receipt_bytes)
-                .map_err(err)?,
-        )
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(
-                snapshot.membership.max_payload_bytes,
-            )
-            .map_err(err)?,
-        );
-    let window = model::max_window_value_bytes().map_err(err)?;
-    let n = (budget.max_windows_per_execution as usize)
-        .checked_mul(2)
-        .ok_or_else(|| err("execution window compare bound overflow"))?;
-    let entries = 64usize
-        .checked_add(n)
-        .ok_or_else(|| err("execution physical batch count overflow"))?;
-    let bytes = 64usize
-        .checked_mul(
-            key.checked_add(fixed)
-                .ok_or_else(|| err("execution fixed record bound overflow"))?,
-        )
-        .and_then(|v| {
-            v.checked_add(n.checked_mul(model::max_window_key_bytes().checked_add(window)?)?)
-        })
-        .ok_or_else(|| err("execution physical batch bytes overflow"))?;
-    if !physical.covers(entries, key, fixed.max(window), bytes)
-        || snapshot.max_key_bytes + 9 < key
-        || snapshot.max_value_bytes < window
-    {
-        return Err(err("actual physical batch cannot cover complete original execution window and owner policy"));
     }
     Ok(())
 }
@@ -407,11 +365,20 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     cmd: &ExecutionOwnerCommand,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
 ) -> io::Result<TypedResponse> {
-    let intent = cmd.intent().map_err(err)?;
     let revision = applied.index;
+    let intent = match cmd.intent() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TypedResponse::ExecutionOwnerRejected {
+                operation_id: Vec::new(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: revision,
+                reason: Reject::Conflict,
+            })
+        }
+    };
     let op = &intent.operation_id;
     let digest = cmd.intent_sha256;
     let reject = |reason| TypedResponse::ExecutionOwnerRejected {
@@ -521,7 +488,9 @@ pub(crate) fn stage(
     let budget_raw = need(view, Family::State, &budget_key)?;
     let (br, budget) = ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;
     prior(br, prev)?;
-    require_execution_policy(budget, limits, snapshot, batch.limits())?;
+    if require_execution_policy(budget, snapshot).is_err() {
+        return Ok(reject(Reject::Capacity));
+    }
     batch
         .compare(Family::State, &budget_key, Some(&budget_raw))
         .map_err(err)?;
@@ -535,7 +504,6 @@ pub(crate) fn stage(
             cmd.observed_at,
             highwater,
             budget,
-            limits,
             snapshot,
             batch,
             &advance,
@@ -559,7 +527,6 @@ pub(crate) fn stage(
             cmd.observed_at,
             highwater,
             budget,
-            limits,
             snapshot,
             batch,
             &advance,
@@ -667,7 +634,7 @@ pub(crate) fn stage(
         prev,
         protection.as_ref().map(|(_, p)| p),
         budget,
-        limits,
+        snapshot,
         batch,
     )?;
     if matches!(
@@ -681,9 +648,18 @@ pub(crate) fn stage(
         let raw = need(view, Family::State, &rb)?;
         let (rr, receipt_policy) = ReceiptBudget::decode(&raw).map_err(err)?;
         prior(rr, prev)?;
-        require_bulk_renewal_policy(receipt_policy, limits, snapshot, batch.limits())?;
-        if owner_count(view, g, prev, &intent.owner, budget, receipt_policy, limits)?
-            >= u64::from(receipt_policy.max_roster_anchors)
+        if require_bulk_renewal_policy(receipt_policy, snapshot).is_err() {
+            return Ok(reject(Reject::Capacity));
+        }
+        if owner_count(
+            view,
+            g,
+            prev,
+            &intent.owner,
+            budget,
+            receipt_policy,
+            snapshot,
+        )? >= u64::from(receipt_policy.max_roster_anchors)
         {
             advance(batch)?;
             return Ok(reject(Reject::Capacity));
@@ -909,8 +885,7 @@ fn stage_bulk(
     now: InstantValue,
     highwater: ExecutionTokenHighwater,
     policy: ExecutionOwnerBudget,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
     batch: &mut AtomicBatch,
     advance: &impl Fn(&mut AtomicBatch) -> io::Result<()>,
 ) -> io::Result<TypedResponse> {
@@ -919,7 +894,13 @@ fn stage_bulk(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rr, previous)?;
-    require_bulk_renewal_policy(rb, limits, snapshot, batch.limits())?;
+    if require_bulk_renewal_policy(rb, snapshot).is_err() {
+        return Ok(TypedResponse::NotAdmitted {
+            operation_id: intent.operation_id.clone(),
+            intent_sha256: intent.digest().map_err(err)?,
+            applied_revision: revision,
+        });
+    }
     let n = usize::try_from(rb.max_roster_anchors)
         .map_err(err)?
         .checked_add(1)
@@ -933,7 +914,7 @@ fn stage_bulk(
     let mut selected = std::collections::BTreeMap::new();
     'scan: loop {
         let page = cursor
-            .next_page(limits.scan_records, limits.scan_bytes)
+            .next_page(snapshot.page_records(), snapshot.page_bytes())
             .map_err(err)?;
         if page.records.is_empty() && page.has_more {
             return Err(err("owner roster made no progress"));
@@ -1074,13 +1055,11 @@ fn stage_bulk(
     Ok(TypedResponse::ExecutionOwner(plan.receipt))
 }
 
-/// Shared actual physical admission for every execution scope provision and
-/// reopened selected receipt policy. Same bounded roster used in the planner.
+/// Deterministic committed receipt policy check shared by scope provision and
+/// reopened selected receipt policies. Physical batch coverage is claim-time.
 pub(crate) fn require_bulk_renewal_policy(
     rb: ReceiptBudget,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
-    physical: meta_storage::BatchLimits,
+    snapshot: CommittedCapacity,
 ) -> io::Result<()> {
     if usize::try_from(rb.max_receipt_payload).map_err(err)? > model::MAX_EXECUTION_RECEIPT_PAYLOAD
     {
@@ -1088,54 +1067,10 @@ pub(crate) fn require_bulk_renewal_policy(
             "execution receipt policy exceeds canonical direct bulk response cap",
         ));
     }
-    limits.require_committed_budget(&rb)?;
+    snapshot.require_committed_budget(&rb)?;
     if (rb.max_receipt_payload as usize) < model::MIN_EXECUTION_OWNER_RECEIPT_PAYLOAD {
         return Err(err(
             "execution receipt policy cannot encode original capacity result",
-        ));
-    }
-    let n = usize::try_from(rb.max_roster_anchors)
-        .map_err(err)?
-        .checked_add(1)
-        .ok_or_else(|| err("bulk owner bound overflow"))?;
-    let key = state::max_state_key_bytes();
-    let value = state::max_state_value_bytes().map_err(err)?;
-    let rows = n
-        .checked_mul(14)
-        .ok_or_else(|| err("bulk owner batch count overflow"))?;
-    let fixed = meta_protocol::root::directory::max_group_encoded_bytes()
-        .map_err(err)?
-        .min(snapshot.max_value_bytes)
-        .max(value)
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(limits.max_receipt_bytes)
-                .map_err(err)?,
-        )
-        .max(
-            meta_protocol::storage::max_encoded_envelope_bytes(
-                snapshot.membership.max_payload_bytes,
-            )
-            .map_err(err)?,
-        );
-    let entries = rows
-        .checked_add(64)
-        .ok_or_else(|| err("bulk owner batch count overflow"))?;
-    let bytes = rows
-        .checked_mul(
-            key.checked_add(value)
-                .ok_or_else(|| err("bulk owner row bound overflow"))?,
-        )
-        .and_then(|v| v.checked_add(64usize.checked_mul(key.checked_add(fixed)?)?))
-        .ok_or_else(|| err("bulk owner batch byte bound overflow"))?;
-    if !physical.covers(entries, key, fixed, bytes)
-        || snapshot
-            .max_key_bytes
-            .checked_add(9)
-            .is_none_or(|v| v < key)
-        || snapshot.max_value_bytes < fixed
-    {
-        return Err(err(
-            "local physical capacity cannot admit complete committed owner roster",
         ));
     }
     Ok(())
@@ -1230,7 +1165,7 @@ fn owner_count(
     owner: &CoordinatorFence,
     policy: ExecutionOwnerBudget,
     receipt_policy: ReceiptBudget,
-    limits: crate::ApplyLimits,
+    capacity: CommittedCapacity,
 ) -> io::Result<u64> {
     let who = &owner.identity;
     let (lo, hi) = state::owner_index_range(
@@ -1246,7 +1181,7 @@ fn owner_count(
     let mut count = 0u64;
     loop {
         let page = cursor
-            .next_page(limits.scan_records, limits.scan_bytes)
+            .next_page(capacity.page_records(), capacity.page_bytes())
             .map_err(err)?;
         if page.records.is_empty() && page.has_more {
             return Err(err("owner count range made no progress"));
@@ -1308,8 +1243,7 @@ fn stage_claim(
     now: InstantValue,
     highwater: ExecutionTokenHighwater,
     policy: ExecutionOwnerBudget,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
+    snapshot: CommittedCapacity,
     batch: &mut AtomicBatch,
     advance: &impl Fn(&mut AtomicBatch) -> io::Result<()>,
     token_key: &[u8],
@@ -1338,9 +1272,12 @@ fn stage_claim(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rr, previous)?;
-    require_bulk_renewal_policy(rb, limits, snapshot, batch.limits())?;
+    if require_bulk_renewal_policy(rb, snapshot).is_err() {
+        advance(batch)?;
+        return Ok(reject(Reject::Capacity));
+    }
     let cap = u64::from(rb.max_roster_anchors);
-    let mut owned = owner_count(view, g, previous, &intent.owner, policy, rb, limits)?;
+    let mut owned = owner_count(view, g, previous, &intent.owner, policy, rb, snapshot)?;
     let limit = usize::try_from(max_batch.min(rb.max_roster_anchors)).map_err(err)?;
     let (lo, hi) = model::expiry_range(g, now).map_err(err)?;
     let mut cursor = view
@@ -1360,7 +1297,10 @@ fn stage_claim(
             break;
         }
         let page = cursor
-            .next_page(remaining.min(limits.scan_records), limits.scan_bytes)
+            .next_page(
+                remaining.min(snapshot.page_records()),
+                snapshot.page_bytes(),
+            )
             .map_err(err)?;
         if page.records.is_empty() && page.has_more {
             return Err(err("expiry index made no progress"));
@@ -1437,7 +1377,7 @@ fn stage_claim(
                 previous,
                 Some(&protection),
                 policy,
-                limits,
+                snapshot,
                 batch,
             )?;
             if !exact.positively_drained() {

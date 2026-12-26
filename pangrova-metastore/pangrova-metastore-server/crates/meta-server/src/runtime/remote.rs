@@ -17,6 +17,7 @@ use meta_raft::{
     replica::{LocalRootRecoveryIdentity, ReadDeadline},
 };
 use meta_service::peer::{PeerService, RemoteDirectoryClient};
+use openraft::async_runtime::WatchReceiver;
 use rustls::crypto::CryptoProvider;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
@@ -88,9 +89,10 @@ fn remote_directory_client(
     connect: Duration,
     seed_timeout: Duration,
     requests: usize,
+    tasks: meta_service::task::TaskGroup,
 ) -> io::Result<Arc<RemoteDirectoryClient>> {
     let admission = Arc::new(Semaphore::new(requests));
-    Ok(Arc::new(RemoteDirectoryClient::new(
+    Ok(Arc::new(RemoteDirectoryClient::new_with_tasks(
         remote.seeds.clone(),
         tls.identity.clone(),
         tls.chain.clone(),
@@ -101,6 +103,7 @@ fn remote_directory_client(
         connect,
         seed_timeout,
         admission,
+        tasks,
     )?))
 }
 fn remote_recovery(
@@ -161,6 +164,7 @@ pub async fn start_remote_host(
     let remote = validated.take_remote_authority()?;
     let groups = std::mem::take(&mut validated.groups);
     let tls = trust(validated.tls)?;
+    let tasks = meta_service::task::TaskGroup::new();
     let client = remote_directory_client(
         &remote,
         &tls,
@@ -170,6 +174,7 @@ pub async fn start_remote_host(
         validated.connect,
         validated.peer_rpc,
         validated.root_directory_requests,
+        tasks.clone(),
     )?;
     let placements = groups.iter().map(|spec| spec.placement.clone()).collect();
     let active = Arc::new(RemoteRootAuthority::new(
@@ -183,7 +188,11 @@ pub async fn start_remote_host(
     });
     // Each running owner is registered immediately. Later group admission,
     // binding or transport setup can still fail and must drain earlier owners.
-    let mut running = RunningHost::new(validated.shutdown, validated.recovery_operation);
+    let mut running = RunningHost::new_with_tasks(
+        validated.shutdown,
+        validated.recovery_operation,
+        tasks.clone(),
+    );
     let startup_result = async {
         for spec in groups {
             let ValidatedGroup {
@@ -396,6 +405,7 @@ impl PendingTargetHost {
         &self,
         deadline: ReadDeadline,
     ) -> io::Result<meta_service::peer::VerifiedActivePlacement> {
+        let mut metrics = self.group().map(|group| group.metrics());
         loop {
             if !self.running.peer_running() {
                 return Err(fail(
@@ -406,8 +416,9 @@ impl PendingTargetHost {
             // window and the ordinary five-second observation limit.
             let now = self.clock.now()?;
             let millis = deadline.remaining_monotonic().as_millis().min(5000);
-            let cap = meta_protocol::state::plus_millis(now, millis as i64)
-                .map_err(|_| activation_timeout())?;
+            let bounded =
+                Duration::from_millis(u64::try_from(millis).map_err(|_| activation_timeout())?);
+            let cap = crate::clock::add_duration(now, bounded).ok_or_else(activation_timeout)?;
             let read = deadline
                 .shorten_recovery_to(now, cap)
                 .map_err(|_| activation_timeout())?;
@@ -458,7 +469,16 @@ impl PendingTargetHost {
                     format!("pending target activation deadline: {error}"),
                 ));
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+            let delay = remaining.min(Duration::from_millis(50));
+            match metrics.as_mut() {
+                Some(changes) => {
+                    tokio::select! {
+                        _ = changes.changed() => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                None => tokio::time::sleep(delay).await,
+            }
         }
     }
     pub async fn shutdown(self) -> io::Result<()> {
@@ -512,6 +532,7 @@ pub async fn start_pending_target(
             "signed target manifest differs from configured placement",
         ));
     }
+    let tasks = meta_service::task::TaskGroup::new();
     let client = remote_directory_client(
         &remote,
         &tls,
@@ -521,6 +542,7 @@ pub async fn start_pending_target(
         validated.connect,
         validated.peer_rpc,
         validated.root_directory_requests,
+        tasks.clone(),
     )?;
     let active = Arc::new(RemoteRootAuthority::new(
         client.clone(),
@@ -539,7 +561,11 @@ pub async fn start_pending_target(
         .await
         .map_err(|_| fail("pending target directory startup deadline"))??;
     let verified = Arc::new(initial.verified);
-    let mut running = RunningHost::new(validated.shutdown, validated.recovery_operation);
+    let mut running = RunningHost::new_with_tasks(
+        validated.shutdown,
+        validated.recovery_operation,
+        tasks.clone(),
+    );
     let authority = Arc::new(RemoteHostAuthority {
         active: active.clone(),
         pending,
@@ -663,6 +689,7 @@ pub async fn start_pending_target(
                 .await
                 .map_err(|_| fail("target initializer deadline"))??;
         }
+        let mut membership_metrics = group.metrics();
         loop {
             if !running.peer_running() {
                 return Err(fail(
@@ -673,8 +700,12 @@ pub async fn start_pending_target(
                 break;
             }
             let delay = remaining(end)?.min(Duration::from_millis(10));
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = membership_metrics.changed() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
+        let mut bootstrap_metrics = group.metrics();
         loop {
             let current = clock.now()?;
             let status = group
@@ -730,7 +761,10 @@ pub async fn start_pending_target(
                 return Err(fail("target peer listener exited before bootstrap commit"));
             }
             let delay = remaining(end)?.min(Duration::from_millis(20));
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = bootstrap_metrics.changed() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
         if !running.peer_running() {
             return Err(fail("target peer listener exited after bootstrap commit"));

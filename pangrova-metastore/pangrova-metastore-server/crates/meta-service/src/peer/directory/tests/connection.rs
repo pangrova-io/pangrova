@@ -80,7 +80,10 @@ async fn retires_idle_channels_without_new_requests_and_rejects_bad_pins() {
     next.certificate_sha256 = [8; 32];
     let mut changed = host.client.seeds[0].pin.clone();
     changed.certificate_sha256 = [9; 32];
-    Arc::get_mut(&mut host.client).unwrap().seeds = vec![Seed::new(changed), Seed::new(next)];
+    Arc::get_mut(&mut host.client).unwrap().seeds = vec![
+        Seed::new(changed, crate::task::TaskGroup::new()),
+        Seed::new(next, crate::task::TaskGroup::new()),
+    ];
     assert_eq!(
         host.read().await.unwrap_err().kind(),
         io::ErrorKind::PermissionDenied

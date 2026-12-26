@@ -1,6 +1,7 @@
 //! Canonical actual root admin TLS ingress; one bounded typed request, never
 //! a generic proposal API. Current root actor ReadIndex and the deterministic
 //! original scope/credential checks are both required before durable mutation.
+use crate::error::{root_actor_rejection, root_recovery_reason, root_recovery_unavailable};
 use crate::{
     codec::{invalid, required, route, time, wire_log, wire_route, wire_time},
     transport::certificate,
@@ -8,7 +9,7 @@ use crate::{
 use meta_protocol::{
     command::{AnchorReceipt, TypedResponse},
     receipt::archive::transfer::ArchiveActor,
-    root::actor::{RootActorReceipt, RootActorRejection},
+    root::actor::RootActorReceipt,
     root::anchor::{RootRecoveryAnchorAction, RootRecoveryAnchorReceipt},
     root::directory::RootActorRole,
     rpc as wire,
@@ -657,17 +658,13 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
         action,
     })
 }
-fn unavailable(reason: i32) -> wire::RootRecoveryUnavailable {
-    wire::RootRecoveryUnavailable { reason }
-}
 fn failure(f: ReadFailure) -> wire::RootRecoveryUnavailable {
-    unavailable(match f {
-        ReadFailure::NoQuorum => 1,
-        ReadFailure::StaleRoute => 2,
-        ReadFailure::PermissionDenied => 3,
-        ReadFailure::DeadlineExceeded => 4,
-        ReadFailure::Unavailable => 8,
-    })
+    root_recovery_unavailable(f)
+}
+fn unavailable_reason(
+    reason: wire::RootRecoveryUnavailableReason,
+) -> wire::RootRecoveryUnavailable {
+    root_recovery_reason(reason)
 }
 fn anchor(a: AnchorReceipt) -> wire::CurrentExecutionAnchor {
     wire::CurrentExecutionAnchor {
@@ -736,20 +733,22 @@ fn mutation(outcome: Result<TypedResponse, ReadFailure>) -> wire::RootRecoveryMu
                 record_sha256: record_sha256.to_vec(),
                 replay: Some(true),
             }),
-            AdminOutcome::Denied => W::Unavailable(unavailable(3)),
+            AdminOutcome::Denied => W::Unavailable(unavailable_reason(
+                wire::RootRecoveryUnavailableReason::PermissionDenied,
+            )),
         },
         Ok(TypedResponse::RootActorRejected { reason, .. }) => {
-            W::Unavailable(unavailable(match reason {
-                RootActorRejection::PermissionDenied => 3,
-                RootActorRejection::StaleRoute => 2,
-                RootActorRejection::ClockRegression => 8,
-                RootActorRejection::Conflict => 5,
-                RootActorRejection::Capacity => 6,
-            }))
+            W::Unavailable(root_actor_rejection(reason))
         }
-        Ok(TypedResponse::NotAdmitted { .. }) => W::Unavailable(unavailable(6)),
-        Ok(TypedResponse::ArchiveUnavailable { .. }) => W::Unavailable(unavailable(7)),
-        Ok(_) => W::Unavailable(unavailable(8)),
+        Ok(TypedResponse::NotAdmitted { .. }) => W::Unavailable(unavailable_reason(
+            wire::RootRecoveryUnavailableReason::Capacity,
+        )),
+        Ok(TypedResponse::ArchiveUnavailable { .. }) => W::Unavailable(unavailable_reason(
+            wire::RootRecoveryUnavailableReason::ArchiveUnavailable,
+        )),
+        Ok(_) => W::Unavailable(unavailable_reason(
+            wire::RootRecoveryUnavailableReason::Unavailable,
+        )),
         Err(e) => W::Unavailable(failure(e)),
     };
     wire::RootRecoveryMutationResponse {
@@ -779,8 +778,12 @@ fn status(
                 applied: Some(wire_log(applied)),
             })
         }
-        Ok((RootControlOperationStatus::Unavailable, _, _)) => W::Unavailable(unavailable(7)),
-        Ok(_) => W::Unavailable(unavailable(8)),
+        Ok((RootControlOperationStatus::Unavailable, _, _)) => W::Unavailable(unavailable_reason(
+            wire::RootRecoveryUnavailableReason::ArchiveUnavailable,
+        )),
+        Ok(_) => W::Unavailable(unavailable_reason(
+            wire::RootRecoveryUnavailableReason::Unavailable,
+        )),
         Err(e) => W::Unavailable(failure(e)),
     };
     wire::ResolveRootRecoveryOperationResponse {

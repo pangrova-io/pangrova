@@ -203,10 +203,9 @@ impl Drop for Reservation {
                     } else {
                         q.by_scope.insert(self.scope.clone(), left);
                     }
-                    q.used = q
-                        .used
-                        .checked_sub(self.bytes)
-                        .expect("original captured witness quota accounting");
+                    if let Some(used) = q.used.checked_sub(self.bytes) {
+                        q.used = used;
+                    }
                 }
             }
         }

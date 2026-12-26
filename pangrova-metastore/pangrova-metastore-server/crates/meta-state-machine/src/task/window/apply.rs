@@ -3,12 +3,12 @@
 //! in Meta. Quota is charged to the existing execution budget; resource
 //! release requires proven drain or terminal custody, never TTL/expiry/restart.
 use crate::preimage::{err, need, prior};
+use crate::CommittedCapacity;
 use meta_protocol::{
     command::TypedResponse,
     execution::owner::{self as owner_model, ExecutionOwnerBudget, ExecutionOwnerRejection},
     receipt::archive::{retention::AdmissionDecision, ReceiptKind},
     root::directory::EXECUTION_OWNER_SCOPE,
-    snapshot::SnapshotLimits,
     state::{self, OperationReceipt, ReceiptBudget},
     storage::{CodecError, PersistedLogId},
     task::window::{TaskWindowCommand, TaskWindowReceipt, TaskWindowRejection},
@@ -38,11 +38,19 @@ pub(crate) fn stage(
     applied: PersistedLogId,
     command: &TaskWindowCommand,
     batch: &mut AtomicBatch,
-    limits: crate::ApplyLimits,
-    snapshot: SnapshotLimits,
+    capacity: CommittedCapacity,
 ) -> io::Result<TypedResponse> {
-    let intent = command.intent().map_err(err)?;
     let revision = applied.index;
+    let reject = |reason| TypedResponse::TaskWindowRejected {
+        operation_id: Vec::new(),
+        intent_sha256: command.intent_sha256,
+        applied_revision: revision,
+        reason,
+    };
+    let intent = match command.intent() {
+        Ok(v) => v,
+        Err(_) => return Ok(reject(TaskWindowRejection::Conflict)),
+    };
     let op = &intent.operation_id;
     let digest = command.intent_sha256;
     let reject = |reason| TypedResponse::TaskWindowRejected {
@@ -51,6 +59,7 @@ pub(crate) fn stage(
         applied_revision: revision,
         reason,
     };
+    let snapshot = capacity;
     let Some(before) = previous else {
         return Ok(reject(TaskWindowRejection::StaleRoute));
     };
@@ -145,9 +154,11 @@ pub(crate) fn stage(
     let budget_raw = need(view, Family::State, &budget_key)?;
     let (budget_revision, budget) = ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;
     prior(budget_revision, prev)?;
-    crate::execution::require_execution_policy(budget, limits, snapshot, batch.limits())?;
+    if crate::execution::require_execution_policy(budget, snapshot).is_err() {
+        return Ok(reject(TaskWindowRejection::Capacity));
+    }
     let prepared = match transition::plan_action(
-        view, g, prev, revision, command, &intent, &anchor, limits,
+        view, g, prev, revision, command, &intent, &anchor, snapshot,
     )? {
         Ok(value) => value,
         Err(reason) => return Ok(reject(reason)),
@@ -201,7 +212,9 @@ pub(crate) fn stage(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rb_revision, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rb_revision, prev)?;
-    limits.require_committed_budget(&rb)?;
+    if !snapshot.admit_receipt_budget(&rb) {
+        return Ok(reject(TaskWindowRejection::Capacity));
+    }
     let amount = match state::operation_receipt_storage_bytes(
         EXECUTION_OWNER_SCOPE,
         &receipt_value,

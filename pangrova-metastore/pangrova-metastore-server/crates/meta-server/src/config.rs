@@ -17,6 +17,7 @@ use meta_raft::{
 };
 use meta_storage::{BatchLimits, GroupDirectory};
 use openraft::{Config, SnapshotPolicy};
+use rustls::pki_types::pem::PemObject;
 use std::{
     collections::BTreeSet, ffi::OsStr, io, net::SocketAddr, path::Path, sync::Arc, time::Duration,
 };
@@ -42,6 +43,21 @@ fn nonzero(v: usize) -> io::Result<usize> {
         return Err(invalid("zero host/group quota"));
     }
     Ok(v)
+}
+fn certificate_leaf_sha256(pem: &[u8]) -> io::Result<[u8; 32]> {
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("invalid configured TLS certificate chain"))?;
+    if certs.is_empty()
+        || certs.len() > 8
+        || certs
+            .iter()
+            .any(|certificate| certificate.is_empty() || certificate.len() > 65536)
+    {
+        return Err(invalid("invalid configured TLS certificate chain"));
+    }
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(certs[0].as_ref()).into())
 }
 pub struct UserListenerConfig {
     pub(crate) bind: SocketAddr,
@@ -284,6 +300,7 @@ impl OperatorConfig {
             certificate: read_local(&self.tls.certificate_pem, TLS_FILE_MAX, false)?,
             key: read_local(&self.tls.private_key_pem, TLS_FILE_MAX, true)?,
         };
+        let peer_leaf = certificate_leaf_sha256(&tls.certificate)?;
         let authority = match self.authority {
             AuthorityFiles::Root {
                 user_listener: user,
@@ -299,8 +316,6 @@ impl OperatorConfig {
                     || user.provider_control_requests > Semaphore::MAX_PERMITS
                     || user.per_connection == 0
                     || user.per_connection > user.requests
-                    || user.tls.certificate_pem == self.tls.certificate_pem
-                    || user.tls.private_key_pem == self.tls.private_key_pem
                 {
                     return Err(invalid("distinct bounded user/peer listener required"));
                 }
@@ -326,7 +341,8 @@ impl OperatorConfig {
                     certificate: read_local(&user.tls.certificate_pem, TLS_FILE_MAX, false)?,
                     key: read_local(&user.tls.private_key_pem, TLS_FILE_MAX, true)?,
                 };
-                if user_tls.certificate == tls.certificate || user_tls.key == tls.key {
+                let user_leaf = certificate_leaf_sha256(&user_tls.certificate)?;
+                if user_leaf == peer_leaf || user_tls.key == tls.key {
                     return Err(invalid("separate actual user/peer TLS identity required"));
                 }
                 let user_listener = UserListenerConfig {
@@ -367,9 +383,10 @@ impl OperatorConfig {
                     certificate: read_local(&p.admin_certificate_pem, TLS_FILE_MAX, false)?,
                     key: read_local(&p.admin_private_key_pem, TLS_FILE_MAX, true)?,
                 };
-                if provider_tls.certificate == tls.certificate
+                let provider_leaf = certificate_leaf_sha256(&provider_tls.certificate)?;
+                if provider_leaf == peer_leaf
+                    || provider_leaf == user_leaf
                     || provider_tls.key == tls.key
-                    || provider_tls.certificate == user_listener.tls.certificate
                     || provider_tls.key == user_listener.tls.key
                 {
                     return Err(invalid(
@@ -692,7 +709,7 @@ mod tests {
     use super::*;
     #[test]
     fn actual_host_config_validates_group_roster_limits_without_creating_storage() {
-        use std::{fs, io::Write};
+        use std::fs;
         let root =
             std::env::temp_dir().join(format!("pangrova-meta-host-config-{}", std::process::id()));
         let mut dir = fs::DirBuilder::new();
@@ -705,25 +722,23 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         let mut fixture = crate::config::input::tests::fixture();
         fixture["storage_root"] = serde_json::json!(root);
+        crate::pki::write_ca(&root);
+        for (name, key) in [
+            ("cert", "key.pem"),
+            ("user-cert", "user-key.pem"),
+            ("backup-admin-cert", "backup-admin-key.pem"),
+        ] {
+            crate::pki::issue_cert(&root, name);
+            fs::rename(root.join(format!("{name}.key")), root.join(key)).unwrap();
+        }
+        fs::write(root.join("user-ca.pem"), b"user ca bytes").unwrap();
+        fs::write(root.join("provider-ca.pem"), b"provider ca bytes").unwrap();
         for (field, name) in [
             ("ca_pem", "ca.pem"),
             ("certificate_pem", "cert.pem"),
             ("private_key_pem", "key.pem"),
         ] {
-            let path = root.join(name);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options
-                .open(&path)
-                .unwrap()
-                .write_all(b"local config bytes only")
-                .unwrap();
-            fixture["tls"][field] = serde_json::json!(path);
+            fixture["tls"][field] = serde_json::json!(root.join(name));
         }
         for (section, field, name) in [
             ("user_listener", "ca_pem", "user-ca.pem"),
@@ -742,18 +757,6 @@ mod tests {
             ),
         ] {
             let path = root.join(name);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options
-                .open(&path)
-                .unwrap()
-                .write_all(name.as_bytes())
-                .unwrap();
             if section == "user_listener" {
                 fixture["authority"][section]["tls"][field] = serde_json::json!(path)
             } else {
@@ -857,7 +860,20 @@ mod tests {
         let mut large = fixture.clone();
         large["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(100);
         assert!(validate(&large).is_err());
+        let original_user_cert = fs::read(root.join("user-cert.pem")).unwrap();
+        let reencoded_peer = String::from_utf8(fs::read(root.join("cert.pem")).unwrap())
+            .unwrap()
+            .replace('\n', "\r\n");
+        fs::write(root.join("user-cert.pem"), reencoded_peer.as_bytes()).unwrap();
+        assert!(validate(&fixture)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("separate actual user/peer TLS identity required"));
+        fs::write(root.join("user-cert.pem"), &original_user_cert).unwrap();
+        assert!(validate(&fixture).is_ok());
         for name in [
+            "ca.key",
             "ca.pem",
             "cert.pem",
             "key.pem",

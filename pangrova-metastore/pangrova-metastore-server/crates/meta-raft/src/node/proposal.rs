@@ -47,6 +47,8 @@ impl RunningGroup {
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::TimedOut {
                     crate::replica::ReadFailure::DeadlineExceeded
+                } else if e.kind() == io::ErrorKind::InvalidInput {
+                    crate::replica::ReadFailure::PermissionDenied
                 } else {
                     crate::replica::ReadFailure::Unavailable
                 }
@@ -98,6 +100,8 @@ impl RunningGroup {
                 _ => None,
             }
         }
+        meta_state_machine::validate_command(&command)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         let mut latest = dispatch_time(&mut command).copied();
         fn require_deadline(
             timing: &Option<(

@@ -1,8 +1,9 @@
 //! Exact registration binds the original canonical task, seal and write binding.
-use super::codec::{failure, receipt, rejected, unavailable};
+use super::codec::{failure, receipt, rejected};
 use super::transport::MAX_REGISTER_ORIGINAL_TASK_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, require_sha256_bytes, required, route, time};
+use crate::error::source_authority_reason;
 use meta_protocol::command::{InstantValue, MetaScopeRoute, TypedResponse};
 use meta_protocol::rpc as wire;
 use meta_protocol::source::task::{
@@ -158,8 +159,14 @@ pub(super) async fn register(
             TypedResponse::SourceAuthorityRejected { reason, .. } => {
                 Ok(R::Unavailable(rejected(reason)))
             }
-            TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(4))),
-            TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(9))),
+            TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(source_authority_reason(
+                wire::source_authority_unavailable::Reason::Capacity,
+            ))),
+            TypedResponse::ArchiveUnavailable { .. } => {
+                Ok(R::Unavailable(source_authority_reason(
+                    wire::source_authority_unavailable::Reason::ArchiveUnavailable,
+                )))
+            }
             _ => Err(ReadFailure::Unavailable),
         }?;
         // The append may have committed before authorization expired.

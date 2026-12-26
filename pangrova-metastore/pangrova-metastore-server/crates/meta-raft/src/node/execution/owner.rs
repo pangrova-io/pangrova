@@ -36,6 +36,7 @@ impl RunningGroup {
             activation,
             evidence,
             mut publication,
+            cold_actor,
         } = owner::prepare(
             &self.raft,
             &route,
@@ -73,11 +74,7 @@ impl RunningGroup {
             if !matches!(result.decision, AdmissionDecision::ProvenNewOperation) {
                 return Err(ReadFailure::PermissionDenied);
             }
-            if result.selected.actor.enrollment_revision != enrollment_revision
-                || result.selected.archive.activation_version != activation
-            {
-                return Err(ReadFailure::PermissionDenied);
-            }
+            result.require_cold_continuation(&cold_actor, activation)?;
             observed = latest;
             result.evidence
         } else {

@@ -98,19 +98,20 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         })?;
         let root_bound = meta_protocol::root::directory::max_group_encoded_bytes()
             .map_err(|_| Status::internal("root directory bound"))?;
-        let group_bound = if pending.is_some() {
+        let witness_bound =
             meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes()
-                .map_err(|_| Status::internal("pending group witness bound"))?
+                .map_err(|_| Status::internal("pending group witness bound"))?;
+        let group_bound = if pending.is_some() {
+            witness_bound
         } else {
             root_bound
         };
         if result.root_descriptor.len() > root_bound
             || result.group_descriptor.len() > group_bound
-            || result.qualified_witness.as_ref().is_some_and(|v| {
-                v.len()
-                    > meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes()
-                        .unwrap_or(0)
-            })
+            || result
+                .qualified_witness
+                .as_ref()
+                .is_some_and(|v| v.len() > witness_bound)
         {
             return Err(Status::internal(
                 "actual root directory descriptor bound exceeded",

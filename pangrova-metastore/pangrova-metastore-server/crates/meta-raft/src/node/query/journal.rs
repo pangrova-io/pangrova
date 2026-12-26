@@ -55,23 +55,21 @@ impl RunningGroup {
                 resolve: false,
             }),
         };
+        let expected_actor = crate::replica::archive::admission::transport_actor_cut(
+            &command.transport,
+            command.route.clone(),
+        );
+        let expected_activation = command.activation_version;
         let result = self
             .cold_receipt_admission(request, deadline, clock)
             .await?;
         let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
+        result.require_cold_continuation(&expected_actor, expected_activation)?;
         if let AdmissionDecision::ExactReplay(OperationReceipt::QueryJournal(r)) = result.decision {
             let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
             return Ok((TypedResponse::QueryJournal(r), publication, accumulated));
         }
-        let actor = &result.selected.actor;
-        if !matches!(result.decision, AdmissionDecision::ProvenNewOperation)
-            || actor.enrollment_revision != command.transport.enrollment_revision
-            || actor.enrollment_sha256 != command.transport.enrollment_sha256
-            || actor.permanent_process_sha256 != command.transport.permanent_process_sha256
-            || actor.root_route != command.transport.root_route
-            || actor.registry_route != command.transport.registry_route
-            || result.selected.archive.activation_version != command.activation_version
-        {
+        if !matches!(result.decision, AdmissionDecision::ProvenNewOperation) {
             return Err(ReadFailure::PermissionDenied);
         }
 
@@ -122,11 +120,14 @@ impl RunningGroup {
         use journal::QueryJournalResolve;
         let (status, publication) =
             journal::resolve(&self.raft, original.clone(), cert, deadline, clock.clone()).await?;
-        match status {
+        let (expected_actor, expected_activation) = match status {
             QueryJournalResolve::Known(r) => return Ok((r, publication, clock)),
             QueryJournalResolve::Missing => return Err(ReadFailure::Unavailable),
-            QueryJournalResolve::Cold => {}
-        }
+            QueryJournalResolve::Cold {
+                actor,
+                activation_version,
+            } => (actor, activation_version),
+        };
         // Resolution uses its own deadline, even after the original expired.
         let deadline = publication.proposal_deadline(deadline.absolute_deadline())?;
         let request = ReceiptAdmissionRequest {
@@ -142,6 +143,7 @@ impl RunningGroup {
             .cold_receipt_admission(request, deadline, clock)
             .await?;
         let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
+        result.require_cold_continuation(&expected_actor, expected_activation)?;
         let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
         match result.decision {
             AdmissionDecision::ExactReplay(OperationReceipt::QueryJournal(r)) => {

@@ -104,15 +104,6 @@ impl WorkerApplyLimits {
         }
         Ok(())
     }
-    fn require_budget(self, budget: &ReceiptBudget) -> io::Result<()> {
-        worker::require_full_worker_receipt_policy(budget).map_err(ioerr)?;
-        if usize::try_from(budget.max_receipt_payload).map_err(ioerr)? > self.max_receipt_payload {
-            return Err(err(
-                "local physical capacity cannot serve committed worker receipt policy",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Same sole pinned capability parser for deterministic apply and snapshot
@@ -156,8 +147,10 @@ pub(super) fn authorize(
     batch: &mut AtomicBatch,
     membership_limits: MembershipLimits,
 ) -> io::Result<Result<AuthorizedWorker, WorkerReceipt>> {
-    command.validate().map_err(ioerr)?;
     let deny = |reason| Ok(Err(denied(command, applied.index, reason)));
+    if command.validate().is_err() {
+        return deny(WorkerRejection::InvalidTransition);
+    }
     let Some(before) = previous else {
         return deny(WorkerRejection::StaleRoute);
     };
@@ -308,12 +301,18 @@ pub(super) fn stage(
     applied: PersistedLogId,
     previous_id: Option<PersistedLogId>,
     batch: &mut AtomicBatch,
-    limits: WorkerApplyLimits,
+    capacity: crate::CommittedCapacity,
     authority: AuthorizedWorker,
 ) -> io::Result<WorkerReceipt> {
     let revision = applied.index;
     let previous = previous_id.map(|p| p.index);
-    command.validate().map_err(ioerr)?;
+    if command.validate().is_err() {
+        return Ok(denied(
+            command,
+            revision,
+            WorkerRejection::InvalidTransition,
+        ));
+    }
     let scope = &command.intent.scope_id;
     let route_key = state::route_key(generation, scope).map_err(ioerr)?;
     let Some(route_raw) = compare(view, batch, Family::State, &route_key)? else {
@@ -336,7 +335,9 @@ pub(super) fn stage(
     let (receipt_budget_rev, receipt_budget) =
         ReceiptBudget::decode(&receipt_budget_raw).map_err(ioerr)?;
     prior(receipt_budget_rev, previous)?;
-    limits.require_budget(&receipt_budget)?;
+    if capacity.require_committed_budget(&receipt_budget).is_err() {
+        return Ok(denied(command, revision, WorkerRejection::Capacity));
+    }
     let receipt_key =
         state::receipt_key(generation, scope, &command.intent.operation_id).map_err(ioerr)?;
     let receipt_raw = compare(view, batch, Family::Auxiliary, &receipt_key)?;

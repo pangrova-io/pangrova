@@ -52,30 +52,4 @@ impl Transition<'_> {
             }
         })
     }
-    pub(super) fn managed_format(
-        &mut self,
-        selected: &mut Selected<'_, '_>,
-        i: &meta_protocol::managed::format::ManagedFormatIntent,
-    ) -> Result<Mutation, PlanError> {
-        let cmd = self.cmd;
-        let route = &self.cmd.route;
-        let applied = self.applied;
-        let g = selected.generation;
-        let clock = self.cmd.observed_at;
-        Ok({
-            let Some(facts) = format::select(selected, i, route, clock)? else {
-                return Err(PlanError::Denied);
-            };
-            let replay = self.admit(selected)?;
-            let old = replay.as_ref();
-            let Some((next_domain, reserve, mutation)) =
-                format::plan(facts, i, cmd, old, applied, g, self.format_domain)?
-            else {
-                return Err(PlanError::Denied);
-            };
-            self.format_domain = next_domain;
-            self.native_reserve = Some(reserve);
-            mutation
-        })
-    }
 }

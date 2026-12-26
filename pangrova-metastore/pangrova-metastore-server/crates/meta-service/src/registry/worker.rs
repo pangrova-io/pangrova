@@ -68,6 +68,7 @@ impl WorkerRegistryService {
         list_max: usize,
         scan_bytes: usize,
         seal: Arc<ReadCursorSeal>,
+        tasks: crate::task::TaskGroup,
     ) -> io::Result<Self> {
         if groups.is_empty()
             || groups.len() > max_groups
@@ -99,12 +100,16 @@ impl WorkerRegistryService {
         let lists = Arc::new(Mutex::new(BTreeMap::<[u8; 32], SavedList>::new()));
         let weak = Arc::downgrade(&lists);
         let trusted = clock.clone();
-        let _reaper = tokio::runtime::Handle::try_current()
-            .map_err(|_| io::Error::other("Worker session reaper runtime unavailable"))?
-            .spawn(async move {
+        tasks.spawn(
+            "worker_session_reaper",
+            move |mut cancellation| async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
-                    interval.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.stopped() => break,
+                        _ = interval.tick() => {}
+                    }
                     let Some(active) = weak.upgrade() else { break };
                     if let Ok(mut m) = active.lock() {
                         // A clock fault clears all sessions before returning the error.
@@ -113,7 +118,8 @@ impl WorkerRegistryService {
                         });
                     };
                 }
-            });
+            },
+        )?;
         Ok(Self {
             root,
             groups: Arc::new(group_map),
@@ -256,10 +262,11 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
             if !Arc::ptr_eq(&target, &self.root) {
                 return Err(ReadFailure::StaleRoute);
             }
-            match target
+            let (status, publication, clock) = target
                 .resolve_worker_operation(r, op.clone(), digest, cert, d, self.clock.clone())
-                .await?
-            {
+                .await?;
+            publication.check(clock.as_ref())?;
+            match status {
                 WorkerOperationStatus::Receipt(receipt) => Ok(R::Receipt(c::receipt(receipt))),
                 WorkerOperationStatus::KnownMissing { revision } => {
                     Ok(R::Absent(wire::WorkerReceiptAbsent {

@@ -1,9 +1,11 @@
 //! Single selected-view archive control transition stage. No provider calls,
-//! no standalone transaction/commit, no separate metadata owner. Actual
-//! authenticated original role ingress must be wired before serving.
+//! no standalone transaction/commit, no separate metadata owner. Ingress is
+//! the authenticated archive control command boundary; this module makes only
+//! selected-view decisions and stages caller-owned batch mutations.
 use crate::archive::retirement::{
     stage_terminal_retirement, RetirementRejection, StagedRetirement, VerifiedRetirement,
 };
+use crate::CommittedCapacity;
 use meta_common::digest::sha256 as sha;
 use meta_protocol::{
     command::TypedResponse,
@@ -19,7 +21,6 @@ use meta_protocol::{
         transfer::ArchiveTransferState,
         ArchiveRoot,
     },
-    snapshot::SnapshotLimits,
     state::{self, decode_operation_receipt, AnchorState, ReceiptBudget},
     storage::PersistedLogId,
 };
@@ -41,7 +42,7 @@ pub fn require_current_archive_maintenance(
     anchor: &AnchorState,
     previous: PersistedLogId,
     clock: meta_protocol::command::InstantValue,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
     pre: &mut crate::snapshot::AdminPreimages,
 ) -> io::Result<
     Option<(
@@ -355,7 +356,7 @@ pub fn select_coverage_maintenance(
     provider: &meta_protocol::receipt::archive::transfer::ProviderIdentity,
     now: meta_protocol::command::InstantValue,
     deadline: meta_protocol::command::InstantValue,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<Option<SelectedCoverageMaintenance>> {
     use meta_protocol::{
         root::directory::ROOT_DIRECTORY_SCOPE,
@@ -512,7 +513,7 @@ fn select_current_coverage_context(
     now: meta_protocol::command::InstantValue,
     deadline: meta_protocol::command::InstantValue,
     require_original: bool,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<Option<SelectedCoverageRead>> {
     let Some(selected) = select_coverage_maintenance(
         view, g, previous, route, activation, actor, provider, now, deadline, limits,
@@ -571,7 +572,7 @@ pub fn select_coverage_current_read(
     now: meta_protocol::command::InstantValue,
     deadline: meta_protocol::command::InstantValue,
     requested_retention: Option<meta_protocol::command::InstantValue>,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<Option<SelectedCoverageRead>> {
     let Some(selected) = select_current_coverage_context(
         view,
@@ -612,7 +613,7 @@ pub fn select_coverage_extension(
     now: meta_protocol::command::InstantValue,
     deadline: meta_protocol::command::InstantValue,
     purpose: CoverageExtensionPurpose,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<Option<SelectedCoverageExtension>> {
     use meta_protocol::receipt::archive::index::coverage::extension::ExtensionPhase;
     let Some(selected) = select_current_coverage_context(
@@ -717,7 +718,7 @@ pub fn select_coverage_extension_after_admit(
     original_claim: [u8; 32],
     now: meta_protocol::command::InstantValue,
     deadline: meta_protocol::command::InstantValue,
-    limits: SnapshotLimits,
+    limits: meta_protocol::snapshot::SnapshotLimits,
 ) -> io::Result<Option<SelectedCoverageExtension>> {
     let sk = state::archive_safety_key(g, &route.scope_id).map_err(ioerr)?;
     let raw = need(view, Family::State, &sk)?;
@@ -803,6 +804,33 @@ fn retirement_reason(v: RetirementRejection) -> ArchiveControlRejection {
     }
 }
 
+fn coverage_action_provider(
+    action: &ArchiveAction,
+) -> Option<&meta_protocol::receipt::archive::transfer::ProviderIdentity> {
+    match action {
+        ArchiveAction::BeginCoverage { provider, .. }
+        | ArchiveAction::StepCoverage { provider, .. }
+        | ArchiveAction::CompleteCoverage { provider, .. }
+        | ArchiveAction::CancelCoverage { provider, .. }
+        | ArchiveAction::PrepareCoverageExtension { provider, .. }
+        | ArchiveAction::StartCoverageExtension { provider, .. }
+        | ArchiveAction::AdmitCoverageExtension { provider, .. }
+        | ArchiveAction::ObserveCoverageExtension { provider, .. } => Some(provider),
+        ArchiveAction::RootBackup(_)
+        | ArchiveAction::AdvanceWatermark
+        | ArchiveAction::IssueSafetyBarrier { .. }
+        | ArchiveAction::RebindRecoveryBarrier { .. }
+        | ArchiveAction::Begin { .. }
+        | ArchiveAction::ClaimRecovery { .. }
+        | ArchiveAction::Start { .. }
+        | ArchiveAction::ProviderAdmit { .. }
+        | ArchiveAction::Acknowledge { .. }
+        | ArchiveAction::Confirm { .. }
+        | ArchiveAction::ReserveIndex { .. }
+        | ArchiveAction::Retire { .. } => None,
+    }
+}
+
 pub fn stage(
     view: &ReadView<'_>,
     generation: u64,
@@ -810,8 +838,7 @@ pub fn stage(
     applied: PersistedLogId,
     command: &ArchiveControlCommand,
     batch: &mut AtomicBatch,
-    apply_limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
+    snapshot_limits: CommittedCapacity,
 ) -> io::Result<TypedResponse> {
     stage_checked(
         view,
@@ -820,7 +847,6 @@ pub fn stage(
         applied,
         command,
         batch,
-        apply_limits,
         snapshot_limits,
         None,
     )
@@ -838,17 +864,19 @@ pub fn preview_receipt_archive_control(
     command: &ArchiveControlCommand,
     batch: &mut AtomicBatch,
     apply_limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
+    snapshot_limits: meta_protocol::snapshot::SnapshotLimits,
     max_command: usize,
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<bool> {
     apply_limits.validate()?;
+    let _ = snapshot_limits;
     if !command
         .is_receipt_work_control(max_command)
         .map_err(ioerr)?
     {
         return Ok(false);
     }
+    let capacity = CommittedCapacity::from_view(view, generation)?;
     check()?;
     let response = stage_checked(
         view,
@@ -857,8 +885,7 @@ pub fn preview_receipt_archive_control(
         next,
         command,
         batch,
-        apply_limits,
-        snapshot_limits,
+        capacity,
         Some(check),
     )?;
     check()?;
@@ -874,8 +901,7 @@ fn stage_checked(
     applied: PersistedLogId,
     command: &ArchiveControlCommand,
     batch: &mut AtomicBatch,
-    apply_limits: crate::ApplyLimits,
-    snapshot_limits: SnapshotLimits,
+    snapshot_limits: CommittedCapacity,
     check: Option<&dyn Fn() -> io::Result<()>>,
 ) -> io::Result<TypedResponse> {
     use ArchiveControlRejection::*;
@@ -971,17 +997,7 @@ fn stage_checked(
     // Late actual original ACK may survive a separately advanced retention
     // watermark or expired/rebound owner. It still requires same selected root,
     // scope, frozen sequence and exact original authenticated starter.
-    let coverage_action = matches!(
-        &action,
-        ArchiveAction::BeginCoverage { .. }
-            | ArchiveAction::StepCoverage { .. }
-            | ArchiveAction::CompleteCoverage { .. }
-            | ArchiveAction::CancelCoverage { .. }
-            | ArchiveAction::PrepareCoverageExtension { .. }
-            | ArchiveAction::StartCoverageExtension { .. }
-            | ArchiveAction::AdmitCoverageExtension { .. }
-            | ArchiveAction::ObserveCoverageExtension { .. }
-    );
+    let coverage_action = coverage_action_provider(&action).is_some();
     let original_ack = matches!(
         &action,
         ArchiveAction::Acknowledge { .. }
@@ -1120,7 +1136,7 @@ fn stage_checked(
                     a,
                     previous_id,
                     clock,
-                    snapshot_limits,
+                    snapshot_limits.protocol_snapshot_limits(),
                     &mut admin_preimages,
                 )?
             } else {
@@ -1187,16 +1203,8 @@ fn stage_checked(
         use meta_protocol::receipt::archive::index::coverage::{
             CoverageIdentity, CoverageProgress,
         };
-        let provider = match &action {
-            ArchiveAction::BeginCoverage { provider, .. }
-            | ArchiveAction::StepCoverage { provider, .. }
-            | ArchiveAction::CompleteCoverage { provider, .. }
-            | ArchiveAction::CancelCoverage { provider, .. }
-            | ArchiveAction::PrepareCoverageExtension { provider, .. }
-            | ArchiveAction::StartCoverageExtension { provider, .. }
-            | ArchiveAction::AdmitCoverageExtension { provider, .. }
-            | ArchiveAction::ObserveCoverageExtension { provider, .. } => provider,
-            _ => unreachable!(),
+        let Some(provider) = coverage_action_provider(&action) else {
+            return Ok(deny(revision, sequence, InvalidProof));
         };
         if !require_current_archive_provider(
             view,
@@ -1446,7 +1454,7 @@ fn stage_checked(
                 next.coverage.completed = Some(completed);
                 next.coverage.progress = None;
             }
-            _ => unreachable!(),
+            _ => return Ok(deny(revision, sequence, InvalidProof)),
         }
         let renewed_root = if matches!(&action, ArchiveAction::CompleteCoverage { .. })
             && transfer.active.is_idle()
@@ -1656,7 +1664,7 @@ fn stage_checked(
                         a,
                         previous_id,
                         clock,
-                        snapshot_limits,
+                        snapshot_limits.protocol_snapshot_limits(),
                         &mut admin_preimages,
                     )?
                     .is_none()
@@ -1761,7 +1769,7 @@ fn stage_checked(
                 check()?;
             }
             let page = cursor
-                .next_page(apply_limits.scan_records, apply_limits.scan_bytes)
+                .next_page(snapshot_limits.page_records(), snapshot_limits.page_bytes())
                 .map_err(ioerr)?;
             if page.records.is_empty() && page.has_more {
                 return Err(err("mixed terminal roster cursor made no progress"));

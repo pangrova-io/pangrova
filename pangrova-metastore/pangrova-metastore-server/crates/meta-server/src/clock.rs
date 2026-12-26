@@ -6,8 +6,26 @@ use meta_raft::replica::TrustedReadClock;
 use std::{
     io,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Shared checked wall-clock addition for operator/runtime deadlines. Returns
+/// `None` on overflow or when the result leaves the canonical instant range.
+pub fn add_duration(now: InstantValue, cap: Duration) -> Option<InstantValue> {
+    now.validate().ok()?;
+    let nanos = u64::from(now.nano) + u64::from(cap.subsec_nanos());
+    let carry = nanos / 1_000_000_000;
+    let nano = (nanos % 1_000_000_000) as u32;
+    let seconds = i64::try_from(cap.as_secs())
+        .ok()?
+        .checked_add(i64::try_from(carry).ok()?)?;
+    let value = InstantValue {
+        epoch_second: now.epoch_second.checked_add(seconds)?,
+        nano,
+    };
+    value.validate().ok()?;
+    Some(value)
+}
 
 #[derive(Default)]
 pub struct SystemReadClock {
