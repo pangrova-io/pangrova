@@ -552,7 +552,9 @@ obtain its recovery-qualified catalog baseline before becoming Ready. Draining,
 retired and replaced processes cannot obtain new metadata authority. The server
 checks the shortened deadline before returning. ACL and managed catalog
 observations expire at the earliest of the caller deadline, five seconds from
-the start of the read or the selected member lease expiry. Task window and
+the start of the read or the selected member lease expiry. The same wall and
+monotonic limits apply after building the reply, including a missing FILE
+registry entry. The last Raft time sample guards against clock rollback. Task window and
 execution-owner reads also check the member lease and original deadline at
 publication, including when reporting that a record is absent.
 

@@ -2,26 +2,22 @@
 //! root-admin pending source bootstrap. No public read of business state.
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
-use super::{apply_core::{Inner,Selected},root_control_read::{load_root_actor,CurrentRootActor},authority_read::{decode_scope,decode_group},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
+use super::{apply_core::{Inner,Selected},root_control_read::{select_root_actor,RootActorSelection,CurrentRootActor},authority_read::decode_scope,read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 pub(super) fn select_pending_domain(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,root_route:&MetaScopeRoute,certificate:[u8;32],original_certificate:[u8;32],original_revision:u64,target_route:&MetaScopeRoute,pending_only:bool,scope:&[u8])->io::Result<Result<(CurrentRootActor,ArchiveRoot,ArchiveLimits,u64),ReadFailure>>{
- let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,root_route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let RootActorSelection { actor, marker, descriptor, descriptor_raw: group_raw } = match select_root_actor(inner,view,selected,cluster,group,applied,observed,root_route,certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if actor.enrollment_revision!=original_revision||certificate!=original_certificate{return Ok(Err(ReadFailure::PermissionDenied))}
  let g=selected.generation;
  if scope!=SECURITY_SOURCE_PUBLICATION_SCOPE&&scope!=meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
- let marker_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;let Some(raw)=view.read(Family::HardState,marker_key).map_err(err)?else{return inner.corrupt("source bootstrap missing current root marker")};
- let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
  let Some(directory)=decode_scope(inner,view,selected,scope,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};let route=directory.binding().map_err(err)?;
  if &route!=target_route||route.group_id!=group||route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
  if directory.state==RouteState::Provisioning{
   let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending route missing exact recovery witness")};
   let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(err)? else{return inner.corrupt("scope provisioning route lacks exact selected scope recovery kind")};
-  let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let Some(group_raw)=view.read(Family::State,&root_directory_model::group_key(g,group).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending group missing exact selected descriptor")};
   if pending.require_route(&directory,&descriptor,&group_raw,applied).is_err(){return Ok(Err(ReadFailure::StaleRoute))}
  }else if pending_only||!directory.permits_ordinary(&route).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
  let Some(raw)=view.read(Family::State,&state_model::route_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source bootstrap physical route missing")};

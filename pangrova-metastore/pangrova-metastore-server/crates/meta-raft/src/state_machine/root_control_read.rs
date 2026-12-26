@@ -61,7 +61,7 @@ pub(super) fn load_root_actor(
 pub(super) struct RootActorSelection {
     pub(super) actor: CurrentRootActor,
     pub(super) marker: meta_protocol::root_genesis::RootGenesisCommitment,
-    pub(super) membership: PersistedLogId,
+    pub(super) descriptor: root_directory_model::GroupDescriptor,
     pub(super) descriptor_raw: Vec<u8>,
 }
 
@@ -169,7 +169,7 @@ pub(super) fn select_root_actor(
     Ok(Ok(RootActorSelection {
         actor,
         marker,
-        membership: descriptor.membership_log_id,
+        descriptor,
         descriptor_raw,
     }))
 }

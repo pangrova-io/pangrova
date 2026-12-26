@@ -127,7 +127,8 @@ fn selected_receipt(
 pub(crate) enum PreparedRootGroup{Known(RootGroupReceipt),New{activation:u64,observed:InstantValue,proof:ArchiveAdmissionEvidence}}
 pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PreparedRootGroup,ReadFailure>{
  let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  let RootActorSelection{actor,marker,membership,descriptor_raw:root_raw}=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let RootActorSelection{actor,marker,descriptor,descriptor_raw:root_raw}=match selected_root(inner,view,selected,cluster,group,applied,observed,&route,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=descriptor.membership_log_id;
   if intent.administrator_certificate!=certificate||intent.administrator_revision!=actor.enrollment_revision||intent.group_id()==group{return Ok(Err(ReadFailure::PermissionDenied))}
   let(archive,limits)=archive_cut(inner,view,selected,applied)?;
   let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&intent.operation_id).map_err(err)?;

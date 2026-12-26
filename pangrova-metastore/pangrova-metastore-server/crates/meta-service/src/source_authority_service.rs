@@ -300,6 +300,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    };
    let response=wire::ReadSourceCatalogAclResponse{result:Some(R::Observation(observation))};
    if prost::Message::encoded_len(&response)>MAX_CATALOG_ACL_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+   v.publication.check(self.clock.as_ref())?;
    Ok::<_,ReadFailure>(response)
   }.await.unwrap_or_else(|e|wire::ReadSourceCatalogAclResponse{result:Some(R::Unavailable(failure(e)))});
   Ok(Response::new(result))
@@ -311,14 +312,16 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let query=decode_file_query(required(w.query,"exact file registry query")?)?;
   let route_for_response=wire_route(target.clone());
   let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_file_registry(target,query,certificate,d,self.clock.clone()).await?;let cut=wire_cut(v.applied,v.observed);
-   Ok(match v.value{
+   let result=match v.value{
     FileRegistryObservation::FileSpace(Some(space))=>R::FileSpace(wire::FileRegistryFileSpaceObservation{space:Some(wire_file_space(&space)),cut:Some(cut)}),
     FileRegistryObservation::FileSpace(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
     FileRegistryObservation::FileSpaces(spaces)=>R::FileSpaces(wire::FileRegistryFileSpaceListObservation{spaces:spaces.iter().map(wire_file_space).collect(),cut:Some(cut)}),
     FileRegistryObservation::StorageProfile(Some(profile))=>R::StorageProfile(wire::FileRegistryStorageProfileObservation{profile:Some(wire_storage_profile(&profile)),cut:Some(cut)}),
     FileRegistryObservation::StorageProfile(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
     FileRegistryObservation::StorageProfiles(profiles)=>R::StorageProfiles(wire::FileRegistryStorageProfileListObservation{profiles:profiles.iter().map(wire_storage_profile).collect(),cut:Some(cut)}),
-   })
+   };
+   v.publication.check(self.clock.as_ref())?;
+   Ok(result)
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadFileRegistryResponse{result:Some(result),route:Some(route_for_response)}))
  }
  async fn read_managed_iceberg_catalog(&self,request:Request<wire::ReadManagedIcebergCatalogRequest>)->Result<Response<wire::ReadManagedIcebergCatalogResponse>,Status>{
@@ -361,6 +364,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    present:value.present,namespaces,tables,
   }))};
   if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+  v.publication.check(self.clock.as_ref())?;
   Ok::<_,ReadFailure>(response)
  }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
  Ok(Response::new(result))

@@ -96,9 +96,10 @@ fn select_enrolled_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clus
     }
  };
  if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
- if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
- let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("source actor root marker missing")};
- let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
+ let marker = match require_ready_root(inner, view, selected, applied)? {
+    Ok(marker) => marker,
+    Err(e) => return Ok(Err(e)),
+ };
  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
  let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
  if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
@@ -397,11 +398,23 @@ pub struct CoordinatorMetadataRead<T> {
     pub applied: PersistedLogId,
     pub observed: InstantValue,
     pub expires_at: InstantValue,
+    pub publication: super::ReadPublication,
     pub value: T,
 }
 pub type CatalogAclReadObservation = CoordinatorMetadataRead<meta_state_machine::EffectiveCatalogAcl>;
 pub type ManagedIcebergCatalogReadObservation =
     CoordinatorMetadataRead<meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead>;
+
+// The wire cut keeps the original observation. Transport must also honor
+// the later Raft sample and the same lease-limited wall and monotonic budget.
+fn metadata_publication(
+    limit: ReadDeadline,
+    observed: InstantValue,
+    clock: &dyn TrustedReadClock,
+) -> Result<super::ReadPublication, ReadFailure> {
+    let latest = super::ReadPublication::new(limit, observed, limit.absolute).checked_at(clock)?;
+    Ok(super::ReadPublication::new(limit, latest, limit.absolute))
+}
 
 /// These reads can start new work and carry no proof of an existing execution.
 /// Select the Ready process, current credential and domain rows on one ReadIndex
@@ -420,7 +433,6 @@ where
         &SourceTransportActor) -> io::Result<Option<T>> + Send + 'static,
 {
     use super::authority_read::coordinator_lease;
-    use super::read::deadline_check;
     use meta_protocol::coordinator_model::CoordinatorPurpose;
 
     let cut = with_verified_view(root, deadline, clock.clone(),
@@ -452,9 +464,9 @@ where
         },
     ).await?;
     let (route, value, limit) = cut.value;
-    deadline_check(limit, clock.as_ref(), Some(cut.observed))?;
+    let publication = metadata_publication(limit, cut.observed, clock.as_ref())?;
     Ok(CoordinatorMetadataRead {
-        route, applied: cut.applied, observed: cut.observed, expires_at: limit.absolute, value,
+        route, applied: cut.applied, observed: cut.observed, expires_at: limit.absolute, publication, value,
     })
 }
 
@@ -564,5 +576,28 @@ mod route_tests {
             );
             assert!(actor_registry(&role, &root, &source, |_| Err(err("physical route read"))).is_err());
         }
+    }
+
+    #[test]
+    fn metadata_publication_retains_the_last_sample_and_the_shorter_limit() {
+        struct Clock(InstantValue);
+        impl TrustedReadClock for Clock {
+            fn now(&self) -> io::Result<InstantValue> {
+                Ok(self.0)
+            }
+        }
+        let t = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let request = ReadDeadline::start(t(10), t(15)).unwrap();
+        let limit = request.shorten_to(t(10), t(14)).unwrap();
+        let publication = metadata_publication(limit, t(10), &Clock(t(12))).unwrap();
+        assert_eq!(publication.check(&Clock(t(12))), Ok(()));
+        assert_eq!(publication.check(&Clock(t(11))), Err(ReadFailure::Unavailable));
+        assert_eq!(publication.check(&Clock(t(14))), Err(ReadFailure::DeadlineExceeded));
+        assert!(request.check(t(14), Some(t(10))).is_ok());
+
+        let limit = request.shorten_to(t(10), t(16)).unwrap();
+        let publication = metadata_publication(limit, t(10), &Clock(t(12))).unwrap();
+        assert_eq!(publication.check(&Clock(t(14))), Ok(()));
+        assert_eq!(publication.check(&Clock(t(15))), Err(ReadFailure::DeadlineExceeded));
     }
 }

@@ -280,7 +280,7 @@ async fn verify_group_selection(
             assert_eq!(cut.descriptor_raw, view.read(Family::State, &key).unwrap().unwrap());
             let (revision, descriptor) = root_directory_model::GroupDescriptor::decode(&cut.descriptor_raw).unwrap();
             assert!(revision <= applied.index);
-            assert_eq!(cut.membership, descriptor.membership_log_id);
+            assert_eq!(cut.descriptor, descriptor);
             Ok(Ok(()))
         },
     ).await.unwrap();
