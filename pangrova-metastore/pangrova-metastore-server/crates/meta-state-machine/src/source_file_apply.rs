@@ -2,126 +2,26 @@
 //! Only the existing source-publication transaction owns these bounded cells;
 //! no provider I/O, credentials or per-object facts are recorded here.
 use super::{err, Selected};
+use crate::file_registry::{by_name, current_profile, scan};
 use meta_protocol::{
     command_model::InstantValue,
     source_file_model::{
         external_locations_overlap, file_space_id, file_space_key, file_space_name_key,
-        file_registry_prefix, managed_root, require_canonical_location, storage_profile_incarnation,
+        managed_root, require_canonical_location, storage_profile_incarnation,
         storage_profile_current_key, storage_profile_key, FileSpaceAction, FileSpaceIntent,
         FileSpaceMutation, FileSpaceNameIndex, FileSpaceState, FileSpaceType, StorageProfileAction,
         StorageProfileCurrentIndex, StorageProfileIntent, StorageProfileState,
-        MAX_FILE_REGISTRY_READ_BYTES, MAX_FILE_REGISTRY_READ_RECORDS,
     },
     source_publication_model::{
         SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome,
     },
 };
-use meta_storage::{ScanStart, StateFamily};
 use std::io;
 
-pub(super) struct FileSpacePlan {
+pub(super) struct FileRegistryPlan {
     pub cells: Vec<SourceCell>,
     pub deletes: Vec<Vec<u8>>,
     pub outcome: SourceOutcome,
-}
-
-pub(super) struct StorageProfilePlan {
-    pub cells: Vec<SourceCell>,
-    pub deletes: Vec<Vec<u8>>,
-    pub outcome: SourceOutcome,
-}
-
-pub(super) enum PlannedIntent {
-    FileSpace(FileSpacePlan),
-    StorageProfile(StorageProfilePlan),
-}
-
-fn read_by_name(
-    selected: &mut Selected<'_, '_>,
-    generation: u64,
-    space_type: FileSpaceType,
-    catalog: &str,
-    schema: &str,
-    name: &str,
-) -> io::Result<Option<FileSpaceState>> {
-    let name_key =
-        file_space_name_key(generation, space_type, catalog, schema, name).map_err(err)?;
-    let Some(cell) = selected.source(name_key)? else {
-        return Ok(None);
-    };
-    let SourceCell::FileSpaceName(index) = cell else {
-        return Err(err("file space name index wrong kind"));
-    };
-    if index.space_type != space_type
-        || index.catalog != catalog
-        || index.schema != schema
-        || index.name != name
-    {
-        return Err(err("file space name index identity mismatch"));
-    }
-    let state_key = file_space_key(generation, &index.file_space_id).map_err(err)?;
-    let Some(cell) = selected.source(state_key)? else {
-        return Err(err("file space name index lacks canonical state"));
-    };
-    let SourceCell::FileSpace(state) = cell else {
-        return Err(err("file space state key changed kind"));
-    };
-    if state.id != index.file_space_id
-        || state.space_type != index.space_type
-        || state.catalog != index.catalog
-        || state.schema != index.schema
-        || state.name != index.name
-    {
-        return Err(err("file space state differs from its name index"));
-    }
-    Ok(Some(*state))
-}
-
-fn scan_file_spaces(
-    selected: &Selected<'_, '_>,
-    generation: u64,
-    mut visit: impl FnMut(&FileSpaceState) -> io::Result<()>,
-) -> io::Result<Result<(), SourceAuthorityRejection>> {
-    let prefix = file_registry_prefix(generation).map_err(err)?;
-    let mut cursor = selected
-        .view
-        .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), None)
-        .map_err(err)?;
-    let (mut records, mut bytes) = (0usize, 0usize);
-    loop {
-        let page = match cursor.next_page(MAX_FILE_REGISTRY_READ_RECORDS, MAX_FILE_REGISTRY_READ_BYTES)
-        {
-            Ok(page) => page,
-            Err(failure) => return Err(err(failure)),
-        };
-        for record in &page.records {
-            if !record.key.starts_with(&prefix) {
-                return Ok(Ok(()));
-            }
-            records = records.saturating_add(1);
-            bytes = bytes
-                .saturating_add(record.key.len())
-                .saturating_add(record.value.len());
-            if records > MAX_FILE_REGISTRY_READ_RECORDS * 8
-                || bytes > MAX_FILE_REGISTRY_READ_BYTES * 2
-            {
-                return Ok(Err(SourceAuthorityRejection::Capacity));
-            }
-            let (revision, cell) = SourceCell::decode(&record.value).map_err(err)?;
-            if revision == 0 || revision > selected.previous {
-                return Err(err("file registry scan revision outside selected boundary"));
-            }
-            if cell.key(generation).map_err(err)? != record.key {
-                return Err(err("file registry scan key/body mismatch"));
-            }
-            if let SourceCell::FileSpace(state) = cell {
-                visit(&state)?;
-            }
-        }
-        if !page.has_more {
-            return Ok(Ok(()));
-        }
-    }
 }
 
 fn require_location_available(
@@ -131,7 +31,8 @@ fn require_location_available(
     excluded: Option<[u8; 16]>,
 ) -> io::Result<Result<(), SourceAuthorityRejection>> {
     let mut overlap = false;
-    let scanned = scan_file_spaces(selected, generation, |state| {
+    let scanned = scan(selected.view, generation, selected.previous, |cell| {
+        let SourceCell::FileSpace(state) = cell else { return Ok(()); };
         if state.external
             && Some(state.id) != excluded
             && external_locations_overlap(location, &state.location)
@@ -152,7 +53,7 @@ fn plan_file_space(
     operation_id: &[u8],
     now: InstantValue,
     action: &FileSpaceAction,
-) -> io::Result<Result<FileSpacePlan, SourceAuthorityRejection>> {
+) -> io::Result<Result<FileRegistryPlan, SourceAuthorityRejection>> {
     match action {
         FileSpaceAction::Create {
             space_type,
@@ -168,10 +69,10 @@ fn plan_file_space(
             if_not_exists,
         } => {
             if let Some(existing) =
-                read_by_name(selected, generation, *space_type, catalog, schema, name)?
+                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
             {
                 if *if_not_exists {
-                    return Ok(Ok(FileSpacePlan {
+                    return Ok(Ok(FileRegistryPlan {
                         cells: Vec::new(),
                         deletes: Vec::new(),
                         outcome: SourceOutcome::FileSpace {
@@ -233,7 +134,7 @@ fn plan_file_space(
                 name: name.clone(),
                 file_space_id: id,
             };
-            Ok(Ok(FileSpacePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: vec![
                     SourceCell::FileSpace(Box::new(state.clone())),
                     SourceCell::FileSpaceName(Box::new(index)),
@@ -254,7 +155,7 @@ fn plan_file_space(
             mutation,
         } => {
             let Some(mut current) =
-                read_by_name(selected, generation, *space_type, catalog, schema, name)?
+                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
             else {
                 return Ok(Err(SourceAuthorityRejection::Conflict));
             };
@@ -296,7 +197,7 @@ fn plan_file_space(
             if selected.get(state_key)?.is_none() {
                 return Err(err("altered file space lacks selected state preimage"));
             }
-            Ok(Ok(FileSpacePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: vec![SourceCell::FileSpace(Box::new(current.clone()))],
                 deletes: Vec::new(),
                 outcome: SourceOutcome::FileSpace {
@@ -314,7 +215,7 @@ fn plan_file_space(
             new_name,
         } => {
             let Some(mut current) =
-                read_by_name(selected, generation, *space_type, catalog, schema, name)?
+                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
             else {
                 return Ok(Err(SourceAuthorityRejection::Conflict));
             };
@@ -344,7 +245,7 @@ fn plan_file_space(
                 name: new_name.clone(),
                 file_space_id: current.id,
             };
-            Ok(Ok(FileSpacePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: vec![
                     SourceCell::FileSpace(Box::new(current.clone())),
                     SourceCell::FileSpaceName(Box::new(index)),
@@ -365,10 +266,10 @@ fn plan_file_space(
             if_exists,
         } => {
             let Some(current) =
-                read_by_name(selected, generation, *space_type, catalog, schema, name)?
+                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
             else {
                 if *if_exists {
-                    return Ok(Ok(FileSpacePlan {
+                    return Ok(Ok(FileRegistryPlan {
                         cells: Vec::new(),
                         deletes: Vec::new(),
                         outcome: SourceOutcome::FileSpace {
@@ -388,7 +289,7 @@ fn plan_file_space(
             {
                 return Err(err("dropped file space lacks selected preimages"));
             }
-            Ok(Ok(FileSpacePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: Vec::new(),
                 deletes: vec![state_key, name_key],
                 outcome: SourceOutcome::FileSpace {
@@ -406,7 +307,7 @@ fn plan_storage_profile(
     generation: u64,
     operation_id: &[u8],
     action: &StorageProfileAction,
-) -> io::Result<Result<StorageProfilePlan, SourceAuthorityRejection>> {
+) -> io::Result<Result<FileRegistryPlan, SourceAuthorityRejection>> {
     match action {
         StorageProfileAction::CreateIfAbsent(definition) => {
             if definition.validate().is_err() {
@@ -414,32 +315,13 @@ fn plan_storage_profile(
             }
             let current_key =
                 storage_profile_current_key(generation, &definition.name).map_err(err)?;
-            if let Some(current) = selected.source(current_key.clone())? {
-                let SourceCell::StorageProfileCurrent(index) = current else {
-                    return Err(err("storage profile current key changed kind"));
-                };
-                let state_key = storage_profile_key(
-                    generation,
-                    &index.name,
-                    &index.incarnation_id,
-                    index.revision,
-                )
-                .map_err(err)?;
-                let Some(SourceCell::StorageProfile(state)) = selected.source(state_key)? else {
-                    return Err(err("storage profile current index lacks exact revision"));
-                };
-                if state.definition.name != definition.name
-                    || state.incarnation_id != index.incarnation_id
-                    || state.revision != index.revision
-                {
-                    return Err(err("storage profile current index/revision mismatch"));
-                }
-                return Ok(Ok(StorageProfilePlan {
+            if let Some(state) = current_profile(generation, &definition.name, |key| selected.source(key))? {
+                return Ok(Ok(FileRegistryPlan {
                     cells: Vec::new(),
                     deletes: Vec::new(),
                     outcome: SourceOutcome::StorageProfile {
                         action: action.tag(),
-                        profile: Some(Box::new(*state)),
+                        profile: Some(Box::new(state)),
                         changed: false,
                     },
                 }));
@@ -467,7 +349,7 @@ fn plan_storage_profile(
             if selected.get(current_key)?.is_some() {
                 return Err(err("storage profile current key absent preimage mismatch"));
             }
-            Ok(Ok(StorageProfilePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: vec![
                     SourceCell::StorageProfile(Box::new(state.clone())),
                     SourceCell::StorageProfileCurrent(Box::new(index)),
@@ -482,8 +364,8 @@ fn plan_storage_profile(
         }
         StorageProfileAction::Unregister { name } => {
             let current_key = storage_profile_current_key(generation, name).map_err(err)?;
-            let Some(current) = selected.source(current_key.clone())? else {
-                return Ok(Ok(StorageProfilePlan {
+            let Some(state) = current_profile(generation, name, |key| selected.source(key))? else {
+                return Ok(Ok(FileRegistryPlan {
                     cells: Vec::new(),
                     deletes: Vec::new(),
                     outcome: SourceOutcome::StorageProfile {
@@ -493,30 +375,15 @@ fn plan_storage_profile(
                     },
                 }));
             };
-            let SourceCell::StorageProfileCurrent(index) = current else {
-                return Err(err("storage profile current key changed kind"));
-            };
-            let state_key =
-                storage_profile_key(generation, &index.name, &index.incarnation_id, index.revision)
-                    .map_err(err)?;
-            let Some(SourceCell::StorageProfile(state)) = selected.source(state_key)? else {
-                return Err(err("storage profile current index lacks exact revision"));
-            };
-            if state.definition.name != *name
-                || state.incarnation_id != index.incarnation_id
-                || state.revision != index.revision
-            {
-                return Err(err("storage profile unregister mismatch"));
-            }
             if selected.get(current_key.clone())?.is_none() {
                 return Err(err("storage profile unregister lacks selected preimage"));
             }
-            Ok(Ok(StorageProfilePlan {
+            Ok(Ok(FileRegistryPlan {
                 cells: Vec::new(),
                 deletes: vec![current_key],
                 outcome: SourceOutcome::StorageProfile {
                     action: action.tag(),
-                    profile: Some(Box::new(*state)),
+                    profile: Some(Box::new(state)),
                     changed: true,
                 },
             }))
@@ -530,17 +397,15 @@ pub(super) fn plan_new(
     operation_id: &[u8],
     now: InstantValue,
     intent: &SourceIntent,
-) -> io::Result<Result<PlannedIntent, SourceAuthorityRejection>> {
+) -> io::Result<Result<FileRegistryPlan, SourceAuthorityRejection>> {
     match intent {
         SourceIntent::FileSpace(i) => {
             let FileSpaceIntent { action, .. } = &**i;
-            Ok(plan_file_space(selected, generation, operation_id, now, action)?
-                .map(PlannedIntent::FileSpace))
+            plan_file_space(selected, generation, operation_id, now, action)
         }
         SourceIntent::StorageProfile(i) => {
             let StorageProfileIntent { action, .. } = &**i;
-            Ok(plan_storage_profile(selected, generation, operation_id, action)?
-                .map(PlannedIntent::StorageProfile))
+            plan_storage_profile(selected, generation, operation_id, action)
         }
         _ => Err(err("non file-registry intent entered file registry planner")),
     }

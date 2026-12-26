@@ -30,6 +30,9 @@ use meta_protocol::{
 };
 use meta_storage::{ReadView,AtomicBatch,Family,ScanStart,StateFamily};
 use std::{io,collections::{BTreeMap,BTreeSet}};
+// Physical page sizes are independent of each selector's cumulative quota.
+pub(crate) const SOURCE_PAGE_RECORDS: usize = 32;
+pub(crate) const SOURCE_PAGE_BYTES: usize = 1024 * 1024;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev==0||rev>previous{return Err(err("source authority record revision outside pinned boundary"))}Ok(())}
 #[path="query_journal_apply.rs"]
@@ -485,22 +488,18 @@ pub struct EffectiveCatalogAcl{
  pub role_grants:Vec<RoleGrants>,pub authorization_revision:u64,pub catalogs:Vec<catalog::CatalogDescriptor>,
  pub checked:bool,pub authorized:bool,
 }
-fn acl_scan_upper(mut key:Vec<u8>)->io::Result<Vec<u8>>{
- while let Some(last)=key.pop(){if last!=u8::MAX{key.push(last+1);return Ok(key)}}
- Err(err("ACL key prefix has no finite bound"))
-}
 /// Resolve exactly one current membership by principal inside the same pinned
 /// selected view. The ACL roster is bounded by the configured selected scan
 /// capacity; duplicate memberships fail closed rather than selecting one.
 fn resolve_principal_tenant(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,
  principal:&str,limits:super::typed_apply::ApplyLimits)->io::Result<Option<String>>{
- let prefix=source_acl_prefix(g).map_err(err)?;let end=acl_scan_upper(prefix.clone())?;
+ let prefix=source_acl_prefix(g).map_err(err)?;let end=meta_protocol::state_model::prefix_upper_bound(&prefix).map_err(err)?;
  let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&prefix),Some(&end)).map_err(err)?;
  let max_records=MAX_SOURCE_SELECTED_RECORDS;
  let max_bytes=limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES);
  let(mut records,mut bytes,mut found)=(0usize,0usize,None::<String>);
  loop{
-  let page=cursor.next_page(32,max_bytes.max(1)).map_err(err)?;
+  let page=cursor.next_page(SOURCE_PAGE_RECORDS,max_bytes.max(1)).map_err(err)?;
   if page.has_more&&page.records.is_empty(){return Err(err("ACL membership scan made no progress"))}
   for record in &page.records{
    if !record.key.starts_with(&prefix){return Ok(found)}
@@ -1083,10 +1082,7 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
     let planned=match source_file_apply::plan_new(&mut selected,g,&cmd.operation_id,clock,&cmd.intent)?{
      Ok(v)=>v,Err(reason)=>{selected.compare(batch)?;return Ok(reject(reason));}
     };
-    let (cells,deletes,outcome)=match planned{
-     source_file_apply::PlannedIntent::FileSpace(p)=>(p.cells,p.deletes,p.outcome),
-     source_file_apply::PlannedIntent::StorageProfile(p)=>(p.cells,p.deletes,p.outcome),
-    };
+    let source_file_apply::FileRegistryPlan { cells, deletes, outcome } = planned;
     let mut changes=source_rows(g,revision,cells)?;
     for key in deletes{changes.push(Change::Delete(key));}
     for change in &changes{

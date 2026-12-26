@@ -28,6 +28,13 @@ pub fn generation_prefix(generation:u64)->Result<Vec<u8>,CodecError>{
 pub fn generation_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{
     Ok((generation_prefix(generation)?,match generation.checked_add(1){Some(g)=>generation_prefix(g)?,None=>vec![2]}))
 }
+/// Exclusive end of the bytewise interval containing all keys with this prefix.
+pub fn prefix_upper_bound(prefix: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let last = prefix.iter().rposition(|byte| *byte != u8::MAX).ok_or(CodecError::Bounds)?;
+    let mut upper = prefix[..=last].to_vec();
+    upper[last] += 1;
+    Ok(upper)
+}
 fn relative_key(kind:u8,scope:&[u8],fields:&[&[u8]])->Result<Vec<u8>,CodecError>{
     opaque(scope)?;let mut k=vec![kind,1]; // explicit owner-control scope, never implicit tenant.
     framed(&mut k,scope)?;for f in fields{framed(&mut k,f)?;}Ok(k)
@@ -347,6 +354,15 @@ pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:u
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn prefix_upper_bound_excludes_adjacent_keys_without_wrapping() {
+     assert_eq!(prefix_upper_bound(&[1, 2, 255]).unwrap(), vec![1, 3]);
+     assert_eq!(prefix_upper_bound(&[1, 255, 255]).unwrap(), vec![2]);
+     assert_eq!(prefix_upper_bound(&[254]).unwrap(), vec![255]);
+     assert_eq!(prefix_upper_bound(&[1, 0]).unwrap(), vec![1, 1]);
+     assert!(matches!(prefix_upper_bound(&[]), Err(CodecError::Bounds)));
+     assert!(matches!(prefix_upper_bound(&[255, 255]), Err(CodecError::Bounds)));
+ }
  fn instant(s:i64)->InstantValue{InstantValue{epoch_second:s,nano:123_000}}
  fn command()->RenewOwnedCommand{let mut c=crate::command_model::fixture();c.observed_at=instant(100);c.intent.absolute_deadline=instant(120);c.intent_sha256=c.intent.digest().unwrap();c}
  fn anchor(c:&RenewOwnedCommand,id:&str,expiry:i64)->(AnchorState,OwnerIndex){

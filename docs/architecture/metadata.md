@@ -97,6 +97,15 @@ external-location non-overlap, enforces unique type/catalog/schema/name and
 profile names, supports create/if-not-exists, alter, rename, drop, profile
 create-if-absent and unregister/recreate with retained revision history, and
 shares the existing receipt, archive-admission, budget and snapshot accounting.
+FILE registry queries and mutations use the same state-machine selectors for
+space names, stable identifiers and storage-profile revisions. Raft checks the
+Coordinator's authority and pins the read view before selection. List operations
+validate the indexes before filtering. Two names for one space, a dangling
+index or a profile pointer to a different revision indicate corrupt state.
+Such reads fail closed and quarantine the affected store. Hitting a scan budget
+also stops the read, but does not establish corruption. Scans use bounded pages
+within the exact registry prefix and charge historical revisions to the total.
+
 Only bounded namespace/profile cells reach Raft; file bytes, multipart state,
 directory pages, per-object versions and manifests remain in native formats and
 object storage, and provider credentials are never accepted or returned by Meta.

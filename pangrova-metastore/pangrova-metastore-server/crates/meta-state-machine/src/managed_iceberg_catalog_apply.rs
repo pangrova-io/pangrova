@@ -2,7 +2,7 @@
 //! metadata files, manifests, snapshots, statistics and data stay with the
 //! SDK/object store; only the bounded current pointer and namespace bindings
 //! are stored in Meta.
-use super::{err, prior, load_acl, Change, Selected};
+use super::{err, prior, load_acl, Change, Selected, SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES};
 use meta_protocol::managed_iceberg_catalog::{
     ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome,
     ManagedIcebergCatalogQuery, ManagedIcebergCatalogRead, ManagedIcebergNamespace, ManagedIcebergTable,
@@ -93,14 +93,14 @@ fn cell_change(
 fn prefix_has_records(
     selected: &Selected<'_, '_>, prefix: Vec<u8>,
 ) -> io::Result<bool> {
-    let end = meta_protocol::managed_iceberg_catalog::upper_bound(prefix.clone()).map_err(err)?;
+    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
         .map_err(err)?;
     let mut count = 0usize;
     loop {
-        let page = cursor.next_page(32, 1024 * 1024).map_err(err)?;
+        let page = cursor.next_page(SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES).map_err(err)?;
         if page.has_more && page.records.is_empty() {
             return Err(err("managed Iceberg prefix scan made no progress"));
         }
@@ -697,7 +697,7 @@ fn scan_namespaces(
     let prefix = meta_protocol::managed_iceberg_catalog::namespace_prefix(
         selected.generation, tenant, catalog,
     ).map_err(err)?;
-    let end = meta_protocol::managed_iceberg_catalog::upper_bound(prefix.clone()).map_err(err)?;
+    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
@@ -705,7 +705,7 @@ fn scan_namespaces(
     let mut out = Vec::new();
     let mut bytes = 0usize;
     loop {
-        let page = cursor.next_page(32, 1024 * 1024).map_err(err)?;
+        let page = cursor.next_page(SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES).map_err(err)?;
         if page.has_more && page.records.is_empty() {
             return Err(err("managed Iceberg namespace scan made no progress"));
         }
@@ -745,7 +745,7 @@ fn scan_tables(
     let prefix = meta_protocol::managed_iceberg_catalog::table_prefix(
         selected.generation, tenant, catalog, namespace,
     ).map_err(err)?;
-    let end = meta_protocol::managed_iceberg_catalog::upper_bound(prefix.clone()).map_err(err)?;
+    let end = state_model::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = selected
         .view
         .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
@@ -753,7 +753,7 @@ fn scan_tables(
     let mut out = Vec::new();
     let mut bytes = 0usize;
     loop {
-        let page = cursor.next_page(32, 1024 * 1024).map_err(err)?;
+        let page = cursor.next_page(SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES).map_err(err)?;
         if page.has_more && page.records.is_empty() {
             return Err(err("managed Iceberg table scan made no progress"));
         }

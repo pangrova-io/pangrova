@@ -777,16 +777,6 @@ fn source_prefix(generation: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     Ok(key)
 }
 
-pub fn upper_bound(mut prefix: Vec<u8>) -> Result<Vec<u8>, CodecError> {
-    while let Some(last) = prefix.pop() {
-        if last != u8::MAX {
-            prefix.push(last + 1);
-            return Ok(prefix);
-        }
-    }
-    Err(CodecError::Bounds)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +929,6 @@ mod tests {
         assert!(t.starts_with(&table_prefix(1, "tenant-a", "lake", "raw").unwrap()));
         assert_ne!(namespace_prefix(1, "tenant-a", "lake").unwrap(), namespace_key(1, "tenant-a", "lake", "raw").unwrap());
         assert!(namespace_key(1, "tenant-a", "lake", "*").is_err());
-        assert!(upper_bound(vec![1, 2, 255]).unwrap() == vec![1, 3]);
+        assert!(t < crate::state_model::prefix_upper_bound(&table_prefix(1, "tenant-a", "lake", "raw").unwrap()).unwrap());
     }
 }

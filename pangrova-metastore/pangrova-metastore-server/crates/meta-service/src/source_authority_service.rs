@@ -311,7 +311,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let query=decode_file_query(required(w.query,"exact file registry query")?)?;
   let route_for_response=wire_route(target.clone());
   let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_file_registry(target,query,certificate,d,self.clock.clone()).await?;let cut=wire_cut(v.applied,v.observed);
-   Ok(match v.observation{
+   Ok(match v.value{
     FileRegistryObservation::FileSpace(Some(space))=>R::FileSpace(wire::FileRegistryFileSpaceObservation{space:Some(wire_file_space(&space)),cut:Some(cut)}),
     FileRegistryObservation::FileSpace(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
     FileRegistryObservation::FileSpaces(spaces)=>R::FileSpaces(wire::FileRegistryFileSpaceListObservation{spaces:spaces.iter().map(wire_file_space).collect(),cut:Some(cut)}),
