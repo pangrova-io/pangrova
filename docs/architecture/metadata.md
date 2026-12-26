@@ -262,6 +262,15 @@ Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
 
+A window covers between one and 64 slots. Completion requires exactly the
+declared slots. Empty windows, excess coverage bits and out-of-range widths
+cannot signal completion. Each slot retains at most four attempts. Replacing
+an attempt does not release its credits until the original work is drained.
+The Rust contract groups identity, coverage, attempt history, persisted rows
+and command validation by responsibility. The client supplies the execution
+intent. MetaServer checks the owner, budget, transition and replay conditions
+on the authoritative state.
+
 Execution ownership reads, mutation receipts and resolution responses keep
 the final authorization through response assembly, including a missing
 result and a receipt recovered from the archive. A committed write whose
