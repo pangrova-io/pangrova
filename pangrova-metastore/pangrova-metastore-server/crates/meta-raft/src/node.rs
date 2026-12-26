@@ -384,12 +384,13 @@ impl RunningGroup{
         deadline:Option<(crate::state_machine::read_deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)
         ->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::command_model::TypedResponse)>{
         use meta_protocol::{command_model::TypedCommand,root_actor_command::RootActorChange,root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
-        // Only these two commands use the host sample for business expiry
+        // These commands use the host sample for business expiry
         // independently of the signed intent and immutable archive proof.
         fn execution_time(command: &mut TypedCommand) -> Option<&mut InstantValue> {
             match command {
                 TypedCommand::ExecutionOwner(c) => Some(&mut c.observed_at),
                 TypedCommand::TaskWindow(c) => Some(&mut c.observed_at),
+                TypedCommand::QueryJournal(c) => Some(&mut c.observed_at),
                 _ => None,
             }
         }
@@ -909,7 +910,7 @@ mod execution_owner;
 mod root_group;
 mod source_bootstrap;
 mod source_authority;
-mod query_journal_node;
+mod query_journal;
 mod task_window;
 
 mod directory_route;

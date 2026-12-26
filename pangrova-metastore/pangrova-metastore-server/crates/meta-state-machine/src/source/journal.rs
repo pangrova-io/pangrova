@@ -99,12 +99,37 @@ fn select_journal_command(selected:&mut Selected<'_, '_>,cmd:&QueryJournalComman
  let expected=expected.clone();
  Ok(Some(SelectedJournalCommand{route,authority,domain_budget,budget_key,key,index_key,old,index,expected,owned,admission}))
 }
-/// Exact same current domain/owner/issuer qualification before preflight or
-/// receipt disclosure as deterministic Apply. This is not admission.
-pub fn qualify_query_journal_transport(view:&ReadView<'_>,g:u64,applied:PersistedLogId,cmd:&QueryJournalCommand,
- membership:PersistedStoredMembership,limits:super::super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<bool>{
- let mut selected=selected_for_read(view,g,applied,membership,limits);
- Ok(select_journal_command(&mut selected,cmd,applied,provider)?.is_some())
+fn owner_expiry(
+    current: &OwnedDdl,
+    admission: Option<&OriginalQueryAdmission>,
+) -> meta_protocol::command_model::InstantValue {
+    let end = current.member_expires_at.min(current.anchor.anchor.expires_at);
+    admission.map_or(end, |query| end.min(query.expires_at))
+}
+
+/// Use the same selection as Apply before receipt disclosure. Only an ACK
+/// preserving existing custody can be authorized without a foreground owner.
+/// A status request carries its own deadline, independent of the original.
+pub fn qualify_query_journal_transport(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    cmd: &QueryJournalCommand,
+    membership: PersistedStoredMembership,
+    limits: super::super::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+    requested_until: meta_protocol::command_model::InstantValue,
+) -> io::Result<Option<meta_protocol::command_model::InstantValue>> {
+    let mut selected = selected_for_read(view, g, applied, membership, limits);
+    let Some(facts) = select_journal_command(&mut selected, cmd, applied, provider)? else {
+        return Ok(None);
+    };
+    let end = match facts.owned.as_ref() {
+        Some(current) => requested_until.min(owner_expiry(current, facts.admission.as_ref())),
+        None if cmd.intent.custody_only() => requested_until,
+        None => return Ok(None),
+    };
+    Ok((cmd.observed_at < end).then_some(end))
 }
 /// QualifyProvider is owned by the pending root scope stage, not an ordinary
 /// execution-scope actor. It must compare the exact pending creation LogId.
@@ -142,8 +167,8 @@ pub fn stage_query_journal(view:&ReadView<'_>,g:u64,previous:Option<PersistedLog
  };
  if cmd.intent.may_enter_io(){
   let Some(current)=owned.as_ref()else{deny!()};
-  let mut horizon=current.member_expires_at.min(current.anchor.anchor.expires_at).min(floor_deadline.ok_or_else(||err("missing selected journal START floor"))?);
-  if let Some(original)=admission.as_ref(){horizon=horizon.min(original.expires_at)}
+  let horizon = owner_expiry(current, admission.as_ref())
+      .min(floor_deadline.ok_or_else(|| err("missing selected journal START floor"))?);
   if journal::require_start_deadline(cmd.observed_at,cmd.absolute_deadline,horizon).is_err(){deny!();}
  }
  let clock_key=state_model::clock_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;
@@ -303,11 +328,11 @@ pub struct QueryJournalAcceptanceObservation{
 /// references, from the same generation and applied revision.
 pub enum SelectedQueryJournalAcceptance<'view, 'db> {
     Accepted(PinnedJournalAcceptance<'view, 'db>),
-    PendingHeld,
-    Conflict,
-    ReceiptExpired,
+    PendingHeld(meta_protocol::command_model::InstantValue),
+    Conflict(meta_protocol::command_model::InstantValue),
+    ReceiptExpired(meta_protocol::command_model::InstantValue),
     Unavailable,
-    Absent,
+    Absent(meta_protocol::command_model::InstantValue),
 }
 
 pub struct PinnedJournalAcceptance<'view, 'db> {
@@ -377,7 +402,7 @@ pub fn read_query_journal_acceptance<'view,'db>(view:&'view ReadView<'db>,g:u64,
  let Some(floor)=selected_floor_deadline(&mut selected,&execution,now,applied)?else{return Ok(Unavailable)};
  let Some((authority,_))=selected_journal_policy(&mut selected,provider)?else{return Ok(Unavailable)};
  let max=authority.policy.maximum_event_bytes;
- let Some((ir,index))=selected_index(&mut selected,&intent.owner.principal,intent.original_idempotency_key_sha256)?else{return Ok(if selected.exhausted{Unavailable}else{Absent})};
+ let Some((ir,index))=selected_index(&mut selected,&intent.owner.principal,intent.original_idempotency_key_sha256)?else{return Ok(if selected.exhausted{Unavailable}else{Absent(floor)})};
  let Some((pr,record))=selected_record(&mut selected,&index.query_id,max)?else{
   if selected.exhausted{return Ok(Unavailable)}return Err(err("query journal idempotency without primary"))
  };
@@ -386,13 +411,15 @@ pub fn read_query_journal_acceptance<'view,'db>(view:&'view ReadView<'db>,g:u64,
  if subject!=&intent.owner||selected.exhausted{return Ok(Unavailable)}
  let Some(acceptance)=record.accepted()else{
   let QueryJournalRecord::Pending(pending)=&record else{return Err(err("unrecognized retained journal phase"))};
-  return Ok(if pending.draft.request_fingerprint==intent.original_scoped_request_sha256{PendingHeld}else{Conflict});
+  return Ok(if pending.draft.request_fingerprint==intent.original_scoped_request_sha256{PendingHeld(floor)}else{Conflict(floor)});
  };
- if !record.require_retained_at(now).map_err(err)?{return Ok(ReceiptExpired)}
- if acceptance.request_fingerprint!=intent.original_scoped_request_sha256{return Ok(Conflict)}
+ if !record.require_retained_at(now).map_err(err)?{return Ok(ReceiptExpired(floor))}
  let original_replay_valid_through=acceptance.replay_valid_through().map_err(err)?;
  let valid_through=original_replay_valid_through.map_or(floor,|expiry|expiry.min(floor));
  if now>=valid_through{return Ok(Unavailable)}
+ // Once retention ends the same key yields ReceiptExpired, even for a
+ // different fingerprint. A queued conflict cannot outlive that boundary.
+ if acceptance.request_fingerprint!=intent.original_scoped_request_sha256{return Ok(Conflict(valid_through))}
  // The provider selection has always had its own bounded read allowance.
  // Start it empty on this same pin. Issuer reads cannot consume its budget
  // or pre-populate its independent provider and policy checks.
@@ -429,12 +456,29 @@ pub fn read_query_journal_transfer(view:&ReadView<'_>,g:u64,applied:PersistedLog
  intent:&QueryJournalTransferReadIntent,actor:&meta_protocol::source_transport_model::SourceTransportActor,
  now:meta_protocol::command_model::InstantValue,membership:PersistedStoredMembership,
  limits:super::super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<QueryJournalTransferObservation>>{
+ let mut selected = selected_for_read(view, g, applied, membership, limits);
+ let Some((current, authority, acceptance_sha256)) = current_provider(
+     &mut selected, &intent.route, actor.certificate_sha256, now, provider,
+ )? else { return Ok(None) };
+ if &current != actor { return Ok(None); }
+ // The transfer uses exactly these actor, clock, policy, route and recovery
+ // records too. Keep them charged to this one selected read before adding
+ // the query pair, optional owner and initial admission.
+ selected_transfer(selected, intent, &current, now, provider, authority, acceptance_sha256)
+}
+
+fn selected_transfer(
+ mut selected: Selected<'_, '_>,
+ intent: &QueryJournalTransferReadIntent,
+ actor: &meta_protocol::source_transport_model::SourceTransportActor,
+ now: meta_protocol::command_model::InstantValue,
+ provider: &rustls::crypto::CryptoProvider,
+ authority: QueryJournalProviderAuthority,
+ acceptance_sha256: [u8; 32],
+) -> io::Result<Option<QueryJournalTransferObservation>> {
  use meta_protocol::source_input_frame::FrameTransferPhase;
- let mut selected=selected_for_read(view,g,applied,membership,limits);
- let Some((route,_))=selected.active_route(EXECUTION_OWNER_SCOPE)?else{return Ok(None)};
- if route!=intent.route||!selected.require_transport_subject(&RootActorRole::QueryJournalProvider,actor.certificate_sha256,
-  Some(actor.enrollment_revision),actor,&route,applied)?||!current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?{return Ok(None)}
- let Some((authority,acceptance_sha256))=selected_journal_policy(&mut selected,provider)?else{return Ok(None)};
+ let route = &intent.route;
+ let applied = selected.applied;
  let max=authority.policy.maximum_event_bytes;
  let Some((pr,record))=selected_record(&mut selected,&intent.selector.query_id,max)?else{return Ok(None)};
  let expected_index=QueryJournalIdempotency::for_record(&record,max).map_err(err)?;
@@ -452,12 +496,12 @@ pub fn read_query_journal_transfer(view:&ReadView<'_>,g:u64,applied:PersistedLog
   }
   JournalTransferReadPurpose::LiveOriginalOwner=>{
    if matches!(transfer.phase,FrameTransferPhase::Started{..})&&!exact_starter{return Ok(None)}
-   let Some(floor)=selected_floor_deadline(&mut selected,&route,now,applied)?else{return Ok(None)};
+   let Some(floor)=selected_floor_deadline(&mut selected,route,now,applied)?else{return Ok(None)};
    let(owner,subject)=owner_and_subject(&record);
-   let Some(live)=selected.ddl_owner(owner,&route,now)?else{return Ok(None)};
+   let Some(live)=selected.ddl_owner(owner,route,now)?else{return Ok(None)};
    let mut expires=live.anchor.anchor.expires_at.min(live.member_expires_at).min(floor);
    if !intent.terminal{
-    let Some(admission)=current_admission(&mut selected,&route,&intent.selector.query_id,subject,now,provider)?else{return Ok(None)};
+    let Some(admission)=current_admission(&mut selected,route,&intent.selector.query_id,subject,now,provider)?else{return Ok(None)};
     expires=expires.min(admission.expires_at);
    }
    valid_through=Some(expires);
@@ -477,7 +521,15 @@ pub fn qualify_query_journal_start(view:&ReadView<'_>,g:u64,applied:PersistedLog
  now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,
  membership:PersistedStoredMembership,limits:super::super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<bool>{
  if intent.purpose!=JournalTransferReadPurpose::LiveOriginalOwner{return Ok(false)}
- let Some(selected)=read_query_journal_transfer(view,g,applied,intent,actor,now,membership,limits,provider)?else{return Ok(false)};
+ // START originates from the command's original transport proof. Preserve
+ // its route and actor checks before testing the clock and policy.
+ let mut selected=selected_for_read(view,g,applied,membership,limits);
+ let Some((route,_))=selected.active_route(EXECUTION_OWNER_SCOPE)?else{return Ok(false)};
+ if route!=intent.route||!selected.require_transport_subject(&RootActorRole::QueryJournalProvider,actor.certificate_sha256,
+  Some(actor.enrollment_revision),actor,&route,applied)?||!current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?{return Ok(false)}
+ let Some((authority,acceptance_sha256))=selected_journal_policy(&mut selected,provider)?else{return Ok(false)};
+ let Some(selected) = selected_transfer(selected, intent, actor, now, provider, authority, acceptance_sha256)?
+    else { return Ok(false) };
  Ok(matches!(selected.transfer.phase,meta_protocol::source_input_frame::FrameTransferPhase::Reserved)
   &&selected.valid_through.is_some_and(|h|journal::require_start_deadline(now,deadline,h).is_ok()))
 }
@@ -527,8 +579,30 @@ pub fn read_current_query_journal_provider_actor(view:&ReadView<'_>,g:u64,applie
  membership:PersistedStoredMembership,limits:super::super::typed_apply::ApplyLimits,
  crypto:&rustls::crypto::CryptoProvider)->io::Result<Option<meta_protocol::source_transport_model::SourceTransportActor>>{
  let mut selected=selected_for_read(view,g,applied,membership,limits);
- if !current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?||selected_journal_policy(&mut selected,crypto)?.is_none(){return Ok(None)}
- select_journal_provider_actor(&mut selected,target,tls_certificate)
+ Ok(current_provider(&mut selected, target, tls_certificate, now, crypto)?.map(|(actor, _, _)| actor))
+}
+
+fn current_provider(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    certificate: [u8; 32],
+    now: meta_protocol::command_model::InstantValue,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<(
+    meta_protocol::source_transport_model::SourceTransportActor,
+    QueryJournalProviderAuthority,
+    [u8; 32],
+)>> {
+    if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
+        return Ok(None);
+    }
+    let Some((authority, digest)) = selected_journal_policy(selected, crypto)? else {
+        return Ok(None);
+    };
+    let Some(actor) = select_journal_provider_actor(selected, target, certificate)? else {
+        return Ok(None);
+    };
+    Ok(Some((actor, authority, digest)))
 }
 /// A claim can only be assembled from the exact selected issuer, original
 /// acceptance and a separately authorized provider. Both frame identities

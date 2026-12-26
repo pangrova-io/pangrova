@@ -3,7 +3,9 @@
 mod owner;
 mod task_window;
 mod worker;
-use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};
+use crate::codec::{
+    invalid, post_commit_failure, required, route, time, wire_log, wire_route, wire_time,
+};
 use meta_protocol::rpc as wire;
 use meta_raft::{
     node::RunningGroup,
@@ -13,15 +15,6 @@ use std::{collections::BTreeMap, io, sync::Arc};
 pub use task_window::TaskWindowService;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
-
-// The proposal already committed. Losing authorization while encoding
-// its receipt cannot turn an unknown outcome into a definite rejection.
-fn post_commit_failure(error: ReadFailure) -> ReadFailure {
-    match error {
-        ReadFailure::PermissionDenied => ReadFailure::Unavailable,
-        other => other,
-    }
-}
 
 pub struct ExecutionOwnerService {
     root: Arc<RunningGroup>,

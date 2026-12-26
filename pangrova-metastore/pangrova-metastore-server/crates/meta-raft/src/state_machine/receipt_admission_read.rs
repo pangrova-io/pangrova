@@ -154,7 +154,16 @@ pub(crate) async fn select_receipt_admission(root:&ActualRaft,request:ReceiptAdm
     expires=expires.min(ctx.authority_expires_at());super::execution_owner_read::cold_execution_facts(ctx)?
    },
    ReceiptAdmissionIntent::QueryJournal{..}=>{
-    match super::query_journal_read::select_cold_journal_actor(inner,view,selected,cluster,group,applied,now,&original.route,original.user_certificate,original.intent.as_ref(),mutation)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))}
+    match super::query_journal_read::select_cold_journal_actor(
+        inner, view, selected, cluster, group, applied, now, &original.route,
+        original.user_certificate, original.intent.as_ref(), mutation, expires,
+    )? {
+        Ok((actor, end)) => {
+            expires = expires.min(end);
+            actor
+        }
+        Err(e) => return Ok(Err(e)),
+    }
    },
    ReceiptAdmissionIntent::SourceAuthority{..}|ReceiptAdmissionIntent::SourceBootstrap{..}|ReceiptAdmissionIntent::SourceAuthorityHistory{..}=>{
     match super::source_authority_read::select_cold_source_actor(inner,view,selected,cluster,group,applied,now,&original.route,original.user_certificate,original.intent.as_ref(),mutation)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))}

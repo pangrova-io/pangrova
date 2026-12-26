@@ -409,6 +409,10 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
   query_journal_command::{JournalEventSelector,QueryJournalReceipt},query_journal_provider::{QueryJournalProviderAuthority,query_journal_provider_key},
   source_input_frame::FrameTransferPhase,immutable_root_ref::{ImmutableObjectTarget,ImmutableObjectRef}};
  use sha2::{Digest,Sha256};
+ struct Clock(InstantValue);
+ impl super::TrustedReadClock for Clock {
+     fn now(&self) -> std::io::Result<InstantValue> { Ok(self.0) }
+ }
  let folder=std::env::temp_dir().join(format!("meta-v17-query-journal-native-{}",std::process::id()));let mut dir=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&folder).unwrap();let temp=Temp(fs::canonicalize(folder).unwrap());
  let directory=GroupDirectory::new(&temp.0,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-query-journal-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
@@ -462,13 +466,41 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let timestamp=time(&f.root,4).epoch_second as u64*1000;
  let draft=QueryJournalDraft{owner:owner.clone(),subject:subject.clone(),idempotency_key_sha256:[28;32],request_fingerprint:admission.scoped_request_fingerprint,
   sql_admission_sha256:admission.commitment().unwrap(),assignment_statement_sha256:Some(journal::session_assignment_statement_sha256(&admission,&property).unwrap()),
-  explicit_key:true,retention_ms:600_000,event_id:event,timestamp_ms:timestamp,acceptance_sha256:[29;32],target:target.clone()};
+  explicit_key:true,retention_ms:3_000,event_id:event,timestamp_ms:timestamp,acceptance_sha256:[29;32],target:target.clone()};
  let selector=JournalEventSelector{query_id:query.into(),event_id:event,draft_sha256:draft.commitment(65536).unwrap()};
  let actor=JournalProviderActor{certificate_sha256:journal_cert,enrollment_revision:journal_rev};
  let selected_key=journal::query_acceptance_key(g,query).unwrap();
  let selected_budget=||ReceiptBudget::decode(&value(&db,Family::State,&state_model::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).unwrap())).unwrap().1;
  let initial_reserved=selected_budget().reserved_count;
  let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Reserve(draft),4,50);
+ // A real selected owner, not just the request, bounds a queued mutation
+ // and disclosure of an existing receipt. No Raft state is changed here.
+ {
+     let view = db.read_view().unwrap();
+     let stored = meta_protocol::storage_model::PersistedStoredMembership::decode(
+         &value(&db, Family::HardState, state_model::APPLIED_MEMBERSHIP_KEY), member,
+     ).unwrap();
+     let select = |until| meta_state_machine::qualify_query_journal_transport(
+         &view, g, id(f.root.next_index-1), &cmd, stored.clone(), apply_limits,
+         &provider, until,
+     ).unwrap();
+     let end = select(cmd.absolute_deadline).unwrap();
+     assert!(end > cmd.observed_at && end <= anchor.expires_at && end <= admission.expires_at);
+     assert!(end < cmd.absolute_deadline);
+     assert_eq!(select(cmd.observed_at), None);
+     let short = time(&f.root, 5);
+     assert_eq!(select(short), Some(short));
+
+     let d = super::read_deadline::ReadDeadline::start_recovery(
+         cmd.observed_at, cmd.absolute_deadline, std::time::Duration::from_secs(50),
+     ).unwrap();
+     let publication = super::ReadPublication::new(d, cmd.observed_at, end);
+     let proposal = publication.proposal_deadline(cmd.absolute_deadline).unwrap();
+     assert_eq!(proposal.absolute_deadline(), end);
+     publication.check(&Clock(short)).unwrap();
+     assert_eq!(publication.check(&Clock(end)), Err(super::ReadFailure::PermissionDenied));
+     assert!(proposal.check(end, Some(cmd.observed_at)).is_err());
+ }
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
  assert_eq!(selected_budget().reserved_count,initial_reserved+9);
  // Same original START cannot authorize physical I/O past selected execution/member/admission/floor.
@@ -485,6 +517,21 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let revision=ImmutableObjectRef{provider:target.provider,scope_sha256:target.scope_sha256,object_key:target.object_key.clone(),
   version_id:"original-initial-version".into(),size_bytes:target.size_bytes,content_sha256:target.content_sha256};
  let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Ack{selector:selector.clone(),actor:actor.clone(),start_sha256:start_sha,revision:revision.clone(),terminal:false},5,50);
+ {
+     // An ACK preserves the original starter's custody. Its independent
+     // status lookup must survive both the owner and original request.
+     let stored = meta_protocol::storage_model::PersistedStoredMembership::decode(
+         &value(&db, Family::HardState, state_model::APPLIED_MEMBERSHIP_KEY), member,
+     ).unwrap();
+     let until = time(&f.root, 55);
+     let mut status = cmd.clone();
+     status.observed_at = time(&f.root, 51);
+     assert!(status.observed_at >= cmd.absolute_deadline && status.observed_at >= anchor.expires_at);
+     assert_eq!(meta_state_machine::qualify_query_journal_transport(
+         &db.read_view().unwrap(), g, id(f.root.next_index-1), &status, stored,
+         apply_limits, &provider, until,
+     ).unwrap(), Some(until));
+ }
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
  let wrong=SqlSessionIntent{actor:issuer.clone(),mutation:SqlSessionMutation::Set{session_id:session,expected_revision:0,
   assignment_operation_id:query.as_bytes().to_vec(),execution_owner:owner.clone(),property:property.clone()}};
@@ -508,7 +555,47 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournal(_)));
  let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Start{selector:selector.clone(),actor:actor.clone(),terminal:true},7,15);
  assert!(matches!(apply(&sm,&mut f.root,TypedCommand::QueryJournal(cmd)).await,TypedResponse::QueryJournalEntered{..}));
- let(_,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+ let(record_revision,record)=QueryJournalRecord::decode(&value(&db,Family::State,&selected_key),65536).unwrap();
+  {
+      use meta_state_machine::{JournalTransferReadPurpose as Purpose, QueryJournalTransferReadIntent};
+      let view = db.read_view().unwrap();
+      let applied_log = id(f.root.next_index - 1);
+      let membership = meta_protocol::storage_model::PersistedStoredMembership::decode(
+          &value(&db, Family::HardState, state_model::APPLIED_MEMBERSHIP_KEY), member,
+      ).unwrap();
+      let provider_actor = transport_for_fixture(
+          &db, &f, RootActorRole::QueryJournalProvider, &execution_route, journal_cert,
+      );
+      let issuer_actor = transport_for_fixture(
+          &db, &f, RootActorRole::AuthenticationIssuer, &source, issuer_cert,
+      );
+      let transfer = |proof, purpose, limits, offset| {
+          let request = QueryJournalTransferReadIntent {
+              route: execution_route.clone(), selector: selector.clone(),
+              terminal: true, purpose,
+          };
+          meta_state_machine::read_query_journal_transfer(
+              &view, g, applied_log, &request, proof, time(&f.root, offset),
+              membership.clone(), limits, &provider,
+          ).unwrap()
+      };
+      let custody = transfer(&provider_actor, Purpose::OriginalStartedCustody, apply_limits, 7).unwrap();
+      assert_eq!(custody.primary_revision, record_revision);
+      assert_eq!(custody.transfer, record.selected_transfer_observation(true, 65536).unwrap());
+      assert_eq!(custody.valid_through, None);
+      let live = transfer(&provider_actor, Purpose::LiveOriginalOwner, apply_limits, 7).unwrap();
+      assert_eq!(live.transfer, custody.transfer);
+      assert!(live.valid_through.is_some_and(|expires| expires <= anchor.expires_at));
+      assert!(transfer(&provider_actor, Purpose::LiveOriginalOwner, apply_limits, 30).is_none());
+      assert!(transfer(&provider_actor, Purpose::OriginalStartedCustody, apply_limits, 30).is_some());
+      let mut foreign = provider_actor.clone();
+      foreign.enrollment_revision += 1;
+      assert!(transfer(&foreign, Purpose::OriginalStartedCustody, apply_limits, 7).is_none());
+      assert!(transfer(&issuer_actor, Purpose::LiveOriginalOwner, apply_limits, 7).is_none());
+      let mut bounded = apply_limits;
+      bounded.scan_records = 1;
+      assert!(transfer(&provider_actor, Purpose::OriginalStartedCustody, bounded, 7).is_none());
+  }
  let start_sha=record.selected_transfer_observation(true,65536).unwrap().start_sha256().unwrap();
  let revision=ImmutableObjectRef{provider:target.provider,scope_sha256:target.scope_sha256,object_key:target.object_key.clone(),version_id:"terminal-version".into(),size_bytes:target.size_bytes,content_sha256:target.content_sha256};
  let cmd=journal_fixture_command(&db,&f,QueryJournalIntent::Ack{selector:selector.clone(),actor:actor.clone(),start_sha256:start_sha,revision:revision.clone(),terminal:true},7,50);
@@ -551,6 +638,33 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
       };
       value
   };
+  let missing = meta_state_machine::QueryJournalAcceptanceReadIntent {
+      original_idempotency_key_sha256: [113; 32], ..intent.clone()
+  };
+  let absent = meta_state_machine::read_query_journal_acceptance(
+      &view, g, applied_log, &missing, &actor, time(&f.root, 8),
+      membership.clone(), apply_limits, &provider,
+  ).unwrap();
+  assert!(matches!(absent, meta_state_machine::SelectedQueryJournalAcceptance::Absent(floor)
+      if floor > time(&f.root, 8)));
+  // A conflicting submission is visible only while the original terminal
+  // receipt is retained. Let that end inside the read and recovery budgets.
+  let observed = time(&f.root, 8);
+  let replay_end = record.accepted().unwrap().replay_valid_through().unwrap().unwrap();
+  let mut conflict = intent.clone();
+  conflict.original_scoped_request_sha256[0] ^= 1;
+  let conflict_at = |now| meta_state_machine::read_query_journal_acceptance(
+      &view, g, applied_log, &conflict, &actor, now, membership.clone(), apply_limits, &provider,
+  ).unwrap();
+  let meta_state_machine::SelectedQueryJournalAcceptance::Conflict(valid_through) =
+      conflict_at(observed) else { panic!("retained conflicting request") };
+  assert_eq!(valid_through, replay_end);
+  let deadline = super::read_deadline::ReadDeadline::start(observed, time(&f.root, 12)).unwrap();
+  let publication = super::ReadPublication::new(deadline, observed, valid_through);
+  publication.check(&Clock(observed)).unwrap();
+  assert_eq!(publication.check(&Clock(replay_end)), Err(super::ReadFailure::PermissionDenied));
+  assert!(matches!(conflict_at(replay_end),
+      meta_state_machine::SelectedQueryJournalAcceptance::ReceiptExpired(floor) if floor > replay_end));
   let actual = current();
   assert_eq!(&actual.observation().acceptance, record.accepted().unwrap());
   let claim = actual.frames(journal_cert, None).unwrap().unwrap();

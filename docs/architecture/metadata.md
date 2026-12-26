@@ -196,6 +196,17 @@ Claim redemption uses the original time sample for both the caller deadline
 and the sealed claim lifetime, then checks again after selecting and
 encoding the frames. A later request starts a fresh authorized selection.
 
+For a journal mutation the leader checks the selected member, execution
+owner and applicable query admission deadlines at dispatch. The replicated
+command carries that observation without changing the signed intent.
+A receipt from the live log or the archive requires valid authorization at
+delivery. An expired grant after a commit cannot turn the outcome into a
+definite refusal. Only an original START authorizes physical work. An ACK
+can preserve the original starter's known object version after foreground
+ownership ends. Receipt lookup uses its own status deadline and cannot
+issue another START. A conflict with a retained terminal event expires no
+later than the event's replay window.
+
 A Java Coordinator membership session can poll the catalog journal without
 suspending query admission on a verified empty interval. A changed interval
 closes local admission before waiting for any concurrent renewal. Renewal

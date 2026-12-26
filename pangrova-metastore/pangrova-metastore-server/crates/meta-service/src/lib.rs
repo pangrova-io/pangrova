@@ -13,6 +13,6 @@ pub mod registry;
 pub mod group;
 pub mod source_bootstrap_service;
 pub mod source_authority_service;
-pub mod query_journal_service;
+pub mod query_journal;
 
 pub mod directory_route_service;

@@ -8,6 +8,15 @@ use meta_protocol::{
 use meta_raft::state_machine::ReadFailure;
 use tonic::Status;
 
+// The proposal already committed. Losing authorization while encoding
+// its receipt cannot turn an unknown outcome into a definite rejection.
+pub(crate) fn post_commit_failure(error: ReadFailure) -> ReadFailure {
+    match error {
+        ReadFailure::PermissionDenied => ReadFailure::Unavailable,
+        other => other,
+    }
+}
+
 pub(crate) fn invalid(name: &str) -> Status {
     Status::invalid_argument(name.to_owned())
 }

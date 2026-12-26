@@ -119,8 +119,8 @@ MANDATORY=(
     "state_model::tests::journal_enabled_execution_budget_requires_exact_snapshot_feature",
     "state_model::tests::mandatory_journal_receipts_survive_exact_ordinary_capacity",
     "state_machine::execution_domain_native::actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve",
-    "query_journal_service::tests::journal_exact_method_limits_precede_generated_handler",
-    "query_journal_service::tests::journal_claim_seal_cannot_transfer_provider_domain_cut_or_process",
+    "query_journal::tests::journal_exact_method_limits_precede_generated_handler",
+    "query_journal::tests::journal_claim_seal_cannot_transfer_provider_domain_cut_or_process",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

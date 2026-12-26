@@ -293,7 +293,7 @@ impl RunningHost {
                 cfg.admission.catalog_total_bytes,
                 cfg.admission.catalog_workflow_millis,
             )?;
-        let journal = meta_service::query_journal_service::QueryJournalService::new(
+        let journal = meta_service::query_journal::QueryJournalService::new(
             root.clone(),
             clock.clone(),
             seal,
