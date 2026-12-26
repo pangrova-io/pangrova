@@ -84,8 +84,8 @@ public final class CoordinatorCatalogBaselineClient {
             deadline.requireLive();
             try {
                 if (response.hasUnavailable()) {
-                    int reason = response.getUnavailable().getReasonValue();
-                    require(reason > 0 && reason <= 6, "Unknown catalog baseline unavailable result");
+                    MetaReasonChecks.workerUnavailable(response.getUnavailable(),
+                            "Unknown catalog baseline unavailable result");
                     throw Status.UNAVAILABLE.withDescription("Current catalog baseline unavailable")
                             .asRuntimeException();
                 }

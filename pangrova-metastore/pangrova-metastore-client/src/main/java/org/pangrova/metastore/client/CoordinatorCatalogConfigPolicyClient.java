@@ -52,8 +52,8 @@ final class CoordinatorCatalogConfigPolicyClient {
         workflow.requireLive();
         try {
             if (response.hasUnavailable()) {
-                int reason = response.getUnavailable().getReasonValue();
-                require(reason > 0 && reason <= 6, "Unknown catalog policy unavailable reason");
+                MetaReasonChecks.workerUnavailable(response.getUnavailable(),
+                        "Unknown catalog policy unavailable reason");
                 throw Status.UNAVAILABLE.withDescription("Current catalog config qualification unavailable")
                         .asRuntimeException();
             }

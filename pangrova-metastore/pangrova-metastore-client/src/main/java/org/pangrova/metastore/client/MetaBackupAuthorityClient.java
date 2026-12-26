@@ -27,6 +27,8 @@ import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitResponse;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityObservation;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
+import org.pangrova.protocol.meta.v1.MetaReceiptAdmissionKind;
+import org.pangrova.protocol.meta.v1.MetaReceiptAdmissionPurpose;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
@@ -89,12 +91,6 @@ public final class MetaBackupAuthorityClient {
 
     public static final int MAX_ORIGINAL_INTENT_BYTES = 4_227_072;
     private static final int MAX_WORKER_RESOLVE_INTENT_BYTES = 194;
-    private static final int SOURCE_AUTHORITY_RECEIPT_KIND = 4;
-    private static final int QUERY_JOURNAL_RECEIPT_KIND = 13;
-    private static final int TASK_WINDOW_RECEIPT_KIND = 14;
-    private static final int SOURCE_BOOTSTRAP_MUTATION_PURPOSE = 11;
-    private static final int SOURCE_BOOTSTRAP_RESOLVE_PURPOSE = 12;
-    private static final int SOURCE_HISTORY_READ_PURPOSE = 13;
     private static final int MAX_EXECUTION_INTENT_BYTES = 4_096;
     private static final int MAX_JOURNAL_INTENT_BYTES = 131_072;
     private static final int MAX_TASK_WINDOW_INTENT_BYTES = 8_192;
@@ -113,64 +109,74 @@ public final class MetaBackupAuthorityClient {
                 || witness.getArchiveOperationId().size() > 128) {
             throw new IllegalArgumentException("Missing exact original cold receipt admission identity");
         }
-        int purpose = witness.getPurposeValue();
-        int kind = witness.getReceiptKindValue();
-        String scope;
-        int limit;
-        switch (purpose) {
-            case 1, 2 -> {
-                if (kind != 2) throw new IllegalArgumentException("Wrong exact Worker receipt kind");
-                scope = "system/worker-registry/v1";
-                limit = purpose == 2 ? MAX_WORKER_RESOLVE_INTENT_BYTES : MAX_ORIGINAL_INTENT_BYTES;
+        var purpose = witness.getPurpose();
+        var kind = witness.getReceiptKind();
+        IntentLimit selected = switch (purpose) {
+            case META_RECEIPT_ADMISSION_PURPOSE_WORKER_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_WORKER,
+                        "Worker");
+                yield new IntentLimit("system/worker-registry/v1",
+                        purpose == MetaReceiptAdmissionPurpose.META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE
+                                ? MAX_WORKER_RESOLVE_INTENT_BYTES : MAX_ORIGINAL_INTENT_BYTES,
+                        purpose != MetaReceiptAdmissionPurpose.META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE);
             }
-            case 3, 4 -> {
-                if (kind != 10) throw new IllegalArgumentException("Wrong exact ExecutionOwner receipt kind");
-                scope = "system/execution-owner/v1";
-                limit = MAX_EXECUTION_INTENT_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER,
+                        "ExecutionOwner");
+                yield new IntentLimit("system/execution-owner/v1", MAX_EXECUTION_INTENT_BYTES, true);
             }
-            case 5, 6 -> {
-                if (kind != QUERY_JOURNAL_RECEIPT_KIND) {
-                    throw new IllegalArgumentException("Wrong exact QueryJournal receipt kind");
-                }
-                scope = "system/execution-owner/v1";
-                limit = MAX_JOURNAL_INTENT_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL,
+                        "QueryJournal");
+                yield new IntentLimit("system/execution-owner/v1", MAX_JOURNAL_INTENT_BYTES, true);
             }
-            case 7, 8 -> {
-                if (kind != TASK_WINDOW_RECEIPT_KIND) {
-                    throw new IllegalArgumentException("Wrong exact TaskWindow receipt kind");
-                }
-                scope = "system/execution-owner/v1";
-                limit = MAX_TASK_WINDOW_INTENT_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_TASK_WINDOW,
+                        "TaskWindow");
+                yield new IntentLimit("system/execution-owner/v1", MAX_TASK_WINDOW_INTENT_BYTES, true);
             }
-            case 9, 10 -> {
-                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
-                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
-                }
-                scope = "system/security-source-publication/v1";
-                limit = MAX_SOURCE_AUTHORITY_INTENT_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_SOURCE_AUTHORITY,
+                        "SourceAuthority");
+                yield new IntentLimit("system/security-source-publication/v1",
+                        MAX_SOURCE_AUTHORITY_INTENT_BYTES, true);
             }
-            case SOURCE_BOOTSTRAP_MUTATION_PURPOSE, SOURCE_BOOTSTRAP_RESOLVE_PURPOSE -> {
-                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
-                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
-                }
-                scope = "system/security-source-publication/v1";
-                limit = MAX_SOURCE_BOOTSTRAP_INTENT_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_MUTATION,
+                    META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_RESOLVE -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_SOURCE_AUTHORITY,
+                        "SourceAuthority");
+                yield new IntentLimit("system/security-source-publication/v1",
+                        MAX_SOURCE_BOOTSTRAP_INTENT_BYTES, true);
             }
-            case SOURCE_HISTORY_READ_PURPOSE -> {
-                if (kind != SOURCE_AUTHORITY_RECEIPT_KIND) {
-                    throw new IllegalArgumentException("Wrong exact SourceAuthority receipt kind");
-                }
-                scope = "system/security-source-publication/v1";
-                limit = MAX_SOURCE_HISTORY_READ_BYTES;
+            case META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_HISTORY_READ -> {
+                requireReceiptKind(kind, MetaReceiptAdmissionKind.META_RECEIPT_ADMISSION_KIND_SOURCE_AUTHORITY,
+                        "SourceAuthority");
+                yield new IntentLimit("system/security-source-publication/v1", MAX_SOURCE_HISTORY_READ_BYTES,
+                        false);
             }
-            default -> throw new IllegalArgumentException("Unknown exact cold receipt admission purpose");
-        }
-        if (!ByteString.copyFromUtf8(scope).equals(witness.getScopeRoute().getScopeId())
-                || (purpose != 2 && purpose != SOURCE_HISTORY_READ_PURPOSE) != witness.hasOriginalAbsoluteDeadline()) {
+            case META_RECEIPT_ADMISSION_PURPOSE_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("Unknown exact cold receipt admission purpose");
+        };
+        if (!ByteString.copyFromUtf8(selected.scope()).equals(witness.getScopeRoute().getScopeId())
+                || selected.deadlineRequired() != witness.hasOriginalAbsoluteDeadline()) {
             throw new IllegalArgumentException("Cold receipt admission scope/deadline differs from typed purpose");
         }
         if (witness.hasOriginalAbsoluteDeadline()) instant(witness.getOriginalAbsoluteDeadline());
-        return limit;
+        return selected.limit();
+    }
+
+    private record IntentLimit(String scope, int limit, boolean deadlineRequired) {}
+
+    private static void requireReceiptKind(MetaReceiptAdmissionKind actual, MetaReceiptAdmissionKind expected,
+            String domain) {
+        if (actual != expected) {
+            throw new IllegalArgumentException("Wrong exact " + domain + " receipt kind");
+        }
     }
 
     /** Send the same exact bounded spool each time; never materialize the witness in one message. */
@@ -325,7 +331,11 @@ public final class MetaBackupAuthorityClient {
                 requireBackupClaim(request.getVerify().getStarted().getClaim());
                 var verification = request.getVerify();
                 var frozen = verification.getStarted().getClaim();
-                boolean ordinary = frozen.getSlotValue() == 3 || frozen.getSlotValue() == 4;
+                boolean ordinary = switch (frozen.getSlot()) {
+                    case META_BACKUP_SLOT_RECEIPT, META_BACKUP_SLOT_INDEX -> true;
+                    case META_BACKUP_SLOT_UNSPECIFIED, META_BACKUP_SLOT_MANIFEST, META_BACKUP_SLOT_CONTENT,
+                            UNRECOGNIZED -> false;
+                };
                 if (!verification.hasRequiredThrough()
                         || (ordinary
                         ? instant(verification.getRequiredThrough()).isBefore(instant(frozen.getRequiredThrough()))
@@ -359,19 +369,22 @@ public final class MetaBackupAuthorityClient {
     }
 
     private void requireBackupClaim(MetaBackupSlotClaim claim) {
-        int slot = claim.getSlotValue();
-        if (slot == 1 || slot == 2) {
-            if (!claim.getArchiveOperationId().isEmpty()) {
-                throw new IllegalArgumentException("Backup has no receipt/index op");
+        switch (claim.getSlot()) {
+            case META_BACKUP_SLOT_MANIFEST, META_BACKUP_SLOT_CONTENT -> {
+                if (!claim.getArchiveOperationId().isEmpty()) {
+                    throw new IllegalArgumentException("Backup has no receipt/index op");
+                }
+                requireRoute(claim.getRoute());
             }
-            requireRoute(claim.getRoute());
-        } else if (slot == 3 || slot == 4) {
-            if (claim.getArchiveOperationId().isEmpty() || claim.getArchiveOperationId().size() > 128) {
-                throw new IllegalArgumentException("Missing exact original receipt/index operation");
+            case META_BACKUP_SLOT_RECEIPT, META_BACKUP_SLOT_INDEX -> {
+                if (claim.getArchiveOperationId().isEmpty() || claim.getArchiveOperationId().size() > 128) {
+                    throw new IllegalArgumentException("Missing exact original receipt/index operation");
+                }
+                requireCoverageScope(claim.getRoute());
             }
-            requireCoverageScope(claim.getRoute());
-        } else {
-            throw new IllegalArgumentException("Unknown exact archive slot");
+            case META_BACKUP_SLOT_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("Unknown exact archive slot");
+            default -> throw new IllegalArgumentException("Unknown exact archive slot");
         }
         if (!claim.hasAbsoluteDeadline() || !claim.hasRequiredThrough()
                 || !instant(claim.getRequiredThrough()).isAfter(instant(claim.getAbsoluteDeadline()))) {
@@ -642,10 +655,13 @@ public final class MetaBackupAuthorityClient {
         requireCoverageScope(start.getScopeRoute());
         requireDigest(start.getExpectedProgressSha256());
         requireLog(start.getStartedAt());
+        boolean knownSlot = switch (start.getSlot()) {
+            case META_COVERAGE_EXTENSION_SLOT_PAGE, META_COVERAGE_EXTENSION_SLOT_RECEIPT -> true;
+            case META_COVERAGE_EXTENSION_SLOT_UNSPECIFIED, UNRECOGNIZED -> false;
+        };
         if (!start.hasOriginal() || !start.hasOriginalOwner() || !start.hasAbsoluteDeadline()
                 || !start.hasPriorObservedAt() || !start.hasPriorRequiredThrough()
-                || !start.hasPriorRetainedThrough() || !start.hasRequiredThrough()
-                || start.getSlotValue() != 1 && start.getSlotValue() != 2) {
+                || !start.hasPriorRetainedThrough() || !start.hasRequiredThrough() || !knownSlot) {
             throw new IllegalArgumentException("Incomplete original coverage START");
         }
         requireCoverageOwner(start.getOriginalOwner());

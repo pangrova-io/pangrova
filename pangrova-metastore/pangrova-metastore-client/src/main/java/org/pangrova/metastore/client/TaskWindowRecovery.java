@@ -188,10 +188,7 @@ public final class TaskWindowRecovery {
     }
 
     private static TaskWindowUnavailable.Reason reason(TaskWindowUnavailable unavailable) {
-        require(unavailable.getReasonValue() > 0
-                && unavailable.getReason() != TaskWindowUnavailable.Reason.UNRECOGNIZED,
-                "Unknown task window rejection");
-        return unavailable.getReason();
+        return MetaReasonChecks.taskWindowUnavailable(unavailable, "Unknown task window rejection");
     }
 
     /** TaskWindowIntent::append, action tag 6. The route is checked separately from the stable intent. */

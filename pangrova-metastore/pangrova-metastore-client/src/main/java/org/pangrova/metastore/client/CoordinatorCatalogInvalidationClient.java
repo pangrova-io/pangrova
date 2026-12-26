@@ -53,9 +53,12 @@ final class CoordinatorCatalogInvalidationClient {
                 Math.min(deadline.remainingNanos(), TimeUnit.SECONDS.toNanos(5)), TimeUnit.NANOSECONDS), request);
         deadline.requireLive();
         if (response.hasUnavailable()) {
-            int reason = response.getUnavailable().getReasonValue();
-            if (reason <= 0 || reason > 6) {
-                throw Status.DATA_LOSS.withDescription("Unknown unavailable").asRuntimeException();
+            try {
+                MetaReasonChecks.workerUnavailable(response.getUnavailable(),
+                        "Unknown catalog interval unavailable reason");
+            } catch (IllegalArgumentException malformed) {
+                throw Status.DATA_LOSS.withDescription(malformed.getMessage()).withCause(malformed)
+                        .asRuntimeException();
             }
             throw Status.UNAVAILABLE.withDescription("Catalog interval unavailable").asRuntimeException();
         }

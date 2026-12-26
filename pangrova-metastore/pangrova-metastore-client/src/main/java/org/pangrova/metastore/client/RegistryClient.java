@@ -142,8 +142,13 @@ final class RegistryClient {
         CoordinatorMembershipIntentCodec.requireFence(expectedCoordinator);
         CoordinatorMembershipIntentCodec.nonzeroDigest(request.getOriginalLeafSha256());
         if (request.hasExpected()) WorkerRegistryIntentCodec.identity(request.getExpected());
-        require(request.getPurposeValue() == 1 || request.getPurposeValue() == 2,
-                "invalid private Worker peer purpose");
+        switch (request.getPurpose()) {
+            case WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY,
+                    WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE -> { }
+            case WORKER_PRIVATE_PEER_PURPOSE_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("invalid private Worker peer purpose");
+            default -> throw new IllegalArgumentException("invalid private Worker peer purpose");
+        }
         var response = unary(PRIVATE_PEER, request, deadline,
                 result -> RegistryReplyCodec.privatePeer(expectedCoordinator, request, result));
         if (response.hasUnavailable()) {

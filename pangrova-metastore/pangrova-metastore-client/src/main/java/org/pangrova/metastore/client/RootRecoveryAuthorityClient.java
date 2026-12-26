@@ -825,12 +825,11 @@ public final class RootRecoveryAuthorityClient {
     }
 
     static RootRecoveryUnavailableReason requireUnavailable(RootRecoveryUnavailable unavailable) {
-        var reason = unavailable.getReason();
-        if (reason == RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED
-                || reason == RootRecoveryUnavailableReason.UNRECOGNIZED) {
-            throw invalid("Unknown root recovery rejection");
+        try {
+            return MetaReasonChecks.rootRecoveryUnavailable(unavailable, "Unknown root recovery rejection");
+        } catch (IllegalArgumentException malformed) {
+            throw invalid(malformed.getMessage());
         }
-        return reason;
     }
 
     private static void requireOperationId(byte[] operationId) {

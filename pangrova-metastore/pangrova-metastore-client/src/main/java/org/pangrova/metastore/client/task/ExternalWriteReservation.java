@@ -3,6 +3,8 @@ package org.pangrova.metastore.client.task;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
+import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
+import org.pangrova.protocol.meta.v1.TaskWindowOutcome;
 import org.pangrova.protocol.meta.v1.TaskWindowObservation;
 import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import org.pangrova.protocol.meta.v1.TaskWindowSlotObservation;
@@ -50,8 +52,10 @@ public record ExternalWriteReservation(String executionId, ByteString windowId, 
                 && slot.getState() == TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_RESERVED
                 && !slot.getCreditReleased()
                 && slot.getWorkerIncarnationSha256().isEmpty() && slot.getPlanRosterSha256().isEmpty()
-                && slot.getRequestChecksum().isEmpty() && slot.getOutcomeValue() == 0
-                && slot.getDrainStateValue() == 0 && !slot.hasWinningAttemptNumber()
+                && slot.getRequestChecksum().isEmpty()
+                && slot.getOutcome() == TaskWindowOutcome.TASK_WINDOW_OUTCOME_UNSPECIFIED
+                && slot.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_UNSPECIFIED
+                && !slot.hasWinningAttemptNumber()
                 && slot.getCoverageBitmap().isEmpty() && slot.getCanonicalOutputManifestRef().isEmpty();
     }
 }

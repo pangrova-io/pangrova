@@ -203,6 +203,42 @@ final class CoordinatorMembershipClientTlsTest {
     }
 
     @Test
+    void actualTlsMutationUnavailableRequiresResolveForEveryUnknownOutcome() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            fixture.service.mutationUnavailable = WorkerUnavailable.Reason.DEADLINE_EXCEEDED;
+            assertThrows(IllegalStateException.class, () -> session.register(Optional.empty(), deadline()));
+            assertTrue(session.hasUnresolvedOperation());
+            assertFalse(session.registeredLeaseLive());
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
+                    session.resolvePending(deadline()).orElseThrow().getLifecycle());
+            fixture.service.mutationUnavailable = WorkerUnavailable.Reason.CAPACITY;
+            assertThrows(IllegalStateException.class, () -> session.renew(deadline()));
+            assertTrue(session.hasUnresolvedOperation());
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
+                    session.maintainLease().orElseThrow().getLifecycle());
+            fixture.service.mutationUnavailable = WorkerUnavailable.Reason.DEADLINE_EXCEEDED;
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING,
+                    session.beginDrainForShutdown(deadline()).getLifecycle());
+            assertFalse(session.hasUnresolvedOperation());
+        }
+    }
+
+    @Test
+    void actualTlsMutationUnknownUnavailableReasonIsRejectedAndRemainsResolvable() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            fixture.service.mutationUnavailableValue = 99;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> session.register(Optional.empty(), deadline())).getStatus().getCode());
+            assertTrue(session.hasUnresolvedOperation());
+            assertFalse(session.registeredLeaseLive());
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
+                    session.resolvePending(deadline()).orElseThrow().getLifecycle());
+        }
+    }
+
+    @Test
     void actualTlsForeignEnrollmentFutureObservationAndForeignReceiptRefusePublication() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.client.coordinatorMembershipClient(ROUTE, ID);
@@ -647,6 +683,8 @@ final class CoordinatorMembershipClientTlsTest {
         boolean badReceipt;
         boolean falseDrainOnRenew;
         boolean superseded;
+        volatile WorkerUnavailable.Reason mutationUnavailable;
+        volatile int mutationUnavailableValue = -1;
         boolean badInterval;
         boolean nonemptyInterval;
         boolean badAffected;
@@ -748,6 +786,19 @@ final class CoordinatorMembershipClientTlsTest {
                 originalReceipt = current;
                 originalMutation = request;
             }
+            var unavailableReason = mutationUnavailable;
+            var unavailableValue = mutationUnavailableValue;
+            mutationUnavailable = null;
+            mutationUnavailableValue = -1;
+            if (unavailableReason != null || unavailableValue >= 0) {
+                var unavailable = WorkerUnavailable.newBuilder();
+                if (unavailableReason != null) unavailable.setReason(unavailableReason);
+                else unavailable.setReasonValue(unavailableValue);
+                out.onNext(CoordinatorMembershipMutationResponse.newBuilder()
+                        .setUnavailable(unavailable).build());
+                out.onCompleted();
+                return;
+            }
             if (lostAck) {
                 lostAck = false;
                 out.onError(Status.UNAVAILABLE.asRuntimeException());
@@ -799,7 +850,7 @@ final class CoordinatorMembershipClientTlsTest {
             var response = org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyResponse.newBuilder();
             if (policyMode == 2) {
                 response.setUnavailable(org.pangrova.protocol.meta.v1.WorkerUnavailable.newBuilder()
-                        .setReasonValue(1));
+                        .setReason(WorkerUnavailable.Reason.NO_QUORUM));
             } else {
                 var cut = cut(request.getAbsoluteDeadline());
                 if (policyMode == 1) cut = cut.toBuilder().setGeneration(2).build();

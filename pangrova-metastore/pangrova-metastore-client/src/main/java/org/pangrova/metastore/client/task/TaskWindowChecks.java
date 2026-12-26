@@ -39,8 +39,7 @@ public final class TaskWindowChecks {
                 && current.getWindowId().equals(original.getWindowId())
                 && current.getWindowAttemptNumber() == original.getWindowAttemptNumber()
                 && current.hasOwnerFence() && current.hasReleased()
-                && current.getStateValue() > 0 && current.getState() != TaskWindowState.UNRECOGNIZED,
-                "Different selected execution window");
+                && validState(current.getState()), "Different selected execution window");
         int count = current.getExpectedSlots();
         require(count > 0 && count <= current.getSlotCount() && current.getSlotCount() <= 64
                 && current.hasSlotsReserved() && current.getSlotsReserved() == current.getSlotsCount()
@@ -72,6 +71,13 @@ public final class TaskWindowChecks {
         return current.getOwnerFence().equals(original.getReplace().getOwnerFence())
                 && expected.matches(current) && (bits & 1L << expected.slotIndex()) == 0
                 && original.getReplace().getCreditCost() <= current.getReservedCredits();
+    }
+
+    private static boolean validState(TaskWindowState state) {
+        return switch (state) {
+            case TASK_WINDOW_STATE_OPEN, TASK_WINDOW_STATE_COMPLETE, TASK_WINDOW_STATE_CANCELLED -> true;
+            case TASK_WINDOW_STATE_UNSPECIFIED, UNRECOGNIZED -> false;
+        };
     }
 
     private static long coverage(ByteString raw, boolean present, int frontier) {

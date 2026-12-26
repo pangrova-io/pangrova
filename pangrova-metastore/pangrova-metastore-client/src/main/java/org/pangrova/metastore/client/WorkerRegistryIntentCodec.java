@@ -8,6 +8,7 @@ import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerStagePreparation;
 import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
 
 import java.io.ByteArrayOutputStream;
@@ -160,7 +161,7 @@ final class WorkerRegistryIntentCodec {
         if (r.hasStage()) {
             var stage = r.getStage();
             require(r.getCopyTlsPort() != 0 && stage.hasMaxSourceBytes() && stage.getMaxSourceBytes() > 0
-                    && (stage.getModeValue() == 1 || stage.getModeValue() == 2)
+                    && validStageMode(stage.getMode())
                     && stage.getAllowedMimeTypesCount() > 0
                     && stage.getAllowedMimeTypesCount() <= MAX_IDENTIFIER, "invalid original Stage enrollment");
             requireDigest(stage.getBackendScopeSha256());
@@ -183,6 +184,13 @@ final class WorkerRegistryIntentCodec {
             require(!shuffle.hasProvider() && (shuffle.getMode() == WorkerShuffleDeployment.Mode.LOCAL
                     || shuffle.getMode() == WorkerShuffleDeployment.Mode.NATIVE), "invalid shuffle mode");
         }
+    }
+
+    private static boolean validStageMode(WorkerStagePreparation.Mode mode) {
+        return switch (mode) {
+            case EXACT_VERSIONED, GOVERNED_CONTENT -> true;
+            case MODE_UNSPECIFIED, UNRECOGNIZED -> false;
+        };
     }
 
     private static void writeRegistration(DataOutputStream out, WorkerRegistration r) throws IOException {

@@ -12,7 +12,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-/** Single strict Java conversion from the qualified Meta response to original owner value. */
+/** Single bounded Java conversion from the qualified Meta response to original owner value. */
 final class CurrentAnchorReplyCodec {
     private CurrentAnchorReplyCodec() {}
 

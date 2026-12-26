@@ -2,11 +2,8 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
-import io.grpc.Status;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -32,7 +29,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
@@ -147,8 +143,8 @@ public final class ExecutionOwnerClient {
         return unary(MUTATE, original, absolute, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
-                case REJECTED -> require(response.getRejected().getReasonValue() > 0
-                        && response.getRejected().getReasonValue() <= 6, "Unknown execution rejection");
+                case REJECTED -> MetaReasonChecks.executionOwnerRejection(response.getRejected(),
+                        "Unknown execution rejection");
                 case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
                 default -> throw new IllegalArgumentException("Missing execution mutation result");
             }
@@ -302,23 +298,13 @@ public final class ExecutionOwnerClient {
     }
 
     private static void requireUnavailable(CurrentAnchorUnavailable unavailable) {
-        require(unavailable.getReasonValue() > 0 && unavailable.getReasonValue() <= 5,
+        MetaReasonChecks.currentAnchorUnavailable(unavailable,
                 "Unknown exact execution authority unavailable reason");
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request, Instant absolute,
             Consumer<S> validation) {
-        var deadline = MetaCallDeadline.start(absolute, CAP);
-        var response = ClientCalls.blockingUnaryCall(selected, method, CallOptions.DEFAULT.withDeadlineAfter(
-                deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
-        try {
-            validation.accept(response);
-            deadline.requireLive();
-            return response;
-        } catch (IllegalArgumentException | java.time.DateTimeException | ArithmeticException malformed) {
-            throw Status.DATA_LOSS.withDescription("Invalid exact execution owner result").withCause(malformed)
-                    .asRuntimeException();
-        }
+        return MetaUnaryInvoker.invoke(selected, method, request, absolute, CAP,
+                "Invalid exact execution owner result", validation);
     }
 }

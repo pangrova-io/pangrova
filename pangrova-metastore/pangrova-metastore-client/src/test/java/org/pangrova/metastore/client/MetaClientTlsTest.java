@@ -70,6 +70,7 @@ final class MetaClientTlsTest {
                         clientIdentity.certificateChain(), clientIdentity.privateKey(), "AB".repeat(32)));
                 var config = new MetaClientConfig("localhost", server.getPort(), new byte[] {1}, new byte[] {2},
                         authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin);
+                assertEquals("localhost", config.tlsServerName());
                 try (var client = new MetaClient(config)) {
                     assertTrue(client.readCurrentExecutionAnchor(route, "query", Instant.now().plusSeconds(5),
                             OptionalLong.of(1)).isEmpty());
@@ -84,16 +85,44 @@ final class MetaClientTlsTest {
                         new MetaClientConfig("localhost", server.getPort(), new byte[] {1}, new byte[] {2},
                                 authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), otherPin),
                         new MetaClientConfig("127.0.0.1", server.getPort(), new byte[] {1}, new byte[] {2},
-                                authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin)}) {
+                                authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin),
+                        new MetaClientConfig("127.0.0.1", server.getPort(), "other.example", new byte[] {1},
+                                new byte[] {2}, authority.root(), clientIdentity.certificateChain(),
+                                clientIdentity.privateKey(), pin),
+                        new MetaClientConfig("127.0.0.1", server.getPort(), "localhost", new byte[] {1},
+                                new byte[] {2}, authority.root(), clientIdentity.certificateChain(),
+                                clientIdentity.privateKey(), otherPin)}) {
                     try (var client = new MetaClient(wrong)) {
                         assertThrows(RuntimeException.class, () -> client.readCurrentExecutionAnchor(route,
                                 "query", Instant.now().plusSeconds(2), OptionalLong.empty()));
                     }
                 }
                 assertEquals(2, calls.get());
+                var separated = new MetaClientConfig("127.0.0.1", server.getPort(), "localhost",
+                        new byte[] {1}, new byte[] {2}, authority.root(),
+                        clientIdentity.certificateChain(), clientIdentity.privateKey(), pin);
+                assertEquals("localhost", separated.tlsServerName());
+                try (var client = new MetaClient(separated)) {
+                    assertTrue(client.readCurrentExecutionAnchor(route, "query", Instant.now().plusSeconds(5),
+                            OptionalLong.empty()).isEmpty());
+                }
+                assertEquals(3, calls.get());
             } finally {
                 server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             }
+        }
+    }
+
+    @Test
+    void tlsServerNameIsBoundedDnsAndRejectsBlankInvalidOrOversizedNames() {
+        var ca = temporary.resolve("ca.pem");
+        var cert = temporary.resolve("cert.pem");
+        var key = temporary.resolve("key.pem");
+        var digest = "AB".repeat(32).toLowerCase();
+        for (String invalid : new String[] {"", " ", "localhost:443", "bad name", "-bad", "bad-", "a..b",
+                ".example", "example.", "under_score", "x".repeat(254), "a".repeat(64) + ".example"}) {
+            assertThrows(IllegalArgumentException.class, () -> new MetaClientConfig("127.0.0.1", 7041,
+                    invalid, new byte[] {1}, new byte[] {2}, ca, cert, key, digest), invalid);
         }
     }
 

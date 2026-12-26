@@ -56,8 +56,14 @@ final class RustMetaServerInteropTest {
     @Test
     void javaMetaClientInteroperatesWithLiveRustMetaServerOverPinnedMtlsAndRestart() throws Exception {
         Path binary = locateMetaServerBinary();
-        Assumptions.assumeTrue(binary != null && Files.isExecutable(binary),
-                "Rust meta-server binary not built in this Java-only environment; set -Dpangrova.meta.server.bin");
+        if (binary == null || !Files.isExecutable(binary)) {
+            if ("1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
+                throw new IllegalStateException("Rust meta-server binary is required for Java interop tests "
+                        + "when PANGROVA_REQUIRE_META_INTEROP=1; build meta-server and set "
+                        + "-Dpangrova.meta.server.bin");
+            }
+            Assumptions.assumeTrue(false, "Rust meta-server binary not built in this Java-only environment; set -Dpangrova.meta.server.bin");
+        }
 
         Path work = temporary.toRealPath();
         Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwx------"));

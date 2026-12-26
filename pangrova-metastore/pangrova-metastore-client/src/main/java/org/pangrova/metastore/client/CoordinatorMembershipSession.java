@@ -596,7 +596,15 @@ public final class CoordinatorMembershipSession {
         if (response.hasRejected()) {
             pending = null;
             pendingCatalogInstall = null;
-            if (response.getRejected().getReasonValue() == 8 && install != null) {
+            var reason = response.getRejected().getReason();
+            var superseded = switch (reason) {
+                case BASELINE_SUPERSEDED -> true;
+                case PERMISSION_DENIED, STALE_ROUTE, CLOCK_REGRESSION, CONFLICT, FENCED, INVALID_TRANSITION,
+                        CAPACITY -> false;
+                case REJECTION_UNSPECIFIED, UNRECOGNIZED ->
+                        throw new IllegalArgumentException("Unknown Coordinator rejection");
+            };
+            if (superseded && install != null) {
                 invalidateCatalogReadiness();
                 catalogCut = null;
                 synchronized (admissionMonitor) {
@@ -607,12 +615,14 @@ public final class CoordinatorMembershipSession {
             terminal = true;
             expectedPrivateFence = null;
             leaseDeadline = null;
-            throw new IllegalStateException("Coordinator membership rejected: " + response.getRejected().getReason());
+            throw new IllegalStateException("Coordinator membership rejected: " + reason);
         }
-        switch (response.getUnavailable().getReason()) {
-            case UNAVAILABLE, NO_QUORUM -> throw new MissingAcknowledgement();
-            default -> throw new IllegalStateException("Coordinator membership acknowledgement unavailable");
-        }
+        // Any in-band unavailable result leaves the original submission unproven:
+        // only an explicit rejection can establish that nothing was dispatched.
+        throw switch (response.getUnavailable().getReason()) {
+            case REASON_UNSPECIFIED, NO_QUORUM, UNAVAILABLE, STALE_ROUTE, PERMISSION_DENIED, DEADLINE_EXCEEDED,
+                    CAPACITY, UNRECOGNIZED -> new MissingAcknowledgement();
+        };
     }
 
     private static Instant capHardDeadline(Instant requested, MetaCallDeadline currentLease) {

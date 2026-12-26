@@ -26,6 +26,7 @@ import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
+import org.pangrova.protocol.meta.v1.WorkerMutationRejected;
 import org.pangrova.protocol.meta.v1.WorkerMutationReceipt;
 import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
 import org.pangrova.protocol.meta.v1.WorkerMutationResponse;
@@ -111,8 +112,7 @@ final class RegistryReplyCodec {
                 receipt(receipt, request.getOperationId(), request.getIntentSha256());
                 // These original ephemeral outcomes never own a durable receipt.
                 require(!receipt.hasNotAdmitted() && (!receipt.hasRejected()
-                        || receipt.getRejected().getReasonValue() != 1 && receipt.getRejected().getReasonValue() != 4),
-                        "ephemeral result in durable receipt lookup");
+                        || !ephemeralRejection(receipt.getRejected())), "ephemeral result in durable receipt lookup");
             }
             default -> throw new IllegalArgumentException("missing Worker receipt lookup outcome");
         }
@@ -139,7 +139,7 @@ final class RegistryReplyCodec {
                         member.getQualifiedWorkerPoolId());
             }
             case NOT_ADMITTED -> { }
-            case REJECTED -> require(r.getRejected().getReasonValue() > 0 && r.getRejected().getReasonValue() <= 7,
+            case REJECTED -> MetaReasonChecks.workerMutationRejection(r.getRejected(),
                     "unknown Worker rejection");
             default -> throw new IllegalArgumentException("missing receipt outcome");
         }
@@ -242,6 +242,12 @@ final class RegistryReplyCodec {
         }
         require(response.hasObservation(), "missing exact current private Worker peer");
         var member = response.getObservation();
+        var purpose = switch (member.getPurpose()) {
+            case WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY,
+                    WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE -> member.getPurpose();
+            case WORKER_PRIVATE_PEER_PURPOSE_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("invalid private Worker peer purpose");
+        };
         require(member.hasCut() && member.hasLease() && member.hasCoordinator()
                 && member.hasRootAuthorityEpoch() && member.getRootAuthorityEpoch() != 0
                 && member.hasRootApplied() && member.hasRootEnrollmentRevision()
@@ -249,7 +255,7 @@ final class RegistryReplyCodec {
                 && CoordinatorMembershipIntentCodec.digestEquals(
                         member.getOriginalLeafSha256(), request.getOriginalLeafSha256())
                 && member.getCoordinator().equals(expectedCoordinator)
-                && member.getPurposeValue() == request.getPurposeValue(),
+                && purpose == request.getPurpose(),
                 "foreign private Worker peer purpose, certificate or Coordinator");
         MetaWireCodec.requireLog(member.getRootApplied());
         require(member.getRootApplied().getIndex() != 0
@@ -436,7 +442,7 @@ final class RegistryReplyCodec {
         require(l.hasFence() && l.hasRevision() && l.getRevision() != 0 && l.hasRegistrationRevision()
                 && l.getRegistrationRevision() != 0
                 && Long.compareUnsigned(l.getRegistrationRevision(), l.getRevision()) <= 0
-                && l.hasCommittedExpiresAt() && l.getLifecycleValue() > 0 && l.getLifecycleValue() <= 4,
+                && l.hasCommittedExpiresAt() && validLifecycle(l.getLifecycle()),
                 "invalid original Worker lease");
         requireFence(l.getFence());
         requireDigest(l.getRegistrationRecordSha256());
@@ -495,8 +501,23 @@ final class RegistryReplyCodec {
         require(position.getProducingLog().getIndex() != 0, "invalid Watch event index");
     }
 
+    private static boolean ephemeralRejection(WorkerMutationRejected rejected) {
+        return switch (rejected.getReason()) {
+            case STALE_ROUTE, CONFLICT -> true;
+            case REASON_UNSPECIFIED, FENCED, ABSENT, CAPACITY, QUALIFICATION_MISMATCH, INVALID_TRANSITION,
+                    UNRECOGNIZED -> false;
+        };
+    }
+
+    private static boolean validLifecycle(WorkerLifecycle lifecycle) {
+        return switch (lifecycle) {
+            case WORKER_REGISTERED, WORKER_READY, WORKER_DRAINING, WORKER_RETIRED -> true;
+            case WORKER_LIFECYCLE_UNSPECIFIED, UNRECOGNIZED -> false;
+        };
+    }
+
     private static Instant time(AnchorInstant time) { return MetaWireCodec.decodeInstant(time); }
     private static void unavailable(WorkerUnavailable u) {
-        require(u.getReasonValue() > 0 && u.getReasonValue() <= 6, "unknown Worker unavailable reason");
+        MetaReasonChecks.workerUnavailable(u, "unknown Worker unavailable reason");
     }
 }

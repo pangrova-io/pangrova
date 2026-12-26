@@ -141,8 +141,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     @Test
     void javaTypedClientQualifiesLiveWorkerRegistryListWatchProvisioningAndReconciliation() throws Exception {
         Path binary = locateMetaServerBinary();
-        Assumptions.assumeTrue(binary != null && Files.isExecutable(binary),
-                "Rust meta-server binary not built; set -Dpangrova.meta.server.bin");
+        if (binary == null || !Files.isExecutable(binary)) {
+            if ("1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
+                throw new IllegalStateException("Rust meta-server binary is required for Java interop tests "
+                        + "when PANGROVA_REQUIRE_META_INTEROP=1; build meta-server and set "
+                        + "-Dpangrova.meta.server.bin");
+            }
+            Assumptions.assumeTrue(false, "Rust meta-server binary not built; set -Dpangrova.meta.server.bin");
+        }
 
         byte[] inventory;
         try (var input = getClass().getResourceAsStream("/worker-capability-inventory.bin")) {

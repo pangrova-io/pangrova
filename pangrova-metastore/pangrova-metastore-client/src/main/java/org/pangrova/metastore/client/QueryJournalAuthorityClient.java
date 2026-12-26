@@ -340,8 +340,14 @@ public final class QueryJournalAuthorityClient {
                         value.getOriginalLiveValidThrough(), INVALID_OBSERVATION)))) {
             throw invalid();
         }
-        int phase = value.getPhaseValue();
-        if (phase < 1 || phase > 4 || (!live && phase == 1)) throw invalid();
+        int phase = switch (value.getPhase()) {
+            case QUERY_JOURNAL_TRANSFER_RESERVED -> 1;
+            case QUERY_JOURNAL_TRANSFER_STARTED -> 2;
+            case QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED -> 3;
+            case QUERY_JOURNAL_TRANSFER_VERIFIED -> 4;
+            case QUERY_JOURNAL_TRANSFER_PHASE_UNSPECIFIED, UNRECOGNIZED -> throw invalid();
+        };
+        if (!live && phase == 1) throw invalid();
         var policy = value.getProviderPolicy();
         requireProviderPolicy(policy);
         SourceAuthorityChecks.digest(value.getOriginalEventAcceptanceSha256());
@@ -429,8 +435,12 @@ public final class QueryJournalAuthorityClient {
         var response = MetaClient.unary(channel, ACCEPTANCE, request, MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case CONDITION -> {
-                var condition = response.getCondition();
-                if (response.getConditionValue() < 1 || response.getConditionValue() > 4) throw invalid();
+                var condition = switch (response.getCondition()) {
+                    case QUERY_JOURNAL_RETAINED_PENDING_HELD, QUERY_JOURNAL_RETAINED_CONFLICT,
+                            QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED, QUERY_JOURNAL_RETAINED_ABSENT ->
+                        response.getCondition();
+                    case QUERY_JOURNAL_RETAINED_CONDITION_UNSPECIFIED, UNRECOGNIZED -> throw invalid();
+                };
                 yield new RetainedCondition(condition);
             }
             case UNAVAILABLE -> unavailable(response.getUnavailable());
@@ -601,7 +611,12 @@ public final class QueryJournalAuthorityClient {
 
     private static void requireProviderPolicy(
             org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation policy) {
-        if (policy.getProviderValue() < 1 || policy.getProviderValue() > 2 || !policy.hasMaximumEventBytes()
+        switch (policy.getProvider()) {
+            case S3, OSS -> { }
+            case PROVIDER_UNSPECIFIED, UNRECOGNIZED -> throw invalid();
+            default -> throw invalid();
+        }
+        if (!policy.hasMaximumEventBytes()
                 || policy.getMaximumEventBytes() <= 0 || policy.getMaximumEventBytes() > Integer.MAX_VALUE
                 || policy.getExactKeyPrefix().isBlank()) throw invalid();
         SourceAuthorityChecks.digest(policy.getProviderPolicySha256());

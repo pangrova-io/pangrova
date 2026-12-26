@@ -2,11 +2,8 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
-import io.grpc.Status;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -28,7 +25,6 @@ import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
@@ -108,13 +104,8 @@ public final class CoordinatorMembershipClient {
         return unary(MUTATE, original, deadline, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
-                case REJECTED -> require(response.getRejected().getReasonValue() > 0
-                        && (response.getRejected().getReasonValue() <= 7
-                        || response.getRejected().getReasonValue() == 8
-                        && (original.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.MARK_READY
-                        || original.getActionCase()
-                                == CoordinatorMembershipMutationRequest.ActionCase.COMMIT_INVALIDATION)),
-                        "unknown Coordinator rejection");
+                case REJECTED -> MetaReasonChecks.coordinatorMembershipRejection(response.getRejected(),
+                        original, "unknown Coordinator rejection");
                 case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
                 default -> throw new IllegalArgumentException("missing Coordinator mutation result");
             }
@@ -279,23 +270,13 @@ public final class CoordinatorMembershipClient {
     }
 
     private static void requireUnavailable(WorkerUnavailable value) {
-        require(value.getReasonValue() > 0 && value.getReasonValue() <= 6, "unknown Coordinator unavailable result");
+        MetaReasonChecks.workerUnavailable(value, "unknown Coordinator unavailable result");
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
             Instant absoluteDeadline, Consumer<S> validate) {
         require(request.getSerializedSize() <= MAX_FRAME, "Coordinator request exceeds bounded message");
-        var deadline = MetaCallDeadline.start(absoluteDeadline, CAP);
-        S result = ClientCalls.blockingUnaryCall(channel, method,
-                CallOptions.DEFAULT.withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
-        try {
-            validate.accept(result);
-        } catch (IllegalArgumentException invalid) {
-            throw Status.DATA_LOSS.withDescription("Invalid exact Coordinator membership response")
-                    .withCause(invalid).asRuntimeException();
-        }
-        deadline.requireLive();
-        return result;
+        return MetaUnaryInvoker.invoke(channel, method, request, absoluteDeadline, CAP,
+                "Invalid exact Coordinator membership response", validate);
     }
 }

@@ -46,10 +46,15 @@ final class RootDirectoryReadClient {
                 deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
         deadline.requireLive();
         if (response.hasUnavailable()) {
-            int reason = response.getUnavailable().getReasonValue();
-            if (reason < 1 || reason > 6) throw invalid("Unknown root directory unavailability");
-            throw Status.UNAVAILABLE.withDescription("Current exact scope unavailable: "
-                    + response.getUnavailable().getReason()).asRuntimeException();
+            org.pangrova.protocol.meta.v1.WorkerUnavailable.Reason reason;
+            try {
+                reason = MetaReasonChecks.workerUnavailable(response.getUnavailable(),
+                        "Unknown root directory unavailability");
+            } catch (IllegalArgumentException malformed) {
+                throw invalid(malformed.getMessage());
+            }
+            throw Status.UNAVAILABLE.withDescription("Current exact scope unavailable: " + reason)
+                    .asRuntimeException();
         }
         if (!response.hasRoute()) throw invalid("Missing typed root directory result");
         var selected = response.getRoute();

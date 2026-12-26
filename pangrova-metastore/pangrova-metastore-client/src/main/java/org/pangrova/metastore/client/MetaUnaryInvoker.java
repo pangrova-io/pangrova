@@ -1,0 +1,61 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import io.grpc.stub.ClientCalls;
+
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+/** Shared bounded unary call, deadline and malformed-response boundary for Meta clients. */
+final class MetaUnaryInvoker {
+    private MetaUnaryInvoker() {}
+
+    /** One bounded dispatch under an existing monotonic workflow budget. */
+    static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, int maxRequestBytes, MetaCallDeadline workflow) {
+        if (request.getSerializedSize() > maxRequestBytes) {
+            throw new IllegalArgumentException("Meta request exceeds method bound");
+        }
+        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
+                workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        workflow.requireLive();
+        return response;
+    }
+
+    /** One dispatch with a fresh bounded deadline and validated response. */
+    static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, Instant absoluteDeadline, Duration cap, String invalidDescription, Consumer<S> validation) {
+        var deadline = MetaCallDeadline.start(absoluteDeadline, cap);
+        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
+                deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        deadline.requireLive();
+        return validate(response, deadline, invalidDescription, validation);
+    }
+
+    /** Validate one response under the caller's already sampled monotonic workflow deadline. */
+    static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, MetaCallDeadline workflow, String invalidDescription, Consumer<S> validation) {
+        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
+                workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        workflow.requireLive();
+        return validate(response, workflow, invalidDescription, validation);
+    }
+
+    static <S extends Message> S validate(S response, MetaCallDeadline deadline, String invalidDescription,
+            Consumer<S> validation) {
+        try {
+            validation.accept(response);
+            deadline.requireLive();
+            return response;
+        } catch (IllegalArgumentException | DateTimeException | ArithmeticException malformed) {
+            throw Status.DATA_LOSS.withDescription(invalidDescription).withCause(malformed).asRuntimeException();
+        }
+    }
+}

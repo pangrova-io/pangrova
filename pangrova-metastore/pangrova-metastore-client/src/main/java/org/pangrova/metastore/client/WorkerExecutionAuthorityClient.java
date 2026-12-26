@@ -117,7 +117,11 @@ public final class WorkerExecutionAuthorityClient {
                 || attempt.getControlEpoch() <= 0
                 || owner.getFencingToken() <= 0) throw denied();
         ByteString requestSha = seal.getCanonicalRequestChecksum().getDigest();
-        if (requestSha.size() != 32 || seal.getCanonicalRequestChecksum().getAlgorithmValue() != 1) {
+        boolean sha256 = switch (seal.getCanonicalRequestChecksum().getAlgorithm()) {
+            case ALGORITHM_SHA256 -> true;
+            case ALGORITHM_UNSPECIFIED, UNRECOGNIZED -> false;
+        };
+        if (requestSha.size() != 32 || !sha256) {
             throw denied();
         }
         ByteString attemptSha =
