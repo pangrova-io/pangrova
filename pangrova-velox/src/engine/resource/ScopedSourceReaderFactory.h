@@ -28,9 +28,23 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
     const protocol::v2::DataSplit& selected, const protocol::v2::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const ScopedSourceReaderFactory& ossProvider = {});
 
-// Only a sealed member of the original data split may select a scalar artifact.
-std::unique_ptr<ScopedObjectVersionReader> openScopedScalarIndexReader(
-    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant);
+// Borrow one immutable split for its synchronous pruning pass. Each ordinal
+// still opens an independent version reader under the caller's live lease.
+class ScopedScalarIndexReaders final {
+ public:
+  ScopedScalarIndexReaders(const split::ExactSourceReadContext& context, std::string tenant);
+  ~ScopedScalarIndexReaders();
+  ScopedScalarIndexReaders(const ScopedScalarIndexReaders&) = delete;
+  ScopedScalarIndexReaders& operator=(const ScopedScalarIndexReaders&) = delete;
+
+  std::unique_ptr<ScopedObjectVersionReader> open(int ordinal);
+
+ private:
+  struct Session;
+  const split::ExactSourceReadContext& context_;
+  const std::string tenant_;
+  std::unique_ptr<Session> session_;
+};
 
 // The only source of a retained MOR member is the previously validated
 // original group. The normal whole-file injected factory is unchanged.

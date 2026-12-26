@@ -843,6 +843,15 @@ deadline. It never retries the current object at the same key. Index
 evidence is optional for planning. A malformed version binding attached to
 an exact scan is rejected before storage access.
 
+During a single split's pruning pass the Native Worker opens a provider
+session on the first admitted remote hint. Later hints can use the session
+only under the same Worker storage binding, index root and scope. Each hint
+still opens its own recorded version under a fresh read lease. All ranges
+count against the same task budget. Cancellation and deadline checks apply
+before each open and read. A failed read or checksum mismatch discards
+the session without replaying the hint. The session ends with the pruning
+pass, including early exclusion of the split.
+
 Predicate analysis retains the selected immutable index descriptor. The ordinary
 query dispatch path derives its snapshot from the already admitted
 `ConnectorReadSelection`, not the optional time-travel override map. The typed
