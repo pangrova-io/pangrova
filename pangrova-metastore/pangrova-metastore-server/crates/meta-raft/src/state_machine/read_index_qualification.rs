@@ -192,6 +192,58 @@ fn terminal_and_revoked<'a,'b:'a>(db:&'a GroupDb,sm:&'a StateMachine,copies:&'a 
  revocation.unwrap()
 })}
 
+/// One ReadIndex authenticates the caller and examines the target under
+/// the same physical root. Invalid identities must not reveal a stale route.
+async fn verify_snapshot_preflight(
+    group: &crate::node::RunningGroup,
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    admin: [u8; 32],
+) {
+    use super::read::BARRIER_ATTEMPTS;
+    use crate::node::{RootRecoveryControlAction, RootRecoveryControlRequest};
+    use meta_protocol::snapshot_admin_role::RoleAction;
+    let mut stale = route.clone();
+    stale.owner_epoch += 1;
+    use meta_protocol::{receipt::archive::transfer::ArchiveActor, snapshot_admin_role::GrantAction};
+    let revoke = RootRecoveryControlAction::SnapshotRole {
+        target_route: stale.clone(), expected_role: None, action: RoleAction::Revoke,
+    };
+    let wrong_grant = RootRecoveryControlAction::SnapshotGrant {
+        target_route: stale,
+        target: GroupPlacementIdentity {
+            cluster_incarnation: route.cluster_incarnation.clone(), group_id: route.group_id.clone(),
+            node_id: 1, storage_generation: 1,
+        },
+        anchor: ArchiveActor {
+            execution_id: meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID.into(),
+            owner_id: "different".into(), owner_incarnation: "stale".into(), fencing_token: 1,
+        },
+        expected_role: [5; 32], expected_grant: None, action: GrantAction::Revoke,
+    };
+    let original = crate::node::OriginalRootAdministrator { certificate_sha256: admin, enrollment_revision: 1 };
+    for (certificate, operation_id, original_admin, action, expected) in [
+        (admin, None, None, revoke.clone(), ReadFailure::StaleRoute),
+        (admin, Some(b"unexpected".to_vec()), None, revoke.clone(), ReadFailure::PermissionDenied),
+        (admin, None, Some(original), revoke.clone(), ReadFailure::PermissionDenied),
+        ([12; 32], None, None, revoke, ReadFailure::PermissionDenied),
+        (admin, None, None, wrong_grant, ReadFailure::PermissionDenied),
+    ] {
+        let at = now().unwrap();
+        let absolute_deadline = shift(at, 5);
+        let request = RootRecoveryControlRequest {
+            route: route.clone(), original_admin, operation_id, absolute_deadline, action,
+        };
+        BARRIER_ATTEMPTS.scope(std::cell::Cell::new(0), async {
+            let result = group.mutate_root_recovery(
+                request, certificate, ReadDeadline::start(at, absolute_deadline).unwrap(),
+                Arc::new(FixtureClock),
+            ).await;
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!(BARRIER_ATTEMPTS.with(std::cell::Cell::get), 1);
+        }).await;
+    }
+}
+
 async fn verify_root_status(
     group: Arc<crate::node::RunningGroup>,
     route: meta_protocol::command_model::MetaScopeRoute,
@@ -202,6 +254,7 @@ async fn verify_root_status(
     use meta_protocol::state_model::OperationReceipt;
 
     let admin = [7; 32];
+    verify_snapshot_preflight(&group, &route, admin).await;
     let original = RootRecoveryControlRequest {
         route,
         original_admin: Some(OriginalRootAdministrator { certificate_sha256: admin, enrollment_revision: 1 }),

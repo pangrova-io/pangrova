@@ -55,6 +55,8 @@ where
     let bound = cap.saturating_duration_since(tokio::time::Instant::now());
     let option = openraft::LinearizerOption::from(ReadPolicy::ReadIndex)
         .with_wait_timeout(bound.min(Duration::from_secs(2)));
+    #[cfg(test)]
+    let _ = super::BARRIER_ATTEMPTS.try_with(|count| count.set(count.get() + 1));
     let barrier = match tokio::time::timeout_at(cap, raft.ensure_linearizable(option)).await {
         Ok(Ok(value)) => log_from_library(value.log_id()),
         Ok(Err(error)) => {

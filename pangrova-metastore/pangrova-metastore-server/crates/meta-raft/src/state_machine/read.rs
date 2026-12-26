@@ -13,6 +13,12 @@ pub(super) use scope::exact_scope;
 
 use std::io;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BARRIER_ATTEMPTS: std::cell::Cell<usize>;
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadFailure {
     PermissionDenied,

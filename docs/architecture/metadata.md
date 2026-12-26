@@ -92,6 +92,13 @@ The service rejects explicit false and selection on a grant. The client
 rejects a missing or unsolicited pair, including a response from an older
 server that ignored the request.
 
+For a snapshot role or grant mutation, the leader checks the administrator,
+permanent process, archive state and target activation at one ReadIndex.
+An invalid issuing identity cannot use the target check to discover a stale
+route. Only explicit recovery and floor-advance operations may select a
+provisioning target. Apply rechecks current authority and the expected
+preimages before writing.
+
 The root administrator can pass that selection to `issueScopedArchiveRole`
 alongside the current anchor, target and expiry. The write compares the
 ordinary record, live witness and policy before committing. The current and
