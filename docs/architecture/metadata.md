@@ -241,7 +241,11 @@ The earlier of the caller's deadline, the signed operation deadline and
 the current authorization expiry bounds the wait for the proposal gate.
 Before handing the proposal to Raft, the server checks the deadline and
 rejects a clock rollback. It keeps the original command and receipt identity.
-Once dispatched, a missing reply still requires resolution.
+The server records its last checked dispatch time in the replicated command.
+Each voter checks the execution anchor and window against that time, even
+if the proposal waited while the signed request and Coordinator lease were
+both valid. The operation ID, canonical intent and archive proof stay
+unchanged. Once dispatched, a missing reply still requires resolution.
 
 Task windows use the execution owner's validated root and trusted clock.
 They have an independent admission limit. Before publishing an observation,

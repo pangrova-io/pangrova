@@ -109,7 +109,8 @@ struct Root(PathBuf);
 impl Drop for Root{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
 fn private(path:&PathBuf){let mut b=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
 use super::{root_recovery_local::tests as root_fixture,execution_domain_native as domain};
-fn fixture_limits()->(BatchLimits,EntryLimits,ApplyLimits,SnapshotLimits,SnapshotRuntimeLimits){
+type FixtureLimits=(BatchLimits,EntryLimits,ApplyLimits,SnapshotLimits,SnapshotRuntimeLimits);
+fn fixture_limits()->FixtureLimits{
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
  // Actual source, Coordinator, execution, Watch and full group/scope recovery
  // capacities; not the former undersized three-scope synthetic snapshot.
@@ -121,15 +122,15 @@ fn fixture_limits()->(BatchLimits,EntryLimits,ApplyLimits,SnapshotLimits,Snapsho
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:64*1024*1024};
  (batch,entry,apply,snapshot,runtime)
 }
-async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,crypto:Arc<rustls::crypto::CryptoProvider>)->(GroupDb,StateMachine,Arc<Semaphore>){
+async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,limits:FixtureLimits,crypto:Arc<rustls::crypto::CryptoProvider>)->(GroupDb,StateMachine,Arc<Semaphore>){
  let dir=root.0.join(format!("node-{}",placement.node_id));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
- let(batch,entry,apply,snapshot,runtime)=fixture_limits();
+ let(batch,entry,apply,snapshot,runtime)=limits;
  let permits=Arc::new(Semaphore::new(4));let(db,state)=StateMachine::create_new(&directory,placement,batch,entry,apply,snapshot,runtime,permits.clone(),crypto).await.unwrap();
  (db,state,permits)
 }
 #[inline(never)]
 fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>,archive:Arc<impl super::PeerArchiveAuthority+super::GroupArchiveAuthority+'static>,clock:Arc<dyn TrustedReadClock>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
- let(batch,entry,_,_,_)=fixture_limits();
+ let(batch,entry)=state.current_read_core().run(|inner|Ok((inner.limits,inner.entry_limits))).await.unwrap();
  let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();
  let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();logs.append(entries.to_vec(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
@@ -363,8 +364,9 @@ async fn readindex_case(){
  let t=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-readindex-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
  let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());
- let(db1,mut sm1,p1)=make_physical(&root,&places[0],provider.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],provider.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],provider.clone()).await;
- let (_,entry,apply,snapshot,_)=fixture_limits();
+ let limits=fixture_limits();
+ let(db1,mut sm1,p1)=make_physical(&root,&places[0],limits,provider.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],limits,provider.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],limits,provider.clone()).await;
+ let (_,entry,apply,snapshot,_)=limits;
  let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
  let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db1,&mut sm1,&places[0],&mut replicas,entry.membership,apply,snapshot,shift(t,-8)).await;
  eprintln!("actual ReadIndex physical root qualified");
@@ -488,8 +490,9 @@ async fn receipt_reserve_case(){
  let sha=|b:&[u8]|<[u8;32]>::from(Sha256::digest(b));
  let wall=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-receipt-reserve-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
  let places=(1..=3u64).map(|node_id|GroupPlacementIdentity{cluster_incarnation:b"receipt-reserve-fixture-cluster".to_vec(),group_id:b"receipt-reserve-fixture-group".to_vec(),node_id,storage_generation:1}).collect::<Vec<_>>();
- let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db1,mut sm1,p1)=make_physical(&root,&places[0],crypto.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],crypto.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],crypto.clone()).await;
- let(_,entry,apply,snapshot,_)=fixture_limits();let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
+ let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let limits=fixture_limits();
+ let(db1,mut sm1,p1)=make_physical(&root,&places[0],limits,crypto.clone()).await;let(db2,mut sm2,p2)=make_physical(&root,&places[1],limits,crypto.clone()).await;let(db3,mut sm3,p3)=make_physical(&root,&places[2],limits,crypto.clone()).await;
+ let(_,entry,apply,snapshot,_)=limits;let mut replicas=[(places[1].clone(),&mut sm2),(places[2].clone(),&mut sm3)];
  let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db1,&mut sm1,&places[0],&mut replicas,entry.membership,apply,snapshot,shift(wall,-10)).await;
  let mut f=domain::qualify_execution_domain_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,initial,entry.membership,snapshot,apply,&crypto).await;
  let base=f.root.base;let scope=EXECUTION_OWNER_SCOPE;let route=f.route.clone();let g=state_model::decode_active_generation(&db1.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();

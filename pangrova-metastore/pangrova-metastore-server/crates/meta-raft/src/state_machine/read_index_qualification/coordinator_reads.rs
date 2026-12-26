@@ -80,8 +80,11 @@ async fn coordinator_read_case() {
         storage_generation: 1,
     };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let (db, mut sm, permits) = make_physical(&root, &placement, provider.clone()).await;
-    let (batch, entry, apply, snapshot, _) = fixture_limits();
+    let (batch, mut entry, apply, mut snapshot, runtime) = fixture_limits();
+    entry.supported_features |= meta_protocol::task_window_model::FEATURE_TASK_WINDOW;
+    snapshot.supported_features = entry.supported_features;
+    let limits = (batch, entry, apply, snapshot, runtime);
+    let (db, mut sm, permits) = make_physical(&root, &placement, limits, provider.clone()).await;
     let (initial, mut entries) = root_fixture::qualify_initial_root_replicated_at(
         &db,
         &mut sm,
@@ -385,6 +388,7 @@ async fn coordinator_read_case() {
     })
     .await;
 
+    Box::pin(qualify_queued_expiry(&ingress, &f, live.authority_expires_at())).await;
     Box::pin(qualify_execution_queue(&ingress, &f, original, intent, live.authority_expires_at())).await;
 
     // The catalog descriptor, physical route and Coordinator registration
@@ -416,8 +420,7 @@ async fn release_queued<T>(
     pending: impl Future<Output = Result<T, ReadFailure>>,
     clock: &QueueClock,
     resume: InstantValue,
-    expected: ReadFailure,
-) {
+) -> Result<T, ReadFailure> {
     let before = ingress.qualification_capacity().await.unwrap();
     let gate = ingress.qualification_hold_proposal_gate().await;
     let reached = Arc::new(tokio::sync::Notify::new());
@@ -429,8 +432,11 @@ async fn release_queued<T>(
     }
     *clock.0.lock().unwrap() = resume;
     drop(gate);
-    assert_eq!(pending.await.err(), Some(expected));
-    assert_eq!(ingress.qualification_capacity().await.unwrap(), before, "no append while queuing");
+    let result = pending.await;
+    if result.is_err() {
+        assert_eq!(ingress.qualification_capacity().await.unwrap(), before, "no append while queuing");
+    }
+    result
 }
 
 async fn qualify_execution_queue(
@@ -457,15 +463,16 @@ async fn qualify_execution_queue(
         let pending = Box::pin(group.mutate_execution_owner(
             f.route.clone(), owner.clone(), owner.digest().unwrap(), f.certificate, deadline(), clock.clone(),
         ));
-        Box::pin(release_queued(ingress, pending, &clock, resume, expected)).await;
+        assert_eq!(Box::pin(release_queued(ingress, pending, &clock, resume)).await.err(), Some(expected));
         window.absolute_deadline = signed;
         window.operation_id = format!("queued-window-{name}").into_bytes();
         let clock = Arc::new(QueueClock(Mutex::new(authorized)));
         let pending = Box::pin(group.mutate_task_window(
             f.route.clone(), window.clone(), window.digest().unwrap(), f.certificate, deadline(), clock.clone(),
         ));
-        Box::pin(release_queued(ingress, pending, &clock, resume, expected)).await;
+        assert_eq!(Box::pin(release_queued(ingress, pending, &clock, resume)).await.err(), Some(expected));
     }
+
 
     // Measure a successful proposal. Move only its final, post-commit
     // clock sample across the limit on a different real acquisition.
@@ -506,4 +513,120 @@ async fn qualify_execution_queue(
     };
     saved.require_replay(&intent).unwrap();
     assert!(saved.applied_revision > first.applied_revision);
+}
+
+// Only the business lifetime crosses the queue. Both signed intents, the
+// Coordinator and its selected ordinary recovery floor remain valid.
+async fn qualify_queued_expiry(
+    ingress: &FixtureIngress,
+    f: &domain::QualifiedExecutionFixture,
+    expires: InstantValue,
+) {
+    use super::super::task_window_native::{open_action, owner_fence, reserve_action};
+    use meta_protocol::task_window_model::TaskWindowRejection;
+
+    let group = ingress.qualification_group();
+    let offset = expires.epoch_second - f.root.base.epoch_second - 12;
+    let start = shift(f.root.base, offset);
+    let signed = shift(start, 5);
+    let clock = Arc::new(QueueClock(Mutex::new(start)));
+    let deadline = || ReadDeadline::start(clock.now().unwrap(), signed).unwrap();
+    let submit_execution_owner = |intent: &ExecutionOwnerIntent| Box::pin(group.mutate_execution_owner(
+        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+    ));
+    let submit_task_window = |intent: &TaskWindowIntent| Box::pin(group.mutate_task_window(
+        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+    ));
+    let acquire = ExecutionOwnerIntent {
+        operation_id: b"dispatch-acquire".to_vec(),
+        execution_id: "dispatch-owner".into(),
+        owner: f.coordinator.clone(),
+        absolute_deadline: signed,
+        action: ExecutionAction::AcquireFresh { lease_millis: 3_000 },
+    };
+    let (response, publication, source) = submit_execution_owner(&acquire).await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    let TypedResponse::ExecutionOwner(receipt) = response else { panic!("expected acquisition") };
+    receipt.require_replay(&acquire).unwrap();
+    let ExecutionOwnerOutcome::Anchor { anchor, .. } = receipt.outcome else { panic!("expected anchor") };
+    assert_eq!(anchor.expires_at, shift(start, 3));
+    let fence = owner_fence(&anchor);
+    let open = TaskWindowIntent {
+        operation_id: b"dispatch-open".to_vec(),
+        identity: TaskWindowIdentity {
+            execution_id: anchor.execution_id.clone(),
+            window_id: b"dispatch-window".to_vec(),
+            attempt_number: 1,
+        },
+        owner: f.coordinator.clone(),
+        absolute_deadline: signed,
+        action: open_action(f, &fence, 1, 1, 1, offset + 1),
+    };
+    let (response, publication, source) = submit_task_window(&open).await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    let TypedResponse::TaskWindow(opened) = response else { panic!("expected open window") };
+    opened.require_replay(&open).unwrap();
+
+    // Dispatch after the window has closed but before the execution lease ends.
+    let reserve = TaskWindowIntent {
+        operation_id: b"dispatch-reserve".to_vec(),
+        action: reserve_action(&fence, 0, TaskWindowSinkContract::ExternalWrites, [2; 16], 1),
+        ..open.clone()
+    };
+    let digest = reserve.digest().unwrap();
+    let pending = submit_task_window(&reserve);
+    let (response, publication, source) =
+        Box::pin(release_queued(ingress, pending, &clock, shift(start, 2))).await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    let TypedResponse::TaskWindowRejected { operation_id, intent_sha256, reason, .. } = response else {
+        panic!("queued reservation outlived its window");
+    };
+    assert_eq!(operation_id, reserve.operation_id);
+    assert_eq!(intent_sha256, digest);
+    assert_eq!(reason, TaskWindowRejection::Expired);
+    let read_task_window = || Box::pin(group.read_task_window(
+        f.route.clone(), open.identity.clone(), f.certificate, deadline(), clock.clone(),
+    ));
+    let (window, publication) = read_task_window().await.unwrap();
+    publication.check(clock.as_ref()).unwrap();
+    assert!(window.unwrap().0.slots.is_empty());
+
+    // The anchor is still live when renewal starts. It must not be
+    // resurrected by a command that leaves the queue after expiry.
+    let renew = ExecutionOwnerIntent {
+        operation_id: b"dispatch-renew".to_vec(),
+        execution_id: String::new(),
+        action: ExecutionAction::RenewOwned { lease_millis: 10_000 },
+        ..acquire
+    };
+    let digest = renew.digest().unwrap();
+    let pending = submit_execution_owner(&renew);
+    let (response, publication, source) =
+        Box::pin(release_queued(ingress, pending, &clock, shift(start, 4))).await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    let TypedResponse::ExecutionOwner(renewed) = response else { panic!("expected renewal receipt") };
+    renewed.require_replay(&renew).unwrap();
+    assert!(matches!(&renewed.outcome, ExecutionOwnerOutcome::RenewedOwned { anchors } if anchors.is_empty()));
+    let read_execution_ownership = || Box::pin(group.read_execution_ownership(
+        f.route.clone(), anchor.execution_id.clone(), f.certificate, deadline(), clock.clone(),
+    ));
+    let (ownership, publication) = read_execution_ownership().await.unwrap();
+    publication.check(clock.as_ref()).unwrap();
+    assert_eq!(ownership.anchor.unwrap().anchor, anchor);
+
+    // Resolve under a fresh read budget after the original signed deadline.
+    *clock.0.lock().unwrap() = signed;
+    let status = || ReadDeadline::start(signed, expires).unwrap();
+    let resolve_execution_owner = || Box::pin(group.resolve_execution_owner(
+        f.route.clone(), renew, digest, f.certificate, status(), clock.clone(),
+    ));
+    let (saved, publication, source) = resolve_execution_owner().await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    assert_eq!(saved, execution_owner_read::ExecutionOperationStatus::Receipt(renewed));
+    let resolve_task_window = || Box::pin(group.resolve_task_window(
+        f.route.clone(), open.clone(), open.digest().unwrap(), f.certificate, status(), clock,
+    ));
+    let (saved, publication, source) = resolve_task_window().await.unwrap();
+    publication.check(source.as_ref()).unwrap();
+    assert_eq!(saved, TaskWindowOperationStatus::Receipt(opened));
 }

@@ -152,8 +152,9 @@ fn run_cold_fixture(first_retirement:bool){
 #[inline(never)]async fn body(first_retirement:bool){
  let wall=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-cold-admission-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root_dir=Root(std::fs::canonicalize(path).unwrap());
  let place=GroupPlacementIdentity{cluster_incarnation:b"cold-admission-fixture-cluster".to_vec(),group_id:b"cold-admission-fixture-group".to_vec(),node_id:1,storage_generation:1};
- let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm,permits)=make_physical(&root_dir,&place,crypto.clone()).await;
- let(_,entry,apply,snapshot,_)=fixture_limits();
+ let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let limits=fixture_limits();
+ let(db,mut sm,permits)=make_physical(&root_dir,&place,limits,crypto.clone()).await;
+ let(_,entry,apply,snapshot,_)=limits;
  let(initial,mut entries)=root_fixture::qualify_initial_root_replicated_at(&db,&mut sm,&place,&mut [],entry.membership,apply,snapshot,shift(wall,-10)).await;
  let mut f=domain::qualify_execution_domain_replicated(&db,&mut sm,&place,&mut [],&mut entries,initial,entry.membership,snapshot,apply,&crypto).await;
  let base=f.root.base;let route=f.route.clone();let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();

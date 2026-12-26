@@ -139,7 +139,7 @@ fn manifest(key: &str) -> ImmutableObjectRef {
 fn task_identity(execution: &str, window: &str) -> TaskWindowIdentity {
     TaskWindowIdentity { execution_id: execution.into(), window_id: window.as_bytes().to_vec(), attempt_number: 1 }
 }
-fn owner_fence(anchor: &AnchorReceipt) -> TaskWindowOwnerFence {
+pub(super) fn owner_fence(anchor: &AnchorReceipt) -> TaskWindowOwnerFence {
     TaskWindowOwnerFence {
         execution_id: anchor.execution_id.clone(),
         owner_id: anchor.owner_id.clone(),
@@ -196,7 +196,7 @@ fn scope_fence(execution: &QualifiedExecutionFixture) -> TaskWindowScopeFence {
     TaskWindowScopeFence::from_route(&execution.route).unwrap()
 }
 #[allow(clippy::too_many_arguments)]
-fn open_action(
+pub(super) fn open_action(
     execution: &QualifiedExecutionFixture, owner: &TaskWindowOwnerFence, expected_slots: u32,
     slot_count: u32, credits: u64, expiry: i64,
 ) -> TaskWindowAction {
@@ -208,7 +208,7 @@ fn open_action(
         expires_at: time(&execution.root, expiry),
     }
 }
-fn reserve_action(owner: &TaskWindowOwnerFence, slot: u32, sink: TaskWindowSinkContract, attempt_id: [u8; 16], credits: u64) -> TaskWindowAction {
+pub(super) fn reserve_action(owner: &TaskWindowOwnerFence, slot: u32, sink: TaskWindowSinkContract, attempt_id: [u8; 16], credits: u64) -> TaskWindowAction {
     TaskWindowAction::Reserve {
         owner_fence: owner.clone(), slot_index: slot, task_id: format!("task-{slot}"),
         sink, roster_entry_sha256: [3 + slot as u8; 32], credit_cost: credits, attempt_id,

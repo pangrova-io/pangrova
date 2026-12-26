@@ -380,17 +380,20 @@ impl RunningGroup{
     }
     // Same actual owner/gate for bootstrap, root admin and original provider
     // admission. Internal typed callers cannot choose reserved capacity.
-    async fn submit_root_inner(&self,command:meta_protocol::command_model::TypedCommand,
+    async fn submit_root_inner(&self,mut command:meta_protocol::command_model::TypedCommand,
         deadline:Option<(crate::state_machine::read_deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)
         ->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::command_model::TypedResponse)>{
         use meta_protocol::{command_model::TypedCommand,root_actor_command::RootActorChange,root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
-        // Execution commands carry the latest authenticated sample into
-        // deterministic Apply. Once queued, a newer sample cannot be undone.
-        let mut latest = match &command {
-            TypedCommand::ExecutionOwner(c) => Some(c.observed_at),
-            TypedCommand::TaskWindow(c) => Some(c.observed_at),
-            _ => None,
-        };
+        // Only these two commands use the host sample for business expiry
+        // independently of the signed intent and immutable archive proof.
+        fn execution_time(command: &mut TypedCommand) -> Option<&mut InstantValue> {
+            match command {
+                TypedCommand::ExecutionOwner(c) => Some(&mut c.observed_at),
+                TypedCommand::TaskWindow(c) => Some(&mut c.observed_at),
+                _ => None,
+            }
+        }
+        let mut latest = execution_time(&mut command).copied();
         fn require_deadline(
             timing: &Option<(crate::state_machine::read_deadline::ReadDeadline, Arc<dyn crate::state_machine::TrustedReadClock>)>,
             latest: &mut Option<InstantValue>,
@@ -447,6 +450,12 @@ impl RunningGroup{
             require_deadline(&deadline, &mut latest)?;
             if ordinary{state.require_current_ordinary_floor(expected).await?;}
             require_deadline(&deadline, &mut latest)?;
+            // An anchor or window may have expired in the queue even
+            // while the Coordinator and request are still live. Replicate
+            // the last checked dispatch sample so all voters apply it alike.
+            if let (Some(at), Some(now)) = (execution_time(&mut command), latest) {
+                *at = now;
+            }
             let(id,response)=if let Some((vote,tail))=receipt_fence{
                 use futures_util::TryStreamExt;
                 use openraft::{errors::ClientWriteError,raft::WriteOption,impls::leader_id_adv::LeaderId};
