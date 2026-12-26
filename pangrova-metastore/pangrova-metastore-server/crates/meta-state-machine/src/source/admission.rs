@@ -535,16 +535,16 @@ pub fn prepare_original_task_selection(
     if request.validate_selector().is_err() {
         no!()
     }
-    let Some((raw_request, raw_seal, raw_write)) =
-        frames::decode_canonical_original_task_frames(
-            request.raw_request.as_slice(),
-            request.raw_seal.as_slice(),
-            request.raw_write_binding.as_slice(),
-        )
-        .map_err(|_| err("noncanonical original task request bytes"))?
+    let Some(canonical) = frames::decode_canonical_original_task_frames(
+        &request.raw_request,
+        &request.raw_seal,
+        &request.raw_write_binding,
+    )
+    .map_err(|_| err("noncanonical original task request bytes"))?
     else {
         no!()
     };
+    let (raw_request, raw_seal, raw_write) = canonical.messages();
     let Some(attempt) = raw_request.attempt.as_ref() else {
         no!()
     };
@@ -895,9 +895,7 @@ pub fn prepare_original_task_selection(
         &selected_worker_view,
         worker,
         request.request_frame.clone(),
-        &request.raw_request,
-        &request.raw_seal,
-        &request.raw_write_binding,
+        &canonical,
     )
     .map_err(|_| err("original task selection differs from verified request"))?;
     if task.execution != request.execution_id

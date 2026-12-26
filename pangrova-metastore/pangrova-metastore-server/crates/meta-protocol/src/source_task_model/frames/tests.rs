@@ -35,10 +35,10 @@ fn task_selection_preserves_original_v2_bytes() {
     assert_eq!(encode_original_task_request(&request), REQUEST);
     assert_eq!(encode_task_admission_seal(&seal), SEAL);
     assert_eq!(encode_write_output_binding(&write), WRITE);
-    assert_eq!(
-        decode_canonical_original_task_frames(REQUEST, SEAL, WRITE).unwrap(),
-        Some((request, seal, write))
-    );
+    let frames = decode_canonical_original_task_frames(REQUEST, SEAL, WRITE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(frames.messages(), (&request, &seal, &write));
 }
 
 #[test]
@@ -47,24 +47,91 @@ fn task_selection_rejects_each_malformed_noncanonical_or_unbounded_frame() {
         let mut raw = [REQUEST, SEAL, WRITE];
         let duplicate = raw[index].repeat(2);
         raw[index] = &duplicate;
-        assert_eq!(
-            decode_canonical_original_task_frames(raw[0], raw[1], raw[2]),
-            Ok(None)
+        assert!(
+            decode_canonical_original_task_frames(raw[0], raw[1], raw[2])
+                .unwrap()
+                .is_none()
         );
         raw[index] = &[];
-        assert_eq!(
-            decode_canonical_original_task_frames(raw[0], raw[1], raw[2]),
-            Ok(None)
+        assert!(
+            decode_canonical_original_task_frames(raw[0], raw[1], raw[2])
+                .unwrap()
+                .is_none()
         );
         raw[index] = &[0x80];
-        assert_eq!(
+        assert!(matches!(
             decode_canonical_original_task_frames(raw[0], raw[1], raw[2]),
             Err(CodecError::NonCanonical)
-        );
+        ));
     }
     let oversized_seal = vec![0x80; 64 * 1024 + 1];
+    assert!(
+        decode_canonical_original_task_frames(REQUEST, &oversized_seal, WRITE)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn issuance_rechecks_immutable_references_against_the_same_input_bytes() {
+    use crate::immutable_root_ref::ObjectProvider;
+
+    let reference = |key: &str, bytes: &[u8]| ImmutableObjectRef {
+        provider: ObjectProvider::S3,
+        scope_sha256: [9; 32],
+        object_key: key.into(),
+        version_id: "version".into(),
+        size_bytes: bytes.len() as i64,
+        content_sha256: sha(bytes),
+    };
+    let request = reference("tasks/request", REQUEST);
+    let write = reference("tasks/write", WRITE);
+    let raw = [REQUEST.to_vec(), SEAL.to_vec(), WRITE.to_vec()];
+    let frames = decode_canonical_original_task_frames(&raw[0], &raw[1], &raw[2])
+        .unwrap()
+        .unwrap();
+
+    let selected = frames.messages();
+    frames.require_exact_inputs(&request, &write).unwrap();
+    assert_eq!(frames.seal_sha256(), sha(SEAL));
+    let issued = frames.messages();
+    assert!(std::ptr::eq(selected.0, issued.0));
+    assert!(std::ptr::eq(selected.1, issued.1));
+    assert!(std::ptr::eq(selected.2, issued.2));
+    assert!(std::ptr::eq(frames.raw_request, raw[0].as_slice()));
+    assert!(std::ptr::eq(frames.raw_seal, raw[1].as_slice()));
+    assert!(std::ptr::eq(frames.raw_write, raw[2].as_slice()));
+
+    for change_request in [true, false] {
+        let (mut changed_request, mut changed_write) = (request.clone(), write.clone());
+        let changed = if change_request {
+            &mut changed_request
+        } else {
+            &mut changed_write
+        };
+        changed.content_sha256[0] ^= 1;
+        assert_eq!(
+            frames.require_exact_inputs(&changed_request, &changed_write),
+            Err(CodecError::Inconsistent)
+        );
+        let (mut changed_request, mut changed_write) = (request.clone(), write.clone());
+        let changed = if change_request {
+            &mut changed_request
+        } else {
+            &mut changed_write
+        };
+        changed.size_bytes += 1;
+        assert_eq!(
+            frames.require_exact_inputs(&changed_request, &changed_write),
+            Err(CodecError::Inconsistent)
+        );
+    }
+    let invalid = ImmutableObjectRef {
+        version_id: "null".into(),
+        ..request
+    };
     assert_eq!(
-        decode_canonical_original_task_frames(REQUEST, &oversized_seal, WRITE),
-        Ok(None)
+        frames.require_exact_inputs(&invalid, &write),
+        Err(CodecError::Bounds)
     );
 }

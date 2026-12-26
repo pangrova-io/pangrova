@@ -45,7 +45,11 @@ worker qualifications, independent observations and persisted state. Its
 transition checks and the task frame codec use the `capability-ingress`
 feature. The state machine enables that feature for admission. A protocol
 build without ingress can still read stage records without compiling the
-generated task request types.
+generated task request types. Admission bounds the request, seal and write
+binding, then decodes each frame and compares its canonical bytes once.
+The verified messages borrow their original input for the rest of that
+selection. The state machine still checks current authority, expiry and
+the exact object version, byte length and digest on each issue.
 
 The protocol codec stores signed epoch seconds and nanoseconds exactly.
 Operations requiring microsecond alignment reject finer values without

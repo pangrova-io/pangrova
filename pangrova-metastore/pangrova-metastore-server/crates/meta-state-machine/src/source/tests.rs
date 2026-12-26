@@ -1005,6 +1005,29 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
         preflight(&make(60_000, 0, vec![(0, 0)])).unwrap().is_none(),
         "stale zero owner fence must fail closed"
     );
+    let mut malformed = make(60_000, 3, vec![(0, 0)]);
+    malformed.raw_seal = vec![0x80];
+    assert!(preflight(&malformed).is_err());
+    malformed.partitions.clear();
+    assert!(
+        preflight(&malformed).unwrap().is_none(),
+        "invalid selector must be rejected before decoding any frame"
+    );
+
+    let mut duplicate = make(60_000, 3, vec![(0, 0)]);
+    duplicate.raw_seal.extend_from_within(..);
+    assert!(preflight(&duplicate).unwrap().is_none());
+    duplicate.raw_write_binding = vec![0x80];
+    assert!(
+        preflight(&duplicate).is_err(),
+        "malformed write binding precedes the canonical byte comparison"
+    );
+    duplicate.raw_seal.resize(64 * 1024 + 1, 0);
+    assert!(
+        preflight(&duplicate).unwrap().is_none(),
+        "input limits must be checked before decoding the malformed binding"
+    );
+
     let mut noncanonical = make(60_000, 3, vec![(0, 0)]);
     noncanonical.raw_request.push(0);
     assert!(

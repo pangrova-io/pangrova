@@ -232,20 +232,13 @@ pub fn require_selected_worker_attempt(raw:&[u8],task:&OriginalSourceTask,plan:&
 #[cfg(feature="capability-ingress")]
 pub fn verify_original_task_issue(
  plan:&OriginalSourceTaskPlan,current:&CurrentSourceTask<'_>,selected:&CurrentStageWorker<'_>,worker:StageWorker,
- exact_request:ImmutableObjectRef,raw_request:&[u8],raw_seal:&[u8],raw_original_write:&[u8],
+ exact_request:ImmutableObjectRef,frames:&frames::CanonicalTaskFrames<'_>,
 )->Result<OriginalSourceTask,CodecError>{
- use crate::original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding,write_output_binding::Binding,Checksum};
+ use crate::original_v2::pangrova::protocol::v2::{write_output_binding::Binding,Checksum};
  use prost::Message;
  current.require_worker(plan,&worker,selected,true)?;let lance=plan.source.lance()?;
- if raw_request.is_empty()||raw_request.len() as u64>MAX_INPUT_FRAME_BYTES||raw_seal.is_empty()||raw_seal.len()>64*1024||
-  raw_original_write.is_empty()||raw_original_write.len() as u64>MAX_INPUT_FRAME_BYTES{return Err(CodecError::Bounds)}
- exact_request.validate(MAX_INPUT_FRAME_BYTES)?;
- if exact_request.content_sha256!=sha(raw_request)||exact_request.size_bytes!=raw_request.len() as i64||
-  plan.original_write_binding.content_sha256!=sha(raw_original_write)||plan.original_write_binding.size_bytes!=raw_original_write.len() as i64{return Err(CodecError::Inconsistent)}
- let request=TaskRequest::decode(raw_request).map_err(|_|CodecError::NonCanonical)?;
- let seal=TaskAdmissionSealRequest::decode(raw_seal).map_err(|_|CodecError::NonCanonical)?;
- let binding=WriteOutputBinding::decode(raw_original_write).map_err(|_|CodecError::NonCanonical)?;
- if request.encode_to_vec()!=raw_request||seal.encode_to_vec()!=raw_seal||binding.encode_to_vec()!=raw_original_write{return Err(CodecError::NonCanonical)}
+ frames.require_exact_inputs(&exact_request,&plan.original_write_binding)?;
+ let (request,seal,binding)=frames.messages();
  let canonical_descriptor=sha(include_bytes!(concat!(env!("OUT_DIR"),"/canonical-v2.descriptor")));
  let protocol=request.protocol.as_ref().ok_or(CodecError::Inconsistent)?;
  let attempt=request.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
@@ -316,7 +309,7 @@ pub fn verify_original_task_issue(
  inventory.extend(sha(&output.payload));inventory.extend(issued_sha);inventory.extend((issued.object_uris.len() as u32).to_be_bytes());
  for u in &issued.object_uris{st(&mut inventory,u)?;}
  let v=OriginalSourceTask{execution:plan.execution.clone(),task_id:attempt.task_id.clone(),stage:attempt.stage_id,partition:attempt.partition_id,plan_sha256:plan.commitment()?,worker,
-  admission_seal_sha256:sha(raw_seal),attempt_sha256:attempt_sha,issued_task_sha256:issued_sha,physical_inventory_sha256:sha(&inventory),exact_request,
+  admission_seal_sha256:frames.seal_sha256(),attempt_sha256:attempt_sha,issued_task_sha256:issued_sha,physical_inventory_sha256:sha(&inventory),exact_request,
   deadline_epoch_ms:request.deadline_epoch_ms,terminal:None};
  v.require_plan(plan)?;Ok(v)
 }
