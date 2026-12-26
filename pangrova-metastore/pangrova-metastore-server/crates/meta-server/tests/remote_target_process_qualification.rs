@@ -5,7 +5,7 @@
 //! provider protocol; the pending target voters are real `fresh-target` /
 //! `resume-target` / `serve` processes with distinct PIDs, identities, ports
 //! and RocksDB/Raft storage. The test proves production prepare-genesis,
-//! signed bootstrap, 2/3 bootstrap
+//! root group submit, resolve and status commands, signed bootstrap, 2/3 bootstrap
 //! quorum versus all-voter activation witness collection, qualified
 //! activation, production remote-directory reads, live root writes, pending
 //! SIGTERM plus `resume-target` durable restart, active SIGTERM plus `serve`
@@ -70,6 +70,8 @@ mod backup_test;
 mod pki;
 #[path = "support/denied.rs"]
 mod denied;
+#[path = "remote_target_process_qualification/root_group.rs"]
+mod root_group;
 use denied::run_expect_denied;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
@@ -1368,7 +1370,7 @@ async fn three_voter_remote_target_scenario() {
     pki::write_ca(&dir);
     let admin_leaf = pki::issue_cert(&dir, "admin");
     let root_peer_leaf = pki::issue_cert(&dir, "peer-0");
-    let _root_user_leaf = pki::issue_cert(&dir, "user-0");
+    let root_user_leaf = pki::issue_cert(&dir, "user-0");
     let provider_leaf = pki::issue_cert(&dir, "provider");
     let target_cert_names: Vec<String> =
         (0..3).map(|node| format!("target-peer-{node}")).collect();
@@ -1588,12 +1590,13 @@ async fn three_voter_remote_target_scenario() {
         b"enroll-provider",
         shift(clock.now().unwrap(), 30),
     );
-    match mutate_root(&mut admin, enroll_provider).await {
+    let provider_revision = match mutate_root(&mut admin, enroll_provider).await {
         wire::root_recovery_mutation_response::Result::Actor(receipt) => {
             assert_eq!(receipt.certificate_sha256, provider_leaf.to_vec());
+            receipt.applied_revision.unwrap()
         }
         other => panic!("provider enrollment failed: {other:?}"),
-    }
+    };
     let anchor_reply = match mutate_root(
         &mut admin,
         wire::RootRecoveryMutationRequest {
@@ -1768,7 +1771,9 @@ async fn three_voter_remote_target_scenario() {
         initializer: 0,
         body: bootstrap_body,
         not_before: shift(base_time, -2),
-        expires_at: shift(base_time, 300),
+        // Leave room for a strictly later signed refresh within the same
+        // original 300-second qualification window.
+        expires_at: shift(base_time, 299),
     };
     let manifest_bytes = bootstrap_manifest.canonical_bytes().unwrap();
     let signature = pki::sign_operator(&dir, &manifest_bytes);
@@ -1798,32 +1803,74 @@ async fn three_voter_remote_target_scenario() {
         wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(
             admin_connection.clone(),
         );
+    let operator =
+        root_group::Operator::new(&dir, root_user, root_user_leaf, "admin", &provision_intent);
+    // A valid, enrolled provider presents its own real credentials and
+    // enrollment revision. Its role cannot provision or inspect groups.
+    let provider_intent = RootGroupIntent {
+        administrator_certificate: provider_leaf,
+        administrator_revision: provider_revision,
+        ..provision_intent.clone()
+    };
+    let non_admin =
+        root_group::Operator::new(&dir, root_user, root_user_leaf, "provider", &provider_intent);
+    non_admin.reject("submit-root-group");
+    let absent = read_group_status(&mut groups_client, &root_route, TARGET_GROUP, &clock).await;
+    assert!(matches!(
+        absent.state.as_ref(),
+        Some(wire::root_group_observation::State::Absent(_))
+    ));
+    operator.check_status(&absent);
+
+    // Exactly one successful submission. Both independent lookups must
+    // return the original receipt without another mutation.
+    let submitted = operator.success("submit-root-group");
+    let resolved = operator.success("resolve-root-group");
+    assert_eq!(submitted, resolved);
+    let original = wire::RootGroupMutationRequest {
+        root_route: Some(wire_route(&root_route)),
+        operation_id: b"provision-data".to_vec(),
+        original_admin_certificate_sha256: admin_leaf.to_vec(),
+        original_admin_enrollment_revision: Some(admin_rev),
+        absolute_deadline: Some(wire_time(provision_intent.absolute_deadline)),
+        intent_sha256: provision_digest.to_vec(),
+        action: Some(wire::root_group_mutation_request::Action::Provision(
+            wire::RootGroupProvision {
+                signed_canonical_manifest: signed_bytes.clone(),
+            },
+        )),
+    };
     let reply = groups_client
-        .mutate_root_group(wire::RootGroupMutationRequest {
-            root_route: Some(wire_route(&root_route)),
-            operation_id: b"provision-data".to_vec(),
-            original_admin_certificate_sha256: admin_leaf.to_vec(),
-            original_admin_enrollment_revision: Some(admin_rev),
-            absolute_deadline: Some(wire_time(provision_intent.absolute_deadline)),
-            intent_sha256: provision_digest.to_vec(),
-            action: Some(wire::root_group_mutation_request::Action::Provision(
-                wire::RootGroupProvision {
-                    signed_canonical_manifest: signed_bytes.clone(),
-                },
-            )),
+        .resolve_root_group(wire::ResolveRootGroupRequest {
+            original: Some(original),
+            status_deadline: Some(wire_time(shift(clock.now().unwrap(), 5))),
         })
         .await
         .unwrap()
         .into_inner();
     let root_created = match reply.result {
-        Some(wire::root_group_mutation_response::Result::Receipt(receipt)) => {
+        Some(wire::resolve_root_group_response::Result::Receipt(receipt)) => {
             assert_eq!(receipt.outcome, 1);
+            root_group::check_receipt(&submitted, &receipt, &provision_intent);
             from_wire_log(receipt.created.as_ref().expect("created log id"))
         }
         other => panic!("root group provision failed: {other:?}"),
     };
     let pending = read_group_status(&mut groups_client, &root_route, TARGET_GROUP, &clock).await;
     assert_pending(&pending, "after provision before any target voter");
+    operator.check_status(&pending);
+    non_admin.reject("resolve-root-group");
+    non_admin.reject("read-root-group");
+    operator
+        .refresh(
+            &provision_intent,
+            &provider_intent,
+            &pending,
+            &mut groups_client,
+            &clock,
+        )
+        .await;
+    assert_eq!(operator.success("resolve-root-group"), submitted);
 
     let target_configs: Vec<PathBuf> = (0..3)
         .map(|node| {
@@ -2050,6 +2097,7 @@ async fn three_voter_remote_target_scenario() {
     let (active_route, _) = find_admin_route(&mut admin, &clock, admin_leaf).await;
     let qualified_observation =
         read_group_status(&mut groups_client, &active_route, TARGET_GROUP, &clock).await;
+    operator.check_status(&qualified_observation);
     let wire_qualified = match qualified_observation.state.as_ref() {
         Some(wire::root_group_observation::State::Qualified(qualified)) => qualified.clone(),
         other => panic!("expected qualified target placement: {other:?}"),

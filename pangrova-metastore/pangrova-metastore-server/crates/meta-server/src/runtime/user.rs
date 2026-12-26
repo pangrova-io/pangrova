@@ -331,7 +331,7 @@ impl RunningHost {
             clock.clone(),
             cfg.admission.source_bootstrap_requests,
         )?;
-        let groups = meta_service::root_group_service::RootGroupProvisionService::new(
+        let groups = meta_service::group::RootGroupProvisionService::new(
             root,
             clock,
             cfg.admission.group_provision_requests,

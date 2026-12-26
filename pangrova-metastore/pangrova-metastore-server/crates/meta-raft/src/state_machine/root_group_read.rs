@@ -3,8 +3,7 @@
 //! directory route or general peer authorization.
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use sha2::Digest;
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,RootGroupOutcome,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt::archive::retention::ArchiveAdmissionEvidence};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt::archive::retention::ArchiveAdmissionEvidence};
 use meta_storage::{ReadView,Family,ScanStart,StateFamily};
 use super::{apply_core::{Inner,Selected},root_control_read::{load_root_actor,archive_cut,CurrentRootActor},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -95,8 +94,29 @@ fn selected_witness(inner:&Inner,view:&ReadView<'_>,selected:&Selected,group:&[u
   Ok(Some(witness))
  }}
 }
-fn receipt_matches(r:&RootGroupReceipt,intent:&RootGroupIntent)->bool{
- r.operation_id==intent.operation_id&&intent.digest()==Ok(r.intent_sha256)&&r.absolute_deadline==intent.absolute_deadline&&r.group_id==intent.group_id()&&matches!((&intent.action,r.outcome),(RootGroupAction::Provision(_),RootGroupOutcome::Provisioned)|(RootGroupAction::Refresh{..},RootGroupOutcome::Refreshed)|(RootGroupAction::Activate{..},RootGroupOutcome::Activated))
+fn selected_receipt(
+    inner: &Inner, raw: &[u8], limits: meta_protocol::receipt::archive::ArchiveLimits,
+    intent: &RootGroupIntent, applied: PersistedLogId,
+) -> io::Result<Result<RootGroupReceipt, ReadFailure>> {
+    let value = state_model::decode_operation_receipt(
+        raw, limits.max_receipt_payload, limits.max_roster_anchors,
+    ).map_err(err)?;
+    if value.operation_id().map_err(err)? != intent.operation_id
+        || value.applied_revision().map_err(err)? > applied.index
+    {
+        return inner.corrupt("root group receipt key/revision mismatch");
+    }
+    let OperationReceipt::RootGroup(receipt) = value else {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    };
+    let Ok(digest) = intent.digest() else {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    };
+    match receipt.matches_original(intent, digest, applied) {
+        Ok(true) => Ok(Ok(receipt)),
+        Ok(false) => Ok(Err(ReadFailure::PermissionDenied)),
+        Err(_) => inner.corrupt("root group receipt contradicts original intent or selected cut"),
+    }
 }
 pub(crate) enum PreparedRootGroup{Known(RootGroupReceipt),New{activation:u64,observed:InstantValue,proof:ArchiveAdmissionEvidence}}
 pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PreparedRootGroup,ReadFailure>{
@@ -106,18 +126,17 @@ pub(crate) async fn prepare(root:&ActualRaft,route:MetaScopeRoute,intent:RootGro
   let(archive,limits)=archive_cut(inner,view,selected,applied)?;
   let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&intent.operation_id).map_err(err)?;
   if let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?{
-   let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
-   if value.operation_id().map_err(err)?!=intent.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("root group receipt key/revision mismatch")}
-   let OperationReceipt::RootGroup(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-   if !receipt_matches(&receipt,&intent){return Ok(Err(ReadFailure::PermissionDenied))}
-   return Ok(Ok(PreparedRootGroup::Known(receipt)))
+   return Ok(selected_receipt(inner,&raw,limits,&intent,applied)?.map(PreparedRootGroup::Known))
   }
   if archive.count!=0{return Ok(Err(ReadFailure::Unavailable))}
   let witness=selected_witness(inner,view,selected,intent.group_id(),applied)?;
   let provider=inner.crypto_provider()?;
   let valid=match(&intent.action,witness){
    (RootGroupAction::Provision(signed),None)=>signed.verify(marker.operator_signer_sha256,provider).is_ok()&&signed.manifest.require_current_root(&route,descriptor.membership_log_id,&root_raw,observed).is_ok()&&signed.manifest.expected_membership(inner.entry_limits.membership).is_ok(),
-   (RootGroupAction::Refresh{authorization,..},Some(GroupProvisionWitness::Pending(p)))=>authorization.verify(marker.operator_signer_sha256,provider).is_ok()&&authorization.previous_authorization_sha256==p.authorization_sha256().map_err(err)?&&authorization.created==p.created&&authorization.current_root_route==route&&authorization.current_root_membership==descriptor.membership_log_id&&authorization.current_root_descriptor_sha256==<[u8;32]>::from(sha2::Sha256::digest(&root_raw))&&authorization.not_before<=observed&&observed<authorization.expires_at&&authorization.expires_at>p.expires_at(),
+   (RootGroupAction::Refresh{authorization,..},Some(GroupProvisionWitness::Pending(p)))=>{
+       authorization.verify(marker.operator_signer_sha256,provider).is_ok()
+           && p.require_refresh(authorization,&route,descriptor.membership_log_id,&root_raw,observed).is_ok()
+   },
    (RootGroupAction::Activate{proof,..},Some(GroupProvisionWitness::Pending(p)))=>p.require_current_root(&route,descriptor.membership_log_id,&root_raw,observed).is_ok()&&proof.require(&p).is_ok(),
    _=>false};
   if !valid{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -133,10 +152,7 @@ pub(crate) async fn resolve(root:&ActualRaft,route:MetaScopeRoute,intent:RootGro
   if intent.administrator_certificate!=certificate||intent.administrator_revision!=actor.enrollment_revision||intent.group_id()==group{return Ok(Err(ReadFailure::PermissionDenied))}
   let(archive,limits)=archive_cut(inner,view,selected,applied)?;let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&intent.operation_id).map_err(err)?;
   let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if archive.count==0{RootGroupStatus::KnownMissing{applied}}else{RootGroupStatus::Unavailable}))};
-  let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
-  if value.operation_id().map_err(err)?!=intent.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("root group receipt selected key/revision mismatch")}
-  let OperationReceipt::RootGroup(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-  if !receipt_matches(&receipt,&intent){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(RootGroupStatus::Receipt(receipt)))
+  Ok(selected_receipt(inner,&raw,limits,&intent,applied)?.map(RootGroupStatus::Receipt))
  }).await?;Ok(cut.value)
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct RootGroupObservation{pub applied:PersistedLogId,pub observed:InstantValue,pub witness:Option<GroupProvisionWitness>}

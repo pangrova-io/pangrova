@@ -246,23 +246,23 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let args_for=|mode:&str,leaf:&str|vec![mode.to_string(),format!("https://{address}"),"127.0.0.1".into(),hex(&pem_leaf(&dir.join(format!("user-{node}.pem")))),
   dir.join("ca.pem").display().to_string(),dir.join(format!("{leaf}.pem")).display().to_string(),dir.join(format!("{leaf}.key")).display().to_string(),
   dir.join("emergency.bin").display().to_string(),dir.join("operator.raw").display().to_string(),dir.join("emergency.sig").display().to_string(),"5000".into()];
- assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
- assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
- let denied=crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","admin"),clock.as_ref()).await.unwrap_err();
+ assert_eq!(crate::operator::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
+ assert_eq!(crate::operator::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),clock.as_ref()).await.unwrap(),first.canonical_receipt);
+ let denied=crate::operator::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","admin"),clock.as_ref()).await.unwrap_err();
  assert_eq!(denied.kind(),std::io::ErrorKind::PermissionDenied);
  // An expired submission cannot authorize another mutation. The original
  // signed bytes can still resolve the committed receipt over the same mTLS endpoint.
  struct ExpiredClient(InstantValue);
  impl TrustedReadClock for ExpiredClient{fn now(&self)->std::io::Result<InstantValue>{Ok(self.0)}}
  let expired=ExpiredClient(emergency.absolute_deadline);
- let late=crate::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),&expired).await.unwrap_err();
+ let late=crate::operator::root_emergency_operator::run_with_clock(&args_for("submit-root-emergency","recovery-admin"),&expired).await.unwrap_err();
  assert_eq!(late.kind(),std::io::ErrorKind::TimedOut);
- assert_eq!(crate::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),&expired).await.unwrap(),first.canonical_receipt);
+ assert_eq!(crate::operator::root_emergency_operator::run_with_clock(&args_for("resolve-root-emergency","recovery-admin"),&expired).await.unwrap(),first.canonical_receipt);
  let mut forged=receipt.clone();forged.anchor.owner_id="foreign-owner".into();
  let substituted=wire::RootEmergencyRecoveryReceipt{canonical_receipt:forged.encode(RootEmergencyReceipt::MAX_PAYLOAD_BYTES).unwrap(),observed_applied:first.observed_applied.clone()};
- assert!(crate::root_emergency_operator::receipt_result(&emergency,wire::RootEmergencyRecoveryResponse{result:Some(Response::Receipt(substituted))}).is_err());
+ assert!(crate::operator::root_emergency_operator::receipt_result(&emergency,wire::RootEmergencyRecoveryResponse{result:Some(Response::Receipt(substituted))}).is_err());
  let mut wrong_pin=args_for("resolve-root-emergency","recovery-admin");wrong_pin[3]=hex(&admin_cert);
- assert!(crate::root_emergency_operator::run_with_clock(&wrong_pin,clock.as_ref()).await.is_err());
+ assert!(crate::operator::root_emergency_operator::run_with_clock(&wrong_pin,clock.as_ref()).await.is_err());
 
  let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route.clone(),recovery_admin,d,clock.clone()).await.is_ok());
  // Verify QueryJournalService is live on the sole production mTLS user listener:

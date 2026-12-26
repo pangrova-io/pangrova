@@ -33,8 +33,8 @@ responsibilities.
 | `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
 | `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
 
-Protocol, storage, state-machine and Raft code share the private
-`meta-common` library. Each caller chooses the bytes and enforces its own
+Protocol, storage, state-machine, Raft and the operator command line share
+the private `meta-common` library. Each caller chooses the bytes and enforces its own
 limits. Version tags, domain prefixes, field ordering, streaming and the
 names of immutable files remain with their existing owners. The gRPC
 decoder checks that a supplied SHA-256 value has exactly 32 bytes and
@@ -65,6 +65,16 @@ position. It retains its own field number. For example, a read-only coverage
 observer (7) precedes the provider identity (5, 6). The same rule applies
 inside an original request carried by a receipt lookup. A second ordering,
 a duplicate member or an unknown field fails validation.
+
+Root group administration uses a single signed intent for provisioning or
+refresh and exact receipt resolution. The host owns file and TLS handling.
+The Rust group client and service map the three existing RPCs to the
+protocol model. The Raft owner verifies the current administrator and
+selected root view before admitting an operation. Refresh checks bind both
+the original manifest and the previous authorization at admission and
+again on apply. A known receipt must match the operation, creation position
+and signed commitment. Current group status is a separate linearizable read.
+See [non-root group operations](../deployment/meta-server-bare-metal.md#provision-or-refresh-a-non-root-group).
 
 The root administrator can read a snapshot role or a specific voter's grant
 through the Java client's `readRoleSlot` and `readGrantSlot` methods. Each

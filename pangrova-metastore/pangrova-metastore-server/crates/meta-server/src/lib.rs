@@ -33,7 +33,7 @@ mod qualification;
 #[cfg(test)] mod clock_uncertainty_qualification;
 #[cfg(test)] mod budget_admission_qualification;
 
-pub mod root_emergency_operator;
+pub mod operator;
 pub mod observability;
 pub mod readiness_probe;
 pub mod genesis_bundle;

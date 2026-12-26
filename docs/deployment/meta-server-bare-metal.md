@@ -449,6 +449,48 @@ can report the same hold once space becomes available.
   counts sample requests skipped while another sample was outstanding.
   These counters exclude OS signal coalescing and errors after enqueueing.
 
+### Provision or refresh a non-root group
+
+Use the current root administrator's private mTLS identity. Keep the
+original binary intent until you have reconciled the operation and its
+receipt. Construct it with `RootGroupIntent::canonical()` in `meta-protocol`.
+It binds the operation ID, original administrator leaf digest and enrollment
+revision, absolute deadline and either the signed bootstrap manifest or the
+signed refresh with its group ID. Sign the manifest or refresh's
+`canonical_bytes()` with the configured operator key outside the server.
+The file differs from the signed bootstrap file passed to `fresh-target`.
+
+```text
+meta-server submit-root-group  <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>
+meta-server resolve-root-group <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>
+meta-server read-root-group    <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>
+```
+
+Each invocation makes one call to the selected endpoint. Give it 1 to
+5,000 milliseconds including the handshake and receipt checks. Submission
+also requires an open signature window and an unexpired original deadline.
+Only the internal all-voter collector can activate the group.
+
+- A successful submission and its exact resolution print the same lowercase
+  hexadecimal receipt. Decode the bytes with `RootGroupReceipt::decode` and
+  a 512-byte payload limit. If submission or delivery of its output is
+  uncertain, use `resolve-root-group` with the unchanged file and an
+  independent timeout. Keep the original identity and route. A missing
+  result at a particular applied position does not rule out a later commit.
+  Never automatically repeat a mutation.
+- `read-root-group` selects the group and root route from the file. Its JSON
+  reports `group_id`, `applied_index` and `state` (`absent`, `pending` or
+  `qualified`). For an existing group, verify `manifest_sha256` and the
+  `created_term`, `created_node` and `created_index` against the original
+  provisioning receipt before starting voters. Current status cannot
+  establish the outcome of a particular operation.
+- A pending group also reports `authorization_sha256`, `expires_at_epoch_second`
+  and `expires_at_nano`. Expired authorization leaves the group pending.
+  Refresh against that authorization, the same original manifest and creation
+  position, and the current root route, membership and descriptor. Use a
+  separately signed later expiry. A refresh preserves the original group
+  and requires its own operation ID and receipt.
+
 ### Recovery command deadlines
 
 `root-recover` holds an in-progress recovery task through the shutdown window so

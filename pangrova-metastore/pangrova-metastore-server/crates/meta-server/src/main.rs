@@ -8,7 +8,7 @@ use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use meta_protocol::{command_model::InstantValue,storage_model::PersistedLogId};
 use tokio::time::Instant;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
- "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|probe-remote-ready|submit-root-emergency|resolve-root-emergency> ...")}
+ "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|probe-remote-ready|submit-root-emergency|resolve-root-emergency|submit-root-group|resolve-root-group|read-root-group> ...")}
 fn end(cap:Duration)->io::Result<Instant>{Instant::now().checked_add(cap).ok_or_else(invalid)}
 fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
  let t=clock.now()?;let n=u64::from(t.nano)+u64::from(cap.subsec_nanos());
@@ -101,12 +101,9 @@ fn cli_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<V
 }
 
 fn write_hex(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
-    let mut line = Vec::with_capacity(bytes.len() * 2 + 1);
-    for byte in bytes {
-        write!(line, "{byte:02x}")?;
-    }
-    line.push(b'\n');
-    output.write_all(&line)?;
+    let mut line = meta_common::hex::encode_lower(bytes);
+    line.push('\n');
+    output.write_all(line.as_bytes())?;
     output.flush()
 }
 
@@ -128,9 +125,19 @@ async fn serve()->io::Result<()>{
   let proof=meta_server::readiness_probe::run_remote(&args).await?;
   return writeln!(io::stdout(),"{}",proof.to_json())
  }
+ if args.first().is_some_and(|v| matches!(v.as_str(), "submit-root-group" | "resolve-root-group" | "read-root-group")) {
+    use meta_server::operator::group::{run, Output};
+    rustls::crypto::aws_lc_rs::default_provider().install_default()
+        .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
+    return match run(&args).await? {
+        Output::Receipt(bytes) => write_hex(io::stdout(), &bytes).map_err(|error|
+            io::Error::new(error.kind(),"receipt output failed, use resolve-root-group with the exact original intent")),
+        Output::Observation(value) => writeln!(io::stdout(), "{value}"),
+    }
+ }
  if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
   rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let receipt=meta_server::root_emergency_operator::run(&args).await?;
+  let receipt=meta_server::operator::root_emergency_operator::run(&args).await?;
   return write_hex(io::stdout(),&receipt).map_err(|error|
    io::Error::new(error.kind(),"receipt output failed; use resolve-root-emergency with the exact original intent"))
  }

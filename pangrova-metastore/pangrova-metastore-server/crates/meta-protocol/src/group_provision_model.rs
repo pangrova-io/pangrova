@@ -63,21 +63,89 @@ impl GroupBootstrapRefresh{
  pub fn encode(&self)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();self.append(&mut p)?;Ok(p)}
  pub fn decode(raw:&[u8])->Result<Self,CodecError>{if raw.len()>MAX_ROOT_GROUP_RPC_BYTES{return Err(CodecError::Bounds)}let mut c=Cursor::new(raw);let v=Self::read(&mut c)?;c.finish()?;if v.encode()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
 
- fn body(&self)->Result<Vec<u8>,CodecError>{nz(self.original_manifest_sha256)?;nz(self.previous_authorization_sha256)?;nz(self.current_root_descriptor_sha256)?;root_route(&self.current_root_route)?;self.not_before.validate()?;self.expires_at.validate()?;if self.created.index==0||self.not_before>=self.expires_at{return Err(bad())}let mut p=b"PANGROVA-META-NONROOT-BOOTSTRAP-REFRESH-V1\0".to_vec();p.extend(self.original_manifest_sha256);self.created.append_payload(&mut p);p.extend(self.previous_authorization_sha256);self.current_root_route.append(&mut p)?;self.current_root_membership.append_payload(&mut p);p.extend(self.current_root_descriptor_sha256);self.not_before.append(&mut p);self.expires_at.append(&mut p);Ok(p)}
- pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(sha(&self.body()?))}
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{frame32(p,&self.body()?,MAX_BODY)?;nz(self.operator_key)?;p.extend(self.operator_key);p.extend(self.signature);Ok(())}
- fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let raw=read32(c,MAX_BODY)?;let mut b=Cursor::new(raw.strip_prefix(b"PANGROVA-META-NONROOT-BOOTSTRAP-REFRESH-V1\0").ok_or(CodecError::NonCanonical)?);let v=Self{original_manifest_sha256:hash(&mut b)?,created:PersistedLogId::read_payload(&mut b)?,previous_authorization_sha256:hash(&mut b)?,current_root_route:MetaScopeRoute::read(&mut b)?,current_root_membership:PersistedLogId::read_payload(&mut b)?,current_root_descriptor_sha256:hash(&mut b)?,not_before:InstantValue::read(&mut b)?,expires_at:InstantValue::read(&mut b)?,operator_key:hash(c)?,signature:c.take(64)?.try_into().map_err(|_|CodecError::Truncated)?};b.finish()?;if v.body()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
+ /// Exact bytes signed by the operator, without the key and signature.
+ pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{nz(self.original_manifest_sha256)?;nz(self.previous_authorization_sha256)?;nz(self.current_root_descriptor_sha256)?;root_route(&self.current_root_route)?;self.not_before.validate()?;self.expires_at.validate()?;if self.created.index==0||self.not_before>=self.expires_at{return Err(bad())}let mut p=b"PANGROVA-META-NONROOT-BOOTSTRAP-REFRESH-V1\0".to_vec();p.extend(self.original_manifest_sha256);self.created.append_payload(&mut p);p.extend(self.previous_authorization_sha256);self.current_root_route.append(&mut p)?;self.current_root_membership.append_payload(&mut p);p.extend(self.current_root_descriptor_sha256);self.not_before.append(&mut p);self.expires_at.append(&mut p);Ok(p)}
+ pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(sha(&self.canonical_bytes()?))}
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{frame32(p,&self.canonical_bytes()?,MAX_BODY)?;nz(self.operator_key)?;p.extend(self.operator_key);p.extend(self.signature);Ok(())}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let raw=read32(c,MAX_BODY)?;let mut b=Cursor::new(raw.strip_prefix(b"PANGROVA-META-NONROOT-BOOTSTRAP-REFRESH-V1\0").ok_or(CodecError::NonCanonical)?);let v=Self{original_manifest_sha256:hash(&mut b)?,created:PersistedLogId::read_payload(&mut b)?,previous_authorization_sha256:hash(&mut b)?,current_root_route:MetaScopeRoute::read(&mut b)?,current_root_membership:PersistedLogId::read_payload(&mut b)?,current_root_descriptor_sha256:hash(&mut b)?,not_before:InstantValue::read(&mut b)?,expires_at:InstantValue::read(&mut b)?,operator_key:hash(c)?,signature:c.take(64)?.try_into().map_err(|_|CodecError::Truncated)?};b.finish()?;if v.canonical_bytes()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
  #[cfg(feature="bootstrap-signature")]
- pub fn verify(&self,pin:[u8;32],provider:&rustls::crypto::CryptoProvider)->Result<(),CodecError>{crate::bootstrap_model::verify_operator_signature(provider,&self.operator_key,pin,&self.body()?,&self.signature)}
+ pub fn verify(&self,pin:[u8;32],provider:&rustls::crypto::CryptoProvider)->Result<(),CodecError>{crate::bootstrap_model::verify_operator_signature(provider,&self.operator_key,pin,&self.canonical_bytes()?,&self.signature)}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct PendingGroupProvision{pub original:SignedGroupBootstrap,pub created:PersistedLogId,pub refreshed:Option<(PersistedLogId,GroupBootstrapRefresh)>}
 impl PendingGroupProvision{
  pub fn authorization_sha256(&self)->Result<[u8;32],CodecError>{match &self.refreshed{None=>self.original.manifest.digest(),Some((_,r))=>r.digest()}}
  pub fn expires_at(&self)->InstantValue{self.refreshed.as_ref().map_or(self.original.manifest.expires_at,|(_,r)|r.expires_at)}
  pub fn changed_at(&self)->PersistedLogId{self.refreshed.as_ref().map_or(self.created,|(id,_)|*id)}
- fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.created.index==0{return Err(bad())}self.original.append(p)?;self.created.append_payload(p);match &self.refreshed{None=>p.push(0),Some((at,r))=>{if !self.created.at_or_before(*at)||self.created.index>=at.index||r.original_manifest_sha256!=self.original.manifest.digest()?||r.created!=self.created||r.current_root_route.cluster_incarnation!=self.original.manifest.body.root_route.cluster_incarnation||r.current_root_route.group_id!=self.original.manifest.body.root_route.group_id||r.expires_at<=self.original.manifest.expires_at{return Err(bad())}p.push(1);at.append_payload(p);r.append(p)?;}}Ok(())}
+ fn require_refresh_origin(
+     &self, next: &GroupBootstrapRefresh, manifest_sha256: [u8; 32],
+ ) -> Result<(), CodecError> {
+     let original = &self.original.manifest;
+     if next.original_manifest_sha256 != manifest_sha256
+         || next.created != self.created
+         || next.current_root_route.cluster_incarnation != original.body.root_route.cluster_incarnation
+         || next.current_root_route.group_id != original.body.root_route.group_id
+         || next.expires_at <= original.expires_at
+     {
+         return Err(bad());
+     }
+     Ok(())
+ }
+ fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+     if self.created.index == 0 {
+         return Err(bad());
+     }
+     self.original.append(p)?;
+     self.created.append_payload(p);
+     match &self.refreshed {
+         None => p.push(0),
+         Some((at, r)) => {
+             if !self.created.at_or_before(*at) || self.created.index >= at.index {
+                 return Err(bad());
+             }
+             self.require_refresh_origin(r, self.original.manifest.digest()?)?;
+             p.push(1);
+             at.append_payload(p);
+             r.append(p)?;
+         }
+     }
+     Ok(())
+ }
  fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{original:SignedGroupBootstrap::read(c)?,created:PersistedLogId::read_payload(c)?,refreshed:match c.u8()?{0=>None,1=>Some((PersistedLogId::read_payload(c)?,GroupBootstrapRefresh::read(c)?)),_=>return Err(CodecError::Kind)}};v.append(&mut Vec::new())?;Ok(v)}
- pub fn refresh(&self,next:GroupBootstrapRefresh,at:PersistedLogId,root:&MetaScopeRoute,root_membership:PersistedLogId,root_raw:&[u8],now:InstantValue)->Result<Self,CodecError>{self.append(&mut Vec::new())?;if next.previous_authorization_sha256!=self.authorization_sha256()?||next.created!=self.created||next.original_manifest_sha256!=self.original.manifest.digest()?||next.current_root_route!=*root||next.current_root_membership!=root_membership||next.current_root_descriptor_sha256!=sha(root_raw)||next.not_before>now||now>=next.expires_at||next.expires_at<=self.expires_at()||!self.changed_at().at_or_before(at)||self.changed_at().index>=at.index{return Err(bad())}let v=Self{original:self.original.clone(),created:self.created,refreshed:Some((at,next))};v.append(&mut Vec::new())?;Ok(v)}
+ /// Check the pending authorization chain at the selected root cut. The
+ /// caller verifies the operator signature against the cluster's signer.
+ pub fn require_refresh(
+     &self, next: &GroupBootstrapRefresh, root: &MetaScopeRoute,
+     root_membership: PersistedLogId, root_raw: &[u8], now: InstantValue,
+ ) -> Result<(), CodecError> {
+     self.append(&mut Vec::new())?;
+     let previous = self.authorization_sha256()?;
+     // For the first refresh the previous authorization is the manifest.
+     // Later refreshes retain its digest, verified by append above.
+     let manifest = self.refreshed.as_ref().map_or(previous, |(_, r)| r.original_manifest_sha256);
+     self.require_refresh_origin(next, manifest)?;
+     if next.previous_authorization_sha256 != previous
+         || next.current_root_route != *root
+         || next.current_root_membership != root_membership
+         || next.current_root_descriptor_sha256 != sha(root_raw)
+         || next.not_before > now
+         || now >= next.expires_at
+         || next.expires_at <= self.expires_at()
+     {
+         return Err(bad());
+     }
+     next.append(&mut Vec::new())
+ }
+ pub fn refresh(
+     &self, next: GroupBootstrapRefresh, at: PersistedLogId, root: &MetaScopeRoute,
+     root_membership: PersistedLogId, root_raw: &[u8], now: InstantValue,
+ ) -> Result<Self, CodecError> {
+     self.require_refresh(&next, root, root_membership, root_raw, now)?;
+     let changed = self.changed_at();
+     if !changed.at_or_before(at) || changed.index >= at.index {
+         return Err(bad());
+     }
+     Ok(Self { original: self.original.clone(), created: self.created, refreshed: Some((at, next)) })
+ }
  pub fn require_current_root(&self,root:&MetaScopeRoute,membership:PersistedLogId,raw:&[u8],now:InstantValue)->Result<(),CodecError>{match &self.refreshed{None=>self.original.manifest.require_current_root(root,membership,raw,now),Some((_,r))=>{if r.current_root_route!=*root||r.current_root_membership!=membership||r.current_root_descriptor_sha256!=sha(raw)||now<r.not_before||now>=r.expires_at{Err(bad())}else{Ok(())}}}}
 }
 /// Opaque local creation qualification. Production construction is limited
@@ -181,6 +249,135 @@ pub fn group_provision_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecErro
  fn proof(p:&PendingGroupProvision)->GroupActivationProof{let m=&p.original.manifest;let committed_at=id(1,7,2);GroupActivationProof{root_created:p.created,authorization_sha256:p.authorization_sha256().unwrap(),committed_at,acks:m.descriptor.replica_nodes.iter().map(|n|GroupBootstrapAck{placement:n.placement.clone(),process_incarnation:n.process_incarnation.clone(),certificate_sha256:n.peer_certificate_sha256,root_created:p.created,authorization_sha256:p.authorization_sha256().unwrap(),manifest_sha256:m.digest().unwrap(),body_sha256:m.body.digest().unwrap(),initial_membership:m.descriptor.membership_log_id,initial_membership_sha256:m.body.initial_membership_sha256,committed_at,applied:id(1,7,3)}).collect()}}
  #[test]fn exact_nonroot_signed_body_marker_and_all_voter_proof(){let (root,p)=fixture();let m=&p.original.manifest;let raw=m.canonical_bytes().unwrap();assert_eq!(GroupBootstrapManifest::decode(&raw).unwrap(),*m);let mut badraw=raw.clone();badraw.push(0);assert!(GroupBootstrapManifest::decode(&badraw).is_err());let body=m.body.canonical_bytes().unwrap();assert_eq!(GroupBootstrapBody::decode(&body).unwrap(),m.body);let root_raw=root.encode(2).unwrap();assert!(m.require_current_root(&m.body.root_route,root.membership_log_id,&root_raw,t(19)).is_ok());assert!(m.require_current_root(&m.body.root_route,root.membership_log_id,&root_raw,t(20)).is_err());let mut foreign=m.body.root_route.clone();foreign.group_id=b"foreign".to_vec();assert!(m.require_current_root(&foreign,root.membership_log_id,&root_raw,t(19)).is_err());let membership=m.expected_membership(limits()).unwrap();assert_eq!(membership.log_id,Some(id(0,7,0)));let marker=GroupBootstrapMarker::from_pending(&p).unwrap();assert_eq!(GroupBootstrapMarker::decode(&marker.encode().unwrap()).unwrap(),marker);let mut wrong=membership.clone();wrong.log_id=Some(id(0,8,0));assert!(marker.require_initial_membership(&wrong,limits()).is_err());let committed=marker.committed(id(1,7,2),&m.body,&membership,limits()).unwrap();assert_eq!(committed.committed_at,Some(id(1,7,2)));assert!(committed.committed(id(1,7,3),&m.body,&membership,limits()).is_err());let pr=proof(&p);assert_eq!(GroupActivationProof::decode(&pr.canonical_bytes().unwrap()).unwrap(),pr);let witness=GroupProvisionWitness::Pending(p.clone());assert!(GroupProvisionWitness::reserved_bytes(1,&p).unwrap()>0);assert_eq!(GroupProvisionWitness::decode(&witness.encode().unwrap()).unwrap(),witness);let(q,d)=GroupProvisionWitness::qualify(&p,&pr,id(3,1,22)).unwrap();assert_eq!(d,m.descriptor);assert_eq!(GroupProvisionWitness::decode(&q.encode().unwrap()).unwrap(),q);assert!(q.encode().unwrap().len()<witness.encode().unwrap().len());assert_eq!(group_provision_key(1,b"data").unwrap()[9],52);}
  #[test]fn wrong_current_voter_or_root_pending_never_qualifies(){let(_,p)=fixture();let pr=proof(&p);for change in 0..8{let mut x=pr.clone();match change{0=>{x.acks.pop();},1=>x.acks[0].placement.storage_generation+=1,2=>x.acks[0].process_incarnation.push(0),3=>x.acks[0].certificate_sha256[0]^=1,4=>x.acks[0].initial_membership.node_id=8,5=>x.acks[0].body_sha256[0]^=1,6=>x.acks[0].root_created=id(3,1,18),_=>x.acks[0].applied=id(1,8,2)}assert!(x.require(&p).is_err(),"change {change}")}}
+ #[test]
+ fn refresh_preflight_and_apply_bind_original_and_previous_authorization() {
+     let (root, pending) = fixture();
+     let raw = root.encode(2).unwrap();
+     let route = &pending.original.manifest.body.root_route;
+     let membership = root.membership_log_id;
+     let manifest = pending.original.manifest.digest().unwrap();
+     let first = GroupBootstrapRefresh {
+         original_manifest_sha256: manifest,
+         created: pending.created,
+         previous_authorization_sha256: manifest,
+         current_root_route: route.clone(),
+         current_root_membership: membership,
+         current_root_descriptor_sha256: sha(&raw),
+         not_before: t(20),
+         expires_at: t(30),
+         operator_key: pending.original.operator_key,
+         signature: [46; 64],
+     };
+     pending.require_refresh(&first, route, membership, &raw, t(20)).unwrap();
+     let changed = id(3, 1, 18);
+     let renewed = pending.refresh(first.clone(), changed, route, membership, &raw, t(20)).unwrap();
+     let second = GroupBootstrapRefresh {
+         previous_authorization_sha256: first.digest().unwrap(),
+         not_before: t(21),
+         expires_at: t(40),
+         ..first
+     };
+     let at = id(4, 1, 19);
+     let check = |next: &GroupBootstrapRefresh, now| {
+         renewed.require_refresh(next, route, membership, &raw, now)
+     };
+     let apply = |next: &GroupBootstrapRefresh, now| {
+         renewed.refresh(next.clone(), at, route, membership, &raw, now)
+     };
+     check(&second, t(21)).unwrap();
+     let twice = apply(&second, t(21)).unwrap();
+     assert_eq!(twice.original, pending.original);
+     assert_eq!(twice.authorization_sha256().unwrap(), second.digest().unwrap());
+     let reject = |next: &GroupBootstrapRefresh, now| {
+         assert!(check(next, now).is_err());
+         assert!(apply(next, now).is_err());
+     };
+     let mut wrong = second.clone();
+     wrong.original_manifest_sha256 = second.previous_authorization_sha256;
+     reject(&wrong, t(21));
+     reject(&GroupBootstrapRefresh { previous_authorization_sha256: manifest, ..second.clone() }, t(21));
+     reject(&GroupBootstrapRefresh { created: id(3, 2, pending.created.index), ..second.clone() }, t(21));
+     reject(&GroupBootstrapRefresh { expires_at: renewed.expires_at(), ..second.clone() }, t(21));
+     reject(&second, t(20));
+     reject(&second, t(40));
+     // The committed log ID is known only at apply.
+     for invalid in [changed, id(2, 1, 19)] {
+         assert!(renewed.refresh(second.clone(), invalid, route, membership, &raw, t(21)).is_err());
+     }
+ }
+ #[test]
+ fn original_receipts_bind_each_action_and_classify_conflict_separately() {
+     let (_, pending) = fixture();
+     let m = &pending.original.manifest;
+     let manifest = m.digest().unwrap();
+     let group_id = m.descriptor.group_id.clone();
+     let refresh = GroupBootstrapRefresh {
+         original_manifest_sha256: manifest,
+         created: pending.created,
+         previous_authorization_sha256: manifest,
+         current_root_route: m.body.root_route.clone(),
+         current_root_membership: m.root_membership,
+         current_root_descriptor_sha256: m.root_descriptor_sha256,
+         not_before: t(20),
+         expires_at: t(30),
+         operator_key: pending.original.operator_key,
+         signature: [46; 64],
+     };
+     let activation = proof(&pending);
+     let cases = [
+         (RootGroupAction::Provision(pending.original.clone()), RootGroupOutcome::Provisioned,
+             manifest, pending.created),
+         (RootGroupAction::Refresh { group_id: group_id.clone(), authorization: refresh.clone() },
+             RootGroupOutcome::Refreshed, refresh.digest().unwrap(), id(4, 1, 20)),
+         (RootGroupAction::Activate { group_id: group_id.clone(), proof: activation.clone() },
+             RootGroupOutcome::Activated, activation.digest().unwrap(), id(4, 1, 21)),
+     ];
+     for (action, outcome, commitment_sha256, changed) in cases {
+         let intent = RootGroupIntent {
+             operation_id: m.operation_id.clone(),
+             administrator_certificate: [11; 32],
+             administrator_revision: 1,
+             absolute_deadline: t(25),
+             action,
+         };
+         let digest = intent.digest().unwrap();
+         let receipt = RootGroupReceipt {
+             operation_id: intent.operation_id.clone(),
+             intent_sha256: digest,
+             absolute_deadline: intent.absolute_deadline,
+             group_id: group_id.clone(),
+             created: pending.created,
+             changed,
+             commitment_sha256,
+             outcome,
+         };
+         // Every altered receipt below is canonical in isolation.
+         let replay = |value: RootGroupReceipt, applied| {
+             let bytes = value.encode(512).unwrap();
+             RootGroupReceipt::decode(&bytes, 512).unwrap().matches_original(&intent, digest, applied)
+         };
+         assert_eq!(replay(receipt.clone(), changed), Ok(true));
+         assert_eq!(replay(receipt.clone(), id(5, 2, 23)), Ok(true));
+         let other = RootGroupIntent { administrator_revision: 2, ..intent.clone() };
+         assert_eq!(receipt.matches_original(&other, other.digest().unwrap(), changed), Ok(false));
+         assert!(replay(receipt.clone(), id(changed.term, 2, changed.index)).is_err());
+         assert!(replay(receipt.clone(), id(2, 1, 24)).is_err());
+         let altered = RootGroupReceipt { commitment_sha256: [99; 32], ..receipt.clone() };
+         assert!(replay(altered, changed).is_err());
+         assert!(replay(RootGroupReceipt { absolute_deadline: t(26), ..receipt.clone() }, changed).is_err());
+         assert!(replay(RootGroupReceipt { group_id: b"other".to_vec(), ..receipt.clone() }, changed).is_err());
+         if outcome != RootGroupOutcome::Provisioned {
+             let substituted = id(3, 2, pending.created.index);
+             assert!(replay(RootGroupReceipt { created: substituted, ..receipt.clone() }, changed).is_err());
+             let other = if outcome == RootGroupOutcome::Refreshed {
+                 RootGroupOutcome::Activated
+             } else {
+                 RootGroupOutcome::Refreshed
+             };
+             assert!(replay(RootGroupReceipt { outcome: other, ..receipt }, changed).is_err());
+         }
+     }
+ }
  #[test]fn refresh_is_same_original_physical_group_and_new_root_current_cut(){let(root,p)=fixture();let raw=root.encode(2).unwrap();let r=GroupBootstrapRefresh{original_manifest_sha256:p.original.manifest.digest().unwrap(),created:p.created,previous_authorization_sha256:p.authorization_sha256().unwrap(),current_root_route:p.original.manifest.body.root_route.clone(),current_root_membership:root.membership_log_id,current_root_descriptor_sha256:sha(&raw),not_before:t(20),expires_at:t(30),operator_key:p.original.operator_key,signature:[46;64]};let next=p.refresh(r.clone(),id(3,1,18),&r.current_root_route,root.membership_log_id,&raw,t(21)).unwrap();assert_eq!(p.original,next.original);assert_eq!(p.created,next.created);assert_eq!(GroupBootstrapMarker::from_pending(&p).unwrap(),GroupBootstrapMarker::from_pending(&next).unwrap());assert!(next.require_current_root(&r.current_root_route,root.membership_log_id,&raw,t(29)).is_ok());assert!(next.require_current_root(&r.current_root_route,root.membership_log_id,&raw,t(30)).is_err());assert!(next.refresh(r.clone(),id(3,1,19),&r.current_root_route,root.membership_log_id,&raw,t(22)).is_err());assert!(proof(&p).require(&next).is_err());let mut transplanted=proof(&p);transplanted.authorization_sha256=next.authorization_sha256().unwrap();assert!(transplanted.require(&next).is_err());assert!(proof(&next).require(&next).is_ok());}
 }
 #[cfg(all(test,feature="bootstrap-signature"))]
@@ -188,10 +385,20 @@ mod signature_tests{
  use super::*;use aws_lc_rs::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
  #[test]fn actual_configured_aws_lc_operator_signature_and_refresh(){
   let(root,mut p)=super::tests::fixture();let rng=SystemRandom::new();let pkcs8=Ed25519KeyPair::generate_pkcs8(&rng).unwrap();let key=Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();let raw:[u8;32]=key.public_key().as_ref().try_into().unwrap();let pin=sha(&raw);let provider=rustls::crypto::aws_lc_rs::default_provider();let body=p.original.manifest.canonical_bytes().unwrap();p.original.operator_key=raw;p.original.signature=key.sign(&body).as_ref().try_into().unwrap();p.original.verify(pin,&provider).unwrap();assert!(p.original.verify([3;32],&provider).is_err());let mut wrong=p.original.clone();wrong.manifest.expires_at=super::tests::t(21);assert!(wrong.verify(pin,&provider).is_err());
- let current=root.encode(2).unwrap();let mut r=GroupBootstrapRefresh{original_manifest_sha256:p.original.manifest.digest().unwrap(),created:p.created,previous_authorization_sha256:p.authorization_sha256().unwrap(),current_root_route:p.original.manifest.body.root_route.clone(),current_root_membership:root.membership_log_id,current_root_descriptor_sha256:sha(&current),not_before:super::tests::t(20),expires_at:super::tests::t(30),operator_key:raw,signature:[0;64]};r.signature=key.sign(&r.body().unwrap()).as_ref().try_into().unwrap();r.verify(pin,&provider).unwrap();let mut wrong=r.clone();wrong.created.index+=1;assert!(wrong.verify(pin,&provider).is_err());assert!(r.verify([5;32],&provider).is_err());
+ let current=root.encode(2).unwrap();let mut r=GroupBootstrapRefresh{original_manifest_sha256:p.original.manifest.digest().unwrap(),created:p.created,previous_authorization_sha256:p.authorization_sha256().unwrap(),current_root_route:p.original.manifest.body.root_route.clone(),current_root_membership:root.membership_log_id,current_root_descriptor_sha256:sha(&current),not_before:super::tests::t(20),expires_at:super::tests::t(30),operator_key:raw,signature:[0;64]};r.signature=key.sign(&r.canonical_bytes().unwrap()).as_ref().try_into().unwrap();r.verify(pin,&provider).unwrap();let mut wrong=r.clone();wrong.created.index+=1;assert!(wrong.verify(pin,&provider).is_err());assert!(r.verify([5;32],&provider).is_err());
  let local=p.original.manifest.descriptor.replica_nodes[0].clone();let rr=p.original.manifest.body.root_route.clone();let root_applied=PersistedLogId{term:3,node_id:1,index:19};
  let verified=VerifiedPendingGroupBootstrap::qualify(p.clone(),&rr,root.membership_log_id,&current,root_applied,pin,&provider,super::tests::t(19),&local.placement,local.peer_certificate_sha256,&local.process_incarnation,super::tests::limits()).unwrap();assert_eq!(verified.marker(),&GroupBootstrapMarker::from_pending(&p).unwrap());
  assert!(VerifiedPendingGroupBootstrap::qualify(p.clone(),&rr,root.membership_log_id,&current,root_applied,pin,&provider,super::tests::t(21),&local.placement,local.peer_certificate_sha256,&local.process_incarnation,super::tests::limits()).is_err());
+ // A signer can sign a different manifest while retaining all the current
+ // root, predecessor and time fields. Reject before proposing that action.
+ let mut foreign = r.clone();
+ foreign.original_manifest_sha256[0] ^= 1;
+ foreign.signature = key.sign(&foreign.canonical_bytes().unwrap()).as_ref().try_into().unwrap();
+ foreign.verify(pin, &provider).unwrap();
+ let now = super::tests::t(21);
+ p.require_refresh(&r, &rr, root.membership_log_id, &current, now).unwrap();
+ assert!(p.require_refresh(&foreign, &rr, root.membership_log_id, &current, now).is_err());
+ assert!(p.refresh(foreign, root_applied, &rr, root.membership_log_id, &current, now).is_err());
  let refreshed=p.refresh(r.clone(),PersistedLogId{term:3,node_id:1,index:18},&rr,root.membership_log_id,&current,super::tests::t(21)).unwrap();let again=VerifiedPendingGroupBootstrap::qualify(refreshed.clone(),&rr,root.membership_log_id,&current,root_applied,pin,&provider,super::tests::t(21),&local.placement,local.peer_certificate_sha256,&local.process_incarnation,super::tests::limits()).unwrap();assert_eq!(verified.marker(),again.marker());
  assert!(VerifiedPendingGroupBootstrap::qualify(refreshed.clone(),&rr,root.membership_log_id,&current,root_applied,pin,&provider,super::tests::t(21),&local.placement,local.peer_certificate_sha256,b"foreign-process",super::tests::limits()).is_err());assert!(VerifiedPendingGroupBootstrap::qualify(refreshed,&rr,root.membership_log_id,&current,PersistedLogId{term:3,node_id:1,index:17},pin,&provider,super::tests::t(21),&local.placement,local.peer_certificate_sha256,&local.process_incarnation,super::tests::limits()).is_err());
  }
@@ -213,8 +420,15 @@ pub fn root_group_command_required_bytes(max_receipt_payload:usize,max_leaf_byte
 
 impl RootGroupIntent{
  pub fn group_id(&self)->&[u8]{match &self.action{RootGroupAction::Provision(v)=>&v.manifest.descriptor.group_id,RootGroupAction::Refresh{group_id,..}|RootGroupAction::Activate{group_id,..}=>group_id}}
- fn canonical(&self)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;nz(self.administrator_certificate)?;self.absolute_deadline.validate()?;if self.administrator_revision==0{return Err(bad())}let mut p=b"PANGROVA-META-ROOT-GROUP-INTENT-V1\0".to_vec();framed(&mut p,&self.operation_id)?;p.extend(self.administrator_certificate);p.extend(self.administrator_revision.to_be_bytes());self.absolute_deadline.append(&mut p);match &self.action{RootGroupAction::Provision(v)=>{if v.manifest.operation_id!=self.operation_id{return Err(bad())}p.push(1);v.append(&mut p)?},RootGroupAction::Refresh{group_id,authorization}=>{opaque(group_id)?;p.push(2);framed(&mut p,group_id)?;authorization.append(&mut p)?},RootGroupAction::Activate{group_id,proof}=>{opaque(group_id)?;p.push(3);framed(&mut p,group_id)?;frame32(&mut p,&proof.canonical_bytes()?,MAX_ACK_PROOF)?}}if p.len()>MAX_ROOT_GROUP_INTENT{return Err(CodecError::Bounds)}Ok(p)}
- fn decode(raw:&[u8])->Result<Self,CodecError>{if raw.len()>MAX_ROOT_GROUP_INTENT{return Err(CodecError::Bounds)}let mut c=Cursor::new(raw.strip_prefix(b"PANGROVA-META-ROOT-GROUP-INTENT-V1\0").ok_or(CodecError::NonCanonical)?);let operation_id=read_frame(&mut c,128)?;let administrator_certificate=hash(&mut c)?;let administrator_revision=c.u64()?;let absolute_deadline=InstantValue::read(&mut c)?;let action=match c.u8()?{1=>RootGroupAction::Provision(SignedGroupBootstrap::read(&mut c)?),2=>RootGroupAction::Refresh{group_id:read_frame(&mut c,128)?,authorization:GroupBootstrapRefresh::read(&mut c)?},3=>RootGroupAction::Activate{group_id:read_frame(&mut c,128)?,proof:GroupActivationProof::decode(&read32(&mut c,MAX_ACK_PROOF)?)?},_=>return Err(CodecError::Kind)};c.finish()?;let v=Self{operation_id,administrator_certificate,administrator_revision,absolute_deadline,action};if v.canonical()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
+ /// Stable bytes for local custody and exact operation resolution.
+ pub fn canonical(&self)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;nz(self.administrator_certificate)?;self.absolute_deadline.validate()?;if self.administrator_revision==0{return Err(bad())}let mut p=b"PANGROVA-META-ROOT-GROUP-INTENT-V1\0".to_vec();framed(&mut p,&self.operation_id)?;p.extend(self.administrator_certificate);p.extend(self.administrator_revision.to_be_bytes());self.absolute_deadline.append(&mut p);match &self.action{RootGroupAction::Provision(v)=>{if v.manifest.operation_id!=self.operation_id{return Err(bad())}p.push(1);v.append(&mut p)?},RootGroupAction::Refresh{group_id,authorization}=>{opaque(group_id)?;p.push(2);framed(&mut p,group_id)?;authorization.append(&mut p)?},RootGroupAction::Activate{group_id,proof}=>{opaque(group_id)?;p.push(3);framed(&mut p,group_id)?;frame32(&mut p,&proof.canonical_bytes()?,MAX_ACK_PROOF)?}}if p.len()>MAX_ROOT_GROUP_INTENT{return Err(CodecError::Bounds)}Ok(p)}
+ /// Strict bounded inverse of the original operation encoding.
+ pub fn decode(raw:&[u8])->Result<Self,CodecError>{if raw.len()>MAX_ROOT_GROUP_INTENT{return Err(CodecError::Bounds)}let mut c=Cursor::new(raw.strip_prefix(b"PANGROVA-META-ROOT-GROUP-INTENT-V1\0").ok_or(CodecError::NonCanonical)?);let operation_id=read_frame(&mut c,128)?;let administrator_certificate=hash(&mut c)?;let administrator_revision=c.u64()?;let absolute_deadline=InstantValue::read(&mut c)?;let action=match c.u8()?{1=>RootGroupAction::Provision(SignedGroupBootstrap::read(&mut c)?),2=>RootGroupAction::Refresh{group_id:read_frame(&mut c,128)?,authorization:GroupBootstrapRefresh::read(&mut c)?},3=>RootGroupAction::Activate{group_id:read_frame(&mut c,128)?,proof:GroupActivationProof::decode(&read32(&mut c,MAX_ACK_PROOF)?)?},_=>return Err(CodecError::Kind)};c.finish()?;let v=Self{operation_id,administrator_certificate,administrator_revision,absolute_deadline,action};if v.canonical()?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
+ /// Decode verifies equality to the re-encoded value. Hash those same bytes
+ /// for RPC identity without serializing a second copy of the signed action.
+ pub fn decode_with_digest(raw: &[u8]) -> Result<(Self, [u8; 32]), CodecError> {
+     Ok((Self::decode(raw)?, sha(raw)))
+ }
  pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(sha(&self.canonical()?))}
 }
 #[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]pub struct RootGroupAccepted{pub route:MetaScopeRoute,pub intent_bytes:Vec<u8>,pub intent_sha256:[u8;32],pub observed_at:InstantValue,pub activation_version:u64,pub archive_evidence:Option<crate::receipt::archive::retention::ArchiveAdmissionEvidence>}
@@ -234,7 +448,62 @@ impl RootGroupCommand{
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]pub enum RootGroupOutcome{Provisioned,Refreshed,Activated}
 #[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]pub struct RootGroupReceipt{pub operation_id:Vec<u8>,pub intent_sha256:[u8;32],pub absolute_deadline:InstantValue,pub group_id:Vec<u8>,pub created:PersistedLogId,pub changed:PersistedLogId,pub commitment_sha256:[u8;32],pub outcome:RootGroupOutcome}
+/// The action commits to its own canonical body. The full signed intent
+/// binds the operation, administrator and deadline separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RootGroupReceiptBinding {
+    pub outcome: RootGroupOutcome,
+    pub created: Option<PersistedLogId>,
+    pub commitment_sha256: [u8; 32],
+}
+
+impl RootGroupAction {
+    pub fn receipt_binding(&self) -> Result<RootGroupReceiptBinding, CodecError> {
+        use RootGroupOutcome::*;
+        let (outcome, created, commitment_sha256) = match self {
+            Self::Provision(signed) => (Provisioned, None, signed.manifest.digest()?),
+            Self::Refresh { authorization, .. } => {
+                (Refreshed, Some(authorization.created), authorization.digest()?)
+            }
+            Self::Activate { proof, .. } => (Activated, Some(proof.root_created), proof.digest()?),
+        };
+        Ok(RootGroupReceiptBinding { outcome, created, commitment_sha256 })
+    }
+}
+
+impl RootGroupReceiptBinding {
+    pub fn require(&self, receipt: &RootGroupReceipt) -> Result<(), CodecError> {
+        if receipt.outcome != self.outcome
+            || receipt.created != self.created.unwrap_or(receipt.changed)
+            || receipt.commitment_sha256 != self.commitment_sha256
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
 impl RootGroupReceipt{
+ /// Compare a decoded receipt under the selected key and applied cut.
+ /// The caller supplies the already verified digest of this exact intent.
+ /// Another intent under the same key is a conflict. A contradiction of
+ /// the selected data or of the same intent is a durable inconsistency.
+ pub fn matches_original(
+     &self, intent: &RootGroupIntent, verified_intent_sha256: [u8; 32], applied: PersistedLogId,
+ ) -> Result<bool, CodecError> {
+     if self.operation_id != intent.operation_id || !self.changed.at_or_before(applied) {
+         return Err(bad());
+     }
+     if self.intent_sha256 != verified_intent_sha256 {
+         return Ok(false);
+     }
+     if self.absolute_deadline != intent.absolute_deadline || self.group_id != intent.group_id() {
+         return Err(bad());
+     }
+     intent.action.receipt_binding()?.require(self)?;
+     Ok(true)
+ }
+
  pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;opaque(&self.group_id)?;nz(self.intent_sha256)?;nz(self.commitment_sha256)?;self.absolute_deadline.validate()?;if self.created.index==0||!self.created.at_or_before(self.changed)||((self.outcome==RootGroupOutcome::Provisioned)!=(self.created==self.changed)){return Err(bad())}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);framed(&mut p,&self.group_id)?;self.created.append_payload(&mut p);self.changed.append_payload(&mut p);p.extend(self.commitment_sha256);p.push(match self.outcome{RootGroupOutcome::Provisioned=>1,RootGroupOutcome::Refreshed=>2,RootGroupOutcome::Activated=>3});storage_model::encode(Kind::RootGroupReceipt,self.changed.index,FEATURE_GROUP_PROVISION,&p,max.min(512))}
  pub fn decode(raw:&[u8],max:usize)->Result<Self,CodecError>{let(rev,f,p)=storage_model::decode(Kind::RootGroupReceipt,raw,FEATURE_GROUP_PROVISION,max.min(512))?;if f!=FEATURE_GROUP_PROVISION{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{operation_id:read_frame(&mut c,128)?,intent_sha256:hash(&mut c)?,absolute_deadline:InstantValue::read(&mut c)?,group_id:read_frame(&mut c,128)?,created:PersistedLogId::read_payload(&mut c)?,changed:PersistedLogId::read_payload(&mut c)?,commitment_sha256:hash(&mut c)?,outcome:match c.u8()?{1=>RootGroupOutcome::Provisioned,2=>RootGroupOutcome::Refreshed,3=>RootGroupOutcome::Activated,_=>return Err(CodecError::Kind)}};c.finish()?;if rev!=v.changed.index||v.encode(max)?!=raw{return Err(CodecError::NonCanonical)}Ok(v)}
 }

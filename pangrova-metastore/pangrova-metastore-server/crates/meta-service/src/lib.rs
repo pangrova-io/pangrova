@@ -15,7 +15,7 @@ mod worker_registry_codec;
 pub mod read_cursor_seal;
 pub mod coordinator_membership_service;
 mod catalog_baseline_service;
-pub mod root_group_service;
+pub mod group;
 pub mod source_bootstrap_service;
 pub mod source_authority_service;
 pub mod query_journal_service;

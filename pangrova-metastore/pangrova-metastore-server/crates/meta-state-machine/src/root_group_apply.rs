@@ -16,7 +16,10 @@ pub(super) fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,app
  if root.voter_configs.len()!=1||root.replica_nodes.iter().any(|n|!n.voter){return Ok(reject(RootActorRejection::StaleRoute))}
  let decision=super::archive_admission_apply::decide_selected(view,g,current.previous,super::archive_admission_apply::OperationIdentity{scope:ROOT_DIRECTORY_SCOPE,operation:op,kind:ReceiptKind::RootGroup,intent_sha256:digest},command.archive_evidence.as_ref(),Some(batch))?;
  match decision{
- AdmissionDecision::ExactReplay(OperationReceipt::RootGroup(r))=>{if r.absolute_deadline!=intent.absolute_deadline||r.group_id!=intent.group_id()||!matches!((&intent.action,r.outcome),(RootGroupAction::Provision(_),RootGroupOutcome::Provisioned)|(RootGroupAction::Refresh{..},RootGroupOutcome::Refreshed)|(RootGroupAction::Activate{..},RootGroupOutcome::Activated)){return Err(err("root group receipt exact replay mismatch"))}return Ok(TypedResponse::RootGroup(r))},
+ AdmissionDecision::ExactReplay(OperationReceipt::RootGroup(r))=>{
+  if r.matches_original(&intent,digest,before)!=Ok(true){return Err(err("root group receipt exact replay mismatch"))}
+  return Ok(TypedResponse::RootGroup(r))
+ },
  AdmissionDecision::ExactReplay(_)=>return Err(err("root group receipt kind mismatch")),
  AdmissionDecision::Conflict=>return Ok(reject(RootActorRejection::Conflict)),
  AdmissionDecision::NotAdmittedUnavailable=>return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision}),
