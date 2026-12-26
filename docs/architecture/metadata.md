@@ -59,6 +59,15 @@ Both paths authorize again after reading the Worker. Membership, route,
 process and recovery checks apply to the original view and its recheck.
 No role or permission is cached between calls.
 
+A Worker registration has separate limits for metadata (1 MiB) and the
+capability inventory (3 MiB). The decoder checks the remaining
+metadata allowance before allocating the rack identifier and each locality
+entry. It checks the entire metadata budget before copying the inventory.
+A lease-only
+renewal retains the exact charge for the static registration and its lease
+record. The registration digest, enrollment epoch and original command
+binding still have to match.
+
 Worker point and Watch reads use the scope, clock floor, generation and
 applied revision from their pinned Raft view. A paginated list owns a
 separate snapshot and validates it independently. Each new page rechecks
