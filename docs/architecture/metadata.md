@@ -40,6 +40,14 @@ names of immutable files remain with their existing owners. The gRPC
 decoder checks that a supplied SHA-256 value has exactly 32 bytes and
 preserves it verbatim.
 
+For `GetWorker`, the Root directory selects the authenticated certificate's
+role and enrollment on the same committed view. A Worker can read only
+its own ID and cannot supply an expected fence or a minimum applied log
+position. A Coordinator still needs a live registry credential and lease.
+Both paths authorize again after reading the Worker. Membership, route,
+process and recovery checks apply to the original view and its recheck.
+No role or permission is cached between calls.
+
 The registry service groups Worker membership, telemetry and paged reads
 with the Coordinator membership and catalog baseline handlers. Both
 use the same read position encoding. The host supplies one cursor seal

@@ -2101,6 +2101,25 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await
         .unwrap()
         .into_inner();
+    let self_applied = match &self_predecessor.result {
+        Some(wire::get_worker_response::Result::Observation(obs)) =>
+            obs.cut.as_ref().unwrap().applied.clone().unwrap(),
+        other => panic!("self-read has no original applied revision: {other:?}"),
+    };
+    let denied_minimum = worker_a2_client
+        .get_worker(wire::GetWorkerRequest {
+            route: Some(wire_route(&worker_route)),
+            worker_id: "worker-a".into(),
+            expected: None,
+            absolute_deadline: Some(wire_time(w_deadline())),
+            minimum_applied: Some(self_applied),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(denied_minimum.result,
+        Some(wire::get_worker_response::Result::Unavailable(u)) if u.reason == 4
+    ));
     match self_predecessor.result {
         Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
             Some(wire::worker_point_observation::Value::Member(m)) => {

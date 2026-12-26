@@ -8,7 +8,7 @@ use std::sync::{Arc,mpsc};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::GroupDescriptor,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::APPLIED_MEMBERSHIP_KEY,worker_model::{WorkerFence,WORKER_REGISTRY_SCOPE},watch_model::WatchCursor};
 use meta_storage::{Family,GroupDb};
 use tokio::sync::{OwnedSemaphorePermit,oneshot};
-use super::{authority_read::{authorize_live as authorize,authorize_worker_self,exact_membership,root_actor_role,short_deadline_until,VerifiedActorContext,VerifiedWorkerSelfContext},read::{checked_clock,with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,worker_read::{WorkerReadSession,WorkerReadError,WorkerReadRevision,WorkerPoint,WorkerListLimits,WorkerPage,WorkerWatchPage}};
+use super::{authority_read::{authorize_live as authorize,authorize_worker_self,exact_membership,authorize_worker_point,PointActor,short_deadline_until,VerifiedActorContext,VerifiedWorkerSelfContext},read::{checked_clock,with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,worker_read::{WorkerReadSession,WorkerReadError,WorkerReadRevision,WorkerPoint,WorkerListLimits,WorkerPage,WorkerWatchPage}};
 fn map_read(db:&GroupDb,e:WorkerReadError)->ReadFailure{match e{WorkerReadError::InvalidRequest=>ReadFailure::PermissionDenied,WorkerReadError::StaleRoute|WorkerReadError::ResyncRequired=>ReadFailure::StaleRoute,WorkerReadError::Expired=>ReadFailure::DeadlineExceeded,WorkerReadError::Corrupt(_)=>{db.quarantine();ReadFailure::Unavailable},WorkerReadError::NotApplied|WorkerReadError::Capacity|WorkerReadError::Unavailable(_)=>ReadFailure::Unavailable}}
 fn now(clock:&dyn TrustedReadClock)->Result<InstantValue,WorkerReadError>{clock.now().map_err(WorkerReadError::Unavailable)}
 /// A process-local cursor seal binds only to this original authenticated
@@ -31,16 +31,7 @@ pub struct WorkerAuthorizedPoint {
 }
 pub(crate) async fn read_worker_point(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,request:WorkerPointRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<WorkerAuthorizedPoint,ReadFailure>{
  if request.route.scope_id!=WORKER_REGISTRY_SCOPE||request.worker_id.is_empty(){return Err(ReadFailure::StaleRoute)}
- let role=root_actor_role(root,certificate,deadline,clock.clone()).await?;
- enum PointActor{Coordinator(VerifiedActorContext),WorkerSelf(VerifiedWorkerSelfContext)}
- let before=match role{
-  meta_protocol::root_directory_model::RootActorRole::Coordinator=>PointActor::Coordinator(authorize(root,coordinator,request.route.clone(),certificate,deadline,clock.clone()).await?),
-  meta_protocol::root_directory_model::RootActorRole::Worker=>{
-   if request.expected.is_some()||request.minimum.is_some(){return Err(ReadFailure::PermissionDenied)}
-   PointActor::WorkerSelf(authorize_worker_self(root,worker,request.route.clone(),request.worker_id.clone(),certificate,deadline,clock.clone()).await?)
-  },
-  _=>return Err(ReadFailure::PermissionDenied),
- };
+ let before=authorize_worker_point(root,coordinator,worker,&request,certificate,deadline,clock.clone()).await?;
  let (target_group,before_observed,expiry)=match &before{
   PointActor::Coordinator(v)=>(v.cut.target_group.clone(),v.observed,v.authority_expires_at()),
   PointActor::WorkerSelf(v)=>(v.cut.target_group.clone(),v.observed,v.authority_expires_at()),

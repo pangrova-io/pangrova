@@ -3,9 +3,8 @@
 use crate::ActualRaft;
 use super::{apply_core::{Inner,Selected},current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor_checked},read::{ReadFailure,TrustedReadClock,with_verified_view,exact_scope,deadline_check},read_deadline::{ReadDeadline,DeadlineFailure}};
 use crate::codec::stored_from_library;
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId,worker_model::WORKER_REGISTRY_SCOPE};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId};
 use meta_storage::{Family,ReadView};
-use sha2::Digest;
 use std::{io,sync::Arc};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
@@ -38,58 +37,13 @@ impl VerifiedWorkerSelfContext{
          && observed <= after.observed
  }
 }
-/// Role dispatch probe from one fresh ready root view. It grants no authority
-/// by itself; the chosen exact authorization below still requires its full path.
-pub(super) async fn root_actor_role(root:&ActualRaft,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootActorRole,ReadFailure>{
- if certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
- let result=with_verified_view(root,deadline,clock,move|inner,view,selected,_,_,applied,_observed|{
-  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
-  let Some(raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root actor enrollment key/revision mismatch")}
-  Ok(Ok(enrollment.role))
- }).await?;Ok(result.value)
-}
-/// Root-side Worker self-enrollment/route/floor authorization. Reused by the
-/// point self-read and the separate soft-telemetry authorization paths.
-pub(super) async fn authorize_worker_self_root(root:&ActualRaft,target:MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(WorkerSelfCut,PersistedLogId,InstantValue),ReadFailure>{
- if certificate==[0;32]||worker_id.is_empty()||target.scope_id!=WORKER_REGISTRY_SCOPE{return Err(ReadFailure::PermissionDenied)}
- let root_cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
-  let Some(root_scope)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let root_route=root_scope.binding().map_err(err)?;
-  if root_scope.state!=root_directory_model::RouteState::Active||root_scope.transfer_id.is_some()||root_route.group_id!=group||root_route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::Unavailable))}
-  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
-  let Some(root_group)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  if let Err(e)=exact_membership(selected,&root_group,cluster,group,applied){return Ok(Err(e))}
-  if target.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
-  let Some(target_scope)=decode_scope(inner,view,selected,&target.scope_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
-  if !target_scope.permits_ordinary(&target).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
-  let Some(target_group)=decode_group(inner,view,selected,&target.group_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
-  let Some(enrollment_raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let(enrollment_revision,enrollment)=RootActorEnrollment::decode(&enrollment_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if enrollment_revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root actor enrollment key/revision mismatch")}
-  let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
-  let Some(process_raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{return inner.corrupt("root actor missing exact process index")};
-  let(pr,index)=RootActorProcess::decode(&process_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if pr>applied.index||index!=process{return inner.corrupt("root actor process index mismatch")}
-  if !enrollment.permits_worker_self_read(&root_route,&target,certificate,&worker_id){return Ok(Err(ReadFailure::PermissionDenied))}
-  if let Err(e)=require_qualified_scope(inner,view,selected,&target_scope,applied)?{return Ok(Err(e))}
-  let ordinary_floor=match require_live_ordinary_floor(inner,view,observed)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  Ok(Ok(WorkerSelfCut{enrollment_revision,enrollment,permanent_process_sha256:sha2::Sha256::digest(&process_raw).into(),root:root_route,target,root_group,target_group,ordinary_floor}))
- }).await?;Ok((root_cut.value,root_cut.applied,root_cut.observed))
-}
-pub(super) async fn authorize_worker_self(root:&ActualRaft,worker:&ActualRaft,target:MetaScopeRoute,worker_id:String,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedWorkerSelfContext,ReadFailure>{
- let(cut,root_applied,root_observed)=authorize_worker_self_root(root,target,worker_id,certificate,deadline,clock.clone()).await?;
- let lookup=cut.clone();
- let worker_view=with_verified_view(worker,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if observed<root_observed{return Ok(Err(ReadFailure::Unavailable))}
-  if let Err(e)=exact_membership(selected,&lookup.target_group,cluster,group,applied){return Ok(Err(e))}
-  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&lookup.target)?{return Ok(Err(e))}
-  Ok(Ok(()))
- }).await?;
- Ok(VerifiedWorkerSelfContext{certificate,cut,root_applied,worker_applied:worker_view.applied,observed:worker_view.observed})
-}
+mod actor;
+mod enrollment;
+pub(super) use actor::{
+    authorize_worker_point, authorize_worker_self, authorize_worker_self_root, PointActor,
+};
+use actor::authorize_with_floor;
+
 pub(super) fn short_deadline_until(deadline:ReadDeadline,expiry:InstantValue,clock:&dyn TrustedReadClock)->Result<ReadDeadline,ReadFailure>{
  let now=super::read::checked_clock(clock)?;
  deadline.shorten_to(now,expiry).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::PermissionDenied,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})
@@ -204,47 +158,6 @@ pub(super) fn coordinator_lease(
   let actor=VerifiedCoordinatorActor{fence:credential.fence.clone(),membership_route:registry.clone(),authorized_route:target.clone()};
   if coordinator_model::check_actor(&cell.member,&actor,registry,target,observed,purpose,None).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok(CoordinatorLease{fence:actor.fence,member_revision,credential_revision,expires_at:cell.member.expires_at}))
-}
-
-async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,ordinary:bool)->Result<VerifiedActorContext,ReadFailure>{
- if certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
- let root_cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
-  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
-  let Some(root_scope)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let root_route=root_scope.binding().map_err(err)?;
-  if root_scope.state!=root_directory_model::RouteState::Active||root_scope.transfer_id.is_some()||root_route.group_id!=group{return Ok(Err(ReadFailure::Unavailable))}
-  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
-  let Some(root_group)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  if let Err(e)=exact_membership(selected,&root_group,cluster,group,applied){return Ok(Err(e))}
-  let Some(target_scope)=decode_scope(inner,view,selected,&target.scope_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
-  if !target_scope.permits_ordinary(&target).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
-  let Some(registry_scope)=decode_scope(inner,view,selected,COORDINATOR_REGISTRY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let registry=registry_scope.binding().map_err(err)?;
-  if !registry_scope.permits_ordinary(&registry).map_err(err)?{return Ok(Err(ReadFailure::Unavailable))}
-  let Some(registry_group)=decode_group(inner,view,selected,&registry.group_id,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let Some(target_group)=decode_group(inner,view,selected,&target.group_id,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
-  let Some(raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let(enrollment_revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if enrollment_revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root actor enrollment key/revision mismatch")}
-  let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
-  let Some(raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{return inner.corrupt("root actor missing exact process index")};
-  let(pr,index)=RootActorProcess::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if pr>applied.index||index!=process{return inner.corrupt("root actor process index mismatch")}
-  if !enrollment.permits_coordinator_read(&root_route,&registry,&target,certificate){return Ok(Err(ReadFailure::PermissionDenied))}
-  for scope in [&target_scope,&registry_scope]{if let Err(e)=require_qualified_scope(inner,view,selected,scope,applied)?{return Ok(Err(e))}}
-  let ordinary_floor=if ordinary{require_live_ordinary_floor(inner,view,observed)?.ok()}else{None};
-  Ok(Ok(DirectoryCut{enrollment_revision,enrollment,permanent_process_sha256:sha2::Sha256::digest(&raw).into(),root:root_route,target,registry,root_group,registry_group,target_group,ordinary_floor}))
- }).await?;
- let cut=root_cut.value;let lookup=cut.clone();
- let member=with_verified_view(registry,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
-  if observed<root_cut.observed{return Ok(Err(ReadFailure::Unavailable))}
-  if let Err(e)=exact_membership(selected,&lookup.registry_group,cluster,group,applied){return Ok(Err(e))}
-  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&lookup.registry)?{return Ok(Err(e))}
-  coordinator_lease(inner,view,selected,applied,observed,&lookup.enrollment,lookup.enrollment_revision,
-   &lookup.registry,&lookup.target,CoordinatorPurpose::ExistingExecutionRead)
- }).await?;
- if ordinary&&cut.ordinary_floor.is_none_or(|(_,until)|member.observed>=until){return Err(ReadFailure::Unavailable)}
- Ok(VerifiedActorContext{certificate,fence:member.value.fence,member_revision:member.value.member_revision,credential_revision:member.value.credential_revision,member_expires_at:member.value.expires_at,cut,root_applied:root_cut.applied,registry_applied:member.applied,observed:member.observed})
 }
 
 /// Reads only the original internal current ExecutionAnchor operation. Root,
