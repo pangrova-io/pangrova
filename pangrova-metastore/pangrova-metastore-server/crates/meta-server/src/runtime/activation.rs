@@ -12,7 +12,7 @@ use meta_raft::{
     node::{GroupRecoveryRuntime, RunningGroup},
     state_machine::read_deadline::ReadDeadline,
 };
-use meta_service::peer_network::GroupBootstrapClient;
+use meta_service::peer::bootstrap::GroupBootstrapClient;
 use rustls::{crypto::CryptoProvider, RootCertStore};
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::oneshot;

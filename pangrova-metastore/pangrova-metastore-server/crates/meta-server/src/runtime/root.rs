@@ -7,7 +7,7 @@ use crate::{
     current_root_authority::{transition::RootPeerTransition, CurrentRootAuthority},
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
-use meta_service::{peer_network::PeerNetworkFactory, peer_service::PeerService};
+use meta_service::peer::{network::PeerNetworkFactory, service::PeerService};
 use rustls::crypto::CryptoProvider;
 use std::{
     io,

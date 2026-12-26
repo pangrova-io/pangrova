@@ -2,7 +2,7 @@ use crate::{config::PeerTlsMaterial,runtime::{self,Tls}};
 use std::{io,sync::Arc,time::Duration};
 use meta_protocol::snapshot_model::SnapshotLimits;
 use meta_raft::{node::{RunningGroup,GroupRecoveryRuntime},state_machine::{TrustedReadClock,LocalRootRecoveryIdentity,SnapshotArchiveAuthority}};
-use meta_service::{backup_archive_authority::RootArchiveAuthority,backup_provider_client::{BackupProviderClient,RootProviderResolver},peer_network::RootRecoveryPeerClient,
+use meta_service::{backup_archive_authority::RootArchiveAuthority,backup_provider_client::{BackupProviderClient,RootProviderResolver},peer::network::RootRecoveryPeerClient,
  root_backup_supervisor::RootBackupSupervisor};
 use rustls::crypto::CryptoProvider;
 use tokio::{runtime::Handle,sync::Semaphore};

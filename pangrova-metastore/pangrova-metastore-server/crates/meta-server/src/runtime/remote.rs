@@ -19,7 +19,7 @@ use meta_raft::{
     node::{GroupRecoveryRuntime, PreparedGroup, RunningGroup},
     state_machine::{read_deadline::ReadDeadline, LocalRootRecoveryIdentity},
 };
-use meta_service::{peer_service::PeerService, remote_directory_client::RemoteDirectoryClient};
+use meta_service::peer::{directory::RemoteDirectoryClient, service::PeerService};
 use rustls::crypto::CryptoProvider;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
@@ -374,7 +374,7 @@ impl PendingTargetHost {
     pub async fn await_activated(
         &self,
         timeout: Duration,
-    ) -> io::Result<meta_service::remote_directory_client::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
         let now = self.clock.now()?;
         let deadline = ReadDeadline::start_recovery(now, absolute_after(now, timeout)?, timeout)
             .map_err(|_| activation_timeout())?;
@@ -383,7 +383,7 @@ impl PendingTargetHost {
     pub(crate) async fn await_activated_until(
         &self,
         deadline: ReadDeadline,
-    ) -> io::Result<meta_service::remote_directory_client::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
         let end = deadline.monotonic_end();
         let placement = timeout_at(end, self.observe_activation(deadline))
             .await
@@ -397,7 +397,7 @@ impl PendingTargetHost {
     async fn observe_activation(
         &self,
         deadline: ReadDeadline,
-    ) -> io::Result<meta_service::remote_directory_client::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
         loop {
             if !self.running.peer_running() {
                 return Err(fail(
@@ -632,7 +632,7 @@ pub async fn start_pending_target(
             certificate_sha256: tls.leaf,
         };
         let bootstrap_authority: Option<
-            Arc<dyn meta_service::peer_service::PendingGroupBootstrapAuthority>,
+            Arc<dyn meta_service::peer::bootstrap::PendingGroupBootstrapAuthority>,
         > = Some(authority.clone());
         let (service, _) = PeerService::new(
             vec![group.clone()],

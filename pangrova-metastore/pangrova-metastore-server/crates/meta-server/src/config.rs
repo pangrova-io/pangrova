@@ -32,7 +32,7 @@ enum ValidatedAuthority{
     Remote{authority:Option<ValidatedRemoteAuthority>},
 }
 pub struct ValidatedRemoteAuthority{
-    pub seeds:Vec<meta_service::remote_directory_client::RootDirectorySeed>,
+    pub seeds:Vec<meta_service::peer::directory::RootDirectorySeed>,
     /// Public original operator signer pin, not a private/admin credential.
     pub operator_signer_sha256:[u8;32],
 }
@@ -98,7 +98,7 @@ impl OperatorConfig{
         // Host configured admission is conservative charged payload, not a
         // promise about exact process RSS/allocator or RocksDB cache memory.
         // Use the actual hard canonical frame cap, including snapshot/header.
-        let directory_response=meta_service::remote_directory_client::max_directory_response_bytes()?;
+        let directory_response=meta_service::peer::directory::max_directory_response_bytes()?;
         let peer_connections=[host.peer_requests,host.peer_recovery_requests,host.peer_role_requests,host.root_directory_requests].into_iter().try_fold(0usize,|n,v|n.checked_add(v).ok_or_else(||invalid("peer connection capacity overflow")))?;
         let peer_bytes=meta_service::bounded_transport::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
             .checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024).ok_or_else(||invalid("provider I/O payload quota overflow"))?).ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
@@ -153,12 +153,12 @@ impl OperatorConfig{
                 let operator_signer_sha256=sha32(&operator_signer_sha256_hex,"exact original operator signer SHA-256 pin")?;
                 if operator_signer_sha256==[0;32]{return Err(invalid("zero original operator signer pin"))}
                 if root_seeds.is_empty()||root_seeds.len()>5{return Err(invalid("invalid bounded original root seed roster"))}
-                let mut seeds:Vec<meta_service::remote_directory_client::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
+                let mut seeds:Vec<meta_service::peer::directory::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
                 for raw in root_seeds{
                     let group_id=hex(&raw.group_id_hex)?;
                     if groups.iter().any(|g|g.placement.group_id==group_id){return Err(invalid("remote-only host cannot own a root discovery group"))}
                     let placement=GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id,node_id:raw.node_id,storage_generation:raw.storage_generation};
-                    let seed=meta_service::remote_directory_client::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
+                    let seed=meta_service::peer::directory::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
                         certificate_sha256:sha32(&raw.certificate_sha256_hex,"exact root seed SHA-256")?,
                         https:raw.https_uri,dns_name:raw.dns_name};
                     seed.validate()?;

@@ -8,9 +8,8 @@ use meta_raft::{
     peer::{PeerRole, VerifiedPeer},
     state_machine::TrustedReadClock,
 };
-use meta_service::{
-    peer_network::{descriptor_endpoint, PeerEndpoint, PeerEndpointResolver},
-    peer_service::{CommittedPeerResolver, PeerAssignment},
+use meta_service::peer::authority::{
+    descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
 };
 use std::{
     io,
@@ -90,7 +89,7 @@ impl RootPeerTransition {
     }
 }
 impl CommittedPeerResolver for RootPeerTransition {
-    async fn resolve(
+    async fn resolve_peer(
         &self,
         verified_leaf_sha256: [u8; 32],
         target: &GroupPlacementIdentity,
@@ -99,7 +98,7 @@ impl CommittedPeerResolver for RootPeerTransition {
             return Err(denied());
         }
         if let Some(current) = self.committed().await? {
-            return CommittedPeerResolver::resolve(current, verified_leaf_sha256, target).await;
+            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target).await;
         }
         let descriptor = &self.verified.manifest().descriptor;
         let peer = descriptor
@@ -120,13 +119,13 @@ impl CommittedPeerResolver for RootPeerTransition {
         // If genesis committed while reading the signed roster, discard
         // the old answer and resolve only actual current directory.
         if let Some(current) = self.committed().await? {
-            return CommittedPeerResolver::resolve(current, verified_leaf_sha256, target).await;
+            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target).await;
         }
         Ok(result)
     }
 }
 impl PeerEndpointResolver for RootPeerTransition {
-    async fn resolve(
+    async fn resolve_endpoint(
         &self,
         local: &GroupPlacementIdentity,
         target: u64,
@@ -135,7 +134,7 @@ impl PeerEndpointResolver for RootPeerTransition {
             return Err(denied());
         }
         if let Some(current) = self.committed().await? {
-            return PeerEndpointResolver::resolve(current, local, target).await;
+            return PeerEndpointResolver::resolve_endpoint(current, local, target).await;
         }
         let descriptor = &self.verified.manifest().descriptor;
         let result = descriptor_endpoint(descriptor, local, target)?;
@@ -143,7 +142,7 @@ impl PeerEndpointResolver for RootPeerTransition {
             return Err(denied());
         }
         if let Some(current) = self.committed().await? {
-            return PeerEndpointResolver::resolve(current, local, target).await;
+            return PeerEndpointResolver::resolve_endpoint(current, local, target).await;
         }
         Ok(result)
     }

@@ -2,10 +2,9 @@
 //! cannot make its old signed bootstrap permissions current again.
 use super::{HostMonitor, RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority};
 use crate::runtime::monitor::HostState;
-use meta_service::{
-    peer_network::PeerEndpointResolver,
-    peer_service::CommittedPeerResolver,
-    remote_directory_client::{RemoteDirectoryClient, RootDirectorySeed},
+use meta_service::peer::{
+    authority::{CommittedPeerResolver, PeerEndpointResolver},
+    directory::{RemoteDirectoryClient, RootDirectorySeed},
 };
 use std::{
     io,
@@ -47,10 +46,10 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
     };
     // The fixture actively denies pending enrollment. Consulting its
     // qualified endpoint would grant a different role.
-    assert!(PeerEndpointResolver::resolve(&authority, &local, 3)
+    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
         .await
         .is_err());
-    assert!(CommittedPeerResolver::resolve(&authority, [3; 32], &local)
+    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
         .await
         .is_err());
     assert_eq!(host.counts(), (2, 0, 2));
@@ -59,10 +58,10 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
         .monitor
         .activate_remote(Instant::now() + Duration::from_secs(5))
         .unwrap();
-    let outbound = PeerEndpointResolver::resolve(&authority, &local, 3)
+    let outbound = PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
         .await
         .unwrap();
-    let inbound = CommittedPeerResolver::resolve(&authority, [3; 32], &local)
+    let inbound = CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
         .await
         .unwrap();
     assert_eq!(outbound.remote, place(b"group", 3));
@@ -70,13 +69,13 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
     assert_eq!(host.counts(), (3, 2, 2));
 
     host.calls.deny.store(true, SeqCst);
-    assert!(PeerEndpointResolver::resolve(&authority, &local, 3)
+    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
         .await
         .is_err());
     assert_eq!(host.counts(), (3, 3, 2));
     host.calls.deny.store(false, SeqCst);
     host.calls.malformed.store(true, SeqCst);
-    assert!(CommittedPeerResolver::resolve(&authority, [3; 32], &local)
+    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
         .await
         .is_err());
     assert_eq!(host.counts(), (4, 4, 2));
@@ -84,10 +83,10 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
     host.calls.disconnect.store(true, SeqCst);
     // Do not trigger a discovery failover in the stopped phase.
     authority.monitor.stop(HostState::Draining);
-    assert!(PeerEndpointResolver::resolve(&authority, &local, 3)
+    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
         .await
         .is_err());
-    assert!(CommittedPeerResolver::resolve(&authority, [3; 32], &local)
+    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
         .await
         .is_err());
     assert_eq!(host.counts(), (4, 4, 2));

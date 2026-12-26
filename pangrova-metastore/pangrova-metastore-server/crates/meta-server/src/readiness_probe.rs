@@ -3,7 +3,7 @@
 //! live PID, open port, or TLS handshake alone as readiness.
 use std::{io, path::Path, sync::Arc, time::Duration};
 use meta_protocol::{command_model::InstantValue, root_directory_model::ROOT_DIRECTORY_SCOPE, rpc as wire, state_model::plus_millis, storage_model::PersistedLogId};
-use meta_service::remote_directory_client::RemoteDirectoryClient;
+use meta_service::peer::directory::RemoteDirectoryClient;
 use tokio::sync::Semaphore;
 use meta_raft::state_machine::TrustedReadClock;
 use meta_service::peer_tls::PinnedPeerVerifier;

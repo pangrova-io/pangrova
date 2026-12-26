@@ -27,8 +27,11 @@ use meta_raft::{
     state_machine::read_deadline::ReadDeadline,
 };
 use meta_service::{
-    peer_network::{PeerEndpointResolver, PeerNetworkFactory},
-    peer_service::{CommittedPeerResolver, PeerService},
+    peer::{
+        authority::{CommittedPeerResolver, PeerEndpointResolver},
+        network::PeerNetworkFactory,
+        service::PeerService,
+    },
     root_backup_supervisor::RootBackupRunResult,
 };
 use monitor::HostState;

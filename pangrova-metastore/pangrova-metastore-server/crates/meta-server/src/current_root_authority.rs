@@ -6,7 +6,9 @@ pub(crate) mod transition;
 use crate::runtime::{HostAuthority,LocalPlacementGrant};
 use meta_protocol::{command_model::InstantValue,root_directory_model::{GroupDescriptor,ReplicaNode},state_model::GroupPlacementIdentity,storage_model::PersistedStoredMembership};
 use meta_raft::{node::RunningGroup,peer::{VerifiedPeer,PeerRole},state_machine::{TrustedReadClock,read_deadline::ReadDeadline}};
-use meta_service::{peer_network::{PeerEndpoint,PeerEndpointResolver,descriptor_endpoint},peer_service::{CommittedPeerResolver,PeerAssignment}};
+use meta_service::peer::authority::{
+    descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
+};
 use std::{future::Future,io,sync::{Arc,OnceLock,Weak}};
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current root directory authority denied")}
 fn unavailable()->io::Error{io::Error::other("current root directory authority unavailable")}
@@ -33,7 +35,7 @@ impl CurrentRootAuthority{
  }
 }
 impl CommittedPeerResolver for CurrentRootAuthority{
- fn resolve<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{
+ fn resolve_peer<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{
   async move{
    let d=self.descriptor(&target.group_id,&target.cluster_incarnation).await?;Self::exact_node(&d,target)?;
    let peer=d.replica_nodes.iter().find(|n|n.peer_certificate_sha256==leaf&&n.placement.node_id!=target.node_id).ok_or_else(denied)?;
@@ -42,7 +44,7 @@ impl CommittedPeerResolver for CurrentRootAuthority{
  }
 }
 impl PeerEndpointResolver for CurrentRootAuthority{
- fn resolve<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
+ fn resolve_endpoint<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
   async move{let d=self.descriptor(&local.group_id,&local.cluster_incarnation).await?;Self::exact_node(&d,local)?;descriptor_endpoint(&d,local,target)}
  }
 }

@@ -37,7 +37,7 @@ use meta_server::{
     runtime::{self, RootStart},
     system_clock::SystemReadClock,
 };
-use meta_service::remote_directory_client::{RemoteDirectoryClient, RootDirectorySeed};
+use meta_service::peer::directory::{RemoteDirectoryClient, RootDirectorySeed};
 use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
     RootCertStore,

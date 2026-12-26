@@ -23,11 +23,11 @@ pub trait CurrentProviderResolver:Send+Sync+'static{
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
 pub struct RootProviderResolver{
- root:std::sync::Weak<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
+ root:std::sync::Weak<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
  certificate:[u8;32],clock:Arc<dyn TrustedReadClock>,
 }
 impl RootProviderResolver{
- pub fn new(root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
+ pub fn new(root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
   certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
   if certificate==[0;32]{return Err(invalid())}// The physical snapshot authority retains the provider client; a
   // strong resolver backreference would keep its RocksDB owner alive.

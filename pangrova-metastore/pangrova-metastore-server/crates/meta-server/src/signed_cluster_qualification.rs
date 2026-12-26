@@ -129,15 +129,15 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // owner and durable marker have been bound to this exact transition,
  // even if the supplied resolver is already bound by a different one.
  for authority in [Arc::new(CurrentRootAuthority::new(clock.clone())), first_authority.clone()] {
-  use meta_service::{peer_network::PeerEndpointResolver, peer_service::CommittedPeerResolver};
+  use meta_service::peer::authority::{CommittedPeerResolver, PeerEndpointResolver};
   let local = &descriptor.replica_nodes[0];
   let peer = &descriptor.replica_nodes[1];
   let unbound = crate::current_root_authority::transition::RootPeerTransition::new(
       verified.clone(), local.placement.clone(), local.peer_certificate_sha256,
       &local.process_incarnation, authority, clock.clone(),
   ).unwrap();
-  assert!(PeerEndpointResolver::resolve(&unbound, &local.placement, peer.placement.node_id).await.is_err());
-  assert!(CommittedPeerResolver::resolve(&unbound, peer.peer_certificate_sha256, &local.placement).await.is_err());
+  assert!(PeerEndpointResolver::resolve_endpoint(&unbound, &local.placement, peer.placement.node_id).await.is_err());
+  assert!(CommittedPeerResolver::resolve_peer(&unbound, peer.peer_certificate_sha256, &local.placement).await.is_err());
  }
  // Actual Genesis only, not Ready. Try only the explicit known
  // not-local-leader result; any submitted unknown is a real test failure.

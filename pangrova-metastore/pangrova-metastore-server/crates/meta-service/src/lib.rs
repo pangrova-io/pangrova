@@ -1,6 +1,5 @@
-pub mod peer_service;
+pub mod peer;
 pub mod peer_tls;
-pub mod peer_network;
 mod codec;
 pub mod execution;
 pub mod root_recovery_service;
@@ -9,7 +8,6 @@ pub mod backup_provider_client;
 pub mod backup_archive_authority;
 pub mod witness_spool;
 pub mod root_backup_supervisor;
-pub mod remote_directory_client;
 
 pub mod worker_registry_service;
 mod worker_soft_telemetry;

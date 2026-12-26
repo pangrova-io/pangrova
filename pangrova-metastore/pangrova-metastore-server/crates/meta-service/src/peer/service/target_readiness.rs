@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     codec::{time, wire_time},
-    remote_directory_client::RemoteDirectoryClient,
+    peer::directory::RemoteDirectoryClient,
 };
 use meta_raft::state_machine::read_deadline::ReadDeadline;
 
@@ -74,10 +74,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             .filter(|slot| slot.placement == target)
             .cloned()
             .ok_or_else(deny)?;
-        let earlier = meta_raft::codec::log_from_library(&id(required(
-            raw.root_applied.clone(),
-            "root cut",
-        )?)?);
+        let earlier = crate::codec::log(required(raw.root_applied.clone(), "root cut")?)?;
         if earlier.index == 0 || raw.qualification_sha256.len() != 32 {
             return Err(invalid("invalid root placement observation"));
         }
@@ -87,8 +84,8 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         )?)?;
         let now = self.clock.now().map_err(peer_error)?;
         let rpc_millis = i64::try_from(self.timeout.as_millis()).map_err(|_| expired())?;
-        let local_end = meta_protocol::state_model::plus_millis(now, rpc_millis)
-            .map_err(|_| expired())?;
+        let local_end =
+            meta_protocol::state_model::plus_millis(now, rpc_millis).map_err(|_| expired())?;
         let deadline = ReadDeadline::start(now, absolute.min(local_end)).map_err(|_| expired())?;
         if !(authority.active)() {
             return Err(down());
@@ -128,7 +125,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             if !(authority.active)() {
                 return Err(down());
             }
-            let log = |value| Some(encode_id(meta_raft::codec::log_to_library(value)));
+            let log = |value| Some(crate::codec::wire_log(value));
             Ok(wire::PeerLocalGroupReadinessResponse {
                 original: Some(raw),
                 responder_certificate_sha256: leaf.to_vec(),
