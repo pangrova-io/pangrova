@@ -22,7 +22,7 @@ sha2.workspace = true
 tokio.workspace = true
 tonic = { workspace = true, features = ["tls-aws-lc"] }
 rustls.workspace = true
-tokio-stream.workspace = true
 
 [dev-dependencies]
+tokio-stream.workspace = true
 aws-lc-rs.workspace = true

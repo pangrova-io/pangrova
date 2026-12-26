@@ -55,7 +55,7 @@ pub(crate) fn stage(
         return Ok(reject(TaskWindowRejection::StaleRoute));
     };
     let prev = before.index;
-    let authority = match crate::execution::owner::authorize(
+    let authority = match crate::execution::authorize(
         view,
         g,
         before,
@@ -145,7 +145,7 @@ pub(crate) fn stage(
     let budget_raw = need(view, Family::State, &budget_key)?;
     let (budget_revision, budget) = ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;
     prior(budget_revision, prev)?;
-    crate::execution::owner::require_execution_policy(
+    crate::execution::require_execution_policy(
         budget,
         limits,
         snapshot,

@@ -4,7 +4,7 @@ mod apply;
 pub mod archive;
 pub mod catalog;
 pub mod coordinator;
-pub mod execution;
+mod execution;
 mod preimage;
 pub mod recovery;
 pub mod root;

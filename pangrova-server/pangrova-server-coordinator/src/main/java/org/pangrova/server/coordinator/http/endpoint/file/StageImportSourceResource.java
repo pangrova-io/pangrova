@@ -81,7 +81,8 @@ public final class StageImportSourceResource {
         var anchor = currentAnchor.apply(request.attempt().executionId());
         return authorized(() -> {
             store.redeem(request, identity, anchor);
-            return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+            return redemption(store.current(request, identity, anchor),
+                    source.scope().sourceSha256(), identity, anchor);
         });
     }
 

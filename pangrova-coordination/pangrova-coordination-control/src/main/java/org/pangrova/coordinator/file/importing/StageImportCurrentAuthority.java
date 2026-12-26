@@ -209,7 +209,9 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
         var stage = deps.spaces().find(stageId).filter(value -> value.type() == FileSpaceType.STAGE
                 && value.external()).orElseThrow(StageImportCurrentAuthority::denied);
         if (identity == null || identity.attributes().containsKey("tenant_id")
-                && !tenantId.equals(identity.attributes().get("tenant_id"))) throw denied();
+                && !tenantId.equals(identity.attributes().get("tenant_id"))) {
+            throw denied();
+        }
         var durable = new UserIdentity(identity.principal(), java.util.Set.of(),
                 java.util.Map.of("tenant_id", tenantId), identity.authenticatedAt());
         var subject = deps.subjects().resolve(durable, stage);

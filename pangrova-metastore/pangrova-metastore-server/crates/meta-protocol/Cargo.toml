@@ -8,8 +8,6 @@ publish.workspace = true
 
 
 [features]
-default = ["model"]
-model = []
 bootstrap-signature = ["dep:rustls"]
 rpc = ["dep:prost", "dep:tonic", "dep:tonic-prost-build"]
 capability-ingress = ["dep:prost", "dep:prost-types", "dep:prost-build"]

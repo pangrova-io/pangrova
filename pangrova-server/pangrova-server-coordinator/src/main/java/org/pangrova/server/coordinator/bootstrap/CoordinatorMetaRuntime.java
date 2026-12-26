@@ -133,7 +133,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             this.providerClient = openedProvider;
             this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
                     COORDINATOR_REGISTRY_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
-            this.sourceRoute = openedIssuer.resolveScopeRoute(selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.sourceRoute = openedIssuer.resolveScopeRoute(
+                    selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
                     MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.deployment = opened;
@@ -447,7 +448,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             try {
                 resolveKnown(selected);
                 if (!drainCommitted && !retired) {
-                    CoordinatorMembershipReceipt drained = selected.beginDrain(MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+                    CoordinatorMembershipReceipt drained = selected.beginDrain(
+                            MetaCallDeadline.absoluteAfter(tuning.callBudget()));
                     if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
                         throw new IllegalStateException("Coordinator Meta drain not committed");
                     }

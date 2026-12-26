@@ -55,6 +55,7 @@ public record CatalogConfigProviderPolicy(StorageType provider, String scopeSha2
                 + "/" + revision + "/" + contentSha256 + ".json";
     }
 
+    /** Hashes the provider, exact storage scope and key prefix using the MetaServer wire format. */
     public String commitment() {
         try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
             out.write("PANGROVA-META-ORIGINAL-CATALOG-CONFIG-PROVIDER-POLICY-V17\0"

@@ -133,7 +133,7 @@ pub fn stage(
                 provider,
             )
         }
-        TypedCommand::ExecutionOwner(c) => crate::execution::owner::stage(
+        TypedCommand::ExecutionOwner(c) => crate::execution::stage(
             view,
             generation,
             previous_id,

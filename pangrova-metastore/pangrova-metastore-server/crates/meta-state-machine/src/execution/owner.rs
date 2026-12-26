@@ -1,6 +1,8 @@
 //! Original generic execution owner, same selected ApplyCore transaction as
 //! root global token, exact Coordinator authority and shared receipt ledger.
 //! No storage I/O/provider call or detached approval during deterministic apply.
+use super::transition;
+
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
 use meta_protocol::{
@@ -83,7 +85,7 @@ fn windows(view:&ReadView<'_>,g:u64,execution:&str,previous:u64,protection:Optio
 /// Local placement must cover the entire original bounded window roster plus
 /// fixed current actor/anchor/receipt and outer progress compares. This is a
 /// local qualification failure, never a differing replicated business result.
-pub fn require_execution_policy(budget:ExecutionOwnerBudget,apply:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
+pub(crate) fn require_execution_policy(budget:ExecutionOwnerBudget,apply:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
  if budget.future_records().map_err(err)?>snapshot.max_records||budget.future_bytes().map_err(err)?>snapshot.max_stream_bytes{return Err(err("execution committed policy exceeds actual local snapshot capability"))}
  let key=state::max_state_key_bytes().max(model::max_window_key_bytes()).max(meta_protocol::journal::acceptance::max_journal_key_bytes());
  let fixed=meta_protocol::root::directory::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes)
@@ -134,7 +136,7 @@ pub(crate) fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,app
   require_bulk_renewal_policy(receipt_policy,limits,snapshot,batch.limits())?;
   if owner_count(view,g,prev,&intent.owner,budget,receipt_policy,limits)? >=u64::from(receipt_policy.max_roster_anchors){advance(batch)?;return Ok(reject(Reject::Capacity))}
  }
- let plan=match model::plan(&intent,cmd.observed_at,anchor.as_ref().map(|(_,a)|a),original_index.as_ref().map(|(_,_,i)|*i),&proof,highwater,budget).map_err(err)?{Ok(v)=>v,Err(reason)=>{advance(batch)?;return Ok(reject(reason))}};
+ let plan=match transition::plan(&intent,cmd.observed_at,anchor.as_ref().map(|(_,a)|a),original_index.as_ref().map(|(_,_,i)|*i),&proof,highwater,budget).map_err(err)?{Ok(v)=>v,Err(reason)=>{advance(batch)?;return Ok(reject(reason))}};
  let value=plan.anchor.encode(revision).map_err(err)?;let iv=OwnerIndex{token:plan.anchor.anchor.fencing_token,version:plan.anchor.version}.encode(revision).map_err(err)?;
  let mut old=0;if let Some(raw)=&anchor_raw{old=sum(old,byte_count(&anchor_key,raw)?)?;}
  if let Some((k,raw,_))=&original_index{old=sum(old,byte_count(k,raw)?)?;}
@@ -189,7 +191,7 @@ fn stage_bulk(view:&ReadView<'_>,g:u64,previous:u64,revision:u64,intent:&Executi
  }
  if selected.len() as u64>policy.anchors{return Err(err("original owner roster exceeds global occupancy"))}
  let roster:Vec<_>=selected.values().map(|(a,i,..)|(a.clone(),*i)).collect();
- let plan=model::plan_owned_leases(intent,now,revision,&roster,highwater,policy,rb).map_err(err)?;
+ let plan=transition::plan_owned_leases(intent,now,revision,&roster,highwater,policy,rb).map_err(err)?;
  let mut expiry_changes=Vec::with_capacity(plan.changed.len());for changed in &plan.changed{
   let(old,_,_,raw,_,_)=selected.get(&changed.anchor.execution_id).ok_or_else(||err("renewal selected roster changed"))?;let(ar,_)=AnchorState::decode(raw).map_err(err)?;
   let pk=model::protection_key(g,&changed.anchor.execution_id).map_err(err)?;let pv=need(view,Family::State,&pk)?;let(pr,protection)=ExecutionProtection::decode(&pv).map_err(err)?;prior(pr,previous)?;batch.compare(Family::State,&pk,Some(&pv)).map_err(err)?;
@@ -209,7 +211,7 @@ fn stage_bulk(view:&ReadView<'_>,g:u64,previous:u64,revision:u64,intent:&Executi
 
 /// Shared actual physical admission for every execution scope provision and
 /// reopened selected receipt policy. Same bounded roster used in the planner.
-pub fn require_bulk_renewal_policy(rb:ReceiptBudget,limits:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
+pub(crate) fn require_bulk_renewal_policy(rb:ReceiptBudget,limits:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
  if usize::try_from(rb.max_receipt_payload).map_err(err)?>model::MAX_EXECUTION_RECEIPT_PAYLOAD{return Err(err("execution receipt policy exceeds canonical direct bulk response cap"))}
  limits.require_committed_budget(&rb)?;
  if (rb.max_receipt_payload as usize)<model::MIN_EXECUTION_OWNER_RECEIPT_PAYLOAD{return Err(err("execution receipt policy cannot encode original capacity result"))}
@@ -277,7 +279,7 @@ fn stage_claim(view:&ReadView<'_>,g:u64,previous:u64,revision:u64,intent:&Execut
    if old_owner!=new_owner{if view.read(Family::Auxiliary,&new_owner).map_err(err)?.is_some(){return Err(err("duplicate new owner index on expired claim"))}batch.compare(Family::Auxiliary,&new_owner,None).map_err(err)?;}
    let exact=windows(view,g,&expiry.execution_id,previous,Some(&protection),policy,limits,batch)?;if !exact.positively_drained(){return Err(err("expiry index contains undrained original read window"))}
    let one=ExecutionOwnerIntent{operation_id:op.clone(),execution_id:expiry.execution_id.clone(),owner:intent.owner.clone(),absolute_deadline:intent.absolute_deadline,action:ExecutionAction::ReplaceExpired{old:ExpectedExecution{owner_id:anchor.anchor.owner_id.clone(),owner_incarnation:anchor.anchor.owner_incarnation.clone(),token:index.token,version:index.version},lease_millis}};
-   let plan=model::plan(&one,now,Some(&anchor),Some(index),&exact,next_token,next_policy).map_err(err)?.map_err(|_|err("eligible selected expiry failed exact current replacement"))?;
+   let plan=transition::plan(&one,now,Some(&anchor),Some(index),&exact,next_token,next_policy).map_err(err)?.map_err(|_|err("eligible selected expiry failed exact current replacement"))?;
    let value=plan.anchor.encode(revision).map_err(err)?;let ni=OwnerIndex{token:plan.anchor.anchor.fencing_token,version:plan.anchor.version}.encode(revision).map_err(err)?;
    let expiry_change=prepare_expiry(view,g,Some((&anchor,ar)),Some((&protection,pr)),&plan.anchor,revision,&protection,pr,batch)?;
    let old_bytes=sum(sum(byte_count(&key,&raw)?,byte_count(&old_owner,&old_index)?)?,expiry_change.old_bytes()?)?;let new_bytes=sum(sum(byte_count(&key,&value)?,byte_count(&new_owner,&ni)?)?,expiry_change.new_bytes()?)?;

@@ -75,6 +75,13 @@ For example, `root/actor.rs` changes actor enrollment,
 selected view. These checks do not confer an administrator role.
 
 Raft dispatches ordinary commands through `meta_state_machine::stage`.
+The state machine also owns execution lease decisions. Its private
+`execution` module checks the selected owner index, read windows and
+physical work status before replacing an expired owner. It plans bulk
+renewal and yield against the complete selected roster. A capacity rejection
+does not update a subset of leases. The protocol owns canonical intent
+validation, receipts and the window proof shared with snapshot verification.
+
 Genesis and target bootstrap require the membership position held by
 the Raft replica. Worker authorization precedes receipt lookup. A
 replayed receipt must match the original identity, deadline and worker

@@ -60,7 +60,8 @@ public final class StageImportsResource {
     }
 
     /** The transactional deployment retains its original membership and publication locks. */
-    public StageImportsResource(StageImportJobService service, TenantResolver tenants, Optional<Retirement> retirement) {
+    public StageImportsResource(StageImportJobService service, TenantResolver tenants,
+            Optional<Retirement> retirement) {
         this(service, user -> tenants.resolve(user).filter(ResolvedTenantContext::isActive)
                 .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"))
                 .tenantId(), Optional.empty(), retirement);

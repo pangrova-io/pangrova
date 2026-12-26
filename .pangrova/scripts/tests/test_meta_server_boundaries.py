@@ -88,6 +88,7 @@ class MetaServerBoundariesTest(unittest.TestCase):
             "meta-service/src/backup.rs",
             "meta-service/src/transport.rs",
             "meta-server/src/authority.rs",
+            "meta-state-machine/src/execution.rs",
         ):
             with self.subTest(entry=entry):
                 text = (CRATES / entry).read_text(encoding="utf-8")

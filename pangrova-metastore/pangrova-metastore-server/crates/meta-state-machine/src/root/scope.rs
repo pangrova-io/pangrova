@@ -172,7 +172,7 @@ pub(crate) fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::s
  let receipt_bound=meta_protocol::storage::max_encoded_envelope_bytes(budget.max_receipt_payload as usize).map_err(err)?;
  if (receipt_bound as u64).min(budget.max_bytes)>snapshot.max_value_bytes as u64{return reject_capacity(batch);}
  let domain_value_bound=match &intent.spec.policy{RegistryProvisionPolicy::Coordinator(b)=>(meta_protocol::storage::max_encoded_envelope_bytes(meta_protocol::coordinator::MAX_COORDINATOR_RECORD_PAYLOAD).map_err(err)? as u64).min(b.max_bytes),RegistryProvisionPolicy::Worker{budget,..}=>(meta_protocol::storage::max_encoded_envelope_bytes(meta_protocol::worker::MAX_WORKER_STATIC_PAYLOAD).map_err(err)? as u64).min(budget.max_bytes),RegistryProvisionPolicy::ExecutionOwner{budget:b,..}=>{
-  if crate::execution::owner::require_execution_policy(*b,apply,snapshot,batch.limits()).is_err()||crate::execution::owner::require_bulk_renewal_policy(*budget,apply,snapshot,batch.limits()).is_err(){return reject_capacity(batch);}
+  if crate::execution::require_execution_policy(*b,apply,snapshot,batch.limits()).is_err()||crate::execution::require_bulk_renewal_policy(*budget,apply,snapshot,batch.limits()).is_err(){return reject_capacity(batch);}
   (state::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)},RegistryProvisionPolicy::SecuritySourcePublication(p)=>{
   if require_source_policy(p,apply,snapshot,batch.limits(),entry_limits,*budget,intent.spec.max_leaf_bytes as usize).is_err(){return reject_capacity(batch);}
   (meta_protocol::source::policy::max_source_value_bytes().map_err(err)? as u64).min(p.maximum_bytes)

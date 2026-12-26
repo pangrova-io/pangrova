@@ -37,6 +37,7 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
     private final ObjectStoreAccessorProvider accessorOwner;
     private final ObjectStoreAccessor accessor;
 
+    /** Binds the local registry and cache to the configured catalog projection and object reader. */
     public MetaCatalogBaselineInstaller(MetaCatalogDeploymentProjection projection, CatalogRegistry registry,
             TieredMetadataCache cache, ObjectLocation configuredLocation,
             ObjectStoreAccessorProvider accessorOwner) {

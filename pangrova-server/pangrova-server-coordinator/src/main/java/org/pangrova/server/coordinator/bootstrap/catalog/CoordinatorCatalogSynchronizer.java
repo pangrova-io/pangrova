@@ -45,6 +45,7 @@ public final class CoordinatorCatalogSynchronizer implements Runnable, AutoClose
 
     private enum Next { BASELINE, POLL, VERIFY_JOURNAL }
 
+    /** Sets separate deadlines for baseline loading and membership calls. */
     public CoordinatorCatalogSynchronizer(CoordinatorMembershipSession session,
             Installer installer, Limits limits, Duration baselineBudget, Duration callBudget) {
         this.session = session;
@@ -54,6 +55,7 @@ public final class CoordinatorCatalogSynchronizer implements Runnable, AutoClose
         this.callBudget = callBudget;
     }
 
+    /** Verifies the catalog cut and storage policy before marking this Coordinator ready. */
     public synchronized void installBaseline() {
         if (closed) throw new IllegalStateException("Catalog synchronization is closed");
         var baseline = session.readCatalogBaseline(limits, MetaCallDeadline.absoluteAfter(baselineBudget));
