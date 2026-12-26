@@ -17,7 +17,7 @@ use meta_protocol::{
  coordinator_model::{CoordinatorIdentity,CoordinatorRegistration,CoordinatorRegistryBudget,CoordinatorMembershipIntent,CoordinatorMembershipAction,CoordinatorMembershipCommand,CoordinatorFence,CoordinatorLifecycle,COORDINATOR_REGISTRY_SCOPE},
  coordinator_cache_baseline::CoordinatorCacheBaseline,
  execution_owner_model::{self,ExecutionOwnerBudget,ExecutionOwnerIntent,ExecutionAction,ExecutionOwnerCommand,ExecutionOwnerOutcome,ExecutionExpiryIndex,ExecutionProtection},
- receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence},transfer::ArchiveNamespace},
+ receipt::archive::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence},transfer::ArchiveNamespace},
  immutable_root_ref::ObjectProvider,
  source_scope_policy::SourceScopePolicy,
  source_bootstrap_import::{SourceBootstrapImportPage,SourceBootstrapAction},

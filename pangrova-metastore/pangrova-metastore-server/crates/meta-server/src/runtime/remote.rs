@@ -46,7 +46,7 @@ impl meta_raft::state_machine::ReceiptAdmissionAuthority for RemoteNoArchiveAuth
         _: ReadDeadline,
         _: Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,
     ) -> io::Result<
-        Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader + Send>,
+        Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader + Send>,
     > {
         Err(remote_no_archive())
     }

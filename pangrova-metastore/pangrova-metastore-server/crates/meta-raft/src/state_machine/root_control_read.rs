@@ -5,7 +5,7 @@
 use crate::ActualRaft;
 use std::{io,sync::Arc};
 use sha2::{Digest,Sha256};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
 use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -29,7 +29,7 @@ pub(super) fn load_root_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected
  if !enrollment.active||enrollment.role!=role||enrollment.cluster_incarnation!=cluster||enrollment.root_authority_epoch!=route.authority_epoch||enrollment.registry_authority_epoch!=route.authority_epoch||enrollment.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
  Ok(Ok(CurrentRootActor{route:route.clone(),activation_version,enrollment,enrollment_revision:revision,enrollment_sha256:Sha256::digest(&raw).into(),permanent_process_sha256:Sha256::digest(&process_raw).into(),applied,observed}))
 }
-pub(super) fn archive_cut(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(ArchiveRoot,meta_protocol::receipt_archive_model::ArchiveLimits)>{let g=selected.generation;let s=ROOT_DIRECTORY_SCOPE;
+pub(super) fn archive_cut(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(ArchiveRoot,meta_protocol::receipt::archive::ArchiveLimits)>{let g=selected.generation;let s=ROOT_DIRECTORY_SCOPE;
  let Some(raw)=view.read(Family::State,&state_model::receipt_budget_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root receipt budget missing")};let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;if rev>applied.index{return inner.corrupt("root receipt budget future revision")}
  let Some(raw)=view.read(Family::State,&state_model::archive_retention_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive policy missing")};let(rev,policy)=ArchiveRetentionPolicy::decode(&raw).map_err(err)?;if rev>applied.index||policy.scope_id!=s{return inner.corrupt("root archive policy scope/revision mismatch")};let limits=policy.limits(&budget).map_err(err)?;
  let Some(raw)=view.read(Family::State,&state_model::archive_root_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive root missing")};let(rev,root)=ArchiveRoot::decode(&raw,limits).map_err(err)?;if rev>applied.index||root.scope_id!=s{return inner.corrupt("root archive scope/revision mismatch")};Ok((root,limits))

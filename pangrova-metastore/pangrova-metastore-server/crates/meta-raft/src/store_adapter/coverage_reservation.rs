@@ -5,8 +5,8 @@ use std::io;
 use sha2::Digest;
 use meta_storage::{Family,ReadView};
 use meta_protocol::{command_model::TypedCommand,storage_model::PersistedLogId,state_model::{self,ReceiptBudget},
- group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt_archive_model::{ArchiveRoot,retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState,
- safety::ArchiveSafetyBarrier,control::ArchiveAction,index_pages::coverage::{CoverageProgress,extension::ExtensionPhase}}};
+ group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt::archive::{ArchiveRoot,retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState,
+ safety::ArchiveSafetyBarrier,control::ArchiveAction,index::coverage::{CoverageProgress,extension::ExtensionPhase}}};
 fn error(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(error)?.ok_or_else(||error("coverage physical selected record absent"))}
 fn checked(n:u64,m:u64)->io::Result<u64>{n.checked_add(m).ok_or_else(||error("coverage physical work-window overflow"))}

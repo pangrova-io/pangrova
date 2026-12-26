@@ -185,9 +185,9 @@ mod concrete {
         Config {
             log:StoreLimits{batch:BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap(),
                 max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)},
-            entry:EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT},
+            entry:EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt::archive::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT},
             apply:ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024},
-            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,
+            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt::archive::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,
                 max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072},
             runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,
                 max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,
@@ -199,7 +199,7 @@ mod concrete {
     // that actual canonical envelope and its full scan / GC mutation, not
     // merely the small cells used by a particular test.
     fn root_fixture_caps(mut c:Config)->Config{
-        use meta_protocol::{receipt_archive_model::root_backup,state_model,storage_model::max_encoded_envelope_bytes};
+        use meta_protocol::{receipt::archive::root_backup,state_model,storage_model::max_encoded_envelope_bytes};
         let key=state_model::max_state_key_bytes();
         let value=state_model::max_state_value_bytes().unwrap()
             .max(max_encoded_envelope_bytes(c.apply.max_receipt_bytes).unwrap())
@@ -372,7 +372,7 @@ mod concrete {
     fn actual_streamed_snapshot_body()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(async move{
         use crate::state_machine::{SnapshotGrantIdentity,ProviderIoBudget,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
         use crate::{live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
-        use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::{InstantValue,TypedCommand},execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome},state_model::{self,ReceiptBudget},storage_model::PersistedLogId,root_directory_model::{self,FEATURE_ROOT_DIRECTORY,ROOT_DIRECTORY_SCOPE},receipt_archive_model::retention::ArchiveRetentionPolicy,snapshot_admin_role::{RoleAction,RoleIntent,ScopedAdminRoleCommand,GrantAction,GrantIntent,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,ScopedArchiveAuthority}};
+        use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::{InstantValue,TypedCommand},execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome},state_model::{self,ReceiptBudget},storage_model::PersistedLogId,root_directory_model::{self,FEATURE_ROOT_DIRECTORY,ROOT_DIRECTORY_SCOPE},receipt::archive::retention::ArchiveRetentionPolicy,snapshot_admin_role::{RoleAction,RoleIntent,ScopedAdminRoleCommand,GrantAction,GrantIntent,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,ScopedArchiveAuthority}};
         use meta_storage::Family;
         use openraft::RaftSnapshotBuilder;
         use sha2::{Digest,Sha256};

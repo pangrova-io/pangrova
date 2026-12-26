@@ -26,7 +26,7 @@ impl RunningGroup {
             execution_owner_read::prepare(&self.raft, &route, &intent.owner, certificate, deadline, clock.clone()).await?;
         let (mut deadline, mut clock) = (deadline, clock);
         let evidence = if evidence.is_none() {
-            use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent, receipt_archive_model::retention::AdmissionDecision, state_model::OperationReceipt};
+            use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state_model::OperationReceipt};
             let request = crate::state_machine::ReceiptAdmissionRequest {
                 route: route.clone(),
                 user_certificate: certificate,
@@ -60,7 +60,7 @@ impl RunningGroup {
         &self, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
     ) -> Result<TaskWindowOperationStatus, ReadFailure> {
-        use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent, receipt_archive_model::retention::AdmissionDecision, state_model::OperationReceipt};
+        use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state_model::OperationReceipt};
         let result = task_window_read::resolve(&self.raft, route.clone(), intent.clone(), digest, certificate, deadline, clock.clone()).await?;
         if !matches!(result, TaskWindowOperationStatus::Unavailable) { return Ok(result); }
         let request = crate::state_machine::ReceiptAdmissionRequest {

@@ -4,7 +4,7 @@ use super::RunningGroup;
 use std::{io,sync::Arc};
 use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,RootRecoveryAuthority,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use meta_protocol::{root_genesis::{RootGenesisRecoveryAck,RootGenesisRetentionProof,RootGenesisRetentionCommand},
-    receipt_archive_model::backup_proof::VerifiedBackupCoverage,storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse}};
+    receipt::archive::backup_proof::VerifiedBackupCoverage,storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 impl RunningGroup{
     pub async fn qualify_local_root_recovery(&self,local:LocalRootRecoveryIdentity,completed:PersistedLogId,
@@ -68,7 +68,7 @@ impl RunningGroup{
         }
     }
     /// Same selected route, current exact root admin and full all-voter proof.
-    pub async fn declare_floor_advance(&self,proof:meta_protocol::floor_advance::FloorAdvanceReleaseProof,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<PersistedLogId>{
+    pub async fn declare_floor_advance(&self,proof:meta_protocol::floor_advance::FloorAdvanceReleaseProof,owner:meta_protocol::receipt::archive::transfer::ArchiveAuthority,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<PersistedLogId>{
         use meta_protocol::floor_advance::{FloorAdvanceCommand,FloorAdvanceAction};
         let now=clock.now()?;deadline.check(now,None).map_err(|_|err("floor advance release deadline"))?;let expected=proof.completed_at;
         let command=FloorAdvanceCommand::new(proof.pending.route.clone(),now,&owner,&FloorAdvanceAction::Release(proof)).map_err(err)?;

@@ -2,9 +2,9 @@
 //! Actual ingress must authenticate the specific original archive actor role;
 //! normal command operation identity and receipt namespace remain separate.
 use super::*;
-use super::{index_pages::OriginalPath,transfer::{ArchiveAuthority,SlotKind,RecoveryVerifiedEvidence}};
+use super::{index::OriginalPath,transfer::{ArchiveAuthority,SlotKind,RecoveryVerifiedEvidence}};
 use crate::{command_model::MetaScopeRoute,immutable_root_ref::ImmutableObjectTarget,storage_model::PersistedLogId};
-use super::index_pages::coverage::extension::{CoverageExtensionKind,ExtensionObservation};
+use super::index::coverage::extension::{CoverageExtensionKind,ExtensionObservation};
 use serde::{Serialize,Deserialize};
 /// Bounded sparse physical path plus typed leaf/actor/target framing.
 pub const MIN_ARCHIVE_COMMAND_BYTES:usize=2*1024*1024;
@@ -25,10 +25,10 @@ pub fn minimum_coverage_command_bytes(max_receipt_payload:usize)->Result<usize,C
 pub enum ArchiveAction{
  RootBackup(super::root_backup::RootBackupAction),
  BeginCoverage{expected_safety:Hash,provider:super::transfer::ProviderIdentity,required:InstantValue},
- StepCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity,evidence:super::index_pages::coverage::CoveragePageEvidence},
+ StepCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity,evidence:super::index::coverage::CoveragePageEvidence},
  CompleteCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity},
  CancelCoverage{expected_progress:Hash,provider:super::transfer::ProviderIdentity},
- PrepareCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,evidence:super::index_pages::coverage::CoveragePageEvidence},
+ PrepareCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,evidence:super::index::coverage::CoveragePageEvidence},
  StartCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,kind:CoverageExtensionKind,deadline:InstantValue},
  AdmitCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,kind:CoverageExtensionKind,start:PersistedLogId,claim:Hash},
  ObserveCoverageExtension{expected_progress:Hash,provider:super::transfer::ProviderIdentity,kind:CoverageExtensionKind,claim:Hash,observation:ExtensionObservation,evidence:RecoveryVerifiedEvidence},
@@ -83,8 +83,8 @@ impl ArchiveAction{
    tag@11..=17=>Self::RootBackup(super::root_backup::RootBackupAction::read(tag,&mut r)?),
    27=>Self::RootBackup(super::root_backup::RootBackupAction::read(27,&mut r)?),
    18=>Self::BeginCoverage{expected_safety:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,required:InstantValue::read(&mut r)?},
-   19=>Self::StepCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},
-   22=>Self::PrepareCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},
+   19=>Self::StepCoverage{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index::coverage::CoveragePageEvidence::read(&mut r,limits)?},
+   22=>Self::PrepareCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,evidence:super::index::coverage::CoveragePageEvidence::read(&mut r,limits)?},
    23=>Self::StartCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,deadline:InstantValue::read(&mut r)?},
    24=>Self::AdmitCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,start:PersistedLogId::read_payload(&mut r)?,claim:hash(&mut r)?},
    25=>Self::ObserveCoverageExtension{expected_progress:hash(&mut r)?,provider:super::transfer::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,claim:hash(&mut r)?,observation:ExtensionObservation::read(&mut r)?,evidence:RecoveryVerifiedEvidence::read(&mut r,limits.max_object_bytes)?},
@@ -145,7 +145,7 @@ pub enum ArchiveControlOutcome{Updated{state_sha256:Hash},Retired{root_commitmen
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::{TypedCommand,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt_archive_model::retention::ArchiveGenesis,immutable_root_ref::ObjectProvider};
+ use crate::{command_model::{TypedCommand,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt::archive::retention::ArchiveGenesis,immutable_root_ref::ObjectProvider};
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  #[test]fn recovery_has_distinct_canonical_action_and_exact_prior_barrier(){
   let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};

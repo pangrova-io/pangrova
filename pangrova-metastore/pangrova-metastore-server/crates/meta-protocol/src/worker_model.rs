@@ -310,7 +310,7 @@ impl WorkerAdmissionAuthority {
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerCommand {
     pub authority: WorkerAdmissionAuthority,
-    pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
+    pub archive_evidence:Option<crate::receipt::archive::retention::ArchiveAdmissionEvidence>,
     pub route: MetaScopeRoute,
     pub intent: WorkerIntent,
     pub intent_sha256: [u8;32],
@@ -674,7 +674,7 @@ impl WorkerCommand {
         let intent=self.intent.canonical_bytes()?;
         p.extend(u32::try_from(intent.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(intent);
         p.extend(self.intent_sha256);self.observed_at.append(&mut p);self.authority.append(&mut p)?;
-        crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
+        crate::receipt::archive::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
         if p.len()>max{return Err(CodecError::Bounds)}Ok(p)
     }
     pub fn decode_payload(bytes:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{
@@ -683,7 +683,7 @@ impl WorkerCommand {
         let route=MetaScopeRoute::read(&mut r)?;let n=r.u32()? as usize;
         let intent=WorkerIntent::decode_canonical(r.take(n)?)?;
         let intent_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
-        let observed_at=InstantValue::read(&mut r)?;let authority=WorkerAdmissionAuthority::read(&mut r)?;let archive_evidence=crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;r.finish()?;
+        let observed_at=InstantValue::read(&mut r)?;let authority=WorkerAdmissionAuthority::read(&mut r)?;let archive_evidence=crate::receipt::archive::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;r.finish()?;
         let v=Self{authority,route,intent,intent_sha256,observed_at,activation_version,archive_evidence};v.validate()?;Ok(v)
     }
 }
@@ -779,7 +779,7 @@ mod tests {
  }
 
  #[test] fn new_worker_scope_provision_rejects_unserviceable_complete_receipt_policy(){
-   use crate::{root_scope_model::{RootScopeSpec,RootScopeIntent,RegistryProvisionPolicy},immutable_root_ref::ObjectProvider,receipt_archive_model::transfer::ArchiveNamespace,coordinator_model::CoordinatorRegistryBudget};
+   use crate::{root_scope_model::{RootScopeSpec,RootScopeIntent,RegistryProvisionPolicy},immutable_root_ref::ObjectProvider,receipt::archive::transfer::ArchiveNamespace,coordinator_model::CoordinatorRegistryBudget};
    let min=ReceiptBudget{max_roster_anchors:1,max_receipt_payload:MAX_WORKER_MEMBER_RECEIPT_PAYLOAD as u32,
       max_count:1,max_bytes:MAX_WORKER_MEMBER_RECEIPT_STORAGE,used_count:0,used_bytes:0,reserved_count:0,reserved_bytes:0};
    let mut spec=RootScopeSpec{policy:RegistryProvisionPolicy::Worker{budget:worker_budget(None,None),watch_events:8},
@@ -1074,7 +1074,7 @@ mod tests {
    for (n,action) in actions.into_iter().enumerate(){
      let c=command(1,2+n as u8,11,action);let typed=TypedCommand::Worker(c);
      let bytes=typed.encode_payload(32768).unwrap();
-     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL|crate::root_directory_model::FEATURE_ROOT_DIRECTORY,1,32768).unwrap(),typed);
+     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY|crate::receipt::archive::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL|crate::root_directory_model::FEATURE_ROOT_DIRECTORY,1,32768).unwrap(),typed);
    }
    let mut stale=m.fence.clone();stale.token+=1;
    let drain=command(1,5,11,WorkerAction::BeginDrain{expected:stale});

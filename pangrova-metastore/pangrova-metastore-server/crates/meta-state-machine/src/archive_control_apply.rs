@@ -3,14 +3,14 @@
 //! authenticated original role ingress must be wired before serving.
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
-use meta_protocol::{storage_model::PersistedLogId,command_model::TypedResponse,receipt_archive_model::{ArchiveRoot,control::{ArchiveControlCommand,ArchiveAction,ArchiveControlOutcome,ArchiveControlRejection},retention::{ArchiveRetentionPolicy,advance_verified_watermark,advance_terminal_watermark,MAX_TERMINAL_HOT_RECEIPTS,MAX_TERMINAL_HOT_BYTES},transfer::ArchiveTransferState,safety::{ArchiveSafetyBarrier,VerifiedRetentionBarrier,ArchiveRecoveryBarrierIdentity}},state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt},snapshot_model::SnapshotLimits};
+use meta_protocol::{storage_model::PersistedLogId,command_model::TypedResponse,receipt::archive::{ArchiveRoot,control::{ArchiveControlCommand,ArchiveAction,ArchiveControlOutcome,ArchiveControlRejection},retention::{ArchiveRetentionPolicy,advance_verified_watermark,advance_terminal_watermark,MAX_TERMINAL_HOT_RECEIPTS,MAX_TERMINAL_HOT_BYTES},transfer::ArchiveTransferState,safety::{ArchiveSafetyBarrier,VerifiedRetentionBarrier,ArchiveRecoveryBarrierIdentity}},state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt},snapshot_model::SnapshotLimits};
 use meta_common::digest::sha256 as sha;
 use sha2::{Digest,Sha256};
 use super::archive_apply::{VerifiedRetirement,StagedRetirement,RetirementRejection,stage_terminal_retirement};
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
  #[allow(clippy::too_many_arguments)]
-pub fn require_current_archive_maintenance(view:&ReadView<'_>,generation:u64,target:&meta_protocol::command_model::MetaScopeRoute,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,anchor:&AnchorState,previous:PersistedLogId,clock:meta_protocol::command_model::InstantValue,limits:SnapshotLimits,pre:&mut super::AdminPreimages)->io::Result<Option<(meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole,[u8;32],meta_protocol::snapshot_admin_role::RootAdminFacts)>>{
+pub fn require_current_archive_maintenance(view:&ReadView<'_>,generation:u64,target:&meta_protocol::command_model::MetaScopeRoute,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,anchor:&AnchorState,previous:PersistedLogId,clock:meta_protocol::command_model::InstantValue,limits:SnapshotLimits,pre:&mut super::AdminPreimages)->io::Result<Option<(meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole,[u8;32],meta_protocol::snapshot_admin_role::RootAdminFacts)>>{
  use meta_protocol::{root_directory_model::{self,ROOT_DIRECTORY_SCOPE,ScopeRoute},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified}};
  let key=state_model::route_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;let(rev,root,_)=state_model::decode_route(&raw).map_err(ioerr)?;prior(rev,previous.index)?;
  let ck=state_model::clock_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;let cr=need(view,Family::State,&ck)?;let(rev,floor)=state_model::decode_clock(&cr).map_err(ioerr)?;prior(rev,previous.index)?;if clock<floor{return Ok(None)}
@@ -23,8 +23,8 @@ pub fn require_current_archive_maintenance(view:&ReadView<'_>,generation:u64,tar
 }
 /// Original exact current BackupProvider enrollment/process. The writer and
 /// read-only provider preview/reconcile share this selected authority check.
-pub(crate) fn read_current_archive_provider(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,certificate:[u8;32],enrollment_revision:u64,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt_archive_model::transfer::ProviderIdentity>>{
- use meta_protocol::{root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},receipt_archive_model::transfer::ProviderIdentity};
+pub(crate) fn read_current_archive_provider(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,certificate:[u8;32],enrollment_revision:u64,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt::archive::transfer::ProviderIdentity>>{
+ use meta_protocol::{root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},receipt::archive::transfer::ProviderIdentity};
  let provider_key=root_directory_model::actor_enrollment_key(generation,certificate).map_err(ioerr)?;
  let Some(provider_raw)=view.read(Family::State,&provider_key).map_err(ioerr)?else{return Ok(None)};
  let(pr,enrollment)=RootActorEnrollment::decode(&provider_raw).map_err(ioerr)?;prior(pr,previous.index)?;
@@ -39,13 +39,13 @@ pub(crate) fn read_current_archive_provider(view:&ReadView<'_>,generation:u64,pr
  let selected=ProviderIdentity{certificate_sha256:certificate,enrollment_revision:pr,enrollment_sha256:sha(&provider_raw),process_sha256:sha(&raw)};
  if route.scope_id!=ROOT_DIRECTORY_SCOPE{pre.add(root_route_key,Some(root_route_raw))?;}pre.add(provider_key,Some(provider_raw))?;pre.add(pk,Some(raw))?;Ok(Some(selected))
 }
-fn require_current_archive_provider(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,pre:&mut super::AdminPreimages)->io::Result<bool>{
+fn require_current_archive_provider(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,pre:&mut super::AdminPreimages)->io::Result<bool>{
  Ok(read_current_archive_provider(view,generation,previous,route,provider.certificate_sha256,provider.enrollment_revision,pre)?.as_ref()==Some(provider))
 }
 /// Verify actual permanent actor rows at the original START/admission cut.
 /// Historical revocation after that cut preserves custody, never new I/O.
-pub fn require_original_provider_slot_custody(view:&ReadView<'_>,g:u64,boundary:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,slot:&meta_protocol::receipt_archive_model::transfer::TransferSlot,pre:&mut super::AdminPreimages)->io::Result<()>{
- use meta_protocol::{root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},receipt_archive_model::transfer::ProviderDispatch,original_transfer_cuts::require_historical_actor};
+pub fn require_original_provider_slot_custody(view:&ReadView<'_>,g:u64,boundary:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,slot:&meta_protocol::receipt::archive::transfer::TransferSlot,pre:&mut super::AdminPreimages)->io::Result<()>{
+ use meta_protocol::{root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},receipt::archive::transfer::ProviderDispatch,original_transfer_cuts::require_historical_actor};
  let load=|certificate:[u8;32],pre:&mut super::AdminPreimages|->io::Result<_>{
   let key=root_directory_model::actor_enrollment_key(g,certificate).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;let(rev,actor)=RootActorEnrollment::decode(&raw).map_err(ioerr)?;
   let process=RootActorProcess::for_actor(&actor).map_err(ioerr)?;let pk=process.key(g).map_err(ioerr)?;let pr=need(view,Family::State,&pk)?;let(prev,actual)=RootActorProcess::decode(&pr).map_err(ioerr)?;
@@ -66,26 +66,26 @@ pub fn require_original_provider_slot_custody(view:&ReadView<'_>,g:u64,boundary:
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum CoverageExtensionPurpose{PreviewStarted,ReconcileAdmitted}
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct SelectedCoverageExtension{
- pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,pub progress_sha256:[u8;32],pub kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,
- pub original:meta_protocol::immutable_root_ref::ImmutableObjectRef,pub before:meta_protocol::receipt_archive_model::safety::FixedRetentionEvidence,pub prior_retained_through:meta_protocol::command_model::InstantValue,pub required_through:meta_protocol::command_model::InstantValue,
- pub start:PersistedLogId,pub original_deadline:meta_protocol::command_model::InstantValue,pub claim:[u8;32],pub admitted:Option<PersistedLogId>,pub admitted_preimage_sha256:Option<[u8;32]>,pub original_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub original_provider:meta_protocol::receipt_archive_model::transfer::ProviderIdentity,pub current_provider:meta_protocol::receipt_archive_model::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+ pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt::archive::ArchiveLimits,pub progress_sha256:[u8;32],pub kind:meta_protocol::receipt::archive::index::coverage::extension::CoverageExtensionKind,
+ pub original:meta_protocol::immutable_root_ref::ImmutableObjectRef,pub before:meta_protocol::receipt::archive::safety::FixedRetentionEvidence,pub prior_retained_through:meta_protocol::command_model::InstantValue,pub required_through:meta_protocol::command_model::InstantValue,
+ pub start:PersistedLogId,pub original_deadline:meta_protocol::command_model::InstantValue,pub claim:[u8;32],pub admitted:Option<PersistedLogId>,pub admitted_preimage_sha256:Option<[u8;32]>,pub original_actor:meta_protocol::receipt::archive::transfer::ArchiveAuthority,pub original_provider:meta_protocol::receipt::archive::transfer::ProviderIdentity,pub current_provider:meta_protocol::receipt::archive::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt::archive::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
 }
 #[derive(Clone,Debug)]pub struct SelectedCoverageRead{
- pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub selected_applied:PersistedLogId,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,
- pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:meta_protocol::receipt_archive_model::index_pages::coverage::CoverageProgress,
- pub progress_sha256:[u8;32],pub current_provider:meta_protocol::receipt_archive_model::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+ pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub selected_applied:PersistedLogId,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt::archive::ArchiveLimits,
+ pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:meta_protocol::receipt::archive::index::coverage::CoverageProgress,
+ pub progress_sha256:[u8;32],pub current_provider:meta_protocol::receipt::archive::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt::archive::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
 }
 /// Selected bounded maintenance data, from the same actual route, clock,
 /// original root role/anchor and enrolled provider used by every extension
 /// and streamed current witness. No new authorization or write owner.
 #[derive(Clone,Debug)]pub struct SelectedCoverageMaintenance{
  pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub selected_applied:PersistedLogId,pub root_commitment:[u8;32],
- pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,pub safety_sha256:[u8;32],pub min_archive_protection_millis:u64,
- pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:Option<meta_protocol::receipt_archive_model::index_pages::coverage::CoverageProgress>,
- pub current_provider:meta_protocol::receipt_archive_model::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+ pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt::archive::ArchiveLimits,pub safety_sha256:[u8;32],pub min_archive_protection_millis:u64,
+ pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:Option<meta_protocol::receipt::archive::index::coverage::CoverageProgress>,
+ pub current_provider:meta_protocol::receipt::archive::transfer::ProviderIdentity,pub current_actor:meta_protocol::receipt::archive::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
 }
 #[allow(clippy::too_many_arguments)]
-pub fn select_coverage_maintenance(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageMaintenance>>{
+pub fn select_coverage_maintenance(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageMaintenance>>{
  use meta_protocol::{root_directory_model::ROOT_DIRECTORY_SCOPE,snapshot_admin_role::{INSTALL,RETENTION}};
  let key=state_model::route_key(g,&route.scope_id).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;let(rev,actual,a)=state_model::decode_route(&raw).map_err(ioerr)?;prior(rev,previous.index)?;if actual!=*route||a!=activation||now.nano%1000!=0||deadline.nano%1000!=0||deadline<=now{return Ok(None)}
  let ck=state_model::clock_key(g,&route.scope_id).map_err(ioerr)?;let(cr,clock)=state_model::decode_clock(&need(view,Family::State,&ck)?).map_err(ioerr)?;prior(cr,previous.index)?;if now<clock{return Ok(None)}
@@ -99,7 +99,7 @@ pub fn select_coverage_maintenance(view:&ReadView<'_>,g:u64,previous:PersistedLo
   if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(previous)){return Ok(None)}
  }
  if root.require_original_transfer(&transfer,archive_limits).is_err(){return Ok(None)}
- if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(&route.scope_id)&&(root.count!=0||safety.coverage.progress.is_some()||safety.coverage.completed.is_some()){return Err(err("nonterminal scope cannot own original coverage cursor"))}
+ if !meta_protocol::receipt::archive::safety::terminal_archive_scope(&route.scope_id)&&(root.count!=0||safety.coverage.progress.is_some()||safety.coverage.completed.is_some()){return Err(err("nonterminal scope cannot own original coverage cursor"))}
  if let Some(progress)=&safety.coverage.progress{if progress.identity.route!=*route||progress.identity.policy!=sha(&pr)||progress.require_selected(&root,&transfer,previous,archive_limits).is_err(){return Ok(None)}}
  if actor.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Ok(None)}
  let ak=state_model::authoritative_anchor_key(g,&actor.actor.execution_id).map_err(ioerr)?;let(ar,anchor)=AnchorState::decode(&need(view,Family::State,&ak)?).map_err(ioerr)?;prior(ar,previous.index)?;
@@ -109,7 +109,7 @@ pub fn select_coverage_maintenance(view:&ReadView<'_>,g:u64,previous:PersistedLo
  Ok(Some(SelectedCoverageMaintenance{route:route.clone(),activation_version:activation,selected_applied:previous,root_commitment:root.commitment(archive_limits).map_err(ioerr)?,policy_sha256:sha(&pr),archive_limits,safety_sha256:sha(&safety_raw),min_archive_protection_millis:policy.min_archive_protection_millis,root,transfer,progress:safety.coverage.progress,current_provider:provider.clone(),current_actor:actor.clone(),expires_at:expires}))
 }
 #[allow(clippy::too_many_arguments)]
-fn select_current_coverage_context(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,require_original:bool,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
+fn select_current_coverage_context(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,require_original:bool,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
  let Some(selected)=select_coverage_maintenance(view,g,previous,route,activation,actor,provider,now,deadline,limits)?else{return Ok(None)};
  let Some(progress)=selected.progress else{return Ok(None)};
  if progress.commitment().map_err(ioerr)?!=expected_progress{return Ok(None)}
@@ -122,7 +122,7 @@ fn select_current_coverage_context(view:&ReadView<'_>,g:u64,previous:PersistedLo
 /// exact pending path with CoverageProgress::require_next_original_read_source
 /// before any physical I/O, and reselects same current authority afterwards.
 #[allow(clippy::too_many_arguments)]
-pub fn select_coverage_current_read(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,requested_retention:Option<meta_protocol::command_model::InstantValue>,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
+pub fn select_coverage_current_read(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,requested_retention:Option<meta_protocol::command_model::InstantValue>,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
  let Some(selected)=select_current_coverage_context(view,g,previous,route,activation,actor,provider,expected_progress,now,deadline,true,limits)?else{return Ok(None)};
  if requested_retention.is_some_and(|v|v<=now||v>selected.progress.identity.required){return Ok(None)}Ok(Some(selected))
 }
@@ -130,8 +130,8 @@ pub fn select_coverage_current_read(view:&ReadView<'_>,g:u64,previous:PersistedL
 /// Preview never authorizes physical PUT: only the first known actual
 /// ProviderAdmit CAS response can. Reconcile is strictly read-only.
 #[allow(clippy::too_many_arguments)]
-pub fn select_coverage_extension(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,purpose:CoverageExtensionPurpose,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
- use meta_protocol::receipt_archive_model::index_pages::coverage::extension::ExtensionPhase;
+pub fn select_coverage_extension(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,kind:meta_protocol::receipt::archive::index::coverage::extension::CoverageExtensionKind,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,purpose:CoverageExtensionPurpose,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
+ use meta_protocol::receipt::archive::index::coverage::extension::ExtensionPhase;
  let Some(selected)=select_current_coverage_context(view,g,previous,route,activation,actor,provider,expected_progress,now,deadline,false,limits)?else{return Ok(None)};
  let progress=&selected.progress;let expires=selected.expires_at;let Some(ext)=&progress.extension else{return Ok(None)};let slot=ext.slot(kind);
  let(start,original_deadline,claim,admitted,admitted_preimage_sha256,original_provider)=match (&slot.phase,purpose){
@@ -145,7 +145,7 @@ pub fn select_coverage_extension(view:&ReadView<'_>,g:u64,previous:PersistedLogI
 /// permission to perform the provider extension. Exact returned committed
 /// safety envelope, original claim and full admitted identity are checked.
 #[allow(clippy::too_many_arguments)]
-pub fn select_coverage_extension_after_admit(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::transfer::ProviderIdentity,kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,expected_safety_sha256:[u8;32],expected_admitted:PersistedLogId,original_claim:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
+pub fn select_coverage_extension_after_admit(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority,provider:&meta_protocol::receipt::archive::transfer::ProviderIdentity,kind:meta_protocol::receipt::archive::index::coverage::extension::CoverageExtensionKind,expected_safety_sha256:[u8;32],expected_admitted:PersistedLogId,original_claim:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
  let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(ioerr)?;let raw=need(view,Family::State,&sk)?;if sha(&raw)!=expected_safety_sha256{return Ok(None)}
  let(rev,safety)=ArchiveSafetyBarrier::decode(&raw,8*1024*1024).map_err(ioerr)?;if rev!=expected_admitted.index||!expected_admitted.at_or_before(previous){return Ok(None)}
  let Some(progress)=safety.coverage.progress else{return Ok(None)};let expected=progress.commitment().map_err(ioerr)?;
@@ -201,7 +201,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
  // watermark or expired/rebound owner. It still requires same selected root,
  // scope, frozen sequence and exact original authenticated starter.
  let coverage_action=matches!(&action,ArchiveAction::BeginCoverage{..}|ArchiveAction::StepCoverage{..}|ArchiveAction::CompleteCoverage{..}|ArchiveAction::CancelCoverage{..}|ArchiveAction::PrepareCoverageExtension{..}|ArchiveAction::StartCoverageExtension{..}|ArchiveAction::AdmitCoverageExtension{..}|ArchiveAction::ObserveCoverageExtension{..});
- let original_ack=matches!(&action,ArchiveAction::Acknowledge{..}|ArchiveAction::RootBackup(meta_protocol::receipt_archive_model::root_backup::RootBackupAction::Acknowledge{..}));
+ let original_ack=matches!(&action,ArchiveAction::Acknowledge{..}|ArchiveAction::RootBackup(meta_protocol::receipt::archive::root_backup::RootBackupAction::Acknowledge{..}));
  if !original_ack&&command.expected_policy_sha256!=sha(&policy_raw){return Ok(deny(revision,sequence,StalePolicy))}
  if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE&&!matches!(&action,ArchiveAction::RootBackup(_)){
   let raw=need(view,Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY)?;
@@ -236,14 +236,14 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
     &transfer_key,&clock_key,anchor_raw.as_ref().map(|r|(&anchor_key,r)),batch,snapshot_limits,limits.max_object_bytes);
  }
  if coverage_action{
-  use meta_protocol::receipt_archive_model::index_pages::coverage::{CoverageIdentity,CoverageProgress};
+  use meta_protocol::receipt::archive::index::coverage::{CoverageIdentity,CoverageProgress};
   let provider=match &action{ArchiveAction::BeginCoverage{provider,..}|ArchiveAction::StepCoverage{provider,..}|ArchiveAction::CompleteCoverage{provider,..}|ArchiveAction::CancelCoverage{provider,..}|ArchiveAction::PrepareCoverageExtension{provider,..}|ArchiveAction::StartCoverageExtension{provider,..}|ArchiveAction::AdmitCoverageExtension{provider,..}|ArchiveAction::ObserveCoverageExtension{provider,..}=>provider,_=>unreachable!()};
   if !require_current_archive_provider(view,generation,previous_id,&route,provider,&mut admin_preimages)?{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
   let mut next=safety.clone();
   match &action{
    ArchiveAction::CancelCoverage{expected_progress,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};if p.commitment().map_err(ioerr)?!=*expected_progress||p.identity.route!=route||!p.can_cancel_at(clock){return Ok(deny(revision,sequence,UnknownHeld))}if next.coverage.cancel_progress(*expected_progress,applied,clock).is_err(){return Ok(deny(revision,sequence,UnknownHeld))}}
    ArchiveAction::BeginCoverage{expected_safety,required,..}=>{
-    if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope){return Ok(deny(revision,sequence,InvalidProof))}
+    if !meta_protocol::receipt::archive::safety::terminal_archive_scope(scope){return Ok(deny(revision,sequence,InvalidProof))}
     if *expected_safety!=sha(&safety_raw)||*required<policy.required_archive_horizon(clock).map_err(ioerr)?||safety.coverage.progress.is_some(){return Ok(deny(revision,sequence,InvalidProof))}
     let identity=match CoverageIdentity::new(route.clone(),&root,&transfer,sha(&policy_raw),applied,clock,*required,actor.clone(),provider.clone(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
     next.coverage.progress=match CoverageProgress::begin(identity,&root,&transfer,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};
@@ -282,7 +282,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
  // terminal receipt roster, which has no external hold/drain/UNKNOWN owner.
  // This background command never scans other scopes or truncates a roster.
  if let Some(backup)=match &action{ArchiveAction::IssueSafetyBarrier{backup}|ArchiveAction::RebindRecoveryBarrier{backup,..}=>Some(backup),_=>None}{
-  if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||budget.used_count>MAX_TERMINAL_HOT_RECEIPTS||budget.used_bytes>MAX_TERMINAL_HOT_BYTES{return Ok(deny(revision,sequence,RetentionNotSafe))}
+  if !meta_protocol::receipt::archive::safety::terminal_archive_scope(scope)||budget.used_count>MAX_TERMINAL_HOT_RECEIPTS||budget.used_bytes>MAX_TERMINAL_HOT_BYTES{return Ok(deny(revision,sequence,RetentionNotSafe))}
   let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(ioerr)?;
   let Some(floor_raw)=view.read(Family::State,&floor_key).map_err(ioerr)?else{return Ok(deny(revision,sequence,RetentionNotSafe))};
   let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(ioerr)?;floor.require_applied(previous_id).map_err(ioerr)?;
@@ -306,7 +306,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
     let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
     let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
     let original=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
-    if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||!meta_protocol::receipt_archive_model::safety::within_terminal_watermark(&original,policy.safe_through_revision,policy.safe_before).map_err(ioerr)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
+    if meta_protocol::receipt::archive::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt::archive::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||!meta_protocol::receipt::archive::safety::within_terminal_watermark(&original,policy.safe_through_revision,policy.safe_before).map_err(ioerr)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
     let a=anchor.as_ref().ok_or_else(||err("archive recovery missing current anchor"))?;
     let selected_transfer=if active.actor==actor{transfer.clone()}else{
      if require_current_archive_maintenance(view,generation,&route,&active.actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?.is_none(){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
@@ -314,7 +314,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
     };
     let next=match selected_transfer.rebind_recovery(&actor,&old.actor,a,clock,stored_clock,*s,&root,&raw,until,receipt.as_ref(),index.as_ref(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
     let next=if root.min_retained_through.is_some_and(|old|old<until){
-     if captured.mode!=meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody||floor.advanced_from.is_none()||floor.retained_through<until{return Ok(deny(revision,sequence,RetentionNotSafe))}
+     if captured.mode!=meta_protocol::receipt::archive::captured_roster::CapturedArchiveMode::KnownReceiptCustody||floor.advanced_from.is_none()||floor.retained_through<until{return Ok(deny(revision,sequence,RetentionNotSafe))}
      let (next,renewed)=match next.rebind_retention_root(*s,&root,floor.retained_through,limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};renewed_active_root=Some(renewed);next
     }else{next};
     let raw_next=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
@@ -328,7 +328,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
    ||until<policy.required_archive_horizon(clock).map_err(ioerr)?
    ||backup.require(&route.cluster_incarnation,&route.group_id,backup_id.index,until,clock).is_err()
    ||renewed_active_root.as_ref().unwrap_or(&root).min_retained_through.is_some_and(|m|m<until){return Ok(deny(revision,sequence,RetentionNotSafe))}
-  let mut accumulator=meta_protocol::receipt_archive_model::safety::TerminalHotRoster::new(scope,previous_id,budget).map_err(ioerr)?;
+  let mut accumulator=meta_protocol::receipt::archive::safety::TerminalHotRoster::new(scope,previous_id,budget).map_err(ioerr)?;
   let(start,end)=state_model::receipt_range(generation,scope).map_err(ioerr)?;
   let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&start),Some(&end)).map_err(ioerr)?;
   loop{if let Some(check)=check{check()?;}let page=cursor.next_page(apply_limits.scan_records,apply_limits.scan_bytes).map_err(ioerr)?;
@@ -368,8 +368,8 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
   ArchiveAction::Begin{operation_id,target}=>{
    if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))}
    let key=state_model::receipt_key(generation,scope,&operation_id).map_err(ioerr)?;let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
-   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&r).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
-   if !meta_protocol::receipt_archive_model::safety::within_terminal_watermark(&r,policy.safe_through_revision,policy.safe_before).map_err(ioerr)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
+   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if meta_protocol::receipt::archive::safety::classify_terminal_receipt(scope,&r).map_err(ioerr)?!=meta_protocol::receipt::archive::safety::TerminalReceiptClass::EligibleTerminal{return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
+   if !meta_protocol::receipt::archive::safety::within_terminal_watermark(&r,policy.safe_through_revision,policy.safe_before).map_err(ioerr)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
    let n=transfer.begin(&route,actor,anchor.as_ref().ok_or_else(||err("archive begin missing selected anchor"))?,clock,&root,&raw,target,applied,limits);hot=Some((key,raw));n
   }
   ArchiveAction::ClaimRecovery{sequence:s} if exact_active(s)=>transfer.claim_recovery(actor,anchor.as_ref().ok_or_else(||err("archive recovery missing selected anchor"))?,clock,limits.max_object_bytes),
@@ -382,7 +382,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
   ArchiveAction::ProviderAdmit{sequence:s,kind,start_log,provider,claim_id} if exact_active(s)=>{
    let Some((role,_))=admin.as_ref()else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
    let Some(own)=transfer.active.receipt()else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
-   let slot=match kind{meta_protocol::receipt_archive_model::transfer::SlotKind::Receipt=>Some(&own.receipt),meta_protocol::receipt_archive_model::transfer::SlotKind::Index=>own.index.as_ref()};
+   let slot=match kind{meta_protocol::receipt::archive::transfer::SlotKind::Receipt=>Some(&own.receipt),meta_protocol::receipt::archive::transfer::SlotKind::Index=>own.index.as_ref()};
    let Some(slot)=slot else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
    let horizon=verified.ok_or_else(||err("archive admission missing current safety barrier"))?.required_archive_through;
    let Some(started_deadline)=slot.started_deadline else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
@@ -391,7 +391,7 @@ fn stage_archive_control_checked(view:&ReadView<'_>,generation:u64,previous_id:O
   },
   ArchiveAction::Acknowledge{sequence:s,kind,claim,original} if exact_active(s)=>{
    let active=transfer.active.receipt().ok_or_else(||err("archive ACK missing selected transfer"))?;
-   let slot=match kind{meta_protocol::receipt_archive_model::transfer::SlotKind::Receipt=>Some(&active.receipt),meta_protocol::receipt_archive_model::transfer::SlotKind::Index=>active.index.as_ref()};
+   let slot=match kind{meta_protocol::receipt::archive::transfer::SlotKind::Receipt=>Some(&active.receipt),meta_protocol::receipt::archive::transfer::SlotKind::Index=>active.index.as_ref()};
    let Some(slot)=slot else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
    require_original_provider_slot_custody(view,generation,previous_id,&route,slot,&mut admin_preimages)?;
    transfer.acknowledge(&actor,kind,&claim,original,applied,limits.max_object_bytes)

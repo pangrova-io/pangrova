@@ -3,7 +3,7 @@
 //! commit or root mirror. A cross-group root lookup is deliberately rejected.
 use std::{io,collections::BTreeMap};
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
-use meta_protocol::{command_model::{MetaScopeRoute,TypedResponse,InstantValue},root_directory_model::{self,ROOT_DIRECTORY_SCOPE},snapshot_install_grant,snapshot_admin_role::{self,RootAdminFacts,SnapshotArchiveAdminRole,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,RoleAction,AdminOutcome,Change},state_model::{self,AnchorState},storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},receipt_archive_model::transfer::ArchiveActor};
+use meta_protocol::{command_model::{MetaScopeRoute,TypedResponse,InstantValue},root_directory_model::{self,ROOT_DIRECTORY_SCOPE},snapshot_install_grant,snapshot_admin_role::{self,RootAdminFacts,SnapshotArchiveAdminRole,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,RoleAction,AdminOutcome,Change},state_model::{self,AnchorState},storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},receipt::archive::transfer::ArchiveActor};
 use meta_common::digest::sha256 as sha;
 use meta_protocol::scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse,ScopedArchiveAuthority};
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
@@ -95,8 +95,8 @@ fn anchor(view:&ReadView<'_>,generation:u64,route:&MetaScopeRoute,actor:&Archive
  pre.add(key,Some(raw))?;Ok(Some(a))
 }
 fn root_backup_idle_for_rotation(view:&ReadView<'_>,g:u64,pre:&mut AdminPreimages)->io::Result<bool>{
- let pk=state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;let pr=required(view,&pk)?;let(_,policy)=meta_protocol::receipt_archive_model::retention::ArchiveRetentionPolicy::decode(&pr).map_err(err)?;
- let tk=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;let tr=required(view,&tk)?;let(_,transfer)=meta_protocol::receipt_archive_model::transfer::ArchiveTransferState::decode(&tr,policy.max_object_bytes).map_err(err)?;
+ let pk=state_model::archive_retention_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;let pr=required(view,&pk)?;let(_,policy)=meta_protocol::receipt::archive::retention::ArchiveRetentionPolicy::decode(&pr).map_err(err)?;
+ let tk=state_model::archive_transfer_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;let tr=required(view,&tk)?;let(_,transfer)=meta_protocol::receipt::archive::transfer::ArchiveTransferState::decode(&tr,policy.max_object_bytes).map_err(err)?;
  let pending_key=meta_protocol::root_scope_model::scope_recovery_pending_key(g).map_err(err)?;let pending=observed(view,&pending_key)?;let idle=transfer.active.is_idle()&&pending.is_none();pre.add(pending_key,pending)?;pre.add(pk,Some(pr))?;pre.add(tk,Some(tr))?;Ok(idle)
 }
 pub(crate) fn stage_role(view:&ReadView<'_>,generation:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,c:&ScopedAdminRoleCommand,batch:&mut AtomicBatch,membership_limits:MembershipLimits)->io::Result<TypedResponse>{
@@ -242,7 +242,7 @@ pub fn require_qualified_recovery_admin(view:&ReadView<'_>,g:u64,route:&MetaScop
  let digest=v.record_sha256().map_err(err)?;let role=v.record.clone();compares.add(key,Some(raw))?;compares.add(floor_key,Some(floor_raw))?;Ok(Some((role,digest)))
 }
 
-struct ScopedSelected{qualification:meta_protocol::scope_recovery_release::ScopeRecoveryQualified,policy:meta_protocol::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:state_model::ReceiptBudget,policy_raw_sha256:[u8;32]}
+struct ScopedSelected{qualification:meta_protocol::scope_recovery_release::ScopeRecoveryQualified,policy:meta_protocol::receipt::archive::retention::ArchiveRetentionPolicy,budget:state_model::ReceiptBudget,policy_raw_sha256:[u8;32]}
 #[allow(clippy::too_many_arguments)]
 fn scoped_selected(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,facts:&RootAdminFacts,witness:&ScopedArchiveAuthority,credential:[u8;32],prior:PersistedLogId,pre:&mut AdminPreimages,compare_policy:bool,compare_marker:bool)->io::Result<Option<ScopedSelected>>{
  let Some(v)=read_scoped_records(view,g,route,prior,pre,compare_policy,compare_marker)?else{return Ok(None)};
@@ -263,7 +263,7 @@ pub struct ScopedArchiveSelection{
 /// voter membership, current administrator and live recovery floor.
 pub fn observe_scoped_archive_selection(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,credential:[u8;32],
  prior:PersistedLogId,now:InstantValue,membership:MembershipLimits)->io::Result<Option<ScopedArchiveSelection>>{
- if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(&route.scope_id){return Ok(None)}
+ if !meta_protocol::receipt::archive::safety::terminal_archive_scope(&route.scope_id){return Ok(None)}
  let mut pre=AdminPreimages::default();
  let Some(facts)=root_facts(view,g,route,credential,prior,membership,&mut pre)?else{return Ok(None)};
  if !root_clock(view,g,&facts,prior,now,&mut pre)?{return Ok(None)}
@@ -275,7 +275,7 @@ pub fn observe_scoped_archive_selection(view:&ReadView<'_>,g:u64,route:&MetaScop
 
 fn read_scoped_records(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,prior:PersistedLogId,pre:&mut AdminPreimages,
  compare_policy:bool,compare_marker:bool)->io::Result<Option<ScopedSelected>>{
- use meta_protocol::{root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},receipt_archive_model::retention::ArchiveRetentionPolicy};
+ use meta_protocol::{root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},receipt::archive::retention::ArchiveRetentionPolicy};
  if route.scope_id==ROOT_DIRECTORY_SCOPE{return Ok(None)}
  let Some(marker)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return Ok(None)};let m=RootGenesisCommitment::decode(&marker).map_err(err)?;if m.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(prior)){return Ok(None)}if compare_marker{pre.add_hard(ROOT_GENESIS_KEY.to_vec(),marker)?;}
  let qk=scope_recovery_qualified_key(g,&route.scope_id).map_err(err)?;let Some(qr)=observed(view,&qk)?else{return Ok(None)};let qualification=ScopeRecoveryQualified::decode(&qr).map_err(err)?;

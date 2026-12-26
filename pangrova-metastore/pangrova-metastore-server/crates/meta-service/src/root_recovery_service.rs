@@ -2,10 +2,10 @@
 //! a generic proposal API. Current root actor ReadIndex and the deterministic
 //! original scope/credential checks are both required before durable mutation.
 use std::sync::Arc;
-use meta_protocol::{root_scope_model::{RootScopeSpec,RootScopeReceipt,RegistryProvisionPolicy},coordinator_model::CoordinatorRegistryBudget,worker_model::WorkerRegistryBudget,state_model::ReceiptBudget,receipt_archive_model::transfer::ArchiveNamespace,immutable_root_ref::ObjectProvider};
+use meta_protocol::{root_scope_model::{RootScopeSpec,RootScopeReceipt,RegistryProvisionPolicy},coordinator_model::CoordinatorRegistryBudget,worker_model::WorkerRegistryBudget,state_model::ReceiptBudget,receipt::archive::transfer::ArchiveNamespace,immutable_root_ref::ObjectProvider};
 use tonic::{Request,Response,Status};
 use tokio::sync::Semaphore;
-use meta_protocol::{rpc as wire,command_model::{TypedResponse,AnchorReceipt},root_directory_model::RootActorRole,root_recovery_anchor::{RootRecoveryAnchorAction,RootRecoveryAnchorReceipt},root_actor_command::{RootActorReceipt,RootActorRejection},snapshot_admin_role::{RoleAction,GrantAction,AdminOutcome},state_model::{GroupPlacementIdentity,OperationReceipt},storage_model::PersistedLogId,receipt_archive_model::transfer::ArchiveActor};
+use meta_protocol::{rpc as wire,command_model::{TypedResponse,AnchorReceipt},root_directory_model::RootActorRole,root_recovery_anchor::{RootRecoveryAnchorAction,RootRecoveryAnchorReceipt},root_actor_command::{RootActorReceipt,RootActorRejection},snapshot_admin_role::{RoleAction,GrantAction,AdminOutcome},state_model::{GroupPlacementIdentity,OperationReceipt},storage_model::PersistedLogId,receipt::archive::transfer::ArchiveActor};
 use meta_raft::{node::{RunningGroup,RootRecoveryControlRequest,RootRecoveryControlAction,RootActorEnrollmentRequest,OriginalRootAdministrator},state_machine::{ReadFailure,RootControlOperationStatus,TrustedReadClock,read_deadline::ReadDeadline}};
 use super::{codec::{wire_log,invalid,required,route,time,wire_time,wire_route},transport::tls::certificate};
 mod snapshot_slot;

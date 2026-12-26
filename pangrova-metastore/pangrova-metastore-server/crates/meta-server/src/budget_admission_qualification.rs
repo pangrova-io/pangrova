@@ -27,7 +27,7 @@ use meta_protocol::{
     immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
     query_journal_command::{QueryJournalCommand, QueryJournalIntent},
     query_journal_provider::QueryJournalProviderPolicy,
-    receipt_archive_model::transfer::ArchiveNamespace,
+    receipt::archive::transfer::ArchiveNamespace,
     root_directory_model::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         EXECUTION_OWNER_SCOPE, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -180,7 +180,7 @@ impl TrustedReadClock for AdvancingClock {
 }
 
 fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes()
+    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
         .unwrap()
         .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
         .max(meta_protocol::state_model::max_state_value_bytes().unwrap())

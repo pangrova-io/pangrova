@@ -3,7 +3,7 @@
 use super::*;
 use crate::recovery_floor_guard::{self, Gate};
 use meta_protocol::{
-    receipt_archive_model::retention::{
+    receipt::archive::retention::{
         advance_terminal_watermark, latest_archive_upload_deadline,
     },
     scope_recovery_slots::RecoveryRoleSlots,

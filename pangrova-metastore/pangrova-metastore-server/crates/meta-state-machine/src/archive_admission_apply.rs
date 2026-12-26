@@ -2,7 +2,7 @@
 //! scope generation/root and original hot key; no provider I/O or fallback.
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView};
-use meta_protocol::{receipt_archive_model::{ArchiveRoot,ReceiptKind,retention::{ArchiveAdmissionEvidence,ArchiveRetentionPolicy,AdmissionDecision,resolve_admission}},state_model::{self,ReceiptBudget,decode_operation_receipt}};
+use meta_protocol::{receipt::archive::{ArchiveRoot,ReceiptKind,retention::{ArchiveAdmissionEvidence,ArchiveRetentionPolicy,AdmissionDecision,resolve_admission}},state_model::{self,ReceiptBudget,decode_operation_receipt}};
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return Err(err("archive selected record exceeds applied boundary"))}Ok(())}
@@ -25,7 +25,7 @@ pub fn decide_selected(view:&ReadView<'_>,generation:u64,previous:u64,identity:O
  let clock_key=state_model::clock_key(generation,scope).map_err(ioerr)?;let clock_raw=need(view,Family::State,&clock_key)?;
  let (clock_rev,clock)=state_model::decode_clock(&clock_raw).map_err(ioerr)?;prior(clock_rev,previous)?;
  if policy.scope_id!=scope||policy.safe_before>clock||policy.safe_through_revision>previous{return Err(err("archive policy scope/committed clock mismatch"))}
- if policy.safe_through_revision>0{meta_protocol::receipt_archive_model::retention::advance_terminal_watermark(&policy,previous,clock).map_err(ioerr)?;}
+ if policy.safe_through_revision>0{meta_protocol::receipt::archive::retention::advance_terminal_watermark(&policy,previous,clock).map_err(ioerr)?;}
  let limits=policy.limits(&budget).map_err(ioerr)?;
  let root_key=state_model::archive_root_key(generation,scope).map_err(ioerr)?;let root_raw=need(view,Family::State,&root_key)?;
  let(root_rev,root)=ArchiveRoot::decode(&root_raw,limits).map_err(ioerr)?;prior(root_rev,previous)?;
@@ -100,8 +100,8 @@ pub struct SelectedArchiveRead{
  pub generation:u64,
  pub applied:meta_protocol::storage_model::PersistedLogId,
  pub root:ArchiveRoot,
- pub transfer:meta_protocol::receipt_archive_model::transfer::ArchiveTransferState,
- pub limits:meta_protocol::receipt_archive_model::ArchiveLimits,
+ pub transfer:meta_protocol::receipt::archive::transfer::ArchiveTransferState,
+ pub limits:meta_protocol::receipt::archive::ArchiveLimits,
  pub hot_receipt:Option<Vec<u8>>,
  operation_id:Vec<u8>,
  exact_preimages:Vec<(Vec<u8>,Vec<u8>)>,
@@ -118,7 +118,7 @@ impl SelectedArchiveRead{
  }
 }
 pub fn select_current_archive_read(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,requested:&meta_protocol::command_model::MetaScopeRoute,operation:&[u8])->io::Result<Option<SelectedArchiveRead>>{
- use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE},scope_recovery_release::{self,ScopeRecoveryQualified},receipt_archive_model::transfer::ArchiveTransferState};
+ use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE},scope_recovery_release::{self,ScopeRecoveryQualified},receipt::archive::transfer::ArchiveTransferState};
  let scope=&requested.scope_id;let rev=applied.index;
  let route_key=state_model::route_key(g,scope).map_err(ioerr)?;
  let Some(route_raw)=view.read(Family::State,&route_key).map_err(ioerr)?else{return Ok(None)};
@@ -135,7 +135,7 @@ pub fn select_current_archive_read(view:&ReadView<'_>,g:u64,applied:meta_protoco
  let policy_key=state_model::archive_retention_key(g,scope).map_err(ioerr)?;let policy_raw=need(view,Family::State,&policy_key)?;let(pr,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(ioerr)?;prior(pr,rev)?;
  let (cr,clock)=state_model::decode_clock(&need(view,Family::State,&state_model::clock_key(g,scope).map_err(ioerr)?)?).map_err(ioerr)?;prior(cr,rev)?;
  if policy.scope_id!=*scope||policy.safe_before>clock||policy.safe_through_revision>rev{return Err(err("selected archive policy scope/clock mismatch"))}
- if policy.safe_through_revision>0{meta_protocol::receipt_archive_model::retention::advance_terminal_watermark(&policy,rev,clock).map_err(ioerr)?;}
+ if policy.safe_through_revision>0{meta_protocol::receipt::archive::retention::advance_terminal_watermark(&policy,rev,clock).map_err(ioerr)?;}
  let limits=policy.limits(&budget).map_err(ioerr)?;
  let root_key=state_model::archive_root_key(g,scope).map_err(ioerr)?;let root_raw=need(view,Family::State,&root_key)?;let(ar,root)=ArchiveRoot::decode(&root_raw,limits).map_err(ioerr)?;prior(ar,rev)?;
  let transfer_key=state_model::archive_transfer_key(g,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(tr,rev)?;transfer.require_applied(tr,applied).map_err(ioerr)?;transfer.require_current_route(&route).map_err(ioerr)?;

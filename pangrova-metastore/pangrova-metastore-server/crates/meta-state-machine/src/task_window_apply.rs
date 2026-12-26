@@ -6,7 +6,7 @@ use std::io;
 use meta_protocol::{
     command_model::TypedResponse,
     execution_owner_model::{self as owner_model, ExecutionOwnerBudget, ExecutionOwnerRejection},
-    receipt_archive_model::{retention::AdmissionDecision, ReceiptKind},
+    receipt::archive::{retention::AdmissionDecision, ReceiptKind},
     root_directory_model::EXECUTION_OWNER_SCOPE,
     snapshot_model::SnapshotLimits,
     state_model::{self, AnchorState, OperationReceipt, ReceiptBudget},

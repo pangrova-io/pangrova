@@ -3,7 +3,7 @@
 //! materialized only by an original current authenticated Administrator whose
 //! actual root and target directory facts are co-located in the selected group.
 //! Cross-group delegation requires a separately proven original protocol.
-use crate::{command_model::{MetaScopeRoute,InstantValue,opaque,framed,read_frame},receipt_archive_model::transfer::ArchiveActor,root_directory_model::{RootActorEnrollment,RootActorRole,ScopeRoute,RouteState,GroupDescriptor,ROOT_DIRECTORY_SCOPE},state_model::{generation_prefix,AnchorState,GroupPlacementIdentity},snapshot_install_grant::{SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT},storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
+use crate::{command_model::{MetaScopeRoute,InstantValue,opaque,framed,read_frame},receipt::archive::transfer::ArchiveActor,root_directory_model::{RootActorEnrollment,RootActorRole,ScopeRoute,RouteState,GroupDescriptor,ROOT_DIRECTORY_SCOPE},state_model::{generation_prefix,AnchorState,GroupPlacementIdentity},snapshot_install_grant::{SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT},storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
 use serde::{Serialize,Deserialize};
 use crate::scope_recovery_slots::{RecoveryAttemptIdentity,ScopedArchiveAuthority};
 use meta_common::digest::sha256 as digest;
@@ -52,7 +52,7 @@ impl SnapshotArchiveAdminRole{
   actor.require_current(anchor,now)
  }
  #[allow(clippy::too_many_arguments)]
- pub fn require_scoped_current(&self,facts:&RootAdminFacts,route:&MetaScopeRoute,actor:&ArchiveActor,anchor:&AnchorState,credential:[u8;32],cap:u8,prior:PersistedLogId,clock_floor:InstantValue,now:InstantValue,witness:&ScopedArchiveAuthority,q:&crate::scope_recovery_release::ScopeRecoveryQualified,policy:&crate::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget)->Result<(),CodecError>{
+ pub fn require_scoped_current(&self,facts:&RootAdminFacts,route:&MetaScopeRoute,actor:&ArchiveActor,anchor:&AnchorState,credential:[u8;32],cap:u8,prior:PersistedLogId,clock_floor:InstantValue,now:InstantValue,witness:&ScopedArchiveAuthority,q:&crate::scope_recovery_release::ScopeRecoveryQualified,policy:&crate::receipt::archive::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget)->Result<(),CodecError>{
   self.payload()?;facts.require_scoped(route,credential,prior,witness,q,policy,budget)?;if actor.execution_id!=crate::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(CodecError::Inconsistent)}self.require_role_fields(facts,route,actor,anchor,credential,cap,prior,clock_floor,now)
  }
 
@@ -80,7 +80,7 @@ impl RootAdminFacts{
    ||!self.actor.active||self.actor.role!=RootActorRole::Administrator||self.actor.cluster_incarnation!=route.cluster_incarnation||self.actor.root_authority_epoch!=self.root.authority_epoch
    ||self.actor.certificate_sha256!=credential||self.actor.allowed_scopes.binary_search_by(|s|s.as_slice().cmp(required_scope)).is_err(){return Err(CodecError::Inconsistent)}Ok(())
  }
- pub fn require_scoped(&self,route:&MetaScopeRoute,credential:[u8;32],prior:PersistedLogId,witness:&ScopedArchiveAuthority,q:&crate::scope_recovery_release::ScopeRecoveryQualified,policy:&crate::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget)->Result<(),CodecError>{if route.scope_id==ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}self.require_authority(route,credential,prior,ROOT_DIRECTORY_SCOPE)?;witness.require_current(q,&self.target,policy,budget,prior)}
+ pub fn require_scoped(&self,route:&MetaScopeRoute,credential:[u8;32],prior:PersistedLogId,witness:&ScopedArchiveAuthority,q:&crate::scope_recovery_release::ScopeRecoveryQualified,policy:&crate::receipt::archive::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget)->Result<(),CodecError>{if route.scope_id==ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}self.require_authority(route,credential,prior,ROOT_DIRECTORY_SCOPE)?;witness.require_current(q,&self.target,policy,budget,prior)}
 
 }
 #[derive(Clone,Debug,Eq,PartialEq)]

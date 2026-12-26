@@ -8,7 +8,7 @@ use meta_storage::{Family,ReadView};
 use meta_protocol::{
  command_model::{MetaScopeRoute,InstantValue},storage_model::PersistedLogId,state_model::{self,GroupPlacementIdentity,AnchorState,ReceiptBudget},
  immutable_root_ref::ImmutableObjectTarget,root_directory_model::{ROOT_DIRECTORY_SCOPE,RootActorRole},
- receipt_archive_model::{ArchiveRoot,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand},retention::ArchiveRetentionPolicy,safety::{ArchiveSafetyBarrier,TerminalReceiptClass,classify_terminal_receipt,terminal_archive_scope,within_terminal_watermark},
+ receipt::archive::{ArchiveRoot,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand},retention::ArchiveRetentionPolicy,safety::{ArchiveSafetyBarrier,TerminalReceiptClass,classify_terminal_receipt,terminal_archive_scope,within_terminal_watermark},
  transfer::{ArchiveTransferState,ArchiveAuthority,ProviderIdentity,ProviderDispatch,SlotPhase,SlotKind,TransferSlot}},
  snapshot_admin_role::RETENTION,snapshot_model::SnapshotLimits,
 };
@@ -154,7 +154,7 @@ pub(super) async fn read_current_receipt_authority(raft:&ActualRaft,local:GroupP
  Ok(cut.value)
 }
 
-use meta_protocol::{immutable_root_ref::ImmutableObjectRef,immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH,receipt_archive_model::index_pages::{OriginalReadWitness,OriginalReadUse,WitnessProofSource}};
+use meta_protocol::{immutable_root_ref::ImmutableObjectRef,immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH,receipt::archive::index::{OriginalReadWitness,OriginalReadUse,WitnessProofSource}};
 use super::root_backup_read::CapturedWitnessPreflight;
 #[derive(Clone,Debug)]
 pub struct ReceiptIndexPathClaim{

@@ -3,7 +3,7 @@
 //! it is never minted by snapshot receiver or a provider proof. The durable
 //! grant predates an allowed snapshot interval, avoiding a circular digest
 //! of a snapshot containing the grant itself.
-use crate::{command_model::{MetaScopeRoute,InstantValue,framed,read_frame,opaque},receipt_archive_model::transfer::ArchiveActor,state_model::{GroupPlacementIdentity,AnchorState,generation_prefix},storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
+use crate::{command_model::{MetaScopeRoute,InstantValue,framed,read_frame,opaque},receipt::archive::transfer::ArchiveActor,state_model::{GroupPlacementIdentity,AnchorState,generation_prefix},storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
 pub const FEATURE_SNAPSHOT_INSTALL_GRANT:u64=128;
 const MAX_PAYLOAD:usize=16*1024;
 pub const MAX_SCOPE_GRANT_SLOTS:usize=32;

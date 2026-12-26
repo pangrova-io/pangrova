@@ -2,7 +2,7 @@
 //! preview and read-only reconciliation; no broad provider authority.
 use crate::ActualRaft;
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},immutable_root_ref::ImmutableObjectRef,storage_model::{CodecError,PersistedLogId},
- receipt_archive_model::{transfer::ProviderIdentity,safety::FixedRetentionEvidence,transfer::ArchiveAuthority,index_pages::coverage::extension::{CoverageExtensionKind,ExtensionAdmission}}};
+ receipt::archive::{transfer::ProviderIdentity,safety::FixedRetentionEvidence,transfer::ArchiveAuthority,index::coverage::extension::{CoverageExtensionKind,ExtensionAdmission}}};
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageExtensionStartClaim{
  pub route:MetaScopeRoute,pub progress:[u8;32],pub kind:CoverageExtensionKind,pub original:ImmutableObjectRef,pub owner:ArchiveAuthority,
  pub started:PersistedLogId,pub absolute_deadline:InstantValue,pub before:FixedRetentionEvidence,pub required:InstantValue,
@@ -41,7 +41,7 @@ impl CoverageExtensionAuthorityClaim{
 
 use super::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},read::with_verified_view,root_control_read::load_root_actor};
 use meta_protocol::{root_directory_model::{self,ScopeRoute,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,snapshot_model::SnapshotLimits,
- receipt_archive_model::control::{ArchiveControlCommand,ArchiveAction}};
+ receipt::archive::control::{ArchiveControlCommand,ArchiveAction}};
 use meta_state_machine::{CoverageExtensionPurpose,SelectedCoverageExtension};
 use meta_storage::Family;
 use std::{io,sync::Arc};
@@ -123,12 +123,12 @@ pub(crate) async fn read_after_known_coverage_admit(raft:&ActualRaft,original:Co
 /// membership. A header is only spool admission, never provider I/O.
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageWitnessClaim{
  pub root_route:MetaScopeRoute,pub scope_route:MetaScopeRoute,pub progress:[u8;32],pub owner:ArchiveAuthority,pub original:ImmutableObjectRef,
- pub absolute_deadline:InstantValue,pub offset:u64,pub length:u64,pub usage:meta_protocol::receipt_archive_model::index_pages::OriginalReadUse,
+ pub absolute_deadline:InstantValue,pub offset:u64,pub length:u64,pub usage:meta_protocol::receipt::archive::index::OriginalReadUse,
  pub required_through:InstantValue,pub witness_length:u64,pub witness_sha256:[u8;32],
 }
 impl CoverageWitnessClaim{
  pub fn validate(&self)->Result<(),CodecError>{
-  use meta_protocol::receipt_archive_model::index_pages::OriginalReadUse;
+  use meta_protocol::receipt::archive::index::OriginalReadUse;
   self.root_route.validate()?;self.scope_route.validate()?;self.original.validate(8*1024*1024)?;
   self.absolute_deadline.validate()?;self.required_through.validate()?;
   if self.root_route.scope_id!=ROOT_DIRECTORY_SCOPE||self.root_route.cluster_incarnation!=self.scope_route.cluster_incarnation||self.root_route.group_id!=self.scope_route.group_id||
@@ -139,7 +139,7 @@ impl CoverageWitnessClaim{
  }
 }
 
-use meta_protocol::{immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},receipt_archive_model::index_pages::{OriginalReadWitness,WitnessProofSource},authenticated_index::DEPTH};
+use meta_protocol::{immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},receipt::archive::index::{OriginalReadWitness,WitnessProofSource},authenticated_index::DEPTH};
 use meta_state_machine::SelectedCoverageRead;
 use super::root_backup_read::{CapturedWitnessPreflight,BackupAuthorityObservation};
 struct CoverageWitnessCut{
@@ -193,9 +193,9 @@ pub(crate) async fn current_coverage_witness(raft:&ActualRaft,claim:CoverageWitn
 /// independently revalidate current state, progress and original owner.
 #[derive(Clone,Debug)]pub struct CoverageMaintenanceWork{
  pub root_route:MetaScopeRoute,pub route:MetaScopeRoute,pub activation:u64,pub applied:PersistedLogId,pub observed:InstantValue,pub expires:InstantValue,
- pub root:meta_protocol::receipt_archive_model::ArchiveRoot,pub transfer:meta_protocol::receipt_archive_model::transfer::ArchiveTransferState,
- pub limits:meta_protocol::receipt_archive_model::ArchiveLimits,pub root_sha256:[u8;32],pub policy_sha256:[u8;32],pub safety_sha256:[u8;32],
- pub owner:ArchiveAuthority,pub provider:ProviderIdentity,pub progress:Option<meta_protocol::receipt_archive_model::index_pages::coverage::CoverageProgress>,pub required:InstantValue,
+ pub root:meta_protocol::receipt::archive::ArchiveRoot,pub transfer:meta_protocol::receipt::archive::transfer::ArchiveTransferState,
+ pub limits:meta_protocol::receipt::archive::ArchiveLimits,pub root_sha256:[u8;32],pub policy_sha256:[u8;32],pub safety_sha256:[u8;32],
+ pub owner:ArchiveAuthority,pub provider:ProviderIdentity,pub progress:Option<meta_protocol::receipt::archive::index::coverage::CoverageProgress>,pub required:InstantValue,
 }
 impl CoverageMaintenanceWork{
  pub(crate) fn command(&self,action:ArchiveAction,observed:InstantValue)->Result<ArchiveControlCommand,CodecError>{
@@ -231,7 +231,7 @@ pub(crate) async fn read_coverage_maintenance_work(raft:&ActualRaft,credential:[
   // whole selected group, not a smaller individual scope policy. Scope
   // provisioning may have introduced an exact higher bound before its
   // first snapshot; include it from this same selected pending identity.
-  use meta_protocol::{floor_advance::GroupRecoveryPending,root_scope_model::scope_recovery_pending_key,receipt_archive_model::retention::{ArchiveRetentionPolicy,archive_protection_horizon}};
+  use meta_protocol::{floor_advance::GroupRecoveryPending,root_scope_model::scope_recovery_pending_key,receipt::archive::retention::{ArchiveRetentionPolicy,archive_protection_horizon}};
   let mut maximum=floor.max_archive_protection_millis;
   if let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(error)?).map_err(error)?{
    if let GroupRecoveryPending::ScopeProvision(p)=GroupRecoveryPending::decode(&raw).map_err(error)?{

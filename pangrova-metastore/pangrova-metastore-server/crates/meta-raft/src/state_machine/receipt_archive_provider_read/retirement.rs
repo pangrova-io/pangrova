@@ -4,7 +4,7 @@
 use super::*;
 use crate::state_machine::root_backup_read::BackupVerifyClaim;
 use meta_protocol::{
-    receipt_archive_model::{
+    receipt::archive::{
         safety::FixedRetentionEvidence,
         transfer::{OriginalProviderSlotKind, ProviderAdmission},
         ArchiveLeaf,

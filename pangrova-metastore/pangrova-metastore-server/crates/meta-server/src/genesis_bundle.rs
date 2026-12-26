@@ -7,7 +7,7 @@ use meta_protocol::{
     bootstrap_model::RootBootstrapManifest,
     command_model::InstantValue,
     immutable_root_ref::ObjectProvider,
-    receipt_archive_model::transfer::ArchiveNamespace,
+    receipt::archive::transfer::ArchiveNamespace,
     root_directory_model::{
         DirectoryBudget, GroupDescriptor, ROOT_DIRECTORY_SCOPE, ReplicaNode, RootActorEnrollment,
         RootActorRole,
@@ -395,7 +395,7 @@ mod tests {
         assert!(require_root_budget(&body).is_err());
         body.directory_budget.max_bytes = bytes;
         body.max_group_records = u64::MAX;
-        body.receipt_budget.max_count = meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS;
+        body.receipt_budget.max_count = meta_protocol::receipt::archive::snapshot_proof::MAX_HOT_PROOF_ROWS;
         require_root_budget(&body).unwrap();
         body.receipt_budget.max_count += 1;
         assert!(require_root_budget(&body).is_err());

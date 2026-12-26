@@ -4,7 +4,7 @@ use super::{
     KnownSlot, ReadDeadline, RootBackupAction, RootBackupPlan, RootBackupRecoveryStatus,
     RootBackupRunResult, RootBackupSupervisor, SealedBackupSource, CHUNK,
 };
-use meta_protocol::receipt_archive_model::transfer::{ProviderDispatch, SlotPhase, TransferSlot};
+use meta_protocol::receipt::archive::transfer::{ProviderDispatch, SlotPhase, TransferSlot};
 use meta_raft::state_machine::RootRecoveryCapture;
 use std::{
     io::{self, Cursor},

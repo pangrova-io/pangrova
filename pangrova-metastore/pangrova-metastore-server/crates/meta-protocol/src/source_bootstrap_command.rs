@@ -1,7 +1,7 @@
 //! Original root-admin source bootstrap action, with one shared source
 //! operation identity. Canonical signed page payload is explicitly bounded;
 //! no generic raw record command or public ordinary source authority.
-use crate::{command_model::{InstantValue,MetaScopeRoute},source_bootstrap_import::{SourceBootstrapAction,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES,MAX_SOURCE_BOOTSTRAP_ROOT_HEADER_BYTES,MAX_SOURCE_BOOTSTRAP_PAGE_BYTES},root_directory_model::{ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},storage_model::{CodecError,Cursor},receipt_archive_model::retention::ArchiveAdmissionEvidence};
+use crate::{command_model::{InstantValue,MetaScopeRoute},source_bootstrap_import::{SourceBootstrapAction,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES,MAX_SOURCE_BOOTSTRAP_ROOT_HEADER_BYTES,MAX_SOURCE_BOOTSTRAP_PAGE_BYTES},root_directory_model::{ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},storage_model::{CodecError,Cursor},receipt::archive::retention::ArchiveAdmissionEvidence};
 use sha2::{Digest,Sha256};
 use serde::{Serialize,Deserialize};
 /// Exact maximum canonical SourceBootstrapIntent wire body: the bounded
@@ -37,7 +37,7 @@ impl SourceBootstrapIntent{
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct SourceBootstrapCommand{pub root_route:MetaScopeRoute,pub canonical_intent:Vec<u8>,pub intent_sha256:[u8;32],pub observed_at:InstantValue,pub activation_version:u64,pub archive_evidence:Option<ArchiveAdmissionEvidence>}
 impl SourceBootstrapCommand{
- pub const REQUIRED_FEATURES:u64=crate::managed_format_model::MANAGED_SOURCE_FEATURES|crate::root_directory_model::FEATURE_ROOT_DIRECTORY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE;
+ pub const REQUIRED_FEATURES:u64=crate::managed_format_model::MANAGED_SOURCE_FEATURES|crate::root_directory_model::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE;
  pub fn from_intent(intent:&SourceBootstrapIntent,root_route:MetaScopeRoute,observed_at:InstantValue,activation_version:u64,archive_evidence:Option<ArchiveAdmissionEvidence>)->Result<Self,CodecError>{
   let v=Self{root_route,canonical_intent:intent.canonical_bytes()?,intent_sha256:intent.digest()?,observed_at,activation_version,archive_evidence};v.intent()?;Ok(v)
  }

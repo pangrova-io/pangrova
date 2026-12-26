@@ -2,7 +2,7 @@
 //! provider. Strict canonical generated codec, authenticated actual TLS leaf,
 //! exact typed current root read/one-use durable admission; no generic KV.
 use meta_protocol::{rpc as wire,command_model::InstantValue,immutable_root_ref::{ObjectProvider,ImmutableObjectTarget,ImmutableObjectRef},
- storage_model::PersistedLogId,receipt_archive_model::{transfer::{OriginalProviderSlotKind,ProviderAdmission,ProviderIdentity},transfer::{ArchiveActor,ArchiveAuthority}}};
+ storage_model::PersistedLogId,receipt::archive::{transfer::{OriginalProviderSlotKind,ProviderAdmission,ProviderIdentity},transfer::{ArchiveActor,ArchiveAuthority}}};
 use meta_raft::{node::{RunningGroup,BackupAuthorityClaim,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection},
  state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline}};
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
@@ -13,7 +13,7 @@ use tonic::{Request,Response,Status};
 use super::{transport::tls::certificate,codec::{wire_log,required,route,time,wire_time}};
 const LIMIT:usize=16*1024;
 pub(super) const CAPTURED_CONTROL:usize=WITNESS_CHUNK_BYTES+4096;
-use meta_protocol::{receipt_archive_model::{index_pages::{WitnessProofSource,OriginalReadUse},transfer::SlotKind},immutable_index_pages::PathReadLimits};
+use meta_protocol::{receipt::archive::{index::{WitnessProofSource,OriginalReadUse},transfer::SlotKind},immutable_index_pages::PathReadLimits};
 pub(super) fn witness_limits()->PathReadLimits{PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}}
 fn read_use(kind:i32,offset:u64,length:u64)->Result<OriginalReadUse,Status>{
  match kind{1 if length>0=>Ok(OriginalReadUse::Range{offset,length}),2 if offset==0&&length==0=>Ok(OriginalReadUse::FixedRetention),_=>Err(invalid())}
@@ -36,7 +36,7 @@ fn receipt_index_claim(v:&wire::MetaBackupReadClaim,witness_length:u64,witness_s
 }
 fn receipt_admission_claim(v:&wire::MetaBackupReadClaim,intent_length:u64,intent_body_sha256:[u8;32],witness_length:u64,witness_sha256:[u8;32])->Result<meta_raft::state_machine::ReceiptAdmissionRangeClaim,Status>{
  use wire::meta_backup_read_claim::CapturedArchiveMember as M;
- use meta_protocol::{receipt_admission_intent::ReceiptAdmissionPurpose as P,receipt_archive_model::ReceiptKind};
+ use meta_protocol::{receipt::admission::ReceiptAdmissionPurpose as P,receipt::archive::ReceiptKind};
  let Some(M::ReceiptAdmissionWitness(w))=&v.captured_archive_member else{return Err(invalid())};
  if !v.canonical_snapshot_manifest_sha256.is_empty()||w.archive_operation_id.is_empty()||w.archive_operation_id.len()>128{return Err(invalid())}
  let purpose=match w.purpose{1=>P::WorkerMutation,2=>P::WorkerResolve,3=>P::ExecutionMutation,4=>P::ExecutionResolve,5=>P::QueryJournalMutation,6=>P::QueryJournalResolve,7=>P::TaskWindowMutation,8=>P::TaskWindowResolve,9=>P::SourceAuthorityMutation,10=>P::SourceAuthorityResolve,11=>P::SourceBootstrapMutation,12=>P::SourceBootstrapResolve,13=>P::SourceAuthorityHistoryRead,_=>return Err(invalid())};
@@ -297,8 +297,8 @@ impl std::io::Read for AdmittedWitnessReader{fn read(&mut self,bytes:&mut[u8])->
 #[cfg(test)]
 mod tests {
  use super::*;
- use meta_protocol::receipt_admission_intent::ReceiptAdmissionPurpose as P;
- use meta_protocol::receipt_archive_model::ReceiptKind;
+ use meta_protocol::receipt::admission::ReceiptAdmissionPurpose as P;
+ use meta_protocol::receipt::archive::ReceiptKind;
 
  fn route(scope:&[u8])->wire::ReadRoute{
   wire::ReadRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:scope.to_vec(),owner_epoch:Some(1),directory_revision:Some(1),authority_epoch:Some(1)}

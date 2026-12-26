@@ -289,7 +289,7 @@ pub fn validate_relative(aux:bool,key:&[u8],raw:&[u8])->Result<(u64,RootBackupTr
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::{command_model::{MetaScopeRoute,AnchorReceipt,TypedCommand},state_model,receipt_archive_model::transfer::{ArchiveActor,ArchiveNamespace,ArchiveActiveTransfer,SlotKind},immutable_root_ref::ObjectProvider,snapshot_model::{SnapshotWriter,SnapshotFamily},storage_model::{MembershipLimits,PersistedStoredMembership,PersistedMembership}};
+ use crate::{command_model::{MetaScopeRoute,AnchorReceipt,TypedCommand},state_model,receipt::archive::transfer::{ArchiveActor,ArchiveNamespace,ArchiveActiveTransfer,SlotKind},immutable_root_ref::ObjectProvider,snapshot_model::{SnapshotWriter,SnapshotFamily},storage_model::{MembershipLimits,PersistedStoredMembership,PersistedMembership}};
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  fn id(index:u64)->PersistedLogId{PersistedLogId{term:1,node_id:1,index}}
  fn limits()->SnapshotLimits{SnapshotLimits{membership:MembershipLimits{max_configs:2,max_voters_per_config:5,max_nodes:5,max_endpoint_bytes:128,max_payload_bytes:4096},supported_features:8|64|128,max_manifest_bytes:8192,max_records:16,max_stream_bytes:1024*1024,max_key_bytes:2048,max_value_bytes:8192}}

@@ -3,7 +3,7 @@
 //! same selected view; no arbitrary execution ID and no old expired takeover.
 use std::io;
 use meta_storage::{ReadView,AtomicBatch,Family};
-use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection as Reject,root_recovery_anchor::{self,RootRecoveryAnchorCommand,RootRecoveryAnchorReceipt,ROOT_RECOVERY_EXECUTION_ID},root_directory_model::ROOT_DIRECTORY_SCOPE,storage_model::{PersistedLogId,MembershipLimits},state_model::{self,AnchorState,OwnerIndex,OperationReceipt,ReceiptBudget},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision}};
+use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection as Reject,root_recovery_anchor::{self,RootRecoveryAnchorCommand,RootRecoveryAnchorReceipt,ROOT_RECOVERY_EXECUTION_ID},root_directory_model::ROOT_DIRECTORY_SCOPE,storage_model::{PersistedLogId,MembershipLimits},state_model::{self,AnchorState,OwnerIndex,OperationReceipt,ReceiptBudget},receipt::archive::{ReceiptKind,retention::AdmissionDecision}};
 use super::root_admin_apply::{err,need,prior};
 pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<PersistedLogId>,applied:PersistedLogId,command:&RootRecoveryAnchorCommand,batch:&mut AtomicBatch,membership_limits:MembershipLimits)->io::Result<TypedResponse>{
  let intent=command.intent().map_err(err)?;let op=&intent.operation_id;let digest=command.intent_sha256;let revision=applied.index;let reject=|reason|TypedResponse::RootActorRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};

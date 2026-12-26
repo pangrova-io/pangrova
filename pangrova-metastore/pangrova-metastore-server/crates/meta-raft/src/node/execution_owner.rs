@@ -10,7 +10,7 @@ impl RunningGroup{
   let(enrollment_revision,mut observed,activation,evidence)=execution_owner_read::prepare(&self.raft,&route,&intent.owner,certificate,deadline,clock.clone()).await?;
   let (mut deadline,mut clock)=(deadline,clock);
   let evidence=if evidence.is_none(){
-   use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+   use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
    let request=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::Execution{intent:intent.clone(),resolve:false})};
    let result=self.cold_receipt_admission(request,deadline,clock.clone()).await?;
    let (bounded,accumulated,latest)=result.finish_timing(deadline)?;deadline=bounded;clock=accumulated;
@@ -23,7 +23,7 @@ impl RunningGroup{
   self.submit_root_control_command(TypedCommand::ExecutionOwner(command),deadline,clock).await
  }
  pub async fn resolve_execution_owner(&self,route:MetaScopeRoute,intent:ExecutionOwnerIntent,digest:[u8;32],certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ExecutionOperationStatus,ReadFailure>{{
-  use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+  use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
   let result=execution_owner_read::resolve(&self.raft,route.clone(),intent.clone(),digest,certificate,deadline,clock.clone()).await?;
   if !matches!(result,ExecutionOperationStatus::Unavailable){return Ok(result)}
   let request=crate::state_machine::ReceiptAdmissionRequest{route,user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::Execution{intent,resolve:true})};

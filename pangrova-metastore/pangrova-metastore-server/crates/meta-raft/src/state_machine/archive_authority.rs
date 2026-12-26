@@ -7,7 +7,7 @@ use super::{
 use crate::peer::VerifiedPeer;
 use meta_protocol::{
     group_recovery_floor::GroupRecoveryFloor,
-    receipt_archive_model::index_pages::WitnessedArchiveReader, snapshot_model::SnapshotManifest,
+    receipt::archive::index::WitnessedArchiveReader, snapshot_model::SnapshotManifest,
     state_model::GroupPlacementIdentity,
 };
 use std::{io, sync::Arc};

@@ -2,7 +2,7 @@
 //! The provider proof is the actual original immutable group backup; the
 //! per-voter signed-in-transport roster hash is derived from selected
 //! current complete scope grant records, never a requester-chosen grant.
-use crate::{command_model::{InstantValue,framed,read_frame,opaque},storage_model::{CodecError,Cursor,PersistedLogId},root_directory_model::GroupDescriptor,root_scope_model::ScopeRecoveryPending,receipt_archive_model::backup_proof::VerifiedBackupCoverage};
+use crate::{command_model::{InstantValue,framed,read_frame,opaque},storage_model::{CodecError,Cursor,PersistedLogId},root_directory_model::GroupDescriptor,root_scope_model::ScopeRecoveryPending,receipt::archive::backup_proof::VerifiedBackupCoverage};
 use serde::{Serialize,Deserialize};
 use sha2::{Digest,Sha256};
 const DOMAIN:&[u8]=b"PANGROVA-META-GROUP-SCOPE-RECOVERY-RELEASE-V1\0";
@@ -64,7 +64,7 @@ impl ScopeRecoveryQualified{
 pub fn scope_recovery_qualified_key(generation:u64,scope:&[u8])->Result<Vec<u8>,CodecError>{opaque(scope)?;if scope==crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}let mut p=crate::state_model::generation_prefix(generation)?;p.extend([50,1]);framed(&mut p,crate::root_directory_model::ROOT_DIRECTORY_SCOPE)?;framed(&mut p,scope)?;Ok(p)}
 #[cfg(test)]
 mod tests{
- use super::*;use crate::{command_model::{MetaScopeRoute,TypedCommand},root_directory_model::{CoverageRange,RouteState,ScopeRoute,ReplicaNode,FEATURE_ROOT_DIRECTORY},state_model::GroupPlacementIdentity,receipt_archive_model::backup_proof::fixture_backup};
+ use super::*;use crate::{command_model::{MetaScopeRoute,TypedCommand},root_directory_model::{CoverageRange,RouteState,ScopeRoute,ReplicaNode,FEATURE_ROOT_DIRECTORY},state_model::GroupPlacementIdentity,receipt::archive::backup_proof::fixture_backup};
  fn id(i:u64)->PersistedLogId{PersistedLogId{term:2,node_id:1,index:i}}
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  fn scope()->ScopeRoute{ScopeRoute{cluster_incarnation:b"cluster".to_vec(),stable_scope_id:b"scope".to_vec(),home_group_id:b"root".to_vec(),parent_id:None,coverage:CoverageRange::SingletonSystem,owner_epoch:1,directory_revision:3,authority_epoch:1,state:RouteState::Provisioning,transfer_id:None}}

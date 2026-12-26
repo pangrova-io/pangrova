@@ -2,7 +2,7 @@
 //! transition is selected anew from the single-voter Raft state machine.
 use super::*;
 use crate::node::{BackupAuthorityClaim as Claim, ReceiptRetirementWork};
-use meta_protocol::receipt_archive_model::transfer::OriginalProviderSlotKind;
+use meta_protocol::receipt::archive::transfer::OriginalProviderSlotKind;
 use std::io::Read;
 
 struct IndexPages<'a> {

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap,fs::{File,OpenOptions},io::{self,Read,Write},pat
 use sha2::{Digest,Sha256};
 pub const WITNESS_CHUNK_BYTES:usize=64*1024;
 pub const MAX_CANONICAL_WITNESS_BYTES:u64=(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64+34+7*(meta_protocol::authenticated_index::DEPTH as u64+1);
-pub const MAX_CANONICAL_ADMISSION_SPOOL_BYTES:u64=MAX_CANONICAL_WITNESS_BYTES+meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
+pub const MAX_CANONICAL_ADMISSION_SPOOL_BYTES:u64=MAX_CANONICAL_WITNESS_BYTES+meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
 fn invalid(s:&'static str)->io::Error{io::Error::other(s)}
 struct Quota{used:u64,by_scope:BTreeMap<Vec<u8>,u64>}
 pub struct WitnessSpoolPool{root:PathBuf,maximum:u64,total:u64,per_scope:u64,quota:Mutex<Quota>,sequence:AtomicU64}
@@ -46,7 +46,7 @@ impl WitnessSpoolPool{
  /// The entire combined charge remains until the last actual reader closes;
  /// neither section can acquire the other's quota after starting I/O.
  pub fn reserve_admission(self:&Arc<Self>,scope:&[u8],intent_bytes:u64,witness_bytes:u64,intent_cap:u64,witness_cap:u64)->io::Result<(WitnessSpool,WitnessSpool)>{
-  let max_intent=meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
+  let max_intent=meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
   if intent_bytes==0||intent_bytes>intent_cap||intent_bytes>max_intent||witness_bytes<34||witness_bytes>witness_cap||witness_bytes>self.maximum{return Err(invalid("original admission intent/witness section exceeds exact selected bound"))}
   let total=intent_bytes.checked_add(witness_bytes).filter(|v|*v<=MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("combined original admission charge overflow"))?;
   let charge=self.reserve_charge(scope,total)?;
@@ -84,7 +84,7 @@ impl Read for WitnessRead{fn read(&mut self,output:&mut[u8])->io::Result<usize>{
  #[cfg(windows)]let read={use std::os::windows::fs::FileExt;self.file.seek_read(&mut output[..width],self.position)?};
  if read==0{return Err(invalid("truncated sealed captured witness spool"))}self.position+=read as u64;Ok(read)
 }}
-use meta_protocol::{immutable_index_pages::PathReadLimits,receipt_archive_model::index_pages::{WitnessProofSource,WitnessProofBuilder,ReadNext},storage_model::CodecError};
+use meta_protocol::{immutable_index_pages::PathReadLimits,receipt::archive::index::{WitnessProofSource,WitnessProofBuilder,ReadNext},storage_model::CodecError};
 fn codec(_:io::Error)->CodecError{CodecError::Inconsistent}
 impl WitnessProofSource for SealedWitness{
  fn len(&self)->u64{self.len}
@@ -118,7 +118,7 @@ impl WitnessSpoolPool{
   let cap=signed_cap.min(self.maximum).min(MAX_CANONICAL_WITNESS_BYTES);
   let overhead=34u64.checked_add(pages.checked_mul(7).ok_or(CodecError::Bounds)?).ok_or(CodecError::Bounds)?;
   let mut budget=budget;budget.max_total_bytes=budget.max_total_bytes.min(cap.checked_sub(overhead).ok_or(CodecError::Bounds)?);
-  let bound=meta_protocol::receipt_archive_model::index_pages::OriginalReadWitness::maximum_stream_bytes(budget)?;
+  let bound=meta_protocol::receipt::archive::index::OriginalReadWitness::maximum_stream_bytes(budget)?;
   let body=self.reserve(scope,bound,signed_cap).map_err(codec)?;
   Ok(Box::new(PathSpool{body,root,budget,pages:0,total:0,terminal:false,check}))
  }
@@ -128,7 +128,7 @@ impl WitnessSpoolPool{
  /// chunks without any up-front large disk allocation.
  pub fn new_admission_path(self:&Arc<Self>,scope:&[u8],root:[u8;32],budget:PathReadLimits,witness_cap:u64,intent:&[u8],intent_cap:u64,check:LocalProofCheck)->Result<(Box<dyn WitnessProofBuilder>,Arc<SealedWitness>),CodecError>{
   check().map_err(codec)?;
-  let bound=meta_protocol::receipt_archive_model::index_pages::OriginalReadWitness::maximum_stream_bytes(budget)?;
+  let bound=meta_protocol::receipt::archive::index::OriginalReadWitness::maximum_stream_bytes(budget)?;
   let(mut body_intent,body)=self.reserve_admission(scope,u64::try_from(intent.len()).map_err(|_|CodecError::Bounds)?,bound,intent_cap,witness_cap).map_err(codec)?;
   for bytes in intent.chunks(WITNESS_CHUNK_BYTES){check().map_err(codec)?;body_intent.append(body_intent.written,bytes).map_err(codec)?;}
   let sealed=body_intent.finish(Sha256::digest(intent).into()).map_err(codec)?;
@@ -141,12 +141,12 @@ impl WitnessProofBuilder for PathSpool{
   (self.check)().map_err(codec)?;let total=self.total.checked_add(bytes.len() as u64).ok_or(CodecError::Bounds)?;
   if self.terminal||self.pages>=self.budget.max_page_reads||total>self.budget.max_total_bytes{return Err(CodecError::Bounds)}
   let terminal=matches!(next,ReadNext::Receipt);
-  meta_protocol::receipt_archive_model::index_pages::write_witness_ancestor(bytes,&next,&mut AppendBody(&mut self.body))?;
+  meta_protocol::receipt::archive::index::write_witness_ancestor(bytes,&next,&mut AppendBody(&mut self.body))?;
   self.total=total;self.pages+=1;self.terminal=terminal;(self.check)().map_err(codec)?;Ok(())
  }
  fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>{
   let mut header=Vec::with_capacity(34);
-  meta_protocol::receipt_archive_model::index_pages::write_witness_header(self.root,self.pages,&mut header)?;
+  meta_protocol::receipt::archive::index::write_witness_header(self.root,self.pages,&mut header)?;
   let mut prefix=PrefixWitness{header,file:self.body.file.clone(),reservation:self.body.reservation.clone(),body_len:self.body.written,sha256:[0;32],check:self.check.clone()};
   let mut reader=prefix.reader();let mut hash=Sha256::new();let mut chunk=[0u8;WITNESS_CHUNK_BYTES];loop{let n=reader.read(&mut chunk).map_err(codec)?;if n==0{break}hash.update(&chunk[..n]);}
   prefix.sha256=hash.finalize().into();Ok(Box::new(prefix))
@@ -173,7 +173,7 @@ pub(crate) mod tests{
  }
  #[test]fn original_admission_two_sections_atomic_maximum_and_last_reader_cleanup(){
   let path=test_dir("pangrova-admission-spool-test");
-  let intent_max=meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
+  let intent_max=meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64;
   assert_eq!(MAX_CANONICAL_ADMISSION_SPOOL_BYTES,273_712_937);
   let pool=WitnessSpoolPool::new(&path,MAX_CANONICAL_WITNESS_BYTES,MAX_CANONICAL_ADMISSION_SPOOL_BYTES,MAX_CANONICAL_ADMISSION_SPOOL_BYTES).unwrap();
   let(intent,witness)=pool.reserve_admission(b"a",intent_max,MAX_CANONICAL_WITNESS_BYTES,intent_max,MAX_CANONICAL_WITNESS_BYTES).unwrap();
@@ -193,7 +193,7 @@ pub(crate) mod tests{
   assert!(std::fs::read_dir(&path).unwrap().next().is_none());std::fs::remove_dir(&path).unwrap();
  }
  #[test]fn captured_path_prefix_keeps_original_bytes_and_quota_without_copy(){
-  use meta_protocol::receipt_archive_model::index_pages::{OriginalReadWitness,ReadAncestor};
+  use meta_protocol::receipt::archive::index::{OriginalReadWitness,ReadAncestor};
   let path=test_dir("pangrova-witness-path-test");
   let budget=PathReadLimits{max_page_reads:3,max_total_bytes:1024};let pool=WitnessSpoolPool::new(&path,2048,4096,2048).unwrap();
   let mut builder=pool.new_path(b"scope",[7;32],budget,2048,Arc::new(||Ok(()))).unwrap();

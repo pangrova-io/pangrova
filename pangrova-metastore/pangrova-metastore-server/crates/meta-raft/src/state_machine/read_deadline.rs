@@ -75,7 +75,7 @@ impl SnapshotStreamDeadline{
   pub fn due_before(self,now:InstantValue)->Result<InstantValue,DeadlineFailure>{self.extend(now)}
   pub fn extend(self,base:InstantValue)->Result<InstantValue,DeadlineFailure>{
    if base.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}
-   meta_protocol::receipt_archive_model::retention::archive_protection_horizon(base,self.lead_millis).map_err(|_|DeadlineFailure::Exceeded)
+   meta_protocol::receipt::archive::retention::archive_protection_horizon(base,self.lead_millis).map_err(|_|DeadlineFailure::Exceeded)
   }
   /// Exact bounded current operation remainder plus one complete next
   /// configured window. Same signed base policy on every selected cut.
@@ -104,7 +104,7 @@ impl SnapshotStreamDeadline{
   /// Bound a caller-supplied manual operation to the same original host
   /// configured cap while preserving its existing absolute/monotonic end.
   pub fn constrain(self,deadline:ReadDeadline,now:InstantValue)->Result<ReadDeadline,DeadlineFailure>{
-   let operation=meta_protocol::receipt_archive_model::retention::archive_protection_horizon(now,self.cap.as_millis() as u64).map_err(|_|DeadlineFailure::Exceeded)?;
+   let operation=meta_protocol::receipt::archive::retention::archive_protection_horizon(now,self.cap.as_millis() as u64).map_err(|_|DeadlineFailure::Exceeded)?;
    deadline.shorten_recovery_to(now,operation)
   }
  }

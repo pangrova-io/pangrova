@@ -17,11 +17,11 @@ use meta_protocol::{
  source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},
  source_sql_session_model::{self as sql,SqlOwner,SessionActor,SqlSessionIntent,SqlSessionMutation,SqlProperties,SqlSessionOpenReadIntent},
  source_transport_model::SourceTransportActor,
- receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ReceiptKind,ArchiveLimits,ArchiveLookupProof,
+ receipt::archive::{ArchiveRoot,ArchiveLeaf,ReceiptKind,ArchiveLimits,ArchiveLookupProof,
   control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},
   retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence,ArchiveAdmissionProof,AdmissionDecision},
   transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,ProviderIdentity,ProviderAdmission},
-  safety::FixedRetentionEvidence,index_pages::{read_path,prepare_page}},
+  safety::FixedRetentionEvidence,index::{read_path,prepare_page}},
  immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES},
  immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},
  storage_model::CodecError,
@@ -89,9 +89,9 @@ fn archive_root(db:&GroupDb)->(ArchiveRoot,ArchiveLimits){let limits=archive_pol
 fn transfer(db:&GroupDb)->ArchiveTransferState{let (_,l)=archive_root(db);ArchiveTransferState::decode(&value(db,Family::State,&state_model::archive_transfer_key(generation(db),SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap()),l.max_object_bytes).unwrap().1}
 fn control(db:&GroupDb,route:&MetaScopeRoute,authority:&ArchiveAuthority,action:ArchiveAction,at:i64)->TypedCommand{let(r,l)=archive_root(db);let(_,p)=archive_policy(db);TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(at),r.commitment(l).unwrap(),sha(&p),authority,&action,l).unwrap())}
 fn updated(reply:TypedResponse){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"expected actual archive control success: {reply:?}")}
-fn denied(reply:TypedResponse,reason:meta_protocol::receipt_archive_model::control::ArchiveControlRejection){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(ref actual),..} if actual==&reason),"expected {reason:?}, got: {reply:?}")}
+fn denied(reply:TypedResponse,reason:meta_protocol::receipt::archive::control::ArchiveControlRejection){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(ref actual),..} if actual==&reason),"expected {reason:?}, got: {reply:?}")}
 fn not_admitted(reply:TypedResponse){assert!(matches!(reply,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(_),..}),"expected actual archive denial: {reply:?}")}
-async fn scoped_role(db:&GroupDb,sm:&mut StateMachine,f:&mut QualifiedExecutionFixture,route:&MetaScopeRoute,who:meta_protocol::receipt_archive_model::transfer::ArchiveActor,credential:[u8;32],old:Option<[u8;32]>,at:i64)->ArchiveAuthority{
+async fn scoped_role(db:&GroupDb,sm:&mut StateMachine,f:&mut QualifiedExecutionFixture,route:&MetaScopeRoute,who:meta_protocol::receipt::archive::transfer::ArchiveActor,credential:[u8;32],old:Option<[u8;32]>,at:i64)->ArchiveAuthority{
  let g=generation(db);let q=ScopeRecoveryQualified::decode(&value(db,Family::State,&scope_recovery_qualified_key(g,&route.scope_id).unwrap())).unwrap();
  let current=root_directory_model::ScopeRoute::decode(&value(db,Family::State,&root_directory_model::scope_key(g,&route.scope_id).unwrap())).unwrap();
  let(policy,raw)=archive_policy(db);let prior=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());
@@ -118,7 +118,7 @@ async fn admit_original_slot(db:&GroupDb,sm:&StateMachine,f:&mut QualifiedExecut
  let c=control(db,route,actor,ArchiveAction::Acknowledge{sequence,kind,claim:fake,original:original.clone()},at);not_admitted(apply_cmd(sm,f,c).await);
  let action=ArchiveAction::ProviderAdmit{sequence,kind,start_log:start,provider:provider.clone(),claim_id};let c=control(db,route,actor,action.clone(),at);updated(apply_cmd(sm,f,c).await);
  let admitted=PersistedLogId::decode(&value(db,Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let claim=ProviderAdmission{start_log:start,admitted_log:admitted,provider,claim_id};
- let current=transfer(db);let active=current.active.receipt().unwrap();let slot=match kind{SlotKind::Receipt=>&active.receipt,SlotKind::Index=>active.index.as_ref().unwrap()};assert_eq!(slot.dispatch,meta_protocol::receipt_archive_model::transfer::ProviderDispatch::ProviderAdmitted(claim.clone()));
+ let current=transfer(db);let active=current.active.receipt().unwrap();let slot=match kind{SlotKind::Receipt=>&active.receipt,SlotKind::Index=>active.index.as_ref().unwrap()};assert_eq!(slot.dispatch,meta_protocol::receipt::archive::transfer::ProviderDispatch::ProviderAdmitted(claim.clone()));
  let before=value(db,Family::State,&state_model::archive_transfer_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap());let c=control(db,route,actor,action,at);not_admitted(apply_cmd(sm,f,c).await);assert_eq!(value(db,Family::State,&state_model::archive_transfer_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap()),before);claim
 }
 fn seed_held_source_receipt(db:&GroupDb,f:&Fixture,operation:&[u8])->(OperationReceipt,Vec<u8>,Vec<u8>){
@@ -176,8 +176,8 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
  // In-flight/UNKNOWN-sensitive TaskFrame START receipt is held nonterminal.
  let held_op=b"held-task-frame-start".to_vec();
  let(held_stored,held_key,held_raw)=seed_held_source_receipt(&db,&f,&held_op);
- assert_eq!(meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(SECURITY_SOURCE_PUBLICATION_SCOPE,&held_stored).unwrap(),meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::HeldNonterminal);
- assert_eq!(meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(SECURITY_SOURCE_PUBLICATION_SCOPE,&OperationReceipt::SourceAuthority(early_receipt.clone())).unwrap(),meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal);
+ assert_eq!(meta_protocol::receipt::archive::safety::classify_terminal_receipt(SECURITY_SOURCE_PUBLICATION_SCOPE,&held_stored).unwrap(),meta_protocol::receipt::archive::safety::TerminalReceiptClass::HeldNonterminal);
+ assert_eq!(meta_protocol::receipt::archive::safety::classify_terminal_receipt(SECURITY_SOURCE_PUBLICATION_SCOPE,&OperationReceipt::SourceAuthority(early_receipt.clone())).unwrap(),meta_protocol::receipt::archive::safety::TerminalReceiptClass::EligibleTerminal);
  let p_l=archive_root(&db).1;
  let OperationReceipt::SourceAuthority(held_receipt)=held_stored.clone() else{unreachable!()};
  let held_leaf=ArchiveLeaf{scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),operation_id:held_op.clone(),kind:ReceiptKind::SourceAuthority,intent_sha256:[9;32],
@@ -219,11 +219,11 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
  // Held/UNKNOWN-sensitive and still-within-retention receipts cannot enter
  // the archive protocol at all and remain exact hot state.
  let early_target=target(&db,SlotKind::Receipt,&early_raw);
- let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:held_op.clone(),target:early_target.clone()},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt_archive_model::control::ArchiveControlRejection::RetentionNotSafe);
+ let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:held_op.clone(),target:early_target.clone()},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt::archive::control::ArchiveControlRejection::RetentionNotSafe);
  assert_eq!(value(&db,Family::Auxiliary,&held_key),held_raw);
- let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:long_op.clone(),target:early_target.clone()},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt_archive_model::control::ArchiveControlRejection::RetentionNotSafe);
+ let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:long_op.clone(),target:early_target.clone()},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt::archive::control::ArchiveControlRejection::RetentionNotSafe);
  assert_eq!(value(&db,Family::Auxiliary,&long_key),long_raw);
- let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:late_op.clone(),target:early_target},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt_archive_model::control::ArchiveControlRejection::RetentionNotSafe);
+ let c=control(&db,&source,&actor,ArchiveAction::Begin{operation_id:late_op.clone(),target:early_target},30);denied(apply_cmd(&sm,&mut e,c).await,meta_protocol::receipt::archive::control::ArchiveControlRejection::RetentionNotSafe);
  assert_eq!(value(&db,Family::Auxiliary,&late_key),late_raw);
  // Exact proof from the committed immutable root and original provider bytes.
  let l=archive_root(&db).1;let mut reader=Page(index.clone(),page.clone());
@@ -243,11 +243,11 @@ fn body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::
  assert_eq!(meta_state_machine::decide_selected(&view,g,applied.index,meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation:b"foreign-archived-op",kind:ReceiptKind::SourceAuthority,intent_sha256:[5;32]},Some(&archived),None).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
  assert_eq!(meta_state_machine::decide_selected(&view,g,applied.index,meta_state_machine::OperationIdentity{scope:SECURITY_SOURCE_PUBLICATION_SCOPE,operation:&early_op,kind:ReceiptKind::SourceAuthority,intent_sha256:[99;32]},Some(&archived),None).unwrap(),AdmissionDecision::Conflict);
  let archived_proof=archived.decode_for_policy(l).unwrap();
- assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(early_receipt.clone())));
+ assert_eq!(meta_protocol::receipt::archive::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(early_receipt.clone())));
  let stale_proof=stale.decode_for_policy(l).unwrap();
- assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&stale_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
- assert!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,b"foreign-archived-op",ReceiptKind::SourceAuthority,Some(&archived_proof),l).is_err());
- assert_eq!(meta_protocol::receipt_archive_model::retention::resolve_historical_admission(&root_before,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
+ assert_eq!(meta_protocol::receipt::archive::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&stale_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
+ assert!(meta_protocol::receipt::archive::retention::resolve_historical_admission(&root_after,SECURITY_SOURCE_PUBLICATION_SCOPE,b"foreign-archived-op",ReceiptKind::SourceAuthority,Some(&archived_proof),l).is_err());
+ assert_eq!(meta_protocol::receipt::archive::retention::resolve_historical_admission(&root_before,SECURITY_SOURCE_PUBLICATION_SCOPE,&early_op,ReceiptKind::SourceAuthority,Some(&archived_proof),l).unwrap(),AdmissionDecision::NotAdmittedUnavailable);
  drop(view);
  // Exact historical SQL OPEN read returns the original committed observation
  // only after the selected archive proof verifies.

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use meta_protocol::{command_model::{MetaScopeRoute,TypedCommand,TypedResponse},receipt_archive_model::retention::ArchiveAdmissionEvidence,source_bootstrap_command::{SourceBootstrapCommand,SourceBootstrapIntent},source_publication_model::{SourceIntent,SourceIntentPreimage}};
+use meta_protocol::{command_model::{MetaScopeRoute,TypedCommand,TypedResponse},receipt::archive::retention::ArchiveAdmissionEvidence,source_bootstrap_command::{SourceBootstrapCommand,SourceBootstrapIntent},source_publication_model::{SourceIntent,SourceIntentPreimage}};
 use crate::state_machine::{source_bootstrap_read,ReadFailure,TrustedReadClock,read_deadline::ReadDeadline};
 use super::RunningGroup;
 use crate::state_machine::source_bootstrap_read::CatalogConfigQualificationOriginal;
@@ -7,9 +7,9 @@ impl RunningGroup{
  async fn cold_source_qualification(&self,original:&CatalogConfigQualificationOriginal,resolve:bool,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(ReadDeadline,Arc<dyn TrustedReadClock>,Option<ArchiveAdmissionEvidence>),ReadFailure>{
   let preimage=SourceIntentPreimage{scope_id:original.route.scope_id.clone(),operation_id:original.operation_id.clone(),absolute_deadline:original.absolute_deadline,intent:SourceIntent::QualifyCatalogConfig(original.qualification.clone())};
   if preimage.digest().map_err(|_|ReadFailure::PermissionDenied)?!=original.intent_sha256{return Err(ReadFailure::PermissionDenied)}
-  self.cold_source_evidence(original.route.clone(),certificate,meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::SourceAuthority{preimage:Box::new(preimage),resolve},deadline,clock).await
+  self.cold_source_evidence(original.route.clone(),certificate,meta_protocol::receipt::admission::ReceiptAdmissionIntent::SourceAuthority{preimage:Box::new(preimage),resolve},deadline,clock).await
  }
- pub async fn mutate_source_bootstrap(&self,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
+ pub async fn mutate_source_bootstrap(&self,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
   let(mut deadline,mut clock)=(deadline,clock);
   let(activation,observed,proof)=match source_bootstrap_read::prepare(&self.raft,root_route.clone(),intent.clone(),archive_evidence,certificate,deadline,clock.clone()).await?{
    source_bootstrap_read::SourceBootstrapPrepared::Known(r)=>return Ok(TypedResponse::SourceAuthority(r)),
@@ -28,7 +28,7 @@ impl RunningGroup{
   let command=SourceBootstrapCommand::from_intent(&intent,root_route,observed,activation,proof).map_err(|_|ReadFailure::PermissionDenied)?;
   self.submit_root_control_command(TypedCommand::SourceBootstrap(command),deadline,clock).await
  }
- pub async fn resolve_source_bootstrap(&self,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<source_bootstrap_read::SourceBootstrapStatus,ReadFailure>{
+ pub async fn resolve_source_bootstrap(&self,root_route:MetaScopeRoute,intent:SourceBootstrapIntent,archive_evidence:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<source_bootstrap_read::SourceBootstrapStatus,ReadFailure>{
   match source_bootstrap_read::resolve(&self.raft,root_route.clone(),intent.clone(),archive_evidence,certificate,deadline,clock.clone()).await?{
    source_bootstrap_read::SourceBootstrapResolved::Status(status)=>Ok(status),
    source_bootstrap_read::SourceBootstrapResolved::Cold(cold)=>{

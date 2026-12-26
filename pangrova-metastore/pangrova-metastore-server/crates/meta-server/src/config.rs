@@ -143,7 +143,7 @@ impl OperatorConfig{
         // parser resources; charge actual bounded outbound and reverse concurrency.
         // Bound decoded original typed intent, raw body, canonical recheck and
         // hashing copies independently of the incrementally streamed pages.
-        let cold_parser=meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES.checked_mul(6).and_then(|v|v.checked_add(4*1024*1024)).ok_or_else(||invalid("cold original intent parser memory overflow"))?;
+        let cold_parser=meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES.checked_mul(6).and_then(|v|v.checked_add(4*1024*1024)).ok_or_else(||invalid("cold original intent parser memory overflow"))?;
         buffered=buffered.checked_add(usize::try_from(simultaneous).map_err(other)?.checked_mul(cold_parser).ok_or_else(||invalid("captured witness parser memory overflow"))?).ok_or_else(||invalid("host captured witness parser memory overflow"))?;
         let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls,spool};
         ValidatedAuthority::Root{user_listener:Some(user_listener),backup_provider:Some(backup_provider)}

@@ -1,6 +1,6 @@
 //! Exact root actor issuance/revocation. Stable operation identity and
 //! original accepted clock are separate; no wire role grants authority.
-use crate::{command_model::{MetaScopeRoute,InstantValue,opaque,framed,read_frame},root_directory_model::{RootActorEnrollment,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},receipt_archive_model::retention::ArchiveAdmissionEvidence,storage_model::{encode,decode,Kind,CodecError,Cursor}};
+use crate::{command_model::{MetaScopeRoute,InstantValue,opaque,framed,read_frame},root_directory_model::{RootActorEnrollment,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},receipt::archive::retention::ArchiveAdmissionEvidence,storage_model::{encode,decode,Kind,CodecError,Cursor}};
 use serde::{Serialize,Deserialize};
 use sha2::{Sha256,Digest};
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]

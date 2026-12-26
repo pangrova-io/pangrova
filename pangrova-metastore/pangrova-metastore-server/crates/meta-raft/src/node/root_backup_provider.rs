@@ -2,9 +2,9 @@
 //! Only this typed node wrapper can construct the durable root backup command.
 use super::RunningGroup;
 pub use crate::state_machine::receipt_archive_provider_read::retirement::ReceiptRetirementWork;
-use meta_protocol::{immutable_root_ref::ImmutableObjectRef,receipt_archive_model::safety::FixedRetentionEvidence};
+use meta_protocol::{immutable_root_ref::ImmutableObjectRef,receipt::archive::safety::FixedRetentionEvidence};
 use std::sync::Arc;
-use meta_protocol::{command_model::TypedCommand,receipt_archive_model::{control::ArchiveControlOutcome,transfer::ProviderAdmission}};
+use meta_protocol::{command_model::TypedCommand,receipt::archive::{control::ArchiveControlOutcome,transfer::ProviderAdmission}};
 use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupStartedClaim,read_current_backup_authority}};
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct BackupPutAdmission{
@@ -47,7 +47,7 @@ impl RunningGroup{
  pub async fn read_receipt_index_witness_preflight(&self,claim:super::ReceiptIndexPathClaim,provider:[u8;32],caller:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<super::CapturedWitnessPreflight,ReadFailure>{
   crate::state_machine::receipt_archive_provider_read::receipt_index_witness_preflight(&self.raft,claim,provider,caller,self.limits.snapshot,deadline,clock).await
  }
- pub async fn read_receipt_index_witness(&self,claim:super::ReceiptIndexPathClaim,proof:Arc<dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,provider:[u8;32],caller:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
+ pub async fn read_receipt_index_witness(&self,claim:super::ReceiptIndexPathClaim,proof:Arc<dyn meta_protocol::receipt::archive::index::WitnessProofSource>,provider:[u8;32],caller:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
   crate::state_machine::receipt_archive_provider_read::receipt_index_witness(&self.raft,claim,proof,provider,caller,self.limits.snapshot,deadline,clock).await
  }
 

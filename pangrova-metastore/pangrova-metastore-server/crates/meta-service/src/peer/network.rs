@@ -12,7 +12,7 @@ use super::{
 };
 use crate::transport::tls::PinnedPeerVerifier;
 use meta_protocol::{
-    receipt_archive_model::{backup_proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
+    receipt::archive::{backup_proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
     root_directory_model::ReplicaNode,
     root_genesis::RootGenesisRecoveryAck,
     scope_recovery_release::ScopeRecoveryVoterAck,

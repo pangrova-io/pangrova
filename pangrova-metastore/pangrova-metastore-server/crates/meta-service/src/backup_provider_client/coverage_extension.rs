@@ -3,7 +3,7 @@
 //! objects, no latest HEAD, no current-role inference from an old reply.
 use super::*;
 use crate::backup_authority_service::coverage_extension::{coverage_start,coverage_admission,coverage_reconcile};
-use meta_protocol::receipt_archive_model::safety::FixedRetentionEvidence;
+use meta_protocol::receipt::archive::safety::FixedRetentionEvidence;
 const CONTROL:usize=16*1024;
 fn readback(raw:Option<&wire::MetaCoverageExtensionReadback>,original:Option<&wire::MetaBackupObjectRevision>,required_through:InstantValue,prior:InstantValue,minimum_observed:InstantValue,clock:&dyn TrustedReadClock)->io::Result<FixedRetentionEvidence>{
  let raw=required(raw)?;let expected=required(original)?;

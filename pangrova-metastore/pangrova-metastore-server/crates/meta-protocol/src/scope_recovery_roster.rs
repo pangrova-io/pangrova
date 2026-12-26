@@ -109,7 +109,7 @@ pub fn activation_batch_bounds(scopes:usize,voters:usize,membership_payload:usiz
  let add=|a:usize,b:usize|a.checked_add(b).ok_or(CodecError::Bounds);let mul=|a:usize,b:usize|a.checked_mul(b).ok_or(CodecError::Bounds);let envelope=crate::storage_model::max_encoded_envelope_bytes;
  let key_bytes=crate::state_model::max_state_key_bytes().max(9+2+2+ROOT_DIRECTORY_SCOPE.len()+2+1024);
  let role=crate::scope_recovery_slots::RecoveryRoleSlots::max_encoded_bytes()?;let grant=crate::scope_recovery_slots::RecoveryGrantSlots::max_encoded_bytes()?;
- let backup=crate::receipt_archive_model::root_backup::max_encoded_bytes()?;let floor=crate::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes()?;let membership=envelope(membership_payload)?;
+ let backup=crate::receipt::archive::root_backup::max_encoded_bytes()?;let floor=crate::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes()?;let membership=envelope(membership_payload)?;
  let group=crate::root_directory_model::max_group_encoded_bytes()?;let directory_scope=crate::root_directory_model::scope_descriptor_max_encoded_bytes()?;let actor=crate::root_directory_model::max_encoded_actor_bytes()?;let process=crate::root_directory_model::max_encoded_actor_process_bytes()?;
  let qualification=crate::scope_recovery_release::ScopeRecoveryQualified::max_encoded_bytes()?;let anchor=crate::state_model::max_state_value_bytes()?;let owner=envelope(16)?;let clock=envelope(12)?;let route=envelope(3*(2+128)+24+8)?;let retention=envelope(512)?;
  // Outer selected generation/applied/membership: 3 compares + 2 puts.

@@ -359,9 +359,9 @@ impl ArchiveTransferState{
  pub fn confirm(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,kind:SlotKind,original:&ImmutableObjectRef,observed_sha256:Hash,retention:FixedRetentionEvidence,required_through:InstantValue,applied:PersistedLogId,max:u64)->Result<Self,CodecError>{
   self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.receipt_mut().ok_or(CodecError::Inconsistent)?,kind)?;slot.confirm_exact(original,observed_sha256,retention,required_through,clock,applied,max)?;n.checked(max)
  }
- pub fn reserve_index(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,root:&ArchiveRoot,path:&super::index_pages::OriginalPath,leaf:&ArchiveLeaf,target:ImmutableObjectTarget,reserved:PersistedLogId,limits:ArchiveLimits)->Result<Self,CodecError>{
+ pub fn reserve_index(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,root:&ArchiveRoot,path:&super::index::OriginalPath,leaf:&ArchiveLeaf,target:ImmutableObjectTarget,reserved:PersistedLogId,limits:ArchiveLimits)->Result<Self,CodecError>{
   let a=self.current_active(actor,anchor,clock)?;if a.index.is_some()||a.root_commitment!=root.commitment(limits)?||leaf.scope_id!=self.scope_id||leaf.operation_id!=a.operation_id||leaf.receipt_sha256!=a.receipt_sha256||leaf.object!=*a.receipt.verified()?||leaf.offset!=0||leaf.length!=leaf.object.size_bytes as u64{return Err(CodecError::Inconsistent)}
-  path.require_original_namespace(self,limits)?;let page=super::index_pages::prepare_page(root,path,leaf,limits)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Index,&target,limits.max_object_bytes)?;
+  path.require_original_namespace(self,limits)?;let page=super::index::prepare_page(root,path,leaf,limits)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Index,&target,limits.max_object_bytes)?;
   if target.size_bytes!=i64::try_from(page.len()).map_err(|_|CodecError::Bounds)?||target.content_sha256!=sha(&page){return Err(CodecError::Checksum)}
   let mut n=self.checked(limits.max_object_bytes)?;let active=n.active.receipt_mut().ok_or(CodecError::Inconsistent)?;active.index=Some(TransferSlot::reserved(target));active.index_reserved_at=Some(reserved);n.checked(limits.max_object_bytes)
  }
@@ -377,7 +377,7 @@ impl ArchiveTransferState{
 mod tests{
  use super::*;
  use crate::{command_model::AnchorReceipt};
- use super::super::index_pages::{read_path,prepare_page};
+ use super::super::index::{read_path,prepare_page};
  use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
  fn time(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  fn id(index:u64)->PersistedLogId{PersistedLogId{term:1,node_id:1,index}}
@@ -421,7 +421,7 @@ mod tests{
   let finished=state.finish_verified(&b,&bb,time(14),&root,&leaf,&page_object,limits()).unwrap();assert!(finished.active.is_idle());assert_eq!(finished.highwater,1);assert_ne!(finished.next_key(SlotKind::Receipt).unwrap(),chunk_target.object_key);
  }
  #[test]fn captured_recovery_custody_never_infers_unknown_start(){
-  use super::super::{captured_roster::{CapturedArchiveScope,CapturedArchiveMode},index_pages::OriginalReadUse};
+  use super::super::{captured_roster::{CapturedArchiveScope,CapturedArchiveMode},index::OriginalReadUse};
   let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,1000);
   let target=target(&state,SlotKind::Receipt,&raw);let object=ack(&target,"exact-v1");
   let reserved=state.begin(&route(&state),a.clone(),&aa,time(2),&root,&raw,target,id(9),limits()).unwrap();

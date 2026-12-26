@@ -25,7 +25,7 @@ struct Fixture{
  route:MetaScopeRoute,max_receipts:u64,offset:u64,activation:u64,
  authorities:std::collections::BTreeMap<String,WorkerAdmissionAuthority>,
  qualified_pools:std::collections::BTreeMap<String,String>,
- archive:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
+ archive:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
  root_qualification:Option<super::root_recovery_local::tests::QualifiedRootFixture>,
 }
 fn worker(name:&str,n:u8)->WorkerIdentity{
@@ -46,8 +46,8 @@ fn original_inventory()->Vec<u8>{
  validator.validate(&bytes).expect("independent original inventory qualification");
  bytes
 }
-fn selected_archive(db:&GroupDb,scope:&[u8])->meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence{
- use meta_protocol::receipt_archive_model::{ArchiveRoot,retention::ArchiveRetentionPolicy};
+fn selected_archive(db:&GroupDb,scope:&[u8])->meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence{
+ use meta_protocol::receipt::archive::{ArchiveRoot,retention::ArchiveRetentionPolicy};
  let g=Fixture::generation(db);let b=db.read(Family::State,&state_model::receipt_budget_key(g,scope).unwrap()).unwrap().unwrap();
  let(_,budget)=ReceiptBudget::decode(&b).unwrap();
  let p=db.read(Family::State,&state_model::archive_retention_key(g,scope).unwrap()).unwrap().unwrap();
@@ -64,7 +64,7 @@ impl Fixture{
   let route=MetaScopeRoute{cluster_incarnation:placement.cluster_incarnation.clone(),group_id:placement.group_id.clone(),
    scope_id:worker_model::WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
-  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
+  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::receipt::archive::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
   // The physical value quota includes the original canonical entry envelope.
   let entry=EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:5*1024*1024,membership,supported_features};
   let encoded_entry=entry.max_encoded_entry_bytes().unwrap();
@@ -78,7 +78,7 @@ impl Fixture{
  }
  async fn create(&mut self,identities:&[WorkerIdentity],watch_events:u64)->(GroupDb,StateMachine){
   use super::root_recovery_local::tests::{qualify_initial_root,begin_scope,finish_scope};
-  use meta_protocol::{root_scope_model::{RootScopeSpec,RegistryProvisionPolicy},receipt_archive_model::transfer::ArchiveNamespace,
+  use meta_protocol::{root_scope_model::{RootScopeSpec,RegistryProvisionPolicy},receipt::archive::transfer::ArchiveNamespace,
     immutable_root_ref::ObjectProvider,root_actor_command::{RootActorCommand,RootActorIntent,RootActorChange},
     root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,ROOT_DIRECTORY_SCOPE}};
   use sha2::{Digest,Sha256};

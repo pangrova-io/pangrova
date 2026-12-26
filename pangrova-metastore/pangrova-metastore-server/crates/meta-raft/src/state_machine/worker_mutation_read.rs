@@ -3,7 +3,7 @@
 //! same current selected group; cross-group prechecks grant no mutation.
 use crate::ActualRaft;
 use std::{io,sync::Arc};use sha2::{Digest,Sha256};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,RouteState,ROOT_DIRECTORY_SCOPE},worker_model::{WorkerIdentity,WorkerAdmissionAuthority,WorkerReceipt,WorkerOutcome,WORKER_REGISTRY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,RouteState,ROOT_DIRECTORY_SCOPE},worker_model::{WorkerIdentity,WorkerAdmissionAuthority,WorkerReceipt,WorkerOutcome,WORKER_REGISTRY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},receipt::archive::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
 use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,worker_read::WorkerReadRevision};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -32,10 +32,10 @@ fn selected_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clus
 /// Reuses the original current Worker transport selection. A small Resolve
 /// has no original mutation body; its current exact identity/pool is still
 /// independently selected and later compared to the archived original.
-pub(super) struct ColdWorkerActor{pub(super) facts:meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,pub(super) identity:WorkerIdentity,pub(super) pool:Option<String>,pub(super) expires:InstantValue}
+pub(super) struct ColdWorkerActor{pub(super) facts:meta_protocol::receipt::admission::ReceiptAdmissionActorCut,pub(super) identity:WorkerIdentity,pub(super) pool:Option<String>,pub(super) expires:InstantValue}
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select_cold_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline)->io::Result<Result<ColdWorkerActor,ReadFailure>>{
- use meta_protocol::receipt_admission_intent::{ReceiptAdmissionActorCut,ReceiptAdmissionIntent};
+pub(super) fn select_cold_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt::admission::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline)->io::Result<Result<ColdWorkerActor,ReadFailure>>{
+ use meta_protocol::receipt::admission::{ReceiptAdmissionActorCut,ReceiptAdmissionIntent};
  let current=match selected_worker_actor(inner,view,selected,cluster,group,applied,observed,route,certificate,deadline)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if let Some(intent)=intent{match intent{
   ReceiptAdmissionIntent::WorkerMutation(v) if mutation&&v.identity==current.identity&&v.scope_id==route.scope_id=>(),

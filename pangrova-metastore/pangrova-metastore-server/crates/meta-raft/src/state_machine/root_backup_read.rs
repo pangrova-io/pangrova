@@ -7,7 +7,7 @@ use meta_protocol::{
     command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
     root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE},snapshot_admin_role::{self},scope_recovery_slots::{RecoveryRoleSlots,RecoveryVersionUse},
     storage_model::PersistedLogId,immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},
-    receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ProviderDispatch,ProviderIdentity,ProviderAdmission,OriginalProviderSlotKind},transfer::{ArchiveAuthority,SlotPhase,SlotKind},index_pages::{OriginalReadWitness,OriginalReadUse,WitnessProofSource},captured_roster::CapturedArchiveScope},
+    receipt::archive::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ProviderDispatch,ProviderIdentity,ProviderAdmission,OriginalProviderSlotKind},transfer::{ArchiveAuthority,SlotPhase,SlotKind},index::{OriginalReadWitness,OriginalReadUse,WitnessProofSource},captured_roster::CapturedArchiveScope},
 };
 use meta_storage::{Family,ReadView};
 use super::{apply_core::Selected,root_control_read::{CurrentRootActor,load_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
@@ -62,7 +62,7 @@ enum WitnessAdmission{None,HeaderOnly,Verified(Box<CapturedWitnessCut>)}
 fn provider(a:&CurrentRootActor)->ProviderIdentity{ProviderIdentity{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,process_sha256:a.permanent_process_sha256}}
 fn actual_owner(f:&RootCaptureFacts)->ArchiveAuthority{ArchiveAuthority{actor:f.actor.clone(),credential_sha256:f.credential,scoped_role_sha256:f.role_sha256}}
 fn load_backup(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(u64,RootBackupTransfer)>{
- let raw=view.read(Family::State,&meta_protocol::receipt_archive_model::root_backup::root_backup_key(selected.generation).map_err(err)?).map_err(err)?.ok_or_else(||err("original root backup state absent"))?;
+ let raw=view.read(Family::State,&meta_protocol::receipt::archive::root_backup::root_backup_key(selected.generation).map_err(err)?).map_err(err)?.ok_or_else(||err("original root backup state absent"))?;
  let(rev,backup)=RootBackupTransfer::decode(&raw).map_err(err)?;backup.require_applied(rev,applied).map_err(err)?;Ok((rev,backup))
 }
 fn role_credential(view:&ReadView<'_>,selected:&Selected)->io::Result<[u8;32]>{
@@ -70,7 +70,7 @@ fn role_credential(view:&ReadView<'_>,selected:&Selected)->io::Result<[u8;32]>{
  let raw=view.read(Family::State,&key).map_err(err)?.ok_or_else(||err("original root backup role absent"))?;
  let cell=RecoveryRoleSlots::decode(&raw).map_err(err)?;let v=if cell.ordinary.is_some(){cell.root_ordinary().map_err(err)?}else{cell.current.as_ref().filter(|v|v.usage==RecoveryVersionUse::Ordinary).ok_or_else(||err("current original root ordinary provider role absent"))?};Ok(v.record.credential_sha256)
 }
-fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io::Result<&'a meta_protocol::receipt_archive_model::transfer::TransferSlot>{
+fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io::Result<&'a meta_protocol::receipt::archive::transfer::TransferSlot>{
  let a=facts.backup.attempt.as_ref().ok_or_else(||err("original root backup attempt absent"))?;
  if started.slot.archive_operation_id.is_some()||a.sequence!=started.slot.sequence||facts.route!=started.slot.route||a.capture.required_through!=started.slot.required_through{return Err(err("original root backup route/sequence changed"))}
  let slot=match started.slot.kind.backup_kind().ok_or_else(||err("root backup slot purpose differs"))?{BackupSlotKind::Manifest=>&a.manifest,BackupSlotKind::Content=>&a.content};

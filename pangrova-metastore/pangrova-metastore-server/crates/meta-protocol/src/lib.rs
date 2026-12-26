@@ -16,7 +16,7 @@ pub mod capability_inventory;
 #[cfg(feature="rpc")]
 pub mod rpc;
 pub mod authenticated_index;
-pub mod receipt_archive_model;
+pub mod receipt;
 pub mod immutable_root_ref;
 pub mod watch_model;
 
@@ -100,7 +100,6 @@ pub mod query_journal_command;
 
 pub mod original_transfer_cuts;
 
-pub mod receipt_admission_intent;
 
 #[cfg(test)]
 mod source_java_publication_qualification;

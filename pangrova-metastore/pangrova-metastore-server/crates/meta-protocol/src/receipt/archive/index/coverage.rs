@@ -344,5 +344,4 @@ impl DurableCoverage{
  pub fn require_applied(&self,applied:PersistedLogId)->Result<(),CodecError>{if self.completed.as_ref().is_some_and(|v|!v.completed_at.at_or_before(applied))||self.progress.as_ref().is_some_and(|v|!v.advanced_at.at_or_before(applied))||self.last_cancelled.as_ref().is_some_and(|v|!v.cancelled_at.at_or_before(applied)){return Err(CodecError::Inconsistent)}self.append(&mut Vec::new())}
 }
 
-#[path="archive_coverage_extension.rs"]
 pub mod extension;

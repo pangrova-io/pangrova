@@ -129,7 +129,7 @@ pub(crate) fn authorize_worker(view:&ReadView<'_>,g:u64,command:&WorkerCommand,
   .ok_or_else(||err("worker authority missing actual applied membership"))?;
  let membership=PersistedStoredMembership::decode(&membership_raw,membership_limits).map_err(ioerr)?;
  let required_features=worker_model::FEATURE_WORKER_REGISTRY|root_directory_model::FEATURE_ROOT_DIRECTORY|
-  meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
+  meta_protocol::receipt::archive::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
  if group.cluster_incarnation!=registry.cluster_incarnation||group.group_id!=registry.group_id||
     group.capability_set&required_features!=required_features||group.require_current_membership(&membership,before).is_err(){
   return deny(WorkerRejection::StaleRoute)

@@ -188,7 +188,7 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
     let mut maximum=0u64;
     for captured in &floor.captured_archive.scopes{
      let key=state_model::archive_retention_key(g,&captured.route.scope_id).map_err(err)?;
-     let (revision,policy)=meta_protocol::receipt_archive_model::retention::ArchiveRetentionPolicy::decode(&get(view,Family::State,key)?).map_err(err)?;
+     let (revision,policy)=meta_protocol::receipt::archive::retention::ArchiveRetentionPolicy::decode(&get(view,Family::State,key)?).map_err(err)?;
      if revision>applied.index||policy.scope_id!=captured.route.scope_id{return Err(err("recovery floor original scope retention policy differs"))}
      maximum=maximum.max(policy.min_archive_protection_millis);
     }

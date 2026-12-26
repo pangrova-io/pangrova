@@ -1,7 +1,7 @@
 //! Exact typed codecs on the same actual provider authority service.
 use super::*;
 use meta_raft::node::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim};
-use meta_protocol::receipt_archive_model::{index_pages::coverage::extension::{CoverageExtensionKind,ExtensionAdmission},safety::FixedRetentionEvidence};
+use meta_protocol::receipt::archive::{index::coverage::extension::{CoverageExtensionKind,ExtensionAdmission},safety::FixedRetentionEvidence};
 fn coverage_instant(value:Option<wire::AnchorInstant>)->Result<InstantValue,Status>{time(required(value,"exact coverage instant")?)}
 pub(crate) fn coverage_start(value:Option<wire::MetaCoverageExtensionStart>)->Result<CoverageExtensionStartClaim,Status>{
  let v=required(value,"original coverage extension START")?;let original=reference(v.original)?;

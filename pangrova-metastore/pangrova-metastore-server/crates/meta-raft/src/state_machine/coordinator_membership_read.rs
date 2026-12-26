@@ -3,7 +3,7 @@
 //! may mutate or resolve its original operation; no caller-assigned role.
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{COORDINATOR_REGISTRY_SCOPE,CoordinatorIdentity,CoordinatorMembershipIntent,CoordinatorMembershipReceipt},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},state_model::{self,ReceiptBudget,OperationReceipt},receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}},storage_model::PersistedLogId};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{COORDINATOR_REGISTRY_SCOPE,CoordinatorIdentity,CoordinatorMembershipIntent,CoordinatorMembershipReceipt},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},state_model::{self,ReceiptBudget,OperationReceipt},receipt::archive::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}},storage_model::PersistedLogId};
 use meta_storage::{Family,ReadView};
 use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}

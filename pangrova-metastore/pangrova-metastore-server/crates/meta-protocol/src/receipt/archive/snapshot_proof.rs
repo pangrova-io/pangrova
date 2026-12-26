@@ -4,7 +4,7 @@
 //! result is process-local proof bound to exact manifest/content, not a grant,
 //! wire assertion, second receipt authority or replacement for full retention.
 use super::*;
-use super::{index_pages::{read_original_path,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,OriginalReadUse},retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
+use super::{index::{traversal::read_original_path,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,OriginalReadUse},retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
 use crate::immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES};
 #[cfg(test)]use crate::immutable_index_pages::OriginalIndexReader;
 use crate::{command_model::MetaScopeRoute,snapshot_model::{SnapshotFamily,SnapshotLimits,SnapshotManifest,read_snapshot},state_model::{self,ReceiptBudget,RelativeValue},storage_model::PersistedLogId};
@@ -22,7 +22,7 @@ pub struct SnapshotArchiveBudget{pub max_scopes:usize,pub max_hot_records:u64,pu
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct ArchiveProofUsage{pub scopes:u64,pub hot_records:u64,pub hot_bytes:u64,pub page_reads:u64,pub page_bytes:u64}
 #[derive(Debug)]
-pub struct VerifiedSnapshotArchive{manifest_sha256:Hash,manifest:SnapshotManifest,scope_roster_sha256:Hash,usage:ArchiveProofUsage,activation_scopes:Vec<(MetaScopeRoute,ArchiveRoot)>,coverage_scopes:Vec<(ArchiveTransferState,ArchiveLimits,Option<super::index_pages::coverage::CompletedCoverage>,Hash)>}
+pub struct VerifiedSnapshotArchive{manifest_sha256:Hash,manifest:SnapshotManifest,scope_roster_sha256:Hash,usage:ArchiveProofUsage,activation_scopes:Vec<(MetaScopeRoute,ArchiveRoot)>,coverage_scopes:Vec<(ArchiveTransferState,ArchiveLimits,Option<super::index::coverage::CompletedCoverage>,Hash)>}
 impl VerifiedSnapshotArchive{
  /// Binder for the one selected generation's actual activation transaction.
  /// Exact content digest and full applied identity are in this manifest.
@@ -47,16 +47,16 @@ impl VerifiedSnapshotArchive{
  /// budgets include hot path reads already spent; no partial result grants
  /// recovery. Larger archives require a separately durable complete cursor
  /// proof pinned to exact original root/transfer/horizon before use.
- pub fn verify_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
+ pub fn verify_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
   self.verify_reachable(provider,required,clock,budget,sample,None)
  }
- pub fn verify_captured_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:&super::captured_roster::CapturedArchiveRoster)->Result<Option<crate::command_model::InstantValue>,CodecError>{
+ pub fn verify_captured_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:&super::captured_roster::CapturedArchiveRoster)->Result<Option<crate::command_model::InstantValue>,CodecError>{
   captured.require_capture(self.manifest.last_applied.ok_or(CodecError::Inconsistent)?,&self.manifest.cluster_incarnation,&self.manifest.group_id)?;
   self.require_route_roster(captured.scopes.iter().map(|s|&s.route))?;
   self.verify_reachable(provider,required,clock,budget,sample,Some(captured))
  }
- fn verify_reachable<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:Option<&super::captured_roster::CapturedArchiveRoster>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
-  use super::index_pages::coverage::{CoverageCursor,CoverageStep,CoverageBudget};
+ fn verify_reachable<P:AuthorizedSnapshotArchiveReader+super::index::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:Option<&super::captured_roster::CapturedArchiveRoster>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
+  use super::index::coverage::{CoverageCursor,CoverageStep,CoverageBudget};
   required.validate()?;clock.validate()?;if required<=clock||self.coverage_scopes.len()!=self.activation_scopes.len(){return Err(CodecError::Inconsistent)}
   let mut minimum:Option<crate::command_model::InstantValue>=None;let mut remaining_pages=budget.max_pages.checked_sub(usize::try_from(self.usage.page_reads).map_err(|_|CodecError::Bounds)?).ok_or(CodecError::Bounds)?;let mut remaining_bytes=budget.max_page_bytes.checked_sub(self.usage.page_bytes).ok_or(CodecError::Bounds)?;let mut remaining_calls=budget.max_retention_calls;let mut remaining_receipts=budget.max_logical_receipt_bytes;
   for ((route,root),(transfer,limits,durable,policy_hash)) in self.activation_scopes.iter().zip(&self.coverage_scopes){
@@ -96,7 +96,7 @@ impl VerifiedSnapshotArchive{
  pub fn usage(&self)->ArchiveProofUsage{self.usage}
 }
 #[derive(Default)]
-struct Scope{route:Option<MetaScopeRoute>,budget:Option<ReceiptBudget>,policy:Option<ArchiveRetentionPolicy>,root:Option<ArchiveRoot>,transfer:Option<ArchiveTransferState>,coverage:Option<super::index_pages::coverage::CompletedCoverage>,progress:Option<super::index_pages::coverage::CoverageProgress>,policy_hash:Option<Hash>,count:u64,bytes:u64}
+struct Scope{route:Option<MetaScopeRoute>,budget:Option<ReceiptBudget>,policy:Option<ArchiveRetentionPolicy>,root:Option<ArchiveRoot>,transfer:Option<ArchiveTransferState>,coverage:Option<super::index::coverage::CompletedCoverage>,progress:Option<super::index::coverage::CoverageProgress>,policy_hash:Option<Hash>,count:u64,bytes:u64}
 fn assign<T>(dst:&mut Option<T>,v:T)->io::Result<()>{if dst.replace(v).is_some(){return Err(invalid("duplicate archive scope fact"))}Ok(())}
 fn get<'a>(map:&'a mut BTreeMap<Vec<u8>,Scope>,scope:&[u8],limit:usize)->io::Result<&'a mut Scope>{
  if !map.contains_key(scope)&&map.len()>=limit{return Err(invalid("snapshot archive scope capacity"))}
@@ -219,7 +219,7 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
 mod tests{
  use super::*;
  use crate::{snapshot_model::SnapshotWriter,storage_model::{MembershipLimits,PersistedMembership,PersistedStoredMembership},immutable_root_ref::ObjectProvider};
- use super::super::{index_pages::{prepare_page,verify_page_insert},retention::ArchiveGenesis,transfer::{ArchiveNamespace,SlotKind}};
+ use super::super::{index::{prepare_page,verify_page_insert},retention::ArchiveGenesis,transfer::{ArchiveNamespace,SlotKind}};
  fn t(s:i64)->InstantValue{InstantValue{epoch_second:s,nano:0}}
  const SCOPE:&[u8]=crate::root_directory_model::EXECUTION_OWNER_SCOPE;
  const CLUSTER:&[u8]=b"cluster";
@@ -232,8 +232,8 @@ mod tests{
  #[derive(Default)]
  struct Reader{pages:BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,retained:BTreeMap<String,(ImmutableObjectRef,InstantValue)>,retention_calls:u64,reads:u64,checks:u64,deny_after:Option<u64>}
  impl OriginalIndexReader for Reader{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.reads+=1;let(expected,bytes)=self.pages.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if expected!=o{return Err(CodecError::Inconsistent)}Ok(bytes.clone())}}
- impl super::super::index_pages::coverage::OriginalCoverageReader for Reader{fn fixed_retention_witnessed(&mut self,o:&ImmutableObjectRef,required:InstantValue,_:&dyn WitnessProofSource)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{self.retention_calls+=1;let(actual,retained)=self.retained.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if actual!=o{return Err(CodecError::Inconsistent)}super::super::safety::FixedRetentionEvidence::from_provider_observation(o,t(110),required,*retained,1024*1024)}fn read_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}fn fixed_retention_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef,_:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{Err(CodecError::Inconsistent)}}
- impl WitnessedArchiveReader for Reader{fn new_witness(&mut self,r:Hash,b:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Ok(super::super::index_pages::FixtureWitnessBuilder::new(r,b))}fn read_exact(&mut self,o:&ImmutableObjectRef,usage:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{if !matches!(usage,OriginalReadUse::Range{offset:0,length} if length==o.size_bytes as u64){return Err(CodecError::Inconsistent)}if o.object_key.ends_with("/receipt"){let raw=receipt(b"archived").encode(32768)?;if sha(&raw)!=o.content_sha256{return Err(CodecError::Checksum)}Ok(raw)}else{self.read_original(o)}}}
+ impl super::super::index::coverage::OriginalCoverageReader for Reader{fn fixed_retention_witnessed(&mut self,o:&ImmutableObjectRef,required:InstantValue,_:&dyn WitnessProofSource)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{self.retention_calls+=1;let(actual,retained)=self.retained.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if actual!=o{return Err(CodecError::Inconsistent)}super::super::safety::FixedRetentionEvidence::from_provider_observation(o,t(110),required,*retained,1024*1024)}fn read_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}fn fixed_retention_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef,_:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{Err(CodecError::Inconsistent)}}
+ impl WitnessedArchiveReader for Reader{fn new_witness(&mut self,r:Hash,b:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Ok(super::super::index::FixtureWitnessBuilder::new(r,b))}fn read_exact(&mut self,o:&ImmutableObjectRef,usage:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{if !matches!(usage,OriginalReadUse::Range{offset:0,length} if length==o.size_bytes as u64){return Err(CodecError::Inconsistent)}if o.object_key.ends_with("/receipt"){let raw=receipt(b"archived").encode(32768)?;if sha(&raw)!=o.content_sha256{return Err(CodecError::Checksum)}Ok(raw)}else{self.read_original(o)}}}
  impl AuthorizedSnapshotArchiveReader for Reader{fn require_current_scope(&mut self,r:&MetaScopeRoute,root:&ArchiveRoot,_manifest:Hash,applied:PersistedLogId)->Result<(),CodecError>{self.checks+=1;if self.deny_after.is_some_and(|n|self.checks>n)||*r!=route()||root.scope_id!=SCOPE||applied!=(PersistedLogId{term:1,node_id:1,index:8}){return Err(CodecError::Inconsistent)}Ok(())}}
  fn fixture(hot:&[&[u8]],archived:bool,foreign_namespace:bool)->(Vec<u8>,Vec<u8>,Reader){
   let mut reader=Reader::default();
@@ -245,7 +245,7 @@ mod tests{
    let receipt=receipt(b"archived");let raw=receipt.encode(lim.max_receipt_payload).unwrap();
    let chunk=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Receipt).unwrap(),&raw);
    let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:b"archived".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:t(20),applied_revision:1,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
-   let path=super::super::index_pages::read_path(&genesis.root,&genesis.transfer,SCOPE,b"archived",&mut reader,lim,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
+   let path=super::super::index::read_path(&genesis.root,&genesis.transfer,SCOPE,b"archived",&mut reader,lim,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
    let page=prepare_page(&genesis.root,&path,&leaf,lim).unwrap();
    let index=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Index).unwrap(),&page);
    genesis.root=verify_page_insert(&genesis.root,&path,&leaf,&raw,index.clone(),&page,fixture_coverage(&leaf.object,&index,lim),lim).unwrap().next;
@@ -291,7 +291,7 @@ mod tests{
   let(m,c,mut p)=fixture(&[b"live"],false,false);let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert_eq!(proof.usage().page_reads,0);assert_eq!(p.reads,0);
  }
  #[test]fn reachable_cold_receipt_and_page_retention_is_exact_cumulative_and_post_io(){
-  use super::super::index_pages::coverage::CoverageBudget;
+  use super::super::index::coverage::CoverageBudget;
   let budget=CoverageBudget{max_pages:2,max_page_bytes:2*MAX_PAGE_BYTES as u64,max_retention_calls:2,max_logical_receipt_bytes:65536};
   let(m,c,mut p)=fixture(&[b"live"],true,false);let mut proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert_eq!(proof.usage().page_reads,1);
   assert_eq!(proof.verify_reachable_retention(&mut p,t(200),t(100),budget,&mut||Ok(t(111))).unwrap(),Some(t(250)));assert_eq!(proof.usage().page_reads,2);assert_eq!(p.retention_calls,2);

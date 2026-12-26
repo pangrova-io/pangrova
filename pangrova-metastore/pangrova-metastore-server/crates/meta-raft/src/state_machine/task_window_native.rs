@@ -917,6 +917,6 @@ async fn snapshot_restore_reopen_and_feature_gate() {
     assert_ne!(validated.required_features & FEATURE_TASK_WINDOW, 0);
 }
 
-fn execution_domain_exand_evidence(db: &GroupDb) -> meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence {
+fn execution_domain_exand_evidence(db: &GroupDb) -> meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence {
     execution_domain_native::empty_evidence(db, EXECUTION_OWNER_SCOPE)
 }

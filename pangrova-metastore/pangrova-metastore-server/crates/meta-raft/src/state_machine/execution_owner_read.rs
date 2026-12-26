@@ -2,7 +2,7 @@
 //! caller-supplied role, or archive-absence inference.
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use meta_protocol::{coordinator_model::CoordinatorFence,command_model::{MetaScopeRoute,InstantValue},execution_owner_model::{ExecutionOwnerIntent,ExecutionOwnerReceipt},root_directory_model::EXECUTION_OWNER_SCOPE,state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
+use meta_protocol::{coordinator_model::CoordinatorFence,command_model::{MetaScopeRoute,InstantValue},execution_owner_model::{ExecutionOwnerIntent,ExecutionOwnerReceipt},root_directory_model::EXECUTION_OWNER_SCOPE,state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
 use super::{apply_core::{Inner,Selected},authority_read::{self,VerifiedActorContext},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -42,14 +42,14 @@ pub(super) fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,
 }
 /// Same exact existing Coordinator ReadIndex/fence proof, either original
 /// live mutation or explicit read-only receipt resolution.
-pub(super) async fn cold_execution_authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
+pub(super) async fn cold_execution_authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],intent:Option<&meta_protocol::receipt::admission::ReceiptAdmissionIntent>,mutation:bool,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
  require_route(route)?;
  let current=if mutation{authority_read::authorize_live(root,root,route.clone(),certificate,deadline,clock).await?}else{authorization(root,route,certificate,deadline,clock).await?};
- if let Some(intent)=intent{match intent{meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::Execution{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::TaskWindow{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},_=>return Err(ReadFailure::PermissionDenied)}}
+ if let Some(intent)=intent{match intent{meta_protocol::receipt::admission::ReceiptAdmissionIntent::Execution{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},meta_protocol::receipt::admission::ReceiptAdmissionIntent::TaskWindow{intent,resolve} if *resolve!=mutation&&intent.owner==current.fence=>{},_=>return Err(ReadFailure::PermissionDenied)}}
  Ok(current)
 }
-pub(super) fn cold_execution_facts(v:&VerifiedActorContext)->io::Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut>{
- use meta_protocol::receipt_admission_intent::{ReceiptAdmissionActorCut,ReceiptCoordinatorCut};use sha2::{Digest,Sha256};
+pub(super) fn cold_execution_facts(v:&VerifiedActorContext)->io::Result<meta_protocol::receipt::admission::ReceiptAdmissionActorCut>{
+ use meta_protocol::receipt::admission::{ReceiptAdmissionActorCut,ReceiptCoordinatorCut};use sha2::{Digest,Sha256};
  Ok(ReceiptAdmissionActorCut{certificate_sha256:v.certificate,enrollment_revision:v.cut.enrollment_revision,enrollment_sha256:Sha256::digest(v.cut.enrollment.encode(v.cut.enrollment_revision).map_err(err)?).into(),permanent_process_sha256:v.cut.permanent_process_sha256,root_route:v.cut.root.clone(),registry_route:v.cut.registry.clone(),scope_route:v.cut.target.clone(),coordinator:Some(ReceiptCoordinatorCut{fence:v.fence.clone(),member_revision:v.member_revision,credential_revision:v.credential_revision,expires_at:v.member_expires_at})})
 }
 pub(super) fn selected_archive(

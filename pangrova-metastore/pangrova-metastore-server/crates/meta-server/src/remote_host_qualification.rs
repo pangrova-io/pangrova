@@ -17,7 +17,7 @@ use meta_protocol::{
         SignedGroupBootstrap,
     },
     immutable_root_ref::ObjectProvider,
-    receipt_archive_model::transfer::ArchiveNamespace,
+    receipt::archive::transfer::ArchiveNamespace,
     root_directory_model::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -179,7 +179,7 @@ impl TrustedReadClock for AdvancingClock {
 }
 
 fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes()
+    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
         .unwrap()
         .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
         .max(meta_protocol::state_model::max_state_value_bytes().unwrap())

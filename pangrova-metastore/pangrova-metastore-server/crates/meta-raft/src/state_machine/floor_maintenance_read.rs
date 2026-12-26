@@ -13,17 +13,17 @@ use meta_protocol::{
  scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},
  snapshot_admin_role::{self,RoleAction,GrantAction,RoleIntent,GrantIntent,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,INSTALL,RETENTION},
  snapshot_install_grant,state_model::{self,AnchorState},storage_model::PersistedLogId,
- receipt_archive_model::transfer::ArchiveAuthority,
+ receipt::archive::transfer::ArchiveAuthority,
 };
 use super::{TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},read::with_verified_view,root_control_read::load_root_actor,authority_read::decode_scope};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 /// Local construction is permitted only for the exact selected empty root.
  /// This helper accepts no external proof or arbitrary provider address.
- fn renewal_evidence(archive:&meta_protocol::receipt_archive_model::ArchiveRoot,limits:meta_protocol::receipt_archive_model::ArchiveLimits)->io::Result<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>{
+ fn renewal_evidence(archive:&meta_protocol::receipt::archive::ArchiveRoot,limits:meta_protocol::receipt::archive::ArchiveLimits)->io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>{
   if archive.scope_id!=ROOT_DIRECTORY_SCOPE||archive.count!=0{return Err(err("root maintenance renewal requires actual immutable archive nonmembership evidence"))}
   archive.empty_admission_evidence(limits).map_err(err)
  }
- pub(super) fn selected_renewal_evidence(inner:&super::apply_core::Inner,view:&meta_storage::ReadView<'_>,selected:&super::apply_core::Selected,applied:PersistedLogId)->io::Result<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>{
+ pub(super) fn selected_renewal_evidence(inner:&super::apply_core::Inner,view:&meta_storage::ReadView<'_>,selected:&super::apply_core::Selected,applied:PersistedLogId)->io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>{
   let(archive,limits)=super::root_control_read::archive_cut(inner,view,selected,applied)?;
   renewal_evidence(&archive,limits)
  }
@@ -121,7 +121,7 @@ pub(crate) async fn next(raft:&ActualRaft,credential:[u8;32],force:bool,window:R
 #[cfg(test)]mod renewal_tests{
  use super::*;
  #[test]fn original_root_renewal_refuses_nonempty_local_shortcut(){
-  use meta_protocol::receipt_archive_model::{ArchiveRoot,ArchiveLimits};
+  use meta_protocol::receipt::archive::{ArchiveRoot,ArchiveLimits};
   let limits=ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:4,max_leaf_bytes:65536};
   let mut root=ArchiveRoot::empty(ROOT_DIRECTORY_SCOPE.to_vec()).unwrap();
   assert!(renewal_evidence(&root,limits).is_ok());

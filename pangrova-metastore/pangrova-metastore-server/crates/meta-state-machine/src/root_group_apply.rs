@@ -1,6 +1,6 @@
 //! Root-owned group provisioning. Pending and qualified witnesses share one
 //! directory budget; only the authenticated internal collector emits Activate.
-use meta_protocol::{command_model::TypedResponse,group_provision_model::{GroupProvisionWitness,PendingGroupProvision,RootGroupAccepted,RootGroupAction,RootGroupOutcome,RootGroupReceipt,group_provision_key},root_actor_command::RootActorRejection,root_directory_model::{self,DirectoryBudget,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::{PersistedLogId,PersistedStoredMembership},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},snapshot_model::SnapshotLimits};
+use meta_protocol::{command_model::TypedResponse,group_provision_model::{GroupProvisionWitness,PendingGroupProvision,RootGroupAccepted,RootGroupAction,RootGroupOutcome,RootGroupReceipt,group_provision_key},root_actor_command::RootActorRejection,root_directory_model::{self,DirectoryBudget,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::{PersistedLogId,PersistedStoredMembership},receipt::archive::{ReceiptKind,retention::AdmissionDecision},snapshot_model::SnapshotLimits};
 use meta_storage::{AtomicBatch,Family,ReadView};
 use super::root_admin_apply::{err,need,prior};
 use std::io;

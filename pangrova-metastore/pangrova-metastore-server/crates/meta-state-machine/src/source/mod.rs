@@ -18,7 +18,7 @@ use meta_protocol::{
         self, COORDINATOR_REGISTRY_SCOPE, CoordinatorCredentialIndex, CoordinatorMembershipCell,
         CoordinatorPurpose, VerifiedCoordinatorActor,
     },
-    receipt_archive_model::{ReceiptKind, retention::AdmissionDecision},
+    receipt::archive::{ReceiptKind, retention::AdmissionDecision},
     root_directory_model::{
         self, GroupDescriptor, ROOT_DIRECTORY_SCOPE, RootActorEnrollment, RootActorProcess,
         RootActorRole, RouteState, SECURITY_SOURCE_PUBLICATION_SCOPE, ScopeRoute,

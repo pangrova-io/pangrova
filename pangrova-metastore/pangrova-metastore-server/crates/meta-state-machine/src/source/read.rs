@@ -242,10 +242,10 @@ fn archived_sql_receipt(
     operation: &[u8],
     budget: &ReceiptBudget,
     archive_evidence: Option<
-        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
     >,
 ) -> io::Result<SqlReceiptLookup> {
-    use meta_protocol::receipt_archive_model::{
+    use meta_protocol::receipt::archive::{
         ArchiveRoot, LookupDecision, ReceiptKind, lookup, retention::ArchiveRetentionPolicy,
         transfer::ArchiveTransferState,
     };
@@ -339,7 +339,7 @@ fn original_sql_receipt(
     target: &MetaScopeRoute,
     operation: &[u8],
     archive_evidence: Option<
-        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
     >,
 ) -> io::Result<SqlReceiptLookup> {
     let g = selected.generation;
@@ -384,7 +384,7 @@ pub fn read_source_sql_session(
     limits: crate::typed_apply::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
     archive_evidence: Option<
-        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
     >,
 ) -> io::Result<sql::SelectedSqlSessionRead> {
     use sql::SelectedSqlSessionRead::{ArchiveRequired, Observed, Unavailable};
@@ -836,7 +836,7 @@ pub fn read_source_sql_open_receipt(
     limits: crate::typed_apply::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
     archive_evidence: Option<
-        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+        &meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence,
     >,
 ) -> io::Result<sql::SelectedSqlSessionRead> {
     use sql::SelectedSqlSessionRead::{ArchiveRequired, Unavailable};

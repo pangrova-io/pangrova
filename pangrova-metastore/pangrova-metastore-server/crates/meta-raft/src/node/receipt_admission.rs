@@ -1,6 +1,6 @@
 //! One actual current selected cold original receipt admission owner.
 use std::sync::Arc;
-use meta_protocol::receipt_archive_model::{index_pages::{WitnessProofSource,WitnessedArchiveReader,WitnessProofBuilder,OriginalReadUse,read_admission_evidence},retention::AdmissionDecision};
+use meta_protocol::receipt::archive::{index::{WitnessProofSource,WitnessedArchiveReader,WitnessProofBuilder,OriginalReadUse,traversal::{read_admission_evidence,read_historical_admission_evidence}},retention::AdmissionDecision};
 use crate::state_machine::{self,ReadFailure,TrustedReadClock,ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,ReceiptAdmissionObservationClock,read_deadline::ReadDeadline,root_backup_read::BackupAuthorityObservation};
 use super::RunningGroup;
 struct ColdReader(Box<dyn WitnessedArchiveReader+Send>);
@@ -32,7 +32,7 @@ impl RunningGroup{
    let operation=intent.operation_id().map_err(|_|ReadFailure::PermissionDenied)?;let digest=intent.intent_sha256().map_err(|_|ReadFailure::PermissionDenied)?;
    let purpose=intent.purpose();
    if purpose.is_history_read(){
-    meta_protocol::receipt_archive_model::index_pages::read_historical_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,purpose.kind(),&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
+    read_historical_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,purpose.kind(),&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
    }else{
     read_admission_evidence(&context.archive.root,&context.archive.transfer,&scope,&operation,purpose.kind(),digest,&mut reader,context.archive.limits,context.path_budget()).map_err(|_|ReadFailure::Unavailable)
    }

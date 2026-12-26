@@ -5,8 +5,8 @@ use crate::node::{
     CoverageExtensionAuthorityClaim as Claim, CoverageExtensionReconcileClaim,
     CoverageExtensionStartClaim,
 };
-use meta_protocol::receipt_archive_model::{
-    index_pages::coverage::{
+use meta_protocol::receipt::archive::{
+    index::coverage::{
         extension::{CoverageExtensionKind, ExtensionPhase},
         CoveragePageEvidence,
     },

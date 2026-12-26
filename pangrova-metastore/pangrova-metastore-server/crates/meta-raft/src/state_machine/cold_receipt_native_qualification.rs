@@ -2,13 +2,13 @@
 //! provider bytes. Each external range is independently checked by the same
 //! real reverse authority. The Java SDK/mTLS provider gate is separate.
 use super::*;
-use meta_protocol::{receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ReceiptKind,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,ProviderIdentity,ProviderAdmission},safety::FixedRetentionEvidence,index_pages::{self,WitnessedArchiveReader,WitnessProofBuilder,WitnessProofSource,OriginalReadWitness,OriginalReadUse,ReadNext}},immutable_index_pages::{PathReadLimits,OriginalIndexReader},immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},storage_model::{CodecError,PersistedLogId},state_model::{self,ReceiptBudget},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},
+use meta_protocol::{receipt::archive::{ArchiveRoot,ArchiveLeaf,ReceiptKind,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,ProviderIdentity,ProviderAdmission},safety::FixedRetentionEvidence,index::{self,WitnessedArchiveReader,WitnessProofBuilder,WitnessProofSource,OriginalReadWitness,OriginalReadUse,ReadNext}},immutable_index_pages::{PathReadLimits,OriginalIndexReader},immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},storage_model::{CodecError,PersistedLogId},state_model::{self,ReceiptBudget},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},
  root_directory_model::{RootActorRole,RootActorEnrollment,RootActorProcess,SECURITY_SOURCE_PUBLICATION_SCOPE},
  root_actor_command::{RootActorIntent,RootActorChange,RootActorCommand},
  source_publication_model::{SourceIntent,SourceAuthorityCommand},
  source_sql_session_model::{SqlOwner,SessionActor,SqlSessionIntent,SqlSessionMutation,SqlProperties,SqlSessionOpenReadIntent},
  source_transport_model::SourceTransportActor,
- command_model::MetaScopeRoute,receipt_archive_model::ArchiveLimits};
+ command_model::MetaScopeRoute,receipt::archive::ArchiveLimits};
 use super::super::OriginalSqlSessionRead;
 use meta_storage::Family;
 use sha2::{Digest,Sha256};
@@ -29,8 +29,8 @@ impl WitnessProofSource for ProofBytes{
 }
 struct ProofBuilder{root:[u8;32],count:usize,raw:Vec<u8>,budget:PathReadLimits}
 impl WitnessProofBuilder for ProofBuilder{
- fn append(&mut self,bytes:&[u8],next:ReadNext)->Result<(),CodecError>{if self.count>=self.budget.max_page_reads{return Err(CodecError::Bounds)}index_pages::write_witness_ancestor(bytes,&next,&mut self.raw)?;self.count+=1;Ok(())}
- fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>{let mut bytes=Vec::new();index_pages::write_witness_header(self.root,self.count,&mut bytes)?;bytes.extend(&self.raw);Ok(Box::new(ProofBytes(bytes)))}
+ fn append(&mut self,bytes:&[u8],next:ReadNext)->Result<(),CodecError>{if self.count>=self.budget.max_page_reads{return Err(CodecError::Bounds)}index::write_witness_ancestor(bytes,&next,&mut self.raw)?;self.count+=1;Ok(())}
+ fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>{let mut bytes=Vec::new();index::write_witness_header(self.root,self.count,&mut bytes)?;bytes.extend(&self.raw);Ok(Box::new(ProofBytes(bytes)))}
 }
 struct ActualClock(Mutex<InstantValue>);
 impl TrustedReadClock for ActualClock{fn now(&self)->io::Result<InstantValue>{Ok(*self.0.lock().unwrap())}}
@@ -124,7 +124,7 @@ async fn admit_source_slot(db:&GroupDb,sm:&StateMachine,entries:&mut Vec<EntryOf
  let claim=ProviderAdmission{start_log:start,admitted_log:admitted,provider,claim_id};
  let transfer=ArchiveTransferState::decode(&db.read(Family::State,&state_model::archive_transfer_key(g,&route.scope_id).unwrap()).unwrap().unwrap(),limits.max_object_bytes).unwrap().1;
  let active=transfer.active.receipt().unwrap();let slot=match kind{SlotKind::Receipt=>&active.receipt,SlotKind::Index=>active.index.as_ref().unwrap()};
- assert_eq!(slot.dispatch,meta_protocol::receipt_archive_model::transfer::ProviderDispatch::ProviderAdmitted(claim.clone()));
+ assert_eq!(slot.dispatch,meta_protocol::receipt::archive::transfer::ProviderDispatch::ProviderAdmitted(claim.clone()));
  let before=db.read(Family::State,&state_model::archive_transfer_key(g,&route.scope_id).unwrap()).unwrap().unwrap();
  assert!(matches!(apply_fixture(sm,&[],entries,f,source_control(db,route,activation,actor,action,at,limits)).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::NotAdmitted(_),..}));
  assert_eq!(db.read(Family::State,&state_model::archive_transfer_key(g,&route.scope_id).unwrap()).unwrap().unwrap(),before);
@@ -225,7 +225,7 @@ fn run_cold_fixture(first_retirement:bool){
  let admitted=PersistedLogId::decode(&get(Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let claim=ProviderAdmission{start_log:started,admitted_log:admitted,provider:provider.clone(),claim_id};
  for action in [ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,claim,original:receipt_object.clone()},ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:receipt_object.clone(),observed_sha256:sha(&raw),retention:retention(&receipt_object)}]{let cmd=control(action);updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);}
  let root=ArchiveRoot::decode(&get(Family::State,&root_key),limits).unwrap().1;let leaf=ArchiveLeaf{scope_id:scope.to_vec(),operation_id:b"cold-old".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:old.intent_sha256,absolute_deadline:old.absolute_deadline,applied_revision:old.applied_revision,object:receipt_object.clone(),offset:0,length:raw.len()as u64,receipt_sha256:sha(&raw)};
- let path=index_pages::read_path(&root,&transfer(),scope,b"cold-old",&mut Empty,limits,PathReadLimits{max_page_reads:1,max_total_bytes:meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}).unwrap();let page=index_pages::prepare_page(&root,&path,&leaf,limits).unwrap();let index_target=target(&transfer(),SlotKind::Index,&page);let index_object=object(&index_target,"original-cold-index-v1");
+ let path=index::read_path(&root,&transfer(),scope,b"cold-old",&mut Empty,limits,PathReadLimits{max_page_reads:1,max_total_bytes:meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}).unwrap();let page=index::prepare_page(&root,&path,&leaf,limits).unwrap();let index_target=target(&transfer(),SlotKind::Index,&page);let index_object=object(&index_target,"original-cold-index-v1");
  for action in [ArchiveAction::ReserveIndex{sequence,leaf:leaf.clone(),path:path.clone(),target:index_target},ArchiveAction::Start{sequence,kind:SlotKind::Index,absolute_deadline:shift(base,90)}]{let cmd=control(action);updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);}
  let next=transfer();let started=next.active.receipt().unwrap().index.as_ref().unwrap().start_log().unwrap();let claim_id=next.receipt_provider_claim_id(sequence,SlotKind::Index,started,&provider,limits.max_object_bytes).unwrap();
  let cmd=control(ArchiveAction::ProviderAdmit{sequence,kind:SlotKind::Index,start_log:started,provider:provider.clone(),claim_id});updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);
@@ -250,8 +250,8 @@ fn run_cold_fixture(first_retirement:bool){
  }
  let s_root=ArchiveRoot::decode(&db.read(Family::State,&s_root_key).unwrap().unwrap(),s_limits).unwrap().1;
  let s_leaf=ArchiveLeaf{scope_id:source_scope.to_vec(),operation_id:source_op.clone(),kind:ReceiptKind::SourceAuthority,intent_sha256:source_receipt.intent_sha256,absolute_deadline:source_receipt.absolute_deadline,applied_revision:source_receipt.applied_revision,object:s_receipt_object.clone(),offset:0,length:s_raw.len()as u64,receipt_sha256:sha(&s_raw)};
- let s_path=index_pages::read_path(&s_root,&s_transfer(),source_scope,&source_op,&mut Empty,s_limits,PathReadLimits{max_page_reads:1,max_total_bytes:meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}).unwrap();
- let s_page=index_pages::prepare_page(&s_root,&s_path,&s_leaf,s_limits).unwrap();let s_index_target=target(&s_transfer(),SlotKind::Index,&s_page);let s_index_object=object(&s_index_target,"original-source-cold-index-v1");
+ let s_path=index::read_path(&s_root,&s_transfer(),source_scope,&source_op,&mut Empty,s_limits,PathReadLimits{max_page_reads:1,max_total_bytes:meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}).unwrap();
+ let s_page=index::prepare_page(&s_root,&s_path,&s_leaf,s_limits).unwrap();let s_index_target=target(&s_transfer(),SlotKind::Index,&s_page);let s_index_object=object(&s_index_target,"original-source-cold-index-v1");
  for action in [ArchiveAction::ReserveIndex{sequence:s_sequence,leaf:s_leaf.clone(),path:s_path.clone(),target:s_index_target},ArchiveAction::Start{sequence:s_sequence,kind:SlotKind::Index,absolute_deadline:shift(base,90)}]{
   updated(apply_fixture(&sm,&[],&mut entries,&mut f,source_control(&db,&source_route,source_activation,&source_actor,action,shift(base,8),s_limits)).await);
  }
@@ -305,10 +305,10 @@ fn run_cold_fixture(first_retirement:bool){
  // the sole actual proposal owner; a rollback above the initial sample
  // but below the final sample must fail before physical append.
  new_intent.absolute_deadline=shift(actual_clock.now().unwrap(),4);
- let request=super::super::ReceiptAdmissionRequest{route:route.clone(),user_certificate:f.certificate,intent:Arc::new(meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent::Execution{intent:new_intent.clone(),resolve:false})};
+ let request=super::super::ReceiptAdmissionRequest{route:route.clone(),user_certificate:f.certificate,intent:Arc::new(meta_protocol::receipt::admission::ReceiptAdmissionIntent::Execution{intent:new_intent.clone(),resolve:false})};
  let original_deadline=deadline();
  let cold=group.cold_receipt_admission(request,original_deadline,actual_clock.clone()).await.unwrap();
- assert!(matches!(cold.decision,meta_protocol::receipt_archive_model::retention::AdmissionDecision::ProvenNewOperation));
+ assert!(matches!(cold.decision,meta_protocol::receipt::archive::retention::AdmissionDecision::ProvenNewOperation));
  {let mut wall=actual_clock.0.lock().unwrap();*wall=shift(*wall,2);}
  let (bounded,accumulated,observed)=cold.finish_timing(original_deadline).unwrap();
  let command=meta_protocol::execution_owner_model::ExecutionOwnerCommand::from_intent(&new_intent,route.clone(),f.certificate,cold.selected.actor.enrollment_revision,observed,cold.selected.archive.activation_version,cold.evidence).unwrap();

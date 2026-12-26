@@ -2,7 +2,7 @@
 //! and selected ApplyCore. No provider I/O, alternate commit or raw setter.
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedResponse},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisBody},snapshot_admin_role::{SnapshotArchiveAdminRole,RootAdminFacts},snapshot_install_grant,snapshot_model::SnapshotLimits,storage_model::PersistedLogId,state_model::{self,AnchorState},receipt_archive_model::{control::{ArchiveControlRejection,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState},root_backup::{RootBackupAction,RootBackupTransfer,BackupCapture,BackupPurpose,root_backup_key}}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedResponse},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisBody},snapshot_admin_role::{SnapshotArchiveAdminRole,RootAdminFacts},snapshot_install_grant,snapshot_model::SnapshotLimits,storage_model::PersistedLogId,state_model::{self,AnchorState},receipt::archive::{control::{ArchiveControlRejection,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState},root_backup::{RootBackupAction,RootBackupTransfer,BackupCapture,BackupPurpose,root_backup_key}}};
 use meta_common::digest::sha256 as sha;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
@@ -75,7 +75,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
    let Some(a)=anchor else{return denied(ActorOrTransferUnavailable)};
    let Some((role,facts))=admin else{return denied(ActorOrTransferUnavailable)};
    let Some(attempt)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};
-   let slot=match kind{meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>&attempt.manifest,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>&attempt.content};
+   let slot=match kind{meta_protocol::receipt::archive::root_backup::BackupSlotKind::Manifest=>&attempt.manifest,meta_protocol::receipt::archive::root_backup::BackupSlotKind::Content=>&attempt.content};
    if slot.started_deadline.is_none_or(|d|d>role.expires_at)||slot.started_required_through!=Some(attempt.capture.required_through){return denied(ActorOrTransferUnavailable)}
    if attempt.capture.purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,a,role,facts,ready.ready_at,attempt.capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}
    let Some(provider)=super::archive_control_apply::read_current_archive_provider(view,generation,previous,route,*provider_certificate_sha256,*provider_enrollment_revision,admin_preimages)?else{return denied(ActorOrTransferUnavailable)};
@@ -86,7 +86,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
   },
   RootBackupAction::Acknowledge{sequence,kind,claim,original}=>{
    let Some(a)=current.attempt.as_ref()else{return denied(ActorOrTransferUnavailable)};
-   let slot=match kind{meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>&a.manifest,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>&a.content};
+   let slot=match kind{meta_protocol::receipt::archive::root_backup::BackupSlotKind::Manifest=>&a.manifest,meta_protocol::receipt::archive::root_backup::BackupSlotKind::Content=>&a.content};
    super::archive_control_apply::require_original_provider_slot_custody(view,generation,previous,route,slot,admin_preimages)?;
    current.acknowledge(transfer,actor,*sequence,*kind,claim,original.clone(),applied)
   },
@@ -159,8 +159,8 @@ fn require_grants(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,rout
 /// roster in the same selected cut as Begin; no caller root/namespace can be
 /// supplied and no later mutable root is silently used for archived reads.
 #[allow(clippy::too_many_arguments)]
-fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_route:&MetaScopeRoute,group:&root_directory_model::GroupDescriptor,count:u64,purpose:&BackupPurpose,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster>>{
- use meta_protocol::{receipt_archive_model::{captured_roster::{CapturedArchiveRoster,CapturedArchiveScope},ArchiveRoot},scope_recovery_roster::MAX_RECOVERY_SCOPES,root_directory_model::{ScopeRoute,RouteState}};
+fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_route:&MetaScopeRoute,group:&root_directory_model::GroupDescriptor,count:u64,purpose:&BackupPurpose,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt::archive::captured_roster::CapturedArchiveRoster>>{
+ use meta_protocol::{receipt::archive::{captured_roster::{CapturedArchiveRoster,CapturedArchiveScope},ArchiveRoot},scope_recovery_roster::MAX_RECOVERY_SCOPES,root_directory_model::{ScopeRoute,RouteState}};
  use meta_storage::{StateFamily,ScanStart};if count==0||count>MAX_RECOVERY_SCOPES as u64{return Ok(None)}
  let(lo,hi)=root_directory_model::scope_range(g).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;let mut scopes=Vec::new();
  loop{let page=cursor.next_page(1,128*1024).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("captured archive exact scope cursor made no progress"))}for row in page.records{
@@ -171,11 +171,11 @@ fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_
   let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(r,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(err)?;if r>applied.index||policy.scope_id!=route.scope_id{return Ok(None)}let limits=policy.limits(&budget).map_err(err)?;
   let root_key=state_model::archive_root_key(g,&route.scope_id).map_err(err)?;let root_raw=need(view,Family::State,&root_key)?;let(r,root)=ArchiveRoot::decode(&root_raw,limits).map_err(err)?;if r>applied.index||root.scope_id!=route.scope_id{return Ok(None)}
   let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(r,transfer)=ArchiveTransferState::decode(&tr,limits.max_object_bytes).map_err(err)?;if transfer.require_applied(r,applied).is_err()||transfer.require_current_route(&route).is_err(){return Ok(None)}
-  let mode=if transfer.active.is_idle(){meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::Idle}else if matches!(purpose,BackupPurpose::FloorAdvance(_))&&!is_root{meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody}else{return Ok(None)};
-  let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(err)?;let sr=need(view,Family::State,&sk)?;let(rv,safety)=meta_protocol::receipt_archive_model::safety::ArchiveSafetyBarrier::decode(&sr,limits.max_object_bytes).map_err(err)?;if rv>applied.index||safety.scope_id!=route.scope_id{return Ok(None)}
+  let mode=if transfer.active.is_idle(){meta_protocol::receipt::archive::captured_roster::CapturedArchiveMode::Idle}else if matches!(purpose,BackupPurpose::FloorAdvance(_))&&!is_root{meta_protocol::receipt::archive::captured_roster::CapturedArchiveMode::KnownReceiptCustody}else{return Ok(None)};
+  let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(err)?;let sr=need(view,Family::State,&sk)?;let(rv,safety)=meta_protocol::receipt::archive::safety::ArchiveSafetyBarrier::decode(&sr,limits.max_object_bytes).map_err(err)?;if rv>applied.index||safety.scope_id!=route.scope_id{return Ok(None)}
   safety.coverage.require_applied(applied).map_err(err)?;let coverage=safety.coverage.completed;
   let selected=CapturedArchiveScope{route,root,transfer,limits,mode,coverage,route_raw_sha256:sha(&rr),root_raw_sha256:sha(&root_raw),transfer_raw_sha256:sha(&tr),budget_raw_sha256:sha(&br),policy_raw_sha256:sha(&pr)};
-  if mode==meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody{if selected.known_custody_objects().is_err(){return Ok(None)}let a=selected.transfer.active.receipt().ok_or_else(||err("known custody transfer missing"))?;let key=state_model::receipt_key(g,&selected.route.scope_id,&a.operation_id).map_err(err)?;let raw=need(view,Family::Auxiliary,&key)?;let r=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;if sha(&raw)!=a.receipt_sha256||r.operation_id().map_err(err)?!=a.operation_id||r.applied_revision().map_err(err)?>applied.index||meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(&selected.route.scope_id,&r).map_err(err)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(None)}pre.add_aux(key,raw)?;}
+  if mode==meta_protocol::receipt::archive::captured_roster::CapturedArchiveMode::KnownReceiptCustody{if selected.known_custody_objects().is_err(){return Ok(None)}let a=selected.transfer.active.receipt().ok_or_else(||err("known custody transfer missing"))?;let key=state_model::receipt_key(g,&selected.route.scope_id,&a.operation_id).map_err(err)?;let raw=need(view,Family::Auxiliary,&key)?;let r=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;if sha(&raw)!=a.receipt_sha256||r.operation_id().map_err(err)?!=a.operation_id||r.applied_revision().map_err(err)?>applied.index||meta_protocol::receipt::archive::safety::classify_terminal_receipt(&selected.route.scope_id,&r).map_err(err)?!=meta_protocol::receipt::archive::safety::TerminalReceiptClass::EligibleTerminal{return Ok(None)}pre.add_aux(key,raw)?;}
   scopes.push(selected);
   // Original outer root stage already compares these exact root rows. All
   // other scope rows merge into the same deduplicated owner preimage map.

@@ -37,7 +37,7 @@ pub(crate) async fn read_slot(root:&ActualRaft,root_route:MetaScopeRoute,target:
   // selection for a new archive issuer has a separate current-use bound.
   let (scoped_archive,expires)=if include_archive_selection{
    if slot!=RootSnapshotSlot::Role||route.state!=RouteState::Active||
-      !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(&target.scope_id){
+      !meta_protocol::receipt::archive::safety::terminal_archive_scope(&target.scope_id){
     return Ok(Err(ReadFailure::PermissionDenied))
    }
    let until=match super::authority_read::require_live_ordinary_floor(inner,view,observed)?{

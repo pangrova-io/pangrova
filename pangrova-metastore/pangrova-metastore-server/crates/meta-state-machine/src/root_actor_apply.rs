@@ -1,6 +1,6 @@
 //! One deterministic original root actor mutation. Same selected root state,
 //! exact current administrator authorization, archive/receipt and quota batch.
-use meta_protocol::{command_model::TypedResponse,root_actor_command::{RootActorCommand,RootActorChange,RootActorReceipt,RootActorRejection},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,DirectoryBudget,ScopeRoute,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision}};
+use meta_protocol::{command_model::TypedResponse,root_actor_command::{RootActorCommand,RootActorChange,RootActorReceipt,RootActorRejection},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,DirectoryBudget,ScopeRoute,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt::archive::{ReceiptKind,retention::AdmissionDecision}};
 use meta_storage::{ReadView,AtomicBatch,Family};
 use std::io;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}

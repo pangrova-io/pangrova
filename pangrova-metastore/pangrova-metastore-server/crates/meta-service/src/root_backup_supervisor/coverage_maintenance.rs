@@ -3,8 +3,8 @@
 //! snapshot grants; each is independently authorized by the current cursor.
 use super::*;
 use meta_raft::node::CoverageMaintenanceWork;
-use meta_protocol::{storage_model::CodecError,receipt_archive_model::{captured_roster::CapturedArchiveScope,transfer::{SlotKind,RecoveryVerifiedEvidence},control::ArchiveAction,
- index_pages::{OriginalReadUse,OriginalReadWitness,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::{CoverageBudget,CoveragePageEvidence,OriginalCoverageReader,extension::{CoverageExtensionKind,ExtensionPhase,ExtensionObservation,ExtensionAdmission,ExtensionSlot}}}},
+use meta_protocol::{storage_model::CodecError,receipt::archive::{captured_roster::CapturedArchiveScope,transfer::{SlotKind,RecoveryVerifiedEvidence},control::ArchiveAction,
+ index::{OriginalReadUse,OriginalReadWitness,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::{CoverageBudget,CoveragePageEvidence,OriginalCoverageReader,extension::{CoverageExtensionKind,ExtensionPhase,ExtensionObservation,ExtensionAdmission,ExtensionSlot}}}},
  immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH};
 
 struct CoverageReader{

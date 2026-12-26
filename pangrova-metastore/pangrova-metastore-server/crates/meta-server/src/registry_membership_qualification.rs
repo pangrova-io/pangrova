@@ -54,7 +54,7 @@ use meta_protocol::{
         WORKER_REGISTRY_SCOPE,
     },
     immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
-    receipt_archive_model::transfer::ArchiveNamespace,
+    receipt::archive::transfer::ArchiveNamespace,
     watch_model::WatchPosition,
 };
 use meta_raft::state_machine::{
@@ -1042,7 +1042,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     body.receipt_budget.encode(0).unwrap();
     genesis_archive.transfer.encode(0, body.max_object_bytes).unwrap();
     genesis_archive.barrier.encode(0, body.max_object_bytes).unwrap();
-    meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().unwrap();
+    meta_protocol::receipt::archive::root_backup::max_encoded_bytes().unwrap();
     let root_scope = body.route(1).unwrap();
     let root_binding = root_scope.binding().unwrap();
     meta_protocol::state_model::encode_route(&root_binding, 1, 1).unwrap();

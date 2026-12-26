@@ -1,7 +1,7 @@
 //! Signed exact root genesis commitment and deterministic initial root values.
 //! Signature verification belongs to the sole trusted fresh-node bootstrap.
 //! Apply compares the same persisted immutable digest before any first grant.
-use crate::{command_model::{InstantValue,framed,read_frame},root_directory_model::{GroupDescriptor,RootActorEnrollment,RootActorRole,DirectoryBudget,ScopeRoute,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},receipt_archive_model::{retention::{ArchiveGenesis,FEATURE_ARCHIVE},transfer::ArchiveNamespace},immutable_root_ref::ObjectProvider,state_model::ReceiptBudget,storage_model::{CodecError,Cursor,Kind,PersistedLogId,encode,decode}};
+use crate::{command_model::{InstantValue,framed,read_frame},root_directory_model::{GroupDescriptor,RootActorEnrollment,RootActorRole,DirectoryBudget,ScopeRoute,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},receipt::archive::{retention::{ArchiveGenesis,FEATURE_ARCHIVE},transfer::ArchiveNamespace},immutable_root_ref::ObjectProvider,state_model::ReceiptBudget,storage_model::{CodecError,Cursor,Kind,PersistedLogId,encode,decode}};
 use serde::{Serialize,Deserialize};
 use sha2::{Sha256,Digest};
 pub const ROOT_GENESIS_KEY:&[u8]=b"\x01fsm-root-genesis";
@@ -157,7 +157,7 @@ impl RootGenesisRecoveryAck{
 fn opaque_recovery(b:&[u8])->Result<(),CodecError>{crate::command_model::opaque(b)}
 pub const MAX_ROOT_RETENTION_PROOF_BYTES:usize=16*1024;
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct RootGenesisRetentionProof{pub completed_at:PersistedLogId,pub backup:crate::receipt_archive_model::backup_proof::VerifiedBackupCoverage,pub acks:Vec<RootGenesisRecoveryAck>}
+pub struct RootGenesisRetentionProof{pub completed_at:PersistedLogId,pub backup:crate::receipt::archive::backup_proof::VerifiedBackupCoverage,pub acks:Vec<RootGenesisRecoveryAck>}
 impl RootGenesisRetentionProof{
  pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{
   if ![1,3,5].contains(&self.acks.len())||self.acks.windows(2).any(|w|w[0].node_id>=w[1].node_id)||self.backup.applied().index>=self.completed_at.index||!self.backup.applied().at_or_before(self.completed_at){return Err(CodecError::Inconsistent)}
@@ -166,7 +166,7 @@ impl RootGenesisRetentionProof{
   for a in &self.acks{if a.role_sha256!=self.acks[0].role_sha256||a.recoverable_snapshot_applied!=self.backup.applied()||a.snapshot_manifest_sha256!=manifest_sha||a.immutable_archive_proof_sha256!=proof_sha||!self.completed_at.at_or_before(a.local_applied)||a.retained_through<self.backup.required_horizon(){return Err(CodecError::Inconsistent)}a.append(&mut p)?;}
   if p.len()>MAX_ROOT_RETENTION_PROOF_BYTES{return Err(CodecError::Bounds)}Ok(p)
  }
- pub fn decode(p:&[u8])->Result<Self,CodecError>{if p.len()>MAX_ROOT_RETENTION_PROOF_BYTES{return Err(CodecError::Bounds)}let domain=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0";let mut c=Cursor::new(p);if c.take(domain.len())?!=domain{return Err(CodecError::Schema)}let completed_at=PersistedLogId::read_payload(&mut c)?;let backup=crate::receipt_archive_model::backup_proof::VerifiedBackupCoverage::read(&mut c)?;let count=c.u8()?;if ![1,3,5].contains(&count){return Err(CodecError::Bounds)}let mut acks=Vec::with_capacity(count as usize);for _ in 0..count{acks.push(RootGenesisRecoveryAck::read(&mut c)?);}c.finish()?;let v=Self{completed_at,backup,acks};if v.canonical_bytes()?!=p{return Err(CodecError::NonCanonical)}Ok(v)}
+ pub fn decode(p:&[u8])->Result<Self,CodecError>{if p.len()>MAX_ROOT_RETENTION_PROOF_BYTES{return Err(CodecError::Bounds)}let domain=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0";let mut c=Cursor::new(p);if c.take(domain.len())?!=domain{return Err(CodecError::Schema)}let completed_at=PersistedLogId::read_payload(&mut c)?;let backup=crate::receipt::archive::backup_proof::VerifiedBackupCoverage::read(&mut c)?;let count=c.u8()?;if ![1,3,5].contains(&count){return Err(CodecError::Bounds)}let mut acks=Vec::with_capacity(count as usize);for _ in 0..count{acks.push(RootGenesisRecoveryAck::read(&mut c)?);}c.finish()?;let v=Self{completed_at,backup,acks};if v.canonical_bytes()?!=p{return Err(CodecError::NonCanonical)}Ok(v)}
  pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
  pub fn require(&self,marker:&RootGenesisCommitment,group:&GroupDescriptor,previous:PersistedLogId)->Result<(),CodecError>{
   self.canonical_bytes()?;group.validate()?;let ready=marker.ready.as_ref().ok_or(CodecError::Inconsistent)?;

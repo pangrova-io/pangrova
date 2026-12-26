@@ -2,7 +2,7 @@
 //! immutable version retention extension. No generic proposal or replay.
 use super::RunningGroup;
 use std::{io,sync::Arc};
-use meta_protocol::{storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse},receipt_archive_model::{control::ArchiveControlOutcome,index_pages::coverage::extension::ExtensionAdmission}};
+use meta_protocol::{storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse},receipt::archive::{control::ArchiveControlOutcome,index::coverage::extension::ExtensionAdmission}};
 use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},coverage_extension_read::{read_current_coverage_extension,read_after_known_coverage_admit}};
 pub use crate::state_machine::coverage_extension_read::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted};
 impl RunningGroup{
@@ -30,7 +30,7 @@ impl RunningGroup{
  pub async fn read_current_coverage_witness_preflight(&self,claim:CoverageWitnessClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<super::CapturedWitnessPreflight,ReadFailure>{
   crate::state_machine::coverage_extension_read::current_coverage_witness_preflight(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await
  }
- pub async fn read_current_coverage_witness(&self,claim:CoverageWitnessClaim,source:Arc<dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<super::BackupAuthorityObservation,ReadFailure>{
+ pub async fn read_current_coverage_witness(&self,claim:CoverageWitnessClaim,source:Arc<dyn meta_protocol::receipt::archive::index::WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<super::BackupAuthorityObservation,ReadFailure>{
   crate::state_machine::coverage_extension_read::current_coverage_witness(&self.raft,claim,source,provider,original_peer,self.limits.snapshot,deadline,clock).await
  }
 }
@@ -60,7 +60,7 @@ impl RunningGroup{
  pub async fn coverage_maintenance_work(&self,credential:[u8;32],provider:[u8;32],window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
   crate::state_machine::coverage_extension_read::read_coverage_maintenance_work(&self.raft,credential,provider,self.limits.snapshot,window,deadline,clock).await
  }
- pub async fn submit_coverage_maintenance(&self,work:&CoverageMaintenanceWork,action:meta_protocol::receipt_archive_model::control::ArchiveAction,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PersistedLogId,ReadFailure>{
+ pub async fn submit_coverage_maintenance(&self,work:&CoverageMaintenanceWork,action:meta_protocol::receipt::archive::control::ArchiveAction,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PersistedLogId,ReadFailure>{
   let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;deadline.check(now,None).map_err(|_|ReadFailure::DeadlineExceeded)?;
   let command=work.command(action,now).map_err(|_|ReadFailure::PermissionDenied)?;
   let(id,response)=self.submit_root_control_with_id(TypedCommand::ArchiveControl(command),deadline,clock).await?;

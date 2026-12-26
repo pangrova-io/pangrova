@@ -3,8 +3,8 @@
 use super::*;
 use meta_protocol::{
     immutable_index_pages::OriginalIndexReader,
-    receipt_archive_model::index_pages::{
-        prepare_page, read_original_path, read_path, OriginalPath, WitnessedArchiveReader,
+    receipt::archive::index::{
+        prepare_page, read_path, traversal::read_original_path, OriginalPath, WitnessedArchiveReader,
     },
     storage_model::CodecError,
 };

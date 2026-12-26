@@ -3,7 +3,7 @@
 //! the actual state-machine implementation.
 use super::{ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
 use crate::peer::VerifiedPeer;
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::index_pages::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,receipt_archive_model::{ArchiveRoot,snapshot_proof::AuthorizedSnapshotArchiveReader},snapshot_model::SnapshotManifest,state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},receipt::archive::index::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,receipt::archive::{ArchiveRoot,snapshot_proof::AuthorizedSnapshotArchiveReader},snapshot_model::SnapshotManifest,state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId}};
 use std::{io,sync::{Arc,Mutex,OnceLock}};
 fn provider_fixture_permits()->Arc<tokio::sync::Semaphore>{static POOL:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();POOL.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone()}
 pub(crate) struct DenySnapshotAuthority;
@@ -11,7 +11,7 @@ impl ProviderIoBudget for DenySnapshotAuthority {
  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{provider_fixture_permits()}
 }
 impl ReceiptAdmissionAuthority for DenySnapshotAuthority {
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
 }
 impl SnapshotInstallAuthority for DenySnapshotAuthority {
  fn open_snapshot_install(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(io::Error::other("fixture has no original snapshot install grant"))}
@@ -27,7 +27,7 @@ struct FixtureSession{identities:Vec<SnapshotGrantIdentity>,clock:Arc<FixtureLoc
 /// immutable object read, no arbitrary page proof and no provider grant.
 struct EmptyFixtureWitness(Vec<u8>);
 impl WitnessProofBuilder for EmptyFixtureWitness{
- fn append(&mut self,_:&[u8],_:meta_protocol::receipt_archive_model::index_pages::ReadNext)->Result<(),CodecError>{Err(CodecError::Inconsistent)}
+ fn append(&mut self,_:&[u8],_:meta_protocol::receipt::archive::index::ReadNext)->Result<(),CodecError>{Err(CodecError::Inconsistent)}
  fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>{Ok(Box::new(EmptyFixtureWitnessSource(self.0.clone())))}
 }
 struct EmptyFixtureWitnessSource(Vec<u8>);
@@ -52,7 +52,7 @@ impl SnapshotInstallAuthority for FixtureSnapshotAuthority {
 }
 impl WitnessedArchiveReader for FixtureSession{fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
   if self.selected_empty_root!=Some(root){return Err(CodecError::Inconsistent)}
-  let proof=meta_protocol::receipt_archive_model::index_pages::OriginalReadWitness{root_commitment:root,ancestors:Vec::new()}.encode(budget)?;
+  let proof=meta_protocol::receipt::archive::index::OriginalReadWitness{root_commitment:root,ancestors:Vec::new()}.encode(budget)?;
   if proof.len()!=34{return Err(CodecError::Inconsistent)}Ok(Box::new(EmptyFixtureWitness(proof)))
  }fn read_exact(&mut self,_:&ImmutableObjectRef,_:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}}
 impl AuthorizedSnapshotArchiveReader for FixtureSession{
@@ -61,7 +61,7 @@ impl AuthorizedSnapshotArchiveReader for FixtureSession{
   if !self.identities.iter().any(|i|i.route==*route)||*root!=ArchiveRoot::empty(route.scope_id.clone())?||self.applied!=Some(applied)||manifest==[0;32]||self.manifest_sha256.is_some_and(|old|old!=manifest){return Err(CodecError::Inconsistent)}
   // A canonical empty payload has no variable object/leaf/receipt data;
   // any valid positive limits produce the same exact root commitment.
-  let empty_limits=meta_protocol::receipt_archive_model::ArchiveLimits{max_object_bytes:1,max_receipt_payload:1,max_roster_anchors:1,max_leaf_bytes:1};
+  let empty_limits=meta_protocol::receipt::archive::ArchiveLimits{max_object_bytes:1,max_receipt_payload:1,max_roster_anchors:1,max_leaf_bytes:1};
   self.manifest_sha256=Some(manifest);self.selected_empty_root=Some(root.commitment(empty_limits)?);Ok(())
  }
 }
@@ -76,7 +76,7 @@ impl SnapshotArchiveSession for FixtureSession{
 // checks the selected physical lease/grants before any selector commit.
 #[test]
 fn fixture_empty_witness_denies_foreign_root_nonempty_and_object_read(){
- use meta_protocol::{immutable_index_pages::PathReadLimits,receipt_archive_model::{ArchiveLimits,index_pages::{ReadNext,OriginalReadWitness},transfer::ArchiveActor},immutable_root_ref::ObjectProvider};
+ use meta_protocol::{immutable_index_pages::PathReadLimits,receipt::archive::{ArchiveLimits,index::{ReadNext,OriginalReadWitness},transfer::ArchiveActor},immutable_root_ref::ObjectProvider};
  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:b"scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
  let applied=PersistedLogId{term:1,node_id:1,index:3};
  let clock=InstantValue{epoch_second:1000,nano:0};

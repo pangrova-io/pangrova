@@ -17,10 +17,10 @@ impl RecoveryAttemptIdentity{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ScopedArchiveAuthority{pub activated:PersistedLogId,pub qualification_sha256:[u8;32],pub policy_config_sha256:[u8;32]}
 impl ScopedArchiveAuthority{
- pub fn from_selected(q:&ScopeRecoveryQualified,route:&crate::root_directory_model::ScopeRoute,policy:&crate::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget,prior:PersistedLogId)->Result<Self,CodecError>{
+ pub fn from_selected(q:&ScopeRecoveryQualified,route:&crate::root_directory_model::ScopeRoute,policy:&crate::receipt::archive::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget,prior:PersistedLogId)->Result<Self,CodecError>{
   q.require_route(route,prior)?;if policy.scope_id!=q.route.scope_id{return Err(bad())}Ok(Self{activated:q.activated,qualification_sha256:hash(&q.encode()?),policy_config_sha256:policy.authority_config_sha256(budget)?})
  }
- pub fn require_current(&self,q:&ScopeRecoveryQualified,route:&crate::root_directory_model::ScopeRoute,policy:&crate::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget,prior:PersistedLogId)->Result<(),CodecError>{if &Self::from_selected(q,route,policy,budget,prior)?!=self{return Err(bad())}Ok(())}
+ pub fn require_current(&self,q:&ScopeRecoveryQualified,route:&crate::root_directory_model::ScopeRoute,policy:&crate::receipt::archive::retention::ArchiveRetentionPolicy,budget:&crate::state_model::ReceiptBudget,prior:PersistedLogId)->Result<(),CodecError>{if &Self::from_selected(q,route,policy,budget,prior)?!=self{return Err(bad())}Ok(())}
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{if self.activated.index==0||[self.qualification_sha256,self.policy_config_sha256].contains(&[0;32]){return Err(bad())}self.activated.append_payload(p);p.extend(self.qualification_sha256);p.extend(self.policy_config_sha256);Ok(())}
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{activated:PersistedLogId::read_payload(r)?,qualification_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,policy_config_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?};v.append(&mut Vec::new())?;Ok(v)}
 }
@@ -139,7 +139,7 @@ impl<T:RecoveryRecord> RecoverySlots<T>{
  pub fn current_for_floor(&self,floor:PersistedLogId)->Result<&RecoveryVersion<T>,CodecError>{self.payload()?;let v=self.current.as_ref().ok_or_else(bad)?;if !v.record.active()||v.usage.exact_recovery_floor()!=Some(floor){return Err(bad())}Ok(v)}
 }
 #[cfg(test)]mod tests{
- use super::*;use crate::{command_model::InstantValue,receipt_archive_model::transfer::ArchiveActor};
+ use super::*;use crate::{command_model::InstantValue,receipt::archive::transfer::ArchiveActor};
  fn id(index:u64)->PersistedLogId{PersistedLogId{term:1,node_id:1,index}}
  fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
  fn route(scope:&[u8],revision:u64)->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:scope.to_vec(),directory_revision:revision,owner_epoch:1,authority_epoch:1}}

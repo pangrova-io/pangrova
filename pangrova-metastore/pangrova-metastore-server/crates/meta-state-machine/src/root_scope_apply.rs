@@ -1,6 +1,6 @@
 //! Actual co-located registry provisioning. One current root authority,
 //! bounded original root directory + group capacity + shared archive receipt.
-use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection,root_scope_model::{self,RootScopeCommand,RegistryProvisionPolicy,RootScopeReceipt,GroupScopeCapacity,ScopeRecoveryPending},root_directory_model::{self,DirectoryBudget,ScopeRoute,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},watch_model::WatchWatermark};
+use meta_protocol::{command_model::TypedResponse,root_actor_command::RootActorRejection,root_scope_model::{self,RootScopeCommand,RegistryProvisionPolicy,RootScopeReceipt,GroupScopeCapacity,ScopeRecoveryPending},root_directory_model::{self,DirectoryBudget,ScopeRoute,CoverageRange,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,ReceiptBudget,OperationReceipt},receipt::archive::{ReceiptKind,retention::AdmissionDecision},watch_model::WatchWatermark};
 use meta_storage::{ReadView,AtomicBatch,Family};
 use std::io;
 use sha2::{Digest,Sha256};
@@ -10,7 +10,7 @@ use super::root_admin_apply::{err,need,prior};
 /// prefixes must be disjoint even if configured provider scope digests differ
 /// (aliases do not prove physically independent storage).
 fn require_private_namespaces(view:&ReadView<'_>,g:u64,previous:u64,root:&meta_protocol::command_model::MetaScopeRoute,spec:&meta_protocol::root_scope_model::RootScopeSpec,batch:&mut AtomicBatch)->io::Result<bool>{
- use meta_protocol::{source_scope_policy::{SourceScopePolicy,source_scope_policy_key,private_prefixes_disjoint},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,receipt_archive_model::{transfer::{ArchiveNamespace,ArchiveTransferState},retention::ArchiveRetentionPolicy}};
+ use meta_protocol::{source_scope_policy::{SourceScopePolicy,source_scope_policy_key,private_prefixes_disjoint},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,receipt::archive::{transfer::{ArchiveNamespace,ArchiveTransferState},retention::ArchiveRetentionPolicy}};
  use meta_storage::{StateFamily,ScanStart};
  let stored_key=source_scope_policy_key(g).map_err(err)?;
  let existing=view.read(Family::State,&stored_key).map_err(err)?;
@@ -191,7 +191,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
   (state_model::archive_root_key(g,scope).map_err(err)?,archive.root.encode(revision,lim).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(err)?)),
   (state_model::archive_retention_key(g,scope).map_err(err)?,archive.retention.encode(revision).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(512).map_err(err)?)),
   (state_model::archive_transfer_key(g,scope).map_err(err)?,archive.transfer.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(64*1024).map_err(err)?)),
-  (state_model::archive_safety_key(g,scope).map_err(err)?,archive.barrier.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES).map_err(err)?)),
+  (state_model::archive_safety_key(g,scope).map_err(err)?,archive.barrier.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::receipt::archive::safety::MAX_BARRIER_BYTES).map_err(err)?)),
  ];
  let(recovery_count,recovery_bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(scope).map_err(err)?;
  let qualification_key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,scope).map_err(err)?;

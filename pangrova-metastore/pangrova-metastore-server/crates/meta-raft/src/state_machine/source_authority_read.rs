@@ -5,7 +5,7 @@
 pub(crate) mod worker_execution_authority_raft;
 use crate::ActualRaft;
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
 use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -101,17 +101,17 @@ fn source_root_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:
  if directory.state!=root_directory_model::RouteState::Active||directory.transfer_id.is_some(){return Ok(None)}
  Ok(Some(directory.binding().map_err(err)?))
 }
-fn transport_actor_cut(a:&SourceTransportActor,scope_route:MetaScopeRoute)->meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{
- meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{certificate_sha256:a.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.root_route.clone(),registry_route:a.registry_route.clone(),scope_route,coordinator:None}
+fn transport_actor_cut(a:&SourceTransportActor,scope_route:MetaScopeRoute)->meta_protocol::receipt::admission::ReceiptAdmissionActorCut{
+ meta_protocol::receipt::admission::ReceiptAdmissionActorCut{certificate_sha256:a.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.root_route.clone(),registry_route:a.registry_route.clone(),scope_route,coordinator:None}
 }
-fn root_actor_cut(a:&super::root_control_read::CurrentRootActor,scope_route:MetaScopeRoute)->meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{
- meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.route.clone(),registry_route:a.route.clone(),scope_route,coordinator:None}
+fn root_actor_cut(a:&super::root_control_read::CurrentRootActor,scope_route:MetaScopeRoute)->meta_protocol::receipt::admission::ReceiptAdmissionActorCut{
+ meta_protocol::receipt::admission::ReceiptAdmissionActorCut{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,permanent_process_sha256:a.permanent_process_sha256,root_route:a.route.clone(),registry_route:a.route.clone(),scope_route,coordinator:None}
 }
 /// Exact cold-admission original actor selection for every SourceAuthority
 /// receipt purpose. Only the selected current source/admin actor is returned.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select_cold_source_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:&meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent,mutation:bool)->io::Result<Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,ReadFailure>>{
- use meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent as I;
+pub(super) fn select_cold_source_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],intent:&meta_protocol::receipt::admission::ReceiptAdmissionIntent,mutation:bool)->io::Result<Result<meta_protocol::receipt::admission::ReceiptAdmissionActorCut,ReadFailure>>{
+ use meta_protocol::receipt::admission::ReceiptAdmissionIntent as I;
  match intent{
   I::SourceAuthority{preimage,resolve}=>{
    if *resolve==mutation{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -154,7 +154,7 @@ pub(super) fn select_cold_source_actor(inner:&Inner,view:&ReadView<'_>,selected:
 /// Provider reverse-authority actor check independent of an intent body. It
 /// supports every exact active source role plus the pending admin bootstrap.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select_source_grant_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],role:&RootActorRole,expected_revision:u64)->io::Result<Result<meta_protocol::receipt_admission_intent::ReceiptAdmissionActorCut,ReadFailure>>{
+pub(super) fn select_source_grant_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],role:&RootActorRole,expected_revision:u64)->io::Result<Result<meta_protocol::receipt::admission::ReceiptAdmissionActorCut,ReadFailure>>{
  if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
  match role{
   RootActorRole::Administrator=>{

@@ -7,7 +7,7 @@
 use std::{io::{self,Read,Cursor},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
  snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
- receipt_archive_model::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
+ receipt::archive::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
  root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission,OriginalProviderSlotKind},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
  root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,floor_advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
 use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryAuthority,

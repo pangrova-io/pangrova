@@ -755,7 +755,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                     // Any additional churn is ordinary consumed slack.
                     if let Some(origin)=r.origin.as_ref(){
                         use openraft::entry::EntryPayload;
-                        use meta_protocol::{command_model::TypedCommand,receipt_archive_model::control::ArchiveAction};
+                        use meta_protocol::{command_model::TypedCommand,receipt::archive::control::ArchiveAction};
                         let first=meta.first.as_ref().map(|id|id.index());
                         let after=origin.created.index.checked_add(1).ok_or_else(||err("receipt original creation index overflow"))?;
                         if first.is_some_and(|i|i<=origin.created.index){

@@ -3,14 +3,14 @@ use std::io;
 use sha2::{Digest,Sha256};
 use meta_storage::{Family,ReadView};
 use meta_protocol::{command_model::TypedCommand,storage_model::PersistedLogId,state_model::{self,ReceiptBudget},
- group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt_archive_model::{ArchiveRoot,retention::ArchiveRetentionPolicy,
+ group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt::archive::{ArchiveRoot,retention::ArchiveRetentionPolicy,
  transfer::{ArchiveTransferState,ActiveArchiveTransfer,SlotKind,SlotPhase,ProviderDispatch},control::ArchiveAction}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn need(v:&ReadView<'_>,f:Family,k:&[u8])->io::Result<Vec<u8>>{v.read(f,k).map_err(err)?.ok_or_else(||err("receipt reservation selected record missing"))}
-#[derive(Debug)]pub(super) struct ReceiptOrigin{pub created:PersistedLogId,pub route:meta_protocol::command_model::MetaScopeRoute,pub operation:Vec<u8>,pub target:meta_protocol::immutable_root_ref::ImmutableObjectTarget,pub limits:meta_protocol::receipt_archive_model::ArchiveLimits}
+#[derive(Debug)]pub(super) struct ReceiptOrigin{pub created:PersistedLogId,pub route:meta_protocol::command_model::MetaScopeRoute,pub operation:Vec<u8>,pub target:meta_protocol::immutable_root_ref::ImmutableObjectTarget,pub limits:meta_protocol::receipt::archive::ArchiveLimits}
  #[derive(Debug)]pub(super) struct ReceiptReserve{pub remaining:u64,pub consumes:bool,pub origin:Option<ReceiptOrigin>,pub consensus_overhead:(u64,u64)}
 fn core(a:&ArchiveAction)->bool{matches!(a,ArchiveAction::Begin{..}|ArchiveAction::Start{..}|ArchiveAction::ProviderAdmit{..}|ArchiveAction::Acknowledge{..}|ArchiveAction::Confirm{..}|ArchiveAction::ReserveIndex{..}|ArchiveAction::Retire{..})}
-fn exact(a:&ActiveArchiveTransfer,action:&ArchiveAction,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority)->bool{
+fn exact(a:&ActiveArchiveTransfer,action:&ArchiveAction,actor:&meta_protocol::receipt::archive::transfer::ArchiveAuthority)->bool{
  let slot=|k|match k{SlotKind::Receipt=>Some(&a.receipt),SlotKind::Index=>a.index.as_ref()};
  match action{
   ArchiveAction::Start{sequence,kind,..}=>*sequence==a.sequence&&actor==&a.actor&&slot(*kind).is_some_and(|s|matches!(s.phase,SlotPhase::Reserved)),

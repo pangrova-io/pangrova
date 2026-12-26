@@ -4,7 +4,7 @@ use crate::{authenticated_index::Hash,command_model::{InstantValue,MetaScopeRout
  immutable_root_ref::ImmutableObjectRef,query_journal_acceptance::{QueryJournalDraft,QueryJournalTerminalDraft,
  JournalProviderActor,QueryJournalRecord,FEATURE_QUERY_JOURNAL},source_publication_model::DdlExecutionOwner,
  source_qualification_model::SignedOriginalReleaseRole,source_transport_model::SourceTransportActor,
- root_directory_model::EXECUTION_OWNER_SCOPE,receipt_archive_model::retention::{FEATURE_ARCHIVE,ArchiveAdmissionEvidence},
+ root_directory_model::EXECUTION_OWNER_SCOPE,receipt::archive::retention::{FEATURE_ARCHIVE,ArchiveAdmissionEvidence},
  storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
 use sha2::{Digest,Sha256};
 use serde::{Serialize,Deserialize,Serializer,Deserializer};

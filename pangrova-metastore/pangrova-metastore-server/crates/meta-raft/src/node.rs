@@ -523,12 +523,12 @@ impl RunningGroup{
     /// below (local or authenticated remote) establishes provider authority.
     pub async fn observed_leader(&self)->Option<u64>{self.raft.current_leader().await}
     pub async fn current_backup_provider(&self,certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::transfer::ProviderIdentity)>{
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
         let scope=self.read_directory_scope(meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec(),deadline,clock.clone()).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
         let actor=crate::state_machine::root_control_read::read_current_root_actor(&self.raft,scope.binding().map_err(err)?,certificate,
           meta_protocol::root_directory_model::RootActorRole::BackupProvider,deadline,clock).await.map_err(|e|io::Error::other(format!("{e:?}")))?;
         if actor.enrollment.allowed_scopes.as_slice()!=[meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec()]{return Err(io::Error::other("provider original root role scope differs"))}
-        Ok((actor.applied,meta_protocol::receipt_archive_model::transfer::ProviderIdentity{certificate_sha256:actor.enrollment.certificate_sha256,
+        Ok((actor.applied,meta_protocol::receipt::archive::transfer::ProviderIdentity{certificate_sha256:actor.enrollment.certificate_sha256,
             enrollment_revision:actor.enrollment_revision,enrollment_sha256:actor.enrollment_sha256,process_sha256:actor.permanent_process_sha256}))
     }
 
@@ -566,7 +566,7 @@ impl RunningGroup{
     /// Existing sole root proposal owner and exact originally captured scope.
     /// No network or provider call under the proposal gate.
     pub async fn submit_root_backup_action(&self,plan:&crate::state_machine::RootBackupPlan,
-        action:meta_protocol::receipt_archive_model::root_backup::RootBackupAction,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
+        action:meta_protocol::receipt::archive::root_backup::RootBackupAction,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
         deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupActionResult>{
         let now=clock.now()?;deadline.check(now,None).map_err(|_|io::Error::other("root backup deadline"))?;
         let command=plan.command(&action,now)?;
@@ -645,7 +645,7 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
 
     /// Current authenticated root peer only, actual fresh root ReadIndex.
     pub async fn backup_provider_role(&self,context:&A::Context,cert:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,
-        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt_archive_model::transfer::ProviderIdentity)>{
+        clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::receipt::archive::transfer::ProviderIdentity)>{
         let peer=tokio::time::timeout_at(deadline.end,self.authority.authorize(context,&self.group.placement)).await.map_err(err)??;
         if peer.role!=crate::peer::PeerRole::Voter{return Err(io::Error::other("original root voter role required"))}
         let result=self.group.current_backup_provider(cert,deadline,clock.clone()).await?;
@@ -783,7 +783,7 @@ impl RunningGroup {
   }
   let (mut deadline,mut clock)=(deadline,clock);
   let evidence=if prepared.evidence.is_none(){
-   use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+   use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
    let original=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerMutation(intent.clone()))};
    let resolved=self.cold_receipt_admission(original,deadline,clock.clone()).await?;
    let (bounded,accumulated,latest)=resolved.finish_timing(deadline)?;deadline=bounded;clock=accumulated;
@@ -797,7 +797,7 @@ impl RunningGroup {
  }
  pub async fn resolve_worker_operation(&self,route:meta_protocol::command_model::MetaScopeRoute,operation_id:Vec<u8>,digest:[u8;32],certificate:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->Result<crate::state_machine::WorkerOperationStatus,crate::state_machine::ReadFailure>{if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||digest==[0;32]||meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(crate::state_machine::ReadFailure::PermissionDenied)}{
   use crate::state_machine::{ReadFailure,WorkerOperationStatus};
-  use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+  use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
   let status=crate::state_machine::worker_mutation_read::resolve_worker_operation(&self.raft,route.clone(),certificate,operation_id.clone(),digest,deadline,clock.clone()).await?;
   if !matches!(status,WorkerOperationStatus::Unavailable){return Ok(status)}
   let request=crate::state_machine::ReceiptAdmissionRequest{route:route.clone(),user_certificate:certificate,intent:Arc::new(ReceiptAdmissionIntent::WorkerResolve{operation_id,intent_sha256:digest})};

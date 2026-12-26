@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use meta_protocol::command_model::{MetaScopeRoute,TypedCommand,TypedResponse};
-use meta_protocol::receipt_archive_model::retention::{AdmissionDecision,ArchiveAdmissionEvidence};
-use meta_protocol::receipt_admission_intent::ReceiptAdmissionIntent;
+use meta_protocol::receipt::archive::retention::{AdmissionDecision,ArchiveAdmissionEvidence};
+use meta_protocol::receipt::admission::ReceiptAdmissionIntent;
 use meta_protocol::source_bootstrap_command::SourceBootstrapIntent;
 use meta_protocol::source_publication_model::SourceIntentPreimage;
 use meta_protocol::source_sql_session_model::{SqlSessionReadPurpose,SqlSessionReceiptRead};
@@ -52,7 +52,7 @@ impl RunningGroup{
    SourceAuthorityPrepared::Cold(_)|SourceAuthorityPrepared::ColdTask{..}=>Err(ReadFailure::Unavailable),
   }
  }
- pub async fn register_original_source_task(&self,route:meta_protocol::command_model::MetaScopeRoute,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest,archive_evidence:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
+ pub async fn register_original_source_task(&self,route:meta_protocol::command_model::MetaScopeRoute,request:meta_protocol::source_task_model::OriginalTaskSelectionRequest,archive_evidence:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
   let(mut deadline,mut clock)=(deadline,clock);
   let prepared=match source_authority_read::prepare_original_task_registration(&self.raft,route,request,archive_evidence,certificate,deadline,clock.clone()).await?{
    SourceAuthorityPrepared::ColdTask{original,request}=>{
@@ -93,7 +93,7 @@ impl RunningGroup{
  pub async fn read_catalog_acl(&self,route:meta_protocol::command_model::MetaScopeRoute,tenant:String,principal:String,check:Option<meta_state_machine::CatalogAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{source_authority_read::read_catalog_acl(&self.raft,route,tenant,principal,check,expected_authorization_revision,certificate,deadline,clock).await}
  pub async fn read_file_acl(&self,route:meta_protocol::command_model::MetaScopeRoute,tenant:Option<String>,principal:String,check:Option<meta_state_machine::FileAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{source_authority_read::read_file_acl(&self.raft,route,tenant,principal,check,expected_authorization_revision,certificate,deadline,clock).await}
  pub async fn read_managed_iceberg_catalog(&self,route:meta_protocol::command_model::MetaScopeRoute,tenant:String,principal:String,catalog:String,query:meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ManagedIcebergCatalogReadObservation,ReadFailure>{source_authority_read::read_managed_iceberg_catalog(&self.raft,route,tenant,principal,catalog,query,certificate,deadline,clock).await}
- pub async fn read_source_sql_session(&self,route:meta_protocol::command_model::MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
+ pub async fn read_source_sql_session(&self,route:meta_protocol::command_model::MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
   match source_authority_read::read_source_sql_session(&self.raft,route,intent,archive_evidence,certificate,deadline,clock.clone()).await?{
    SourceSqlSessionReadOutcome::Selected(selected)=>Ok(selected),
    SourceSqlSessionReadOutcome::Cold{route,intent,operation_id}=>{

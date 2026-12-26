@@ -350,7 +350,7 @@ pub struct SourceAuthorityCommand{
     pub transport_actor:crate::source_transport_model::SourceTransportActor,
     pub route:MetaScopeRoute,pub operation_id:Vec<u8>,pub absolute_deadline:InstantValue,pub intent:SourceIntent,
     pub intent_sha256:Hash,pub observed_at:InstantValue,pub activation_version:u64,
-    pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
+    pub archive_evidence:Option<crate::receipt::archive::retention::ArchiveAdmissionEvidence>,
 }
 impl SourceIntent{
  pub fn discriminator(&self)->u16{match self{SourceIntent::Accept(_)=>22,SourceIntent::RevokeInsertRestrict(_)=>23,SourceIntent::AttestSubject(_)=>24,SourceIntent::SqlSession(_)=>25,SourceIntent::FreezeQuery(_)=>26,SourceIntent::Catalog(_)=>27,SourceIntent::Prepare(_)=>28,SourceIntent::Stage(_)=>29,SourceIntent::Task(_)|SourceIntent::TaskFrame(_)=>30,SourceIntent::Qualify(_)|SourceIntent::QualifyCatalogConfig(_)|SourceIntent::QualifyNativeProofPolicy(_)=>31,SourceIntent::ManagedFormat(_)=>37,SourceIntent::ManagedIcebergCatalog(_)=>crate::managed_iceberg_catalog::MANAGED_ICEBERG_INTENT_TAG,SourceIntent::FileSpace(_)=>crate::source_file_model::FILE_SPACE_INTENT_TAG,SourceIntent::StorageProfile(_)=>crate::source_file_model::STORAGE_PROFILE_INTENT_TAG}}
@@ -484,7 +484,7 @@ impl SourceAuthorityCommand{
     pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{
         self.validate()?;let mut p=Vec::new();self.route.append(&mut p)?;self.append_intent(&mut p)?;
         self.transport_actor.append(&mut p)?;p.extend(self.intent_sha256);self.observed_at.append(&mut p);
-        crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
+        crate::receipt::archive::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
         if p.len()>max{return Err(CodecError::Bounds);}Ok(p)
     }
     pub fn decode_payload(bytes:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{
@@ -493,7 +493,7 @@ impl SourceAuthorityCommand{
         let operation_id=read_frame(&mut r,128)?;let absolute_deadline=InstantValue::read(&mut r)?;
         let tag=r.u8()?;let intent=SourceIntent::read_body(tag,&mut r)?;
         let transport_actor=crate::source_transport_model::SourceTransportActor::read(&mut r)?;let intent_sha256=hash(&mut r)?;let observed_at=InstantValue::read(&mut r)?;
-        let archive_evidence=crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;
+        let archive_evidence=crate::receipt::archive::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;
         let v=Self{transport_actor,route,operation_id,absolute_deadline,intent,intent_sha256,observed_at,activation_version,archive_evidence};r.finish()?;
         if v.encode_payload(max)?!=bytes{return Err(CodecError::NonCanonical);}Ok(v)
     }

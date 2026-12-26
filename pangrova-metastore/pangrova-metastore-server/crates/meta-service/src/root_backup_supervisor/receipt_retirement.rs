@@ -3,7 +3,7 @@
 use super::*;
 use meta_protocol::{
     immutable_index_pages::PathReadLimits,
-    receipt_archive_model::index_pages::{
+    receipt::archive::index::{
         OriginalReadUse, OriginalReadWitness, WitnessProofBuilder, WitnessProofSource,
         WitnessedArchiveReader,
     },

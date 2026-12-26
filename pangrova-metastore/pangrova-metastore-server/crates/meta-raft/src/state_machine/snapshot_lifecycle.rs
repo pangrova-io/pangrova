@@ -11,7 +11,7 @@ use meta_protocol::{
     state_model::{self,GroupPlacementIdentity,ReceiptBudget,RelativeValue,ValidatedRelativeRecord,ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY,
         LAST_APPLIED_KEY,APPLIED_MEMBERSHIP_KEY,SNAPSHOT_SELECTION_KEY},
     worker_model::{self,WorkerRelativeValue,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerRetiredIdentity,WorkerRegistryBudget,WorkerLifecycle},
-    receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,FEATURE_ARCHIVE,advance_terminal_watermark},transfer::ArchiveTransferState,safety::ArchiveSafetyBarrier},
+    receipt::archive::{ArchiveRoot,retention::{ArchiveRetentionPolicy,FEATURE_ARCHIVE,advance_terminal_watermark},transfer::ArchiveTransferState,safety::ArchiveSafetyBarrier},
     storage_model::{CodecError,max_encoded_envelope_bytes,STORAGE_FORMAT},
 };
 use openraft::{
@@ -30,7 +30,7 @@ use meta_protocol::scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,R
 use meta_state_machine::ApplyLimits;
 use crate::recovery_floor_guard::{self,Gate as RecoveryGate,GroupRecoveryRuntime};
 use super::{root_recovery_local::{RootCaptureFacts,RootRecoveryArchiveSession,read_released_floor_authority},read_deadline::ReadDeadline};
-use meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage;
+use meta_protocol::receipt::archive::backup_proof::VerifiedBackupCoverage;
 
 struct FloorArtifact{
     facts:RootCaptureFacts,grants:Vec<SnapshotGrantIdentity>,session:Option<std::sync::Mutex<Box<dyn RootRecoveryArchiveSession>>>,deadline:ReadDeadline,
@@ -244,7 +244,7 @@ impl SnapshotOwner {
             meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,&active.receipt,&mut evidence)?;
             if let Some(index)=&active.index{meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,index,&mut evidence)?;}
         }
-        if (!meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY==0)
+        if (!meta_protocol::receipt::archive::safety::terminal_archive_scope(scope)||self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY==0)
             &&(barrier.coverage.progress.is_some()||barrier.coverage.completed.is_some()||barrier.coverage.last_cancelled.is_some()){return Err(err("snapshot coverage unsupported for original scope capability"))}
 
         if let Some(progress)=&barrier.coverage.progress{
@@ -253,7 +253,7 @@ impl SnapshotOwner {
             progress.require_selected(&root,&transfer,applied,limits).map_err(ioerr)?;
         }
         if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{
-            use meta_protocol::receipt_archive_model::root_backup::{RootBackupTransfer,root_backup_key};
+            use meta_protocol::receipt::archive::root_backup::{RootBackupTransfer,root_backup_key};
             let (r,backup)=RootBackupTransfer::decode(&Self::get(view,Family::State,&root_backup_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
             if r>applied.index{return Err(err("root backup revision beyond exact applied boundary"))}
             backup.require_owner(&transfer).map_err(ioerr)?;backup.require_applied(r,applied).map_err(ioerr)?;
@@ -261,7 +261,7 @@ impl SnapshotOwner {
             if let Some(a)=&backup.attempt{
                 let mut evidence=meta_state_machine::AdminPreimages::default();
                 for slot in [&a.manifest,&a.content]{meta_state_machine::require_original_provider_slot_custody(view,generation,applied,&archive_route,slot,&mut evidence)?;}
-                use meta_protocol::{receipt_archive_model::root_backup::BackupPurpose,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt}};
+                use meta_protocol::{receipt::archive::root_backup::BackupPurpose,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt}};
                 match &a.capture.purpose{
                   BackupPurpose::InitialRoot=>if history.marker.retention_released.is_some(){return Err(err("initial root backup remains unresolved after root release"))},
                   BackupPurpose::ScopeRecovery(p)=>{
@@ -554,9 +554,9 @@ impl SnapshotOwner {
                             RelativeValue::ArchiveRoot(_)=>max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(ioerr)?,
                             RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
                             RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
-                            RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(if self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES}else{32*1024}).map_err(ioerr)?,
+                            RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(if self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{meta_protocol::receipt::archive::safety::MAX_BARRIER_BYTES}else{32*1024}).map_err(ioerr)?,
                             RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::GroupRecoveryFloor(_))=>meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?,
-                            RelativeValue::RootBackup(_)=>meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?,
+                            RelativeValue::RootBackup(_)=>meta_protocol::receipt::archive::root_backup::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Watermark(_))=>max_encoded_envelope_bytes(128).map_err(ioerr)?,
                             _=>row.value.len(),
                         };
@@ -574,7 +574,7 @@ impl SnapshotOwner {
                             }
                             apply.require_committed_budget(budget)?;
                             future_hot=future_hot.checked_add(budget.max_count).ok_or_else(||err("committed hot proof roster overflow"))?;
-                            if future_hot>meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS{return Err(err("complete group hot proof roster exceeds qualification capacity"))}
+                            if future_hot>meta_protocol::receipt::archive::snapshot_proof::MAX_HOT_PROOF_ROWS{return Err(err("complete group hot proof roster exceeds qualification capacity"))}
                             future_records=future_records.checked_add(budget.max_count).ok_or_else(||err("committed scope quota record sum overflow"))?;
                             future_bytes=future_bytes.checked_add(budget.max_bytes).ok_or_else(||err("committed scope quota byte sum overflow"))?;
                             if self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{
@@ -699,11 +699,11 @@ impl SnapshotOwner {
         let view=inner.db.read_view().map_err(ioerr)?;let state=inner.selected(&view)?;
         let mut active=None;
         if view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.is_some(){
-            let key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(state.generation).map_err(ioerr)?;
+            let key=meta_protocol::receipt::archive::root_backup::root_backup_key(state.generation).map_err(ioerr)?;
             // A fresh not-yet-Genesis root may have no root backup row. It
             // cannot own any durable active capture yet.
             if let Some(raw)=view.read(Family::State,&key).map_err(ioerr)?{
-                let(revision,backup)=meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::decode(&raw).map_err(ioerr)?;
+                let(revision,backup)=meta_protocol::receipt::archive::root_backup::RootBackupTransfer::decode(&raw).map_err(ioerr)?;
                 let applied=state.applied.0.as_ref().map(log_from_library).ok_or_else(||err("root backup artifact custody lacks applied boundary"))?;
                 backup.require_applied(revision,applied).map_err(ioerr)?;
                 if let Some(attempt)=backup.attempt{
@@ -1310,7 +1310,7 @@ impl SnapshotOwner {
 #[derive(Clone)]
 pub struct RootBackupPlan{
  facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,
- capture:meta_protocol::receipt_archive_model::root_backup::BackupCapture,
+ capture:meta_protocol::receipt::archive::root_backup::BackupCapture,
  manifest:Vec<u8>,sequence:u64,release_qualified:bool,
 }
 impl RootBackupPlan{
@@ -1320,8 +1320,8 @@ impl RootBackupPlan{
   window.require_current_authorization(facts.expires_at,deadline).map_err(|_|err("original current recovery owner cannot cover complete maintenance operation"))?;
   window.require_next_authorization(facts.next_floor_authorization_until(),deadline).map_err(|_|err("original new floor grant roster cannot cover next complete maintenance window"))?;
   let required=window.protection_target(facts.required_horizon,facts.observed_at,deadline).map_err(|_|err("root backup protection horizon outside original bounded operation"))?;
-  let capture=meta_protocol::receipt_archive_model::root_backup::BackupCapture::from_manifest(facts.purpose.clone(),raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
-  let(sequence,_)=capture.preview_target(&facts.transfer,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest,facts.archive_limits().max_object_bytes).map_err(ioerr)?;
+  let capture=meta_protocol::receipt::archive::root_backup::BackupCapture::from_manifest(facts.purpose.clone(),raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
+  let(sequence,_)=capture.preview_target(&facts.transfer,meta_protocol::receipt::archive::root_backup::BackupSlotKind::Manifest,facts.archive_limits().max_object_bytes).map_err(ioerr)?;
   Ok(Self{facts,activation_version,capture,manifest:raw.to_vec(),sequence,release_qualified:true})
  }
  pub(super) fn resume(facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,limits:SnapshotLimits,release_qualified:bool)->io::Result<Self>{
@@ -1330,20 +1330,20 @@ impl RootBackupPlan{
   let capture=a.capture.clone();let manifest=a.canonical_manifest.clone();let sequence=a.sequence;
   Ok(Self{facts,activation_version,capture,manifest,sequence,release_qualified})
  }
- pub fn active(&self)->Option<&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt>{self.facts.backup.attempt.as_deref()}
+ pub fn active(&self)->Option<&meta_protocol::receipt::archive::root_backup::RootBackupAttempt>{self.facts.backup.attempt.as_deref()}
  pub fn release_qualified(&self)->bool{self.release_qualified}
  pub fn needs_claim(&self)->bool{self.active().is_some_and(|a|a.holder!=self.owner())}
- pub fn slot(&self,kind:meta_protocol::receipt_archive_model::root_backup::BackupSlotKind,deadline:super::read_deadline::ReadDeadline)->io::Result<crate::node::BackupSlotClaim>{
+ pub fn slot(&self,kind:meta_protocol::receipt::archive::root_backup::BackupSlotKind,deadline:super::read_deadline::ReadDeadline)->io::Result<crate::node::BackupSlotClaim>{
   let(sequence,target)=if let Some(a)=self.active(){(a.sequence,match kind{
-    meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>a.manifest.target().clone(),
-    meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>a.content.target().clone()})}
+    meta_protocol::receipt::archive::root_backup::BackupSlotKind::Manifest=>a.manifest.target().clone(),
+    meta_protocol::receipt::archive::root_backup::BackupSlotKind::Content=>a.content.target().clone()})}
   else{self.capture.preview_target(&self.facts.transfer,kind,self.facts.archive_limits().max_object_bytes).map_err(ioerr)?};
   if sequence!=self.sequence{return Err(err("root backup canonical sequence differs"))}
   Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind:kind.into(),archive_operation_id:None,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline(),required_through:self.capture.required_through})
  }
- pub fn owner(&self)->meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.facts.actor.clone(),credential_sha256:self.facts.credential,scoped_role_sha256:self.facts.role_sha256}}
+ pub fn owner(&self)->meta_protocol::receipt::archive::transfer::ArchiveAuthority{meta_protocol::receipt::archive::transfer::ArchiveAuthority{actor:self.facts.actor.clone(),credential_sha256:self.facts.credential,scoped_role_sha256:self.facts.role_sha256}}
  pub fn manifest(&self)->&[u8]{&self.manifest}
- pub fn capture(&self)->&meta_protocol::receipt_archive_model::root_backup::BackupCapture{&self.capture}
+ pub fn capture(&self)->&meta_protocol::receipt::archive::root_backup::BackupCapture{&self.capture}
  pub fn sequence(&self)->u64{self.sequence}
  pub fn group(&self)->&meta_protocol::root_directory_model::GroupDescriptor{&self.facts.group}
  pub fn expires_at(&self)->meta_protocol::command_model::InstantValue{self.facts.expires_at}
@@ -1354,10 +1354,10 @@ impl RootBackupPlan{
  pub fn applied(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.applied}
  pub fn ready_at(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.ready_at}
  pub fn route(&self)->&meta_protocol::command_model::MetaScopeRoute{&self.facts.route}
- pub fn archive_limits(&self)->meta_protocol::receipt_archive_model::ArchiveLimits{self.facts.archive_limits()}
+ pub fn archive_limits(&self)->meta_protocol::receipt::archive::ArchiveLimits{self.facts.archive_limits()}
  pub fn verification_limits(&self)->(usize,usize){self.facts.verification_limits()}
- pub(crate) fn command(&self,action:&meta_protocol::receipt_archive_model::root_backup::RootBackupAction,now:meta_protocol::command_model::InstantValue)->io::Result<meta_protocol::command_model::TypedCommand>{
-  use meta_protocol::receipt_archive_model::control::{ArchiveAction,ArchiveControlCommand};
+ pub(crate) fn command(&self,action:&meta_protocol::receipt::archive::root_backup::RootBackupAction,now:meta_protocol::command_model::InstantValue)->io::Result<meta_protocol::command_model::TypedCommand>{
+  use meta_protocol::receipt::archive::control::{ArchiveAction,ArchiveControlCommand};
   Ok(meta_protocol::command_model::TypedCommand::ArchiveControl(ArchiveControlCommand::new(self.facts.route.clone(),self.activation_version,now,
     self.facts.archive_root_sha256,self.facts.policy_sha256,&self.owner(),&ArchiveAction::RootBackup(action.clone()),self.facts.archive_limits()).map_err(ioerr)?))
  }
@@ -1453,8 +1453,8 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
     grant_scope_capacity(batch,snapshot)?;
     let normal_overhead=if worker_enabled{worker_model::MAX_WORKER_STATIC_PAYLOAD.checked_add(128*1024).ok_or_else(||err("archive worker entry bound overflow"))?}else{128*1024};
     let root_enabled=entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0;
-    let coverage_command=if root_enabled{meta_protocol::receipt_archive_model::control::minimum_coverage_command_bytes(apply.max_receipt_bytes).map_err(ioerr)?}else{0};
-    let min_command=meta_protocol::receipt_archive_model::control::MIN_ARCHIVE_COMMAND_BYTES.max(coverage_command).max(normal_overhead.checked_add(apply.max_receipt_bytes).ok_or_else(||err("archive command receipt bound overflow"))?);
+    let coverage_command=if root_enabled{meta_protocol::receipt::archive::control::minimum_coverage_command_bytes(apply.max_receipt_bytes).map_err(ioerr)?}else{0};
+    let min_command=meta_protocol::receipt::archive::control::MIN_ARCHIVE_COMMAND_BYTES.max(coverage_command).max(normal_overhead.checked_add(apply.max_receipt_bytes).ok_or_else(||err("archive command receipt bound overflow"))?);
     let min_payload=min_command.checked_add(37).ok_or_else(||err("archive entry payload overflow"))?;
     let encoded=entry.max_encoded_entry_bytes().map_err(ioerr)?;
     if entry.max_command_bytes<min_command||entry.max_entry_payload_bytes<min_payload||!batch.covers(1,8,encoded,encoded.checked_add(8).ok_or_else(||err("archive encoded entry overflow"))?){return Err(err("configured physical entry cannot cover canonical archive path/receipt command"))}
@@ -1477,7 +1477,7 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
         min_value=min_value.max(max_encoded_envelope_bytes(64*1024).map_err(ioerr)?);
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
-        if root_enabled{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?).max(max_encoded_envelope_bytes(meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES).map_err(ioerr)?);}
+        if root_enabled{min_value=min_value.max(meta_protocol::receipt::archive::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?).max(max_encoded_envelope_bytes(meta_protocol::receipt::archive::safety::MAX_BARRIER_BYTES).map_err(ioerr)?);}
         if source_enabled{min_value=min_value.max(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(ioerr)?);}
         if entry.supported_features&meta_protocol::task_window_model::FEATURE_TASK_WINDOW!=0{min_value=min_value.max(meta_protocol::task_window_model::TaskWindowRoot::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::task_window_model::TaskWindowSlot::max_encoded_bytes().map_err(ioerr)?);}
         let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0}).max(if source_enabled{meta_protocol::source_scope_policy::max_source_key_bytes()}else{0}).max(meta_protocol::execution_owner_model::max_window_key_bytes());
@@ -1621,7 +1621,7 @@ impl SnapshotReceive{
         let limits=owner.limits;let deadline=finalization.deadline();let mut worker=(*finalization).clone();
         let (data,observed)=tokio::task::spawn_blocking(move||{
             let _permit=provider_permit;worker.check()?;
-            let budget=meta_protocol::receipt_archive_model::snapshot_proof::SnapshotArchiveBudget{max_scopes:owner.grant_scope_capacity,max_hot_records:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS),max_hot_bytes:owner.limits.max_stream_bytes,max_page_reads:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).ok_or_else(||err("snapshot proof global I/O bound overflow"))?,max_page_bytes:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).and_then(|n|n.checked_mul(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64)).ok_or_else(||err("snapshot proof global bytes overflow"))?};
+            let budget=meta_protocol::receipt::archive::snapshot_proof::SnapshotArchiveBudget{max_scopes:owner.grant_scope_capacity,max_hot_records:owner.limits.max_records.min(meta_protocol::receipt::archive::snapshot_proof::MAX_HOT_PROOF_ROWS),max_hot_bytes:owner.limits.max_stream_bytes,max_page_reads:owner.limits.max_records.min(meta_protocol::receipt::archive::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).ok_or_else(||err("snapshot proof global I/O bound overflow"))?,max_page_bytes:owner.limits.max_records.min(meta_protocol::receipt::archive::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).and_then(|n|n.checked_mul(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64)).ok_or_else(||err("snapshot proof global bytes overflow"))?};
             let data=SnapshotData::incoming(sealed,&target,&peer,authority.as_ref(),owner.limits,receiver.apply.max_receipt_bytes,receiver.apply.max_anchors,budget,deadline)?;
             worker.check()?;Ok::<_,io::Error>((data,worker))
         }).await.map_err(ioerr)??;

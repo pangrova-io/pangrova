@@ -4,7 +4,7 @@
 //! a new root quorum and confirms the unreleased floor remains unavailable.
 use super::{config::OperatorConfig,current_root_authority::CurrentRootAuthority,runtime::{self,RootStart,RunningHost},system_clock::SystemReadClock};
 use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::InstantValue,immutable_root_ref::ObjectProvider,
- receipt_archive_model::transfer::ArchiveNamespace,root_directory_model::{DirectoryBudget,GroupDescriptor,ReplicaNode,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
+ receipt::archive::transfer::ArchiveNamespace,root_directory_model::{DirectoryBudget,GroupDescriptor,ReplicaNode,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  root_genesis::{RootGenesisBody,RootGenesisCommand},state_model::{GroupPlacementIdentity,ReceiptBudget},storage_model::PersistedLogId};
 use meta_raft::state_machine::{TrustedReadClock,RootBackupRecoveryStatus,read_deadline::ReadDeadline};
 use rustls::pki_types::{CertificateDer,pem::PemObject};
@@ -39,7 +39,7 @@ fn config(root:&Path,node:u64,peer:SocketAddr,user:SocketAddr,provider:SocketAdd
  let st=&mut j["groups"][0]["storage"];
  // Canonical complete root backup/floor envelopes include the bounded
  // captured scope roster; the original 1 MiB local value cap is too small.
- let value=meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().unwrap()
+ let value=meta_protocol::receipt::archive::root_backup::max_encoded_bytes().unwrap()
   .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
   .max(meta_protocol::state_model::max_state_value_bytes().unwrap());
  assert!(value>1024*1024);
@@ -213,7 +213,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // Real dedicated mTLS emergency ingress on the same peer quorum after
  // the original signed bootstrap expired. The newly presented leaf has
  // no ordinary root role until the actual signed durable transition.
- use meta_protocol::{root_emergency::{RootEmergencyIntent,RootEmergencyReceipt},root_directory_model::RootActorProcess,receipt_archive_model::root_backup::RootBackupTransfer,rpc as wire};
+ use meta_protocol::{root_emergency::{RootEmergencyIntent,RootEmergencyReceipt},root_directory_model::RootActorProcess,receipt::archive::root_backup::RootBackupTransfer,rpc as wire};
  let route=body.route(genesis.index).unwrap().binding().unwrap();
  let now=clock.now().unwrap();let status_deadline=ReadDeadline::start(now,shift(now,10)).unwrap();
  let actor=leader.read_root_recovery_actor(route.clone(),admin_cert,status_deadline,clock.clone()).await.unwrap();

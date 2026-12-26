@@ -6,7 +6,7 @@ use crate::{
  coordinator_model::{self,CoordinatorFence},
  root_directory_model::{ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY,EXECUTION_OWNER_SCOPE},
  root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,
- receipt_archive_model::retention::{ArchiveAdmissionEvidence,FEATURE_ARCHIVE},
+ receipt::archive::retention::{ArchiveAdmissionEvidence,FEATURE_ARCHIVE},
  state_model::{self,AnchorState,OwnerIndex},
  storage_model::{CodecError,Cursor,Kind,encode,decode},
 };

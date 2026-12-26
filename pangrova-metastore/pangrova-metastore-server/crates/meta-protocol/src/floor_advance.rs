@@ -56,7 +56,7 @@ pub struct FloorAdvancePending{
  pub group_descriptor_sha256:[u8;32],
  pub scope_roster_sha256:[u8;32],
  pub prior:PriorRecoveryFloor,
- pub issuer:crate::receipt_archive_model::transfer::ArchiveAuthority,
+ pub issuer:crate::receipt::archive::transfer::ArchiveAuthority,
 }
 impl FloorAdvancePending{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
@@ -65,7 +65,7 @@ impl FloorAdvancePending{
   if self.issuer.actor.execution_id!=crate::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(bad())}self.route.append(p)?;self.created.append_payload(p);self.membership.append_payload(p);p.extend(self.group_descriptor_sha256);p.extend(self.scope_roster_sha256);self.prior.append(p)?;self.issuer.append(p)
  }
  fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{
-  let v=Self{route:MetaScopeRoute::read(c)?,created:PersistedLogId::read_payload(c)?,membership:PersistedLogId::read_payload(c)?,group_descriptor_sha256:read_hash(c)?,scope_roster_sha256:read_hash(c)?,prior:PriorRecoveryFloor::read(c)?,issuer:crate::receipt_archive_model::transfer::ArchiveAuthority::read(c)?};v.append(&mut Vec::new())?;Ok(v)
+  let v=Self{route:MetaScopeRoute::read(c)?,created:PersistedLogId::read_payload(c)?,membership:PersistedLogId::read_payload(c)?,group_descriptor_sha256:read_hash(c)?,scope_roster_sha256:read_hash(c)?,prior:PriorRecoveryFloor::read(c)?,issuer:crate::receipt::archive::transfer::ArchiveAuthority::read(c)?};v.append(&mut Vec::new())?;Ok(v)
  }
  pub fn require_selected(&self,route:&MetaScopeRoute,group:&GroupDescriptor,group_raw:&[u8],floor:&GroupRecoveryFloor,floor_raw:&[u8],scope_roster_sha256:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{
   self.append(&mut Vec::new())?;self.prior.require_selected(floor,floor_raw)?;
@@ -108,7 +108,7 @@ impl FloorAdvancePurpose{
  }
  pub fn require_capture(&self,captured:PersistedLogId)->Result<(),CodecError>{self.append(&mut Vec::new())?;if !strict(self.created,captured){return Err(bad())}Ok(())}
 }
-use crate::receipt_archive_model::backup_proof::VerifiedBackupCoverage;
+use crate::receipt::archive::backup_proof::VerifiedBackupCoverage;
 use crate::scope_recovery_release::{ScopeRecoveryVoterAck,MAX_SCOPE_RECOVERY_PROOF_BYTES};
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct FloorAdvanceReleaseProof{
@@ -155,13 +155,13 @@ impl FloorAdvanceAttempt{
  pub(crate) fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{created:PersistedLogId::read_payload(c)?,pending_sha256:read_hash(c)?};v.append(&mut Vec::new())?;Ok(v)}
 }
 
-use crate::receipt_archive_model::transfer::ArchiveAuthority;
+use crate::receipt::archive::transfer::ArchiveAuthority;
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum FloorAdvanceAction{Begin{expected_prior:PriorRecoveryFloor},Release(FloorAdvanceReleaseProof),Cancel{attempt:FloorAdvanceAttempt,expected_current:PriorRecoveryFloor,backup_state_sha256:[u8;32]}}
 #[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
 pub struct FloorAdvanceCommand{pub route:MetaScopeRoute,pub observed_at:InstantValue,pub activation_version:u64,authority:Vec<u8>,action:Vec<u8>}
 impl FloorAdvanceCommand{
- pub const REQUIRED_FEATURES:u64=FEATURE_ROOT_DIRECTORY|FEATURE_SNAPSHOT_INSTALL_GRANT|crate::receipt_archive_model::retention::FEATURE_ARCHIVE;
+ pub const REQUIRED_FEATURES:u64=FEATURE_ROOT_DIRECTORY|FEATURE_SNAPSHOT_INSTALL_GRANT|crate::receipt::archive::retention::FEATURE_ARCHIVE;
  pub fn new(route:MetaScopeRoute,observed_at:InstantValue,authority:&ArchiveAuthority,action:&FloorAdvanceAction)->Result<Self,CodecError>{
   let mut a=Vec::new();authority.append(&mut a)?;let mut b=Vec::new();
   match action{FloorAdvanceAction::Begin{expected_prior}=>{b.push(1);expected_prior.append(&mut b)?},FloorAdvanceAction::Release(p)=>{b.push(2);framed(&mut b,&p.canonical_bytes()?)?},FloorAdvanceAction::Cancel{attempt,expected_current,backup_state_sha256}=>{if *backup_state_sha256==[0;32]{return Err(bad())}b.push(3);attempt.append(&mut b)?;expected_current.append(&mut b)?;b.extend(backup_state_sha256)}}

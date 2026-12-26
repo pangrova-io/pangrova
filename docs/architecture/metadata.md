@@ -283,6 +283,12 @@ physical grants/receipts, exact retention/cleanup, the public Stage-import
 tenant resolver and a live Java-to-Rust production Server end-to-end
 qualification remain open S29 work; no phase-1 namespace behavior is weakened.
 
+The protocol groups receipt admission and archive state under `receipt`.
+The archive index owns the read budget and traversal witness. A cold receipt
+lookup moves the verified path and leaf into the evidence for that request.
+It checks the original object version and byte range under the selected
+root. A conflicting intent does not trigger a read of the stored receipt.
+
 The Rust MetaServer's S19 terminal receipt archive also admits the Source
 publication scope. Only completed single-Raft-apply Source outcomes are
 eligible for retirement (SQL session open/assignment/close, source

@@ -10,7 +10,7 @@ use meta_protocol::{
  root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},
  execution_owner_model::{self as model,ExecutionAction,ExecutionOwnerCommand,ExecutionOwnerReceipt,ExecutionOwnerOutcome,ExecutionOwnerIntent,ExpectedExecution,ExecutionOwnerRejection as Reject,ExecutionOwnerBudget,ExecutionTokenHighwater,ExecutionProtection,ExecutionReadWindow,ExecutionReadWindowIndex,WindowProof,ExecutionExpiryIndex},
  state_model::{self,AnchorState,OwnerIndex,OperationReceipt,ReceiptBudget},storage_model::{PersistedLogId,MembershipLimits,PersistedStoredMembership},
- receipt_archive_model::{ReceiptKind,retention::AdmissionDecision},snapshot_model::SnapshotLimits,
+ receipt::archive::{ReceiptKind,retention::AdmissionDecision},snapshot_model::SnapshotLimits,
 };
 use super::root_admin_apply::{err,need,prior};
 type SelectedResult<T>=io::Result<Result<T,Reject>>;

@@ -3,7 +3,7 @@
 //! is not an installable snapshot until the original archive owner has
 //! verified its complete canonical hot/immutable-root closure.
 use std::{io,sync::Arc};
-use meta_protocol::{receipt_archive_model::snapshot_proof::{AuthorizedSnapshotArchiveReader,VerifiedSnapshotArchive,SnapshotArchiveBudget,verify_hot_archive_disjoint},receipt_archive_model::index_pages::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,snapshot_model::{SnapshotLimits,SnapshotManifest},state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId},command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor}};
+use meta_protocol::{receipt::archive::snapshot_proof::{AuthorizedSnapshotArchiveReader,VerifiedSnapshotArchive,SnapshotArchiveBudget,verify_hot_archive_disjoint},receipt::archive::index::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,snapshot_model::{SnapshotLimits,SnapshotManifest},state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId},command_model::{MetaScopeRoute,InstantValue},receipt::archive::{ArchiveRoot,transfer::ArchiveActor}};
 use meta_storage::{GroupDb,SnapshotData as PhysicalSnapshot,SnapshotTransferSource};
 use crate::peer::VerifiedPeer;
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}

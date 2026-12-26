@@ -353,7 +353,7 @@ async fn actual_three_voter_original_receipt_reserve_survives_bounded_election_t
 fn boxed_receipt_reserve_case()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(receipt_reserve_case())}
 #[inline(never)]
 async fn receipt_reserve_case(){
- use meta_protocol::{storage_model::PersistedLogId,state_model::{self,ReceiptBudget},receipt_archive_model::{ArchiveRoot,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,OriginalProviderSlotKind}},immutable_root_ref::ImmutableObjectTarget,
+ use meta_protocol::{storage_model::PersistedLogId,state_model::{self,ReceiptBudget},receipt::archive::{ArchiveRoot,control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState,SlotKind,OriginalProviderSlotKind}},immutable_root_ref::ImmutableObjectTarget,
  snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_slots::ScopedArchiveAuthority,scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key}};
  use meta_storage::Family;
  use sha2::{Digest,Sha256};

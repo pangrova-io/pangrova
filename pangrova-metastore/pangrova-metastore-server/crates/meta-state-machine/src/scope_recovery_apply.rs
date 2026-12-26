@@ -1,7 +1,7 @@
 //! Sole deterministic pending-scope activation. No ordinary route changes
 //! or physical retention movement before exact all-voter recoverable proof.
 use std::io;
-use meta_protocol::{command_model::TypedResponse,root_directory_model::{self,DirectoryBudget,GroupDescriptor,ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY,RootRetentionRejection as Reject},root_scope_model::{scope_recovery_pending_key},scope_recovery_release::{ScopeRecoveryReleaseCommand,ScopeRecoveryQualified,scope_recovery_qualified_key},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt_archive_model::{root_backup::{RootBackupTransfer,root_backup_key},transfer::ArchiveTransferState,retention::ArchiveRetentionPolicy},storage_model::{PersistedLogId,PersistedStoredMembership},snapshot_model::SnapshotLimits,state_model};
+use meta_protocol::{command_model::TypedResponse,root_directory_model::{self,DirectoryBudget,GroupDescriptor,ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY,RootRetentionRejection as Reject},root_scope_model::{scope_recovery_pending_key},scope_recovery_release::{ScopeRecoveryReleaseCommand,ScopeRecoveryQualified,scope_recovery_qualified_key},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},receipt::archive::{root_backup::{RootBackupTransfer,root_backup_key},transfer::ArchiveTransferState,retention::ArchiveRetentionPolicy},storage_model::{PersistedLogId,PersistedStoredMembership},snapshot_model::SnapshotLimits,state_model};
 use meta_storage::{ReadView,AtomicBatch,Family};
 use super::root_admin_apply::{err,need,prior};
 pub fn stage(view:&ReadView<'_>,g:u64,command:&ScopeRecoveryReleaseCommand,applied:PersistedLogId,previous:Option<PersistedLogId>,membership:&PersistedStoredMembership,batch:&mut AtomicBatch,limits:SnapshotLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<TypedResponse>{
@@ -33,7 +33,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,command:&ScopeRecoveryReleaseCommand,appli
  // This typed internal plan may stage promotion only after every selected
  // proof and physical budget check below succeeds.
  let Some(roster)=super::scope_recovery_roster_apply::prepare_group_recovery_roster(view,g,previous,applied,&pending,&group,&root_route,&old_floor,&proof.backup,now,clock_floor,limits.membership)?else{return Ok(rejected(Reject::PermissionDenied))};
- if completed.purpose!=meta_protocol::receipt_archive_model::root_backup::BackupPurpose::ScopeRecovery(roster.roster.purpose.clone())||proof.require(&group,previous,required.max(roster.required_horizon()),now,roster.voter_commitments()).is_err(){return Ok(rejected(Reject::StaleProof))}
+ if completed.purpose!=meta_protocol::receipt::archive::root_backup::BackupPurpose::ScopeRecovery(roster.roster.purpose.clone())||proof.require(&group,previous,required.max(roster.required_horizon()),now,roster.voter_commitments()).is_err(){return Ok(rejected(Reject::StaleProof))}
  let source_activation=if pending.route.scope_id==root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE{
   use meta_protocol::{source_scope_policy::{self,SourceScopePolicy},source_bootstrap_receipt::{self,SourceBootstrapReceipt,VerifiedSourceBootstrap}};
   let policy_key=source_scope_policy::source_scope_policy_key(g).map_err(err)?;let Some(policy_raw)=view.read(Family::State,&policy_key).map_err(err)?else{return Ok(rejected(Reject::NotReady))};let(pr,policy)=SourceScopePolicy::decode(&policy_raw).map_err(err)?;prior(pr,previous.index)?;

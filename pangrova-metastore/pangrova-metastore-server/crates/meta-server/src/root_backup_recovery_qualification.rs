@@ -15,7 +15,7 @@ use meta_protocol::{
     bootstrap_model::{RootBootstrapManifest, VerifiedRootBootstrap},
     command_model::{InstantValue, MetaScopeRoute},
     immutable_root_ref::ObjectProvider,
-    receipt_archive_model::transfer::ArchiveNamespace,
+    receipt::archive::transfer::ArchiveNamespace,
     root_directory_model::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -160,7 +160,7 @@ impl TrustedReadClock for AdvancingClock {
 }
 
 fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes()
+    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
         .unwrap()
         .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
         .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
@@ -2800,7 +2800,7 @@ fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptures() 
 }
 
 async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptures_inner() {
-    use meta_protocol::receipt_archive_model::transfer::{ProviderDispatch, SlotPhase};
+    use meta_protocol::receipt::archive::transfer::{ProviderDispatch, SlotPhase};
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = std::env::temp_dir().join(format!(
         "pangrova-three-voter-root-before-ack-qual-{}-{}",

@@ -15,7 +15,7 @@ use crate::{
     command_model::{framed, opaque, read_frame, text, InstantValue, MetaScopeRoute, FEATURE_RENEW_OWNED},
     coordinator_model::{append_fence, read_fence, CoordinatorFence},
     immutable_root_ref::ImmutableObjectRef,
-    receipt_archive_model::retention::ArchiveAdmissionEvidence,
+    receipt::archive::retention::ArchiveAdmissionEvidence,
     root_directory_model::{EXECUTION_OWNER_SCOPE, FEATURE_ROOT_DIRECTORY},
     state_model::{self, execution_owner_scope, AnchorState},
     storage_model::{self, CodecError, Cursor, Kind},
@@ -1388,7 +1388,7 @@ pub struct TaskWindowCommand {
 }
 impl TaskWindowCommand {
     pub const REQUIRED_FEATURES: u64 =
-        FEATURE_ROOT_DIRECTORY | crate::receipt_archive_model::retention::FEATURE_ARCHIVE
+        FEATURE_ROOT_DIRECTORY | crate::receipt::archive::retention::FEATURE_ARCHIVE
             | FEATURE_RENEW_OWNED | crate::coordinator_model::FEATURE_COORDINATOR | FEATURE_TASK_WINDOW;
     pub fn from_intent(
         intent: &TaskWindowIntent,

@@ -1,6 +1,6 @@
 //! Sealed original typed request for cold receipt admission. This is the
 //! same original domain intent codec, not a permission or new receipt.
-use crate::{command_model::{InstantValue,framed,read_frame},storage_model::{CodecError,Cursor},worker_model::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution_owner_model::ExecutionOwnerIntent,query_journal_command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt_archive_model::ReceiptKind,task_window_model::TaskWindowIntent,
+use crate::{command_model::{InstantValue,framed,read_frame},storage_model::{CodecError,Cursor},worker_model::{WorkerIntent,MAX_WORKER_INTENT_BYTES},execution_owner_model::ExecutionOwnerIntent,query_journal_command::{QueryJournalIntent,QueryJournalCommand,MAX_JOURNAL_COMMAND_BYTES},receipt::archive::ReceiptKind,task_window_model::TaskWindowIntent,
  source_publication_model::{SourceIntentPreimage,MAX_SOURCE_INTENT_PREIMAGE_BYTES},source_bootstrap_command::{SourceBootstrapIntent,MAX_SOURCE_BOOTSTRAP_INTENT_BYTES},source_sql_session_model::{SqlSessionReceiptRead,MAX_SQL_SESSION_RECEIPT_READ_BYTES}};
 pub const MAX_COLD_RECEIPT_INTENT_BYTES:usize=MAX_WORKER_INTENT_BYTES;
 const WORKER_RESOLVE_DOMAIN:&[u8]=b"PANGROVA-META-WORKER-RESOLVE-V1\0";

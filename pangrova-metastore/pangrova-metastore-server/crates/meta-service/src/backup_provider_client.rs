@@ -13,7 +13,7 @@ const CONTROL:usize=16*1024;
 const CHUNK:usize=1024*1024;
 const WIRE:usize=CHUNK+CONTROL;
 type Client=wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient<Channel>;
-use meta_protocol::receipt_archive_model::transfer::ProviderIdentity;
+use meta_protocol::receipt::archive::transfer::ProviderIdentity;
 /// One actual root owner and its original current peer network factory.
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
@@ -186,21 +186,21 @@ impl BackupProviderClient{
   if input.captured_archive_member.is_some(){return Err(invalid())}
   self.read_selected(input,None,None,deadline,None).await
  }
- pub async fn read_captured_range(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub async fn read_captured_range(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   use wire::meta_backup_read_claim::CapturedArchiveMember as M;
   if !matches!((&input.captured_archive_member,witness),(Some(M::CapturedWitness(_)),Some(_))|(Some(M::CapturedCustody(_)),None)){return Err(invalid())}
   self.read_selected(input,witness,None,deadline,None).await
  }
- pub(super) async fn read_current_witness_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub(super) async fn read_current_witness_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   use wire::meta_backup_read_claim::CapturedArchiveMember as M;
   if !matches!(&input.captured_archive_member,Some(M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),None,deadline,None).await
  }
- pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),Some(intent),deadline,Some(clock.as_ref())).await
  }
- async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline,cold_clock:Option<&dyn TrustedReadClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>,deadline:ReadDeadline,cold_clock:Option<&dyn TrustedReadClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    use wire::meta_backup_read_frame::Value;
    let clock=cold_clock.unwrap_or(self.0.resolver.clock.as_ref());check(clock,deadline)?;
@@ -250,7 +250,7 @@ impl BackupProviderClient{
 
 /// One original captured stream sender. The sealed spool reader owns its
 /// charged resource until the real producer stops, even if RPC is canceled.
-fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>)
+fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>)
  ->io::Result<(tokio_stream::wrappers::ReceiverStream<wire::MetaBackupCapturedReadFrame>,tokio::task::JoinHandle<io::Result<()>>)>{
  use wire::{meta_backup_captured_read_frame::Value,MetaBackupCapturedReadFrame as Frame,MetaBackupCapturedReadHeader,MetaBackupWitnessChunk};
  use super::witness_spool::{MAX_CANONICAL_WITNESS_BYTES,WITNESS_CHUNK_BYTES};
@@ -259,7 +259,7 @@ fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_prot
   None=>(0,Sha256::digest([]).into(),None),
  };
  let(intent_len,intent_digest,intent_reader)=match intent{
-  Some(i)=>{if i.len()==0||i.len()>meta_protocol::receipt_admission_intent::MAX_COLD_RECEIPT_INTENT_BYTES as u64{return Err(invalid())}(Some(i.len()),i.sha256().to_vec(),Some(i.open_reader().map_err(|_|invalid())?))},
+  Some(i)=>{if i.len()==0||i.len()>meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64{return Err(invalid())}(Some(i.len()),i.sha256().to_vec(),Some(i.open_reader().map_err(|_|invalid())?))},
   None=>(None,Vec::new(),None),
  };
  let(tx,rx)=tokio::sync::mpsc::channel(2);

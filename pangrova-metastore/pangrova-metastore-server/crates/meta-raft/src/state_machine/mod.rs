@@ -67,7 +67,7 @@ pub use root_recovery_capture::RootBackupRecoveryStatus;
 pub use snapshot_lifecycle::{RootBackupPlan,RootRecoveryCapture};
 
 #[derive(Clone,Debug)]
-pub struct RootBackupActionResult{pub id:meta_protocol::storage_model::PersistedLogId,pub outcome:meta_protocol::receipt_archive_model::control::ArchiveControlOutcome}
+pub struct RootBackupActionResult{pub id:meta_protocol::storage_model::PersistedLogId,pub outcome:meta_protocol::receipt::archive::control::ArchiveControlOutcome}
 
 pub use authority_read::DirectoryPlacementObservation;
 pub(crate) use authority_read::{DirectoryPlacementMode,read_authorized_directory_placement,local_group_bootstrap_ack};

@@ -2,7 +2,7 @@
 //! generation owns the one durable archive root, replay watermark, receipt
 //! budget and hot receipt. No network or provider credentials in Apply.
 use super::*;
-use super::index_pages::{OriginalPath,verify_page_insert};
+use super::index::{OriginalPath,verify_page_insert};
 use super::{safety::ArchiveSafetyBarrier,transfer::ArchiveAuthority};
 use crate::state_model::ReceiptBudget;
 /// First terminal-only issuer scans the complete committed hot roster.
@@ -87,7 +87,7 @@ impl ArchiveGenesis{
  pub fn new(cluster:Vec<u8>,scope:Vec<u8>,namespace:super::transfer::ArchiveNamespace,clock:InstantValue,min_hot_replay_millis:u64,min_archive_protection_millis:u64,max_object_bytes:u64,max_leaf_bytes:u32)->Result<Self,CodecError>{
   let root=ArchiveRoot::empty(scope.clone())?;
   let retention=ArchiveRetentionPolicy{scope_id:scope.clone(),safe_through_revision:0,safe_before:retention_cutoff(clock,min_hot_replay_millis)?,max_object_bytes,max_leaf_bytes,min_hot_replay_millis,min_archive_protection_millis};
-  retention.payload()?;let transfer=super::transfer::ArchiveTransferState{cluster_incarnation:cluster,scope_id:scope,namespace,highwater:0,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};transfer.encode(0,max_object_bytes)?;let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,coverage:Default::default(),verified:None};barrier.encode(0,max_object_bytes)?;Ok(Self{root,retention,transfer,barrier})
+  retention.payload()?;let transfer=super::transfer::ArchiveTransferState{cluster_incarnation:cluster,scope_id:scope,namespace,highwater:0,active:crate::receipt::archive::transfer::ArchiveActiveTransfer::Idle};transfer.encode(0,max_object_bytes)?;let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,coverage:Default::default(),verified:None};barrier.encode(0,max_object_bytes)?;Ok(Self{root,retention,transfer,barrier})
  }
  /// Canonical explicit empty-root proof for the actually selected genesis.
  /// Caller must first obtain exact committed root/current authorization.
@@ -245,12 +245,12 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
 #[cfg(test)]
 mod tests{
  use super::*;
- use super::super::index_pages::{read_path,prepare_page};
+ use super::super::index::{read_path,prepare_page};
  use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
  const SCOPE:&[u8]=crate::root_directory_model::EXECUTION_OWNER_SCOPE;const OP:&[u8]=b"operation";
  fn time(n:i64)->InstantValue{InstantValue{epoch_second:n,nano:0}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:"exact-v1".into(),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
- fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle}}
+ fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:crate::receipt::archive::transfer::ArchiveActiveTransfer::Idle}}
  struct NoProvider;impl OriginalIndexReader for NoProvider{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive should not access provider")}}
  struct OnePage(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for OnePage{fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if object!=&self.0{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
  struct Fixture{root:ArchiveRoot,policy:ArchiveRetentionPolicy,budget:ReceiptBudget,barrier:ArchiveSafetyBarrier,actor:ArchiveAuthority,leaf:ArchiveLeaf,raw:Vec<u8>,chunk:Vec<u8>,old_path:OriginalPath,page:Vec<u8>,index:ImmutableObjectRef}

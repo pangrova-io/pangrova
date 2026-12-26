@@ -10,7 +10,7 @@ impl RunningGroup{
    QueryJournalPrepared::Known(r)=>Ok(TypedResponse::QueryJournal(r)),
    QueryJournalPrepared::New(c)=>self.submit_root_control_command(TypedCommand::QueryJournal(c),deadline,clock).await,
    QueryJournalPrepared::Cold(command)=>{
-    use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+    use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
     let request=crate::state_machine::ReceiptAdmissionRequest{route:original.route.clone(),user_certificate:cert,intent:Arc::new(ReceiptAdmissionIntent::QueryJournal{intent:original.intent.clone(),absolute_deadline:original.absolute_deadline,resolve:false})};
     let result=self.cold_receipt_admission(request,deadline,clock.clone()).await?;
     let (deadline,clock,_)=result.finish_timing(deadline)?;
@@ -27,7 +27,7 @@ impl RunningGroup{
   }
  }
  pub async fn resolve_query_journal(&self,original:QueryJournalOriginal,cert:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<QueryJournalReceipt,ReadFailure>{{
-  use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};
+  use meta_protocol::{receipt::admission::ReceiptAdmissionIntent,receipt::archive::retention::AdmissionDecision,state_model::OperationReceipt};
   match query_journal_read::resolve(&self.raft,original.clone(),cert,deadline,clock.clone()).await?{
    query_journal_read::QueryJournalResolve::Known(r)=>Ok(r),
    query_journal_read::QueryJournalResolve::Missing=>Err(ReadFailure::Unavailable),

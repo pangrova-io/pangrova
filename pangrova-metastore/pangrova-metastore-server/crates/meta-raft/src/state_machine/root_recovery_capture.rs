@@ -26,14 +26,14 @@ pub(crate) async fn capture_ready_root(raft:&ActualRaft,placement:&GroupPlacemen
 pub enum RootBackupRecoveryStatus{
  Idle,
  Active(super::RootBackupPlan),
- Completed{completed:meta_protocol::receipt_archive_model::root_backup::CompletedRootBackup,route:meta_protocol::command_model::MetaScopeRoute,
-     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,floor_authorization:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority},
+ Completed{completed:meta_protocol::receipt::archive::root_backup::CompletedRootBackup,route:meta_protocol::command_model::MetaScopeRoute,
+     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,floor_authorization:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt::archive::transfer::ArchiveAuthority},
  Released(meta_protocol::storage_model::PersistedLogId),
 }
 pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIdentity,credential:[u8;32],
  clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,limits:meta_protocol::snapshot_model::SnapshotLimits)->io::Result<RootBackupRecoveryStatus>{
  use meta_storage::Family;
- use meta_protocol::{root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},receipt_archive_model::root_backup::{RootBackupTransfer,root_backup_key},root_directory_model::ROOT_DIRECTORY_SCOPE,state_model};
+ use meta_protocol::{root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},receipt::archive::root_backup::{RootBackupTransfer,root_backup_key},root_directory_model::ROOT_DIRECTORY_SCOPE,state_model};
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,_,_,applied,now|{
   let need=|family,key:&[u8]|view.read(family,key).map_err(io::Error::other)?.ok_or_else(||io::Error::other("original root backup status state absent"));
   let marker=RootGenesisCommitment::decode(&need(Family::HardState,ROOT_GENESIS_KEY)?).map_err(io::Error::other)?;
@@ -55,7 +55,7 @@ pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIde
    return Ok(Ok(RootBackupRecoveryStatus::Active(super::RootBackupPlan::resume(facts,activation,limits,qualified)?)))
   }
   if let Some(completed)=backup.completed{
-   use meta_protocol::receipt_archive_model::root_backup::BackupPurpose;
+   use meta_protocol::receipt::archive::root_backup::BackupPurpose;
    let current=match (&completed.purpose,&pending,&floor){
     (BackupPurpose::InitialRoot,None,None)=>true,
     (BackupPurpose::ScopeRecovery(p),Some(meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(actual)),Some(_))=>p.pending_scope_id==actual.route.scope_id&&p.pending_created==actual.created,
@@ -65,7 +65,7 @@ pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIde
    if current{
     let f=super::root_recovery_local::read_root_backup_authority(inner,view,selected,&placement,credential,now,limits.membership,completed.proof.applied(),None)?;
     let floor_authorization=f.next_floor_authorization_until();
-    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,floor_authorization,pending,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:f.actor,credential_sha256:credential,scoped_role_sha256:f.role_sha256}}))
+    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,floor_authorization,pending,owner:meta_protocol::receipt::archive::transfer::ArchiveAuthority{actor:f.actor,credential_sha256:credential,scoped_role_sha256:f.role_sha256}}))
    }
    if floor.as_ref().is_none_or(|f|f.backup!=completed.proof){return inner.corrupt("completed backup is neither current pending purpose nor exact prior proven floor")}
   }
