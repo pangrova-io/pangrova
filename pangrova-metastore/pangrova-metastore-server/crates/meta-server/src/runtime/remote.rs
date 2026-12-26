@@ -188,7 +188,6 @@ pub async fn start_remote_host(
         placements,
         validated.max_groups,
     )?);
-    let authority = Arc::new(RemoteHostAuthority::new(active.clone(), Vec::new())?);
     let permits = Arc::new(Semaphore::new(validated.blocking_workers));
     let archive: Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority> =
         Arc::new(RemoteNoArchiveAuthority {
@@ -216,7 +215,7 @@ pub async fn start_remote_host(
             }
             let network = tls.peer_network(
                 &placement,
-                authority.clone(),
+                active.clone(),
                 provider.clone(),
                 validated.connect,
                 permits.clone(),
@@ -277,7 +276,7 @@ pub async fn start_remote_host(
             .map_err(|_| fail("remote peer listener bind deadline"))??;
         let (service, _) = PeerService::new(
             running.groups.values().cloned().collect(),
-            authority.clone(),
+            active.clone(),
             archive.clone(),
             validated.max_groups,
             validated.peer_rpc,
@@ -538,14 +537,16 @@ pub async fn start_pending_target(
         root_created,
         input.manifest_sha256,
     )?);
-    let authority = Arc::new(RemoteHostAuthority::new(
-        active.clone(),
-        vec![pending.clone()],
-    )?);
     let initial = timeout_at(end, pending.current_pending(client.deadline()?))
         .await
         .map_err(|_| fail("pending target directory startup deadline"))??;
     let verified = Arc::new(initial.verified);
+    let mut running = RunningHost::new(validated.shutdown, validated.recovery_operation);
+    let authority = Arc::new(RemoteHostAuthority {
+        active: active.clone(),
+        pending,
+        monitor: running.monitor.clone(),
+    });
     let permits = Arc::new(Semaphore::new(validated.blocking_workers));
     let archive: Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority> =
         Arc::new(RemoteNoArchiveAuthority {
@@ -621,7 +622,6 @@ pub async fn start_pending_target(
         initializer,
         bootstrap,
     } = prepared.run(&verified, clock.now()?)?;
-    let mut running = RunningHost::new(validated.shutdown, validated.recovery_operation);
     running
         .groups
         .insert(group.placement().group_id.clone(), group.clone());
@@ -758,3 +758,7 @@ pub async fn start_pending_target(
         clock,
     })
 }
+
+#[cfg(test)]
+#[path = "remote_authority_tests.rs"]
+mod tests;

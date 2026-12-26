@@ -115,6 +115,16 @@ impl HostMonitor {
         Ok(())
     }
 
+    /// An explicit bootstrap and ordinary serving are disjoint phases.
+    /// Draining must never restore the authority of a pending target.
+    pub(crate) fn target_activated(&self) -> io::Result<bool> {
+        match *self.state.borrow() {
+            HostState::Running => Ok(false),
+            HostState::RemoteReady => Ok(true),
+            HostState::Draining | HostState::Failed(_) => Err(fail("remote target stopped")),
+        }
+    }
+
     pub(super) fn remote_ready(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let monitor = self.clone();
         move || *monitor.state.borrow() == HostState::RemoteReady

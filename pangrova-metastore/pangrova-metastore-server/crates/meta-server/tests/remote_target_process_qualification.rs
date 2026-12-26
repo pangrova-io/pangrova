@@ -64,7 +64,7 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 #[path = "support/denied.rs"]
 mod denied;

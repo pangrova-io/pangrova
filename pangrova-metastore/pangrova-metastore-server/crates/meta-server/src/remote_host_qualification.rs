@@ -49,7 +49,7 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../tests/support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 
 static NEXT_QUALIFICATION_PATH: AtomicI64 = AtomicI64::new(0);

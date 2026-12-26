@@ -10,7 +10,7 @@ use meta_raft::state_machine::{TrustedReadClock,RootBackupRecoveryStatus,read_de
 use rustls::pki_types::{CertificateDer,pem::PemObject};
 use sha2::{Digest,Sha256};
 use std::{fs,net::{TcpListener,SocketAddr},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
-#[path = "../tests/support/pki.rs"] mod pki;
+#[path = "../../testing/pki.rs"] mod pki;
 struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn private(path:&Path){let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
 fn private_file(path:&Path,bytes:&[u8]){use std::io::Write;let mut options=fs::OpenOptions::new();options.write(true).create_new(true);

@@ -308,6 +308,13 @@ of five seconds and the per-seed timeout. Replacing the client when
 credentials, trust roots, process identity or configured seeds change
 also discards its TLS sessions.
 
+During explicit target bootstrap, inbound and outbound Raft traffic use
+only the current, independently verified pending witness. A separate root
+query observes activation. After the host verifies the qualified placement,
+local committed membership and bootstrap marker, it uses only current
+qualified placement reads. An authorization error never switches the
+request to the other role. Draining or failing the target closes both paths.
+
 The probe resolves the qualified placement through a root quorum read, then
 connects directly to the configured local peer listener over pinned mTLS.
 `MetaPeerService.ReadLocalGroupReadiness` accepts the local peer identity only.

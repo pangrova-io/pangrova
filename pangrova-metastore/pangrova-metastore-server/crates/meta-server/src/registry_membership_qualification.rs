@@ -60,7 +60,7 @@ use meta_protocol::{
 use meta_raft::state_machine::{
     read_deadline::ReadDeadline, TrustedReadClock,
 };
-#[path = "../tests/support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 use pki::{issue_cert as cert, sign_ed25519, signer_key};
 use sha2::{Digest, Sha256};

@@ -277,7 +277,7 @@ pub fn run(args: &[String]) -> io::Result<[u8; 32]> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 
 #[cfg(test)]

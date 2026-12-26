@@ -1,7 +1,7 @@
 //! Exact remote-only root placement authority. Every real use obtains one
 //! current root quorum observation over the authenticated peer role; no
 //! cached directory or locally minted membership/placement grant.
-use std::{collections::BTreeMap,future::Future,io,sync::Arc};
+use std::{future::Future,io,sync::Arc};
 use meta_protocol::{state_model::GroupPlacementIdentity,root_directory_model::{GroupDescriptor,ReplicaNode},storage_model::{PersistedMembership,PersistedStoredMembership}};
 use meta_raft::peer::{VerifiedPeer,PeerRole};
 use meta_service::{remote_directory_client::RemoteDirectoryClient,peer_network::{PeerEndpointResolver,PeerEndpoint,descriptor_endpoint},
@@ -109,71 +109,51 @@ impl meta_service::peer_service::PendingGroupBootstrapAuthority for RemotePendin
 }
 
 
-/// Production remote-only host resolver: active placements are resolved from
-/// current qualified root cuts; explicitly pending placements resolve through
-/// the same current pending root witness until the root directory atomically
-/// replaces it with a Qualified descriptor. No static roster or fallback.
-pub struct RemoteHostAuthority{
- active:Arc<RemoteRootAuthority>,
- pending:BTreeMap<Vec<u8>,Arc<RemotePendingRootAuthority>>,
+/// An explicitly bootstrapping host owns exactly one target. Before Ready
+/// its only peer authority is the current signed pending witness. After the
+/// root and local marker checks, only a fresh qualified placement is valid.
+/// A refusal, failed handshake or missing reply never selects a different role.
+pub(crate) struct RemoteHostAuthority {
+    pub(crate) active: Arc<RemoteRootAuthority>,
+    pub(crate) pending: Arc<RemotePendingRootAuthority>,
+    pub(crate) monitor: crate::runtime::HostMonitor,
 }
-impl RemoteHostAuthority{
- pub fn new(active:Arc<RemoteRootAuthority>,pending:Vec<Arc<RemotePendingRootAuthority>>)->io::Result<Self>{
-  let mut map=BTreeMap::new();
-  for authority in pending{
-   let group=authority.placement().group_id.clone();
-   if map.insert(group,authority).is_some(){return Err(denied())}
-  }
-  Ok(Self{active,pending:map})
- }
- fn pending_for(&self,placement:&GroupPlacementIdentity)->Option<&Arc<RemotePendingRootAuthority>>{
-  self.pending.get(&placement.group_id).filter(|v|v.placement()==placement)
- }
-}
-impl PeerEndpointResolver for RemoteHostAuthority{
- fn resolve<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
-  async move{
-   match self.pending_for(local){
-    None=>PeerEndpointResolver::resolve(self.active.as_ref(),local,target).await,
-    Some(pending)=>{
-     match PeerEndpointResolver::resolve(self.active.as_ref(),local,target).await{
-      Ok(endpoint)=>Ok(endpoint),
-      Err(error) if error.kind()==io::ErrorKind::PermissionDenied=>PeerEndpointResolver::resolve(pending.as_ref(),local,target).await,
-      Err(error)=>Err(error),
-     }
+
+impl PeerEndpointResolver for RemoteHostAuthority {
+    async fn resolve(&self, local: &GroupPlacementIdentity, target: u64) -> io::Result<PeerEndpoint> {
+        let activated = self.monitor.target_activated()?;
+        let result = if activated {
+            PeerEndpointResolver::resolve(self.active.as_ref(), local, target).await?
+        } else {
+            PeerEndpointResolver::resolve(self.pending.as_ref(), local, target).await?
+        };
+        if self.monitor.target_activated()? != activated { return Err(denied()); }
+        Ok(result)
     }
-   }
-  }
- }
 }
-impl CommittedPeerResolver for RemoteHostAuthority{
- fn resolve<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{
-  async move{
-   match self.pending_for(target){
-    None=>CommittedPeerResolver::resolve(self.active.as_ref(),leaf,target).await,
-    Some(pending)=>{
-     match CommittedPeerResolver::resolve(self.active.as_ref(),leaf,target).await{
-      Ok(assignment)=>Ok(assignment),
-      Err(error) if error.kind()==io::ErrorKind::PermissionDenied=>CommittedPeerResolver::resolve(pending.as_ref(),leaf,target).await,
-      Err(error)=>Err(error),
-     }
+impl CommittedPeerResolver for RemoteHostAuthority {
+    async fn resolve(&self, leaf: [u8; 32], target: &GroupPlacementIdentity) -> io::Result<PeerAssignment> {
+        let activated = self.monitor.target_activated()?;
+        let result = if activated {
+            CommittedPeerResolver::resolve(self.active.as_ref(), leaf, target).await?
+        } else {
+            CommittedPeerResolver::resolve(self.pending.as_ref(), leaf, target).await?
+        };
+        if self.monitor.target_activated()? != activated { return Err(denied()); }
+        Ok(result)
     }
-   }
-  }
- }
 }
-impl HostAuthority for RemoteHostAuthority{
- fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a{
-  self.active.authorize_local(placement,actual_peer_leaf_sha256)
- }
-}
-impl meta_service::peer_service::PendingGroupBootstrapAuthority for RemoteHostAuthority{
- fn authorize<'a>(&'a self,claim:&'a meta_service::peer_service::GroupBootstrapCollectorClaim,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
-  ->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap>>+Send+'a>>{
-  let pending=self.pending_for(&claim.target).cloned();
-  Box::pin(async move{
-   let pending=pending.ok_or_else(denied)?;
-   meta_service::peer_service::PendingGroupBootstrapAuthority::authorize(pending.as_ref(),claim,deadline).await
-  })
- }
+impl meta_service::peer_service::PendingGroupBootstrapAuthority for RemoteHostAuthority {
+    fn authorize<'a>(
+        &'a self,
+        claim: &'a meta_service::peer_service::GroupBootstrapCollectorClaim,
+        deadline: meta_raft::state_machine::read_deadline::ReadDeadline,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<meta_protocol::group_provision_model::VerifiedPendingGroupBootstrap>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.monitor.target_activated()? { return Err(denied()); }
+            let current = self.pending.authorize(claim, deadline).await?;
+            if self.monitor.target_activated()? { return Err(denied()); }
+            Ok(current)
+        })
+    }
 }

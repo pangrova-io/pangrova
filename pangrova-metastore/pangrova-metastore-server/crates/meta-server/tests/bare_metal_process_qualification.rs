@@ -28,7 +28,7 @@ use meta_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-#[path = "support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 #[path = "support/denied.rs"]
 mod denied;

@@ -4,6 +4,9 @@
 mod channel;
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+#[path = "../../testing/peer_transport.rs"]
+mod transport_fixture;
 use channel::Seed;
 use std::{future::Future,io,sync::{Arc,Mutex},time::Duration};
 use meta_protocol::{rpc as wire,root_directory_model::{self,GroupDescriptor},state_model::GroupPlacementIdentity,storage_model::PersistedLogId,
@@ -33,9 +36,9 @@ fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact cur
 fn unavailable()->io::Error{io::Error::other("fresh current remote root placement unavailable")}
 fn rpc_failure(status: tonic::Status) -> io::Error {
     match status.code() {
-        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated |
-        tonic::Code::DataLoss | tonic::Code::InvalidArgument => denied(),
-        _ => unavailable(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded |
+        tonic::Code::ResourceExhausted | tonic::Code::Cancelled => unavailable(),
+        _ => denied(),
     }
 }
 fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(denied)}
@@ -189,13 +192,15 @@ impl RemoteDirectoryClient{
                  Ok(Ok((response, transport, before))) => {
                      let (cut, expires, value) = response;
                      let mut observed = self.observed.lock().map_err(|_| unavailable())?;
-                     observe_current(&mut observed, cut)?;
+                     let mut next = *observed;
+                     observe_current(&mut next, cut)?;
                      let now = self.clock.now()?;
                      attempt.check(now, Some(before)).map_err(|_| unavailable())?;
                      if expires.is_some_and(|end| now >= end) {
                          return Err(unavailable());
                      }
                      transport.confirm(self.idle_limit())?;
+                     *observed = next;
                      return Ok(value);
                  }
                  // An explicit denial cannot be converted into a grant by
@@ -257,13 +262,7 @@ impl RemoteDirectoryClient{
 #[cfg(test)]
 mod tests{
  use super::*;
- use meta_protocol::root_directory_model::ReplicaNode;
- pub(super) fn place(group:&[u8],node:u64)->GroupPlacementIdentity{GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),node_id:node,storage_generation:1}}
- pub(super) fn log(term:u64,node_id:u64,index:u64)->PersistedLogId{PersistedLogId{term,node_id,index}}
- pub(super) fn node(group:&[u8],id:u64,cert:u8,process:&[u8])->ReplicaNode{ReplicaNode{placement:place(group,id),voter:true,failure_domain:format!("zone-{id}"),
-  peer_endpoint:format!("https://localhost:{}",9000+id),peer_certificate_sha256:[cert;32],process_incarnation:process.to_vec()}}
- pub(super) fn descriptor(group:&[u8],n:ReplicaNode,member:PersistedLogId)->GroupDescriptor{GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),
-  voter_configs:vec![vec![n.placement.node_id]],replica_nodes:vec![n],membership_log_id:member,minimum_distinct_voter_domains:1,capability_set:201}}
+ use super::transport_fixture::{descriptor, log, node, place};
 
     #[test]
     fn discovery_preserves_later_seed_time_and_original_expiry() {

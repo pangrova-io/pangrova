@@ -36,7 +36,7 @@ use std::{
 };
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-#[path = "../tests/support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 
 const CLUSTER: &[u8] = b"actual-clock-uncertainty-root";

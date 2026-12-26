@@ -47,7 +47,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[path = "support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 
 const BIN: &str = env!("CARGO_BIN_EXE_meta-server");

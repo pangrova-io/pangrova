@@ -81,7 +81,7 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../tests/support/pki.rs"]
+#[path = "../../testing/pki.rs"]
 mod pki;
 
 const CLUSTER: &[u8] = b"budget-admission-qualification";
