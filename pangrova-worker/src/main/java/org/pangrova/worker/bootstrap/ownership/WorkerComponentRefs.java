@@ -4,6 +4,8 @@ import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
@@ -475,15 +477,15 @@ public final class WorkerComponentRefs {
         }
     }
 
-    private java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness =
+    private java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness =
             java.util.Optional.empty();
 
-    public java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness() {
+    public java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness() {
         return generatedInputWitness;
     }
 
     public record GeneratedInputWitnessVersionedEnrollment(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole role,
+            GeneratedInputWitnessVersionedRole role,
             java.util.function.Supplier<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> storage) {
         public GeneratedInputWitnessVersionedEnrollment {
             java.util.Objects.requireNonNull(role);
@@ -507,7 +509,7 @@ public final class WorkerComponentRefs {
     }
 
     /** Trusted startup only; ordinary source/index roles never install this proof. */
-    public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+    public void installGeneratedInputWitness(GeneratedInputWitnessReadRole role) {
         if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
             throw new IllegalStateException("Generated witness already configured");
         }

@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessTaskRole;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
@@ -1467,9 +1468,9 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
-    private org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole generatedInputWitnessRole;
+    private GeneratedInputWitnessTaskRole generatedInputWitnessRole;
 
-    synchronized void configureGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
+    synchronized void configureGeneratedInputWitness(GeneratedInputWitnessTaskRole role) {
         if (generatedInputWitnessRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
                 || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
                 || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
@@ -1546,7 +1547,7 @@ public final class CoordinatorBootstrap {
         return ossTensorRole;
     }
 
-    private synchronized org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole
+    private synchronized GeneratedInputWitnessTaskRole
             snapshotGeneratedInputWitnessRole() {
         return generatedInputWitnessRole;
     }

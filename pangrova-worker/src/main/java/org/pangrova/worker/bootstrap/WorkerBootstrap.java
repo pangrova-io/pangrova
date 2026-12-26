@@ -3,6 +3,7 @@ package org.pangrova.worker.bootstrap;
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
@@ -391,7 +392,7 @@ public final class WorkerBootstrap {
     /** Install only the independent signed local generated read role and the registered mTLS transport. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedGeneratedInputWitness(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+            GeneratedInputWitnessReadRole role) {
         lifecycle.beginConfiguration();
         try {
             if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()

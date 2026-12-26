@@ -1,4 +1,4 @@
-package org.pangrova.protocol.generation;
+package org.pangrova.protocol.substrait;
 
 import io.substrait.proto.Expression;
 import io.substrait.proto.FilterRel;
@@ -237,7 +237,7 @@ class GeneratedValuesOverlayPlanBinderTest {
         var plan = Plan.parseFrom(bind(source.build(), List.of(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                 0, TABLE, "embedding", overlay))).planBytes());
         var root = plan.getRelations(0).getRoot();
-        var schema = org.pangrova.protocol.substrait.SubstraitRelationLayout.rootSchema(root);
+        var schema = SubstraitRelationLayout.rootSchema(root);
         var type = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(2)
                 .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3)).build();
         var capability = BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef();

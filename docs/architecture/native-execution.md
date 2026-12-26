@@ -237,6 +237,16 @@ validates it before JNI passes the same serialized contract to Native.
 Connector-specific read bindings and split metadata are carried by that task
 contract, not by a second copy of a protobuf definition in this document.
 
+#### Generated input witness reads
+
+The protocol generation package validates the published artifact pair and
+its byte budget. The Substrait reader recognizes a direct leaf from the plan
+bytes without invoking task admission. The Coordinator and Worker both use
+`GeneratedInputWitnessAdmission.requireOriginal` to check the complete task,
+its execution owner, exact Worker and resource assignment. The Worker
+validates the actual local paths before attaching the private read marker.
+A request received with a preexisting local marker is rejected.
+
 ### 5.4 Current JNI Boundary
 
 `NativeRuntime` and the Native command dispatcher admit the canonical v2

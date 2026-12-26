@@ -49,8 +49,8 @@ final class SubstraitExtensionShape {
                     throw new IllegalArgumentException("Generated input witness requires a direct, zero-input leaf");
                 }
                 var generated = envelope.getGeneratedInputWitnessRead();
-                org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.requireDetail(generated);
-                yield org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.outputSchema();
+                GeneratedInputWitnessReadContract.requireDetail(generated);
+                yield GeneratedInputWitnessReadContract.outputSchema();
             }
             case TEMPORAL_MATCH -> TemporalMatchContract.describe(
                     relation, inputs, envelope.getTemporalMatch(), temporalV2);

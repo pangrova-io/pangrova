@@ -1,11 +1,13 @@
-package org.pangrova.protocol.catalog;
+package org.pangrova.protocol.task.admission;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
@@ -29,13 +31,42 @@ class GeneratedInputWitnessReadContractTest {
         assertThat(org.pangrova.protocol.substrait.SubstraitRelationLayout.rootSchema(
                 GeneratedInputWitnessReadContract.plan(detail).getRelations(0).getRoot()))
                 .isEqualTo(detail.getOutputSchema());
-        var accepted = GeneratedInputWitnessReadContract.requireOriginal(task, "tenant", "test-user", WORKER, original);
+        var accepted = GeneratedInputWitnessAdmission.requireOriginal(task, "tenant", "test-user", WORKER, original);
         assertThat(accepted).isEqualTo(detail);
         assertThat(CanonicalTaskRequests.requiresOriginalWorkerPlacement(task)).isTrue();
         assertThat(detail.getOutputSchema().getNamesList()).containsExactly("source_object_id", "ordinal",
                 "physical_position", "input_sha256", "input_present", "output_present");
         assertThat(accepted.getRowCount()).isEqualTo(1);
         assertThat(accepted.getObjectReadBytes()).isEqualTo(200);
+    }
+
+    @Test
+    void canonicalLeafDoesNotGrantTaskAdmission() {
+        var original = artifact();
+        var detail = GeneratedInputWitnessReadContract.detail("private-witness", original);
+        var unassigned = task(detail).toBuilder().clearAttempt().build();
+        assertThat(GeneratedInputWitnessReadContract.directLeaf(unassigned.getSubstraitPlan())).contains(detail);
+        assertThat(CanonicalTaskRequests.requiresOriginalWorkerPlacement(unassigned)).isTrue();
+        assertThatThrownBy(() -> GeneratedInputWitnessAdmission.requireOriginal(unassigned,
+                "tenant", "test-user", WORKER, original)).hasMessageContaining("execution-owner identity");
+        var injected = task(detail).toBuilder();
+        injected.getWorkerLocalGeneratedInputWitnessReadBuilder().setRowCount(detail.getRowCount());
+        assertThatThrownBy(() -> GeneratedInputWitnessAdmission.requireOriginal(injected.build(),
+                "tenant", "test-user", WORKER, original)).hasMessageContaining("Worker-local storage bindings");
+    }
+
+    @Test
+    void unrelatedPlanIsNotAWitnessAndConflictingWitnessCannotBeReclassified() {
+        assertThat(GeneratedInputWitnessReadContract.directLeaf(ByteString.EMPTY)).isEmpty();
+        var original = artifact();
+        var detail = GeneratedInputWitnessReadContract.detail("private-witness", original);
+        var changed = GeneratedInputWitnessReadContract.plan(detail).toBuilder();
+        changed.getRelationsBuilder(0).getRootBuilder().setNames(0, "other_source");
+        var task = task(detail).toBuilder().setSubstraitPlan(changed.build().toByteString()).build();
+        assertThatThrownBy(() -> CanonicalTaskRequests.requiresOriginalWorkerPlacement(task))
+                .hasMessageContaining("canonical direct result leaf");
+        assertThatThrownBy(() -> GeneratedInputWitnessAdmission.requireOriginal(task,
+                "tenant", "test-user", WORKER, original)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -52,11 +83,11 @@ class GeneratedInputWitnessReadContractTest {
                 task.toBuilder().setResourceGrant(task.getResourceGrant().toBuilder().setObjectStoreWriteBytes(1)).build(),
                 task.toBuilder().setExecutionOptions(task.getExecutionOptions().toBuilder()
                         .putSessionProperties("unsafe", "value")).build())) {
-            assertThatThrownBy(() -> GeneratedInputWitnessReadContract.requireOriginal(changed,
+            assertThatThrownBy(() -> GeneratedInputWitnessAdmission.requireOriginal(changed,
                     "tenant", "test-user", WORKER, original)).isInstanceOf(IllegalArgumentException.class);
         }
         var other = PublishedGenerationBindingChecksum.sign(original.toBuilder().setGeneration("22".repeat(32)).build());
-        assertThatThrownBy(() -> GeneratedInputWitnessReadContract.requireOriginal(task,
+        assertThatThrownBy(() -> GeneratedInputWitnessAdmission.requireOriginal(task,
                 "tenant", "test-user", WORKER, other)).isInstanceOf(IllegalArgumentException.class);
     }
 

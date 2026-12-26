@@ -8,14 +8,14 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCan
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
 import org.pangrova.protocol.rest.task.GeneratedInputWitnessProofWire;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -56,7 +56,7 @@ class GeneratedInputWitnessDispatchOwnerTest {
                 .setProviderRequestBytes(1000).setProviderResponseBytes(1000).setMediaBytes(1000).build();
         var task = GeneratedInputWitnessDispatchOwner.task(session, anchor, detail, offered,
                 now.plusSeconds(30).toEpochMilli(), now).taskRequest();
-        assertThat(GeneratedInputWitnessReadContract.directLeaf(task)).contains(detail);
+        assertThat(GeneratedInputWitnessReadContract.directLeaf(task.getSubstraitPlan())).contains(detail);
         assertThat(task.getResourceGrant().getFillKeys()).isEqualTo(2);
         assertThat(task.getResourceGrant().getObjectStoreReadBytes()).isEqualTo(200);
         assertThat(task.getResourceGrant().getObjectStoreWriteBytes()).isZero();

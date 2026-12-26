@@ -5,6 +5,7 @@ import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessTaskRole;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
@@ -1659,7 +1660,7 @@ final class QueryBootstrap {
     private org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner generatedInputWitness;
     private org.pangrova.transport.client.FlightResultFetcher generatedInputWitnessFetcher;
 
-    void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
+    void installGeneratedInputWitness(GeneratedInputWitnessTaskRole role) {
         if (generatedInputWitness != null || trainingDatasetReads == null
                 || !(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal)) {
             throw new IllegalStateException(

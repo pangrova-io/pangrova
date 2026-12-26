@@ -1,4 +1,4 @@
-package org.pangrova.protocol.generation;
+package org.pangrova.protocol.substrait;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.Descriptors.FieldDescriptor;
@@ -14,7 +14,6 @@ import io.substrait.proto.RelCommon;
 import io.substrait.proto.Type;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.CapabilityInvocation;
 import org.pangrova.protocol.v2.NamedExpressionArgument;
 import org.pangrova.protocol.v2.OperatorBinding;
@@ -306,7 +305,7 @@ public final class GeneratedValuesOverlayPlanBinder {
 
     private static NamedExpressionArgument argument(String name, int field) {
         return NamedExpressionArgument.newBuilder().setName(name)
-                .setExpression(org.pangrova.protocol.substrait.SubstraitRelationLayout
+                .setExpression(SubstraitRelationLayout
                         .rootFieldReference(field)).build();
     }
 

@@ -5,6 +5,7 @@ import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.IcebergEqualityReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -40,7 +41,7 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return GeneratedInputWitnessReadContract.directLeaf(task).isPresent()
+        return GeneratedInputWitnessReadContract.directLeaf(task.getSubstraitPlan()).isPresent()
                 || task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
                 || IcebergEqualityReadContract.containsCandidate(task)

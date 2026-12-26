@@ -1,10 +1,10 @@
-package org.pangrova.protocol.catalog;
+package org.pangrova.protocol.task.admission;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
-import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts;
+import org.pangrova.protocol.v2.ArtifactBinding;
 
 import java.nio.file.Path;
 
@@ -22,19 +22,12 @@ public record GeneratedInputWitnessReadRole(String workerId, String tenant, Path
         Sha256Digests.requireSha256(inventorySha256, "original generated witness inventory");
     }
 
-    /** The shared role proof is checked against the actual registered Worker inventory, not a client declaration. */
-    public boolean supports(String worker, CapabilityInventory inventory) {
-        return workerId.equals(worker) && inventory != null
-                && CanonicalProtocolIdentity.current().equals(inventory.getProtocol())
-                && Sha256Digests.matchesSha256(inventory.toByteArray(), inventorySha256);
-    }
-
     @Override
-    public void requireArtifact(org.pangrova.protocol.v2.ArtifactBinding artifact) {
+    public void requireArtifact(ArtifactBinding artifact) {
         if (artifact.hasOriginalGeneratedValuesStorage()) {
             throw new IllegalArgumentException("Local generated witness cannot acquire a remote provider role");
         }
-        GeneratedInputWitnessReadContract.prepare(artifact);
+        GeneratedInputWitnessArtifacts.prepare(artifact);
     }
 
     /** Reject an unregistered or different running release before installing the local read owner. */

@@ -20,7 +20,9 @@ import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuil
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts;
 import org.pangrova.protocol.source.RowLocatorContractValidator;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.type.VectorLogicalType;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.DataSplit;
@@ -146,9 +148,9 @@ final class DatasetNativeGeneratedValueAuthority {
             GenerationDependencySet dependency, java.util.List<DataSplit> sourceSplits) {
         // The existing publication owner validates concrete complete split coverage,
         // output format, immutable manifest, dependencies and original write template.
-        if (verified.manifest().rowCount() > DatasetNativeInputRoster.MAX_ROWS
-                || verified.manifest().totalBytes() > DatasetNativeInputRoster.MAX_READ_BYTES
-                || sourceSplits.size() > DatasetNativeInputRoster.MAX_ROWS) {
+        if (verified.manifest().rowCount() > GeneratedInputWitnessArtifacts.MAX_ROWS
+                || verified.manifest().totalBytes() > GeneratedInputWitnessArtifacts.MAX_READ_BYTES
+                || sourceSplits.size() > GeneratedInputWitnessArtifacts.MAX_ROWS) {
             throw invalid("Native generated input proof exceeds its original cohort budget");
         }
         var resolver = new PublishedGenerationBindingResolver(jobs);
@@ -172,7 +174,7 @@ final class DatasetNativeGeneratedValueAuthority {
                 .addArtifacts(result.binding()).build();
         var bound = resolver.materializeForTasks(tenant, java.util.List.of(template),
                 java.util.List.of(sourceSplits)).get(0).get(0).getArtifacts(0);
-        var detail = org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.detail(
+        var detail = GeneratedInputWitnessReadContract.detail(
                 "generated-input-proof", bound);
         if (detail.getRowCount() != verified.manifest().rowCount()
                 || detail.getObjectReadBytes() != verified.manifest().totalBytes()) {

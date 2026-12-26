@@ -5,6 +5,7 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.coordinator.task.TaskReportPublication.Fact;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskKind;
@@ -325,7 +326,7 @@ final class TaskIdentityRegistry {
 
     CoordinatorTaskTracker.IssuedTask liveGeneratedWitnessTarget(String taskId, String queryId) {
         return liveReadTarget(taskId, queryId, task -> task.getSplitsCount() == 0
-                && org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(task).isPresent());
+                && GeneratedInputWitnessReadContract.directLeaf(task.getSubstraitPlan()).isPresent());
     }
 
     private CoordinatorTaskTracker.IssuedTask liveReadTarget(String taskId, String queryId,

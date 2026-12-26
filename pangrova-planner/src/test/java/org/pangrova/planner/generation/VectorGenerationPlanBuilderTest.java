@@ -1,7 +1,7 @@
 package org.pangrova.planner.generation;
 
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
-import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder;
+import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.OperatorBinding;

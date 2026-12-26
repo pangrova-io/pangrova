@@ -4,8 +4,9 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessAdmission;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.http.GeneratedInputWitnessProof;
 import org.pangrova.protocol.rest.task.GeneratedInputWitnessProofWire;
@@ -71,13 +72,13 @@ public final class NativeGeneratedInputWitnessQualification {
         if (!tenant.equals(original.getSecurity().getTenantId())) {
             throw new IllegalArgumentException("Generated witness read differs from its enrolled tenant");
         }
-        var detail = GeneratedInputWitnessReadContract.directLeaf(original).orElseThrow();
+        var detail = GeneratedInputWitnessReadContract.directLeaf(original.getSubstraitPlan()).orElseThrow();
         requireCurrent(original);
         var expected = GeneratedInputWitnessProofWire.facts(detail);
         if (!expected.equals(held.requireHeldRead(original, detail))) {
             throw new IllegalStateException("Original generated witness read is unconfirmed");
         }
-        var task = GeneratedInputWitnessReadContract.requireOriginal(original,
+        var task = GeneratedInputWitnessAdmission.requireOriginal(original,
                 original.getSecurity().getTenantId(), original.getSecurity().getPrincipal(),
                 current.workerExecutionIdentity(), detail.getArtifact());
         boolean remote = task.getArtifact().hasOriginalGeneratedValuesStorage();

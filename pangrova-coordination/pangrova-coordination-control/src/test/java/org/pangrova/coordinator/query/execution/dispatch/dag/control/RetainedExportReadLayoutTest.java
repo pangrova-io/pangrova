@@ -406,8 +406,8 @@ class RetainedExportReadLayoutTest {
                 .addArtifacts(org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(artifact.build()))
                 .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
                         .setObjectStoreReadBytes(50)).build();
-        var bound = org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.resolve(input, sites -> List.of(
-                new org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.ReadOverlay(0,
+        var bound = org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.resolve(input, sites -> List.of(
+                new org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.ReadOverlay(0,
                         List.of("lake", "raw", "items"), "embedding", overlay)));
         var plan = TabularExportPlanBuilder.build(bound.planBytes(), List.of(logical));
         var target = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()

@@ -12,8 +12,8 @@ import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
-import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder;
-import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.ReadOverlay;
+import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder;
+import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.ReadOverlay;
 import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationSplit;
@@ -509,7 +509,7 @@ final class FeatureExportStageGraph {
             try {
                 var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
                 var consumed = new java.util.concurrent.atomic.AtomicBoolean();
-                org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.resolve(plan, reads -> {
+                org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.resolve(plan, reads -> {
                     consumed.set(reads.stream().anyMatch(site -> {
                         var columns = deferred.get(site.read().getNamedTable().getNamesList());
                         return columns != null && columns.stream().anyMatch(site::usesColumn);
