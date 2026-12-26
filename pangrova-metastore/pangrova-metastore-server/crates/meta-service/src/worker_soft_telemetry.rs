@@ -1,6 +1,7 @@
 //! Bounded in-memory Worker soft telemetry ownership. No Raft entry, snapshot,
 //! receipt or per-sample history is created; a process restart/failover starts
 //! empty and stays fail-closed until the next exact Ready report.
+use meta_protocol::command_model::InstantValue;
 use meta_protocol::worker_telemetry_model::{
     WorkerSoftTelemetryStamp, WorkerSoftTelemetryRecord, WorkerSoftTelemetrySample,
 };
@@ -24,7 +25,7 @@ impl WorkerSoftTelemetryStore {
         Self { entries: BTreeMap::new(), retained_bytes: 0 }
     }
 
-    fn expired(&self, entry: &Entry, observed: meta_protocol::command_model::InstantValue) -> bool {
+    fn expired(&self, entry: &Entry, observed: InstantValue) -> bool {
         observed >= entry.record.binding.lease_expires_at
     }
 
@@ -90,9 +91,9 @@ impl WorkerSoftTelemetryStore {
         true
     }
 
-    /// Return only the sample bound to this exact current read authorization.
-    /// Any mismatch, expiry or changed fence/static/lease removes the old entry.
-    pub(crate) fn current(&mut self, binding: &WorkerSoftTelemetryStamp) -> Option<WorkerSoftTelemetrySample> {
+    /// A renewal can retain an earlier sample but cannot extend its original
+    /// lease. Return the sample and its publication limit under the same lock.
+    pub(crate) fn current(&mut self, binding: &WorkerSoftTelemetryStamp) -> Option<(WorkerSoftTelemetrySample, InstantValue)> {
         let existing = self.entries.get(&binding.worker_id)?;
         let old = &existing.record.binding;
         let valid = old.route == binding.route
@@ -110,7 +111,7 @@ impl WorkerSoftTelemetryStore {
             self.remove_entry(&binding.worker_id);
             return None;
         }
-        Some(existing.record.sample.clone())
+        Some((existing.record.sample.clone(), old.lease_expires_at))
     }
 
     #[cfg(test)]
@@ -168,30 +169,30 @@ mod tests {
         let f1 = fence("worker-a", 1, 1);
         let b1 = binding("worker-a", f1.clone(), 2, 10, 10);
         assert!(store.accept(&b1, &sample(5)));
-        assert_eq!(store.current(&b1), Some(sample(5)));
+        assert_eq!(store.current(&b1), Some((sample(5), b1.lease_expires_at)));
         assert!(!store.accept(&b1, &sample(5)));
         assert!(!store.accept(&b1, &sample(4)));
-        assert_eq!(store.current(&b1), Some(sample(5)));
+        assert_eq!(store.current(&b1), Some((sample(5), b1.lease_expires_at)));
         assert!(store.accept(&b1, &sample(6)));
-        assert_eq!(store.current(&b1), Some(sample(6)));
+        assert_eq!(store.current(&b1), Some((sample(6), b1.lease_expires_at)));
         // Renewal changes exact lease revision and replaces the same fence entry.
         let b2 = binding("worker-a", f1.clone(), 2, 12, 11);
         assert!(store.accept(&b2, &sample(7)));
-        assert_eq!(store.current(&b2), Some(sample(7)));
+        assert_eq!(store.current(&b2), Some((sample(7), b2.lease_expires_at)));
         assert_eq!(store.current(&b1), None);
         assert_eq!(store.len(), 0);
         // Replacement process fence can reset its own sequence.
         let f2 = fence("worker-a", 2, 2);
         let b3 = binding("worker-a", f2, 1, 13, 12);
         assert!(store.accept(&b3, &sample(1)));
-        assert_eq!(store.current(&b3), Some(sample(1)));
+        assert_eq!(store.current(&b3), Some((sample(1), b3.lease_expires_at)));
         assert_eq!(store.len(), 1);
         // A different worker is independent; only one entry per logical worker id.
         let fb = fence("worker-b", 1, 1);
         let bb = binding("worker-b", fb, 1, 10, 10);
         assert!(store.accept(&bb, &sample(1)));
         assert_eq!(store.len(), 2);
-        assert_eq!(store.current(&bb), Some(sample(1)));
+        assert_eq!(store.current(&bb), Some((sample(1), bb.lease_expires_at)));
     }
 
     #[test]
@@ -208,9 +209,9 @@ mod tests {
         renewed.lease_revision = 11;
         renewed.applied = PersistedLogId { term: 1, node_id: 0, index: 15 };
         renewed.lease_expires_at = instant(45);
-        assert_eq!(store.current(&renewed), Some(sample(5)));
+        assert_eq!(store.current(&renewed), Some((sample(5), b.lease_expires_at)));
         // Real lease expiry removes it.
-        let mut lease_expired = b.clone();
+        let mut lease_expired = renewed.clone();
         lease_expired.observed_at = instant(40);
         lease_expired.expires_at = instant(45);
         assert_eq!(store.current(&lease_expired), None);
@@ -239,13 +240,13 @@ mod tests {
         let f = fence("worker-a", 1, 1);
         let b = binding("worker-a", f, 2, 10, 10);
         assert!(first.accept(&b, &sample(5)));
-        assert_eq!(first.current(&b), Some(sample(5)));
+        assert_eq!(first.current(&b), Some((sample(5), b.lease_expires_at)));
         drop(first);
         let mut restarted = WorkerSoftTelemetryStore::new();
         assert_eq!(restarted.len(), 0);
         assert_eq!(restarted.current(&b), None);
         assert!(restarted.accept(&b, &sample(6)));
-        assert_eq!(restarted.current(&b), Some(sample(6)));
+        assert_eq!(restarted.current(&b), Some((sample(6), b.lease_expires_at)));
     }
 
     #[test]
@@ -257,10 +258,10 @@ mod tests {
         let mut bad = sample(6);
         bad.cpu_utilization = f64::NAN;
         assert!(!store.accept(&b, &bad));
-        assert_eq!(store.current(&b), Some(sample(5)));
+        assert_eq!(store.current(&b), Some((sample(5), b.lease_expires_at)));
         let mut wrong_route = b.clone();
         wrong_route.route.scope_id = b"system/other/v1".to_vec();
         assert!(!store.accept(&wrong_route, &sample(6)));
-        assert_eq!(store.current(&b), Some(sample(5)));
+        assert_eq!(store.current(&b), Some((sample(5), b.lease_expires_at)));
     }
 }

@@ -60,6 +60,11 @@ Worker point lookup, a clock rollback after the final authorization invalidates
 the result. A permanent Worker identity is useful for fencing a revoked
 process. Its identity alone never confers access.
 
+A soft telemetry sample cannot extend a Worker lease. Publication checks
+the current authorization deadline after acquiring the sample lock. After
+a renewal the same sample still expires at its original lease boundary.
+A fresh sample under the renewed lease can replace it.
+
 The task-window state machine validates the root, slot identities and revision
 bounds for reads, writes and snapshot verification. Snapshot validation checks
 each window's complete slot set once. It also verifies that every stored slot

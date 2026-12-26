@@ -468,6 +468,82 @@ async fn worker_read_soft(
         .unwrap()
         .into_inner()
 }
+/// Use isolated clocks for direct calls against the very same running group.
+/// First trace a successful read, then change only the publication sample.
+/// This avoids hard-coding how many times each ReadIndex reads the clock.
+async fn worker_publication_boundaries(
+    group: &meta_raft::node::RunningGroup,
+    route: &meta_protocol::command_model::MetaScopeRoute,
+    fence: &WorkerFence,
+    worker: [u8; 32],
+    coordinator: [u8; 32],
+    start: InstantValue,
+) {
+    use meta_raft::state_machine::{ReadFailure, WorkerPointAuthorization, WorkerPointRequest};
+    use std::sync::atomic::AtomicU32;
+
+    struct TraceClock {
+        start: InstantValue,
+        count: AtomicU32,
+        last: Option<(u32, InstantValue)>,
+    }
+    impl TraceClock {
+        fn change_last(&self, value: InstantValue) -> Arc<Self> {
+            let n = self.count.load(Ordering::Acquire);
+            assert!(n > 1);
+            Arc::new(Self { start: self.start, count: AtomicU32::new(0), last: Some((n, value)) })
+        }
+    }
+    impl TrustedReadClock for TraceClock {
+        fn now(&self) -> std::io::Result<InstantValue> {
+            let n = self.count.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some((i, value)) = self.last {
+                if n == i { return Ok(value); }
+            }
+            Ok(meta_protocol::state_model::plus_millis(self.start, i64::from(n)).unwrap())
+        }
+    }
+    let trace = || Arc::new(TraceClock { start, count: AtomicU32::new(0), last: None });
+    let deadline = || ReadDeadline::start(start, shift(start, 20)).unwrap();
+    let id = &fence.identity.worker_id;
+    let point = |clock: Arc<TraceClock>| group.read_worker_point(
+        group, group,
+        WorkerPointRequest { route: route.clone(), worker_id: id.clone(), expected: None, minimum: None },
+        worker, deadline(), clock,
+    );
+    let point_clock = trace();
+    let selected = point(point_clock.clone()).await.unwrap();
+    assert!(matches!(selected.authorization, WorkerPointAuthorization::WorkerSelf(_)));
+    // Equal to the original selection, but earlier than reauthorization.
+    assert_eq!(
+        point(point_clock.change_last(selected.revision.observed_at)).await.unwrap_err(),
+        ReadFailure::Unavailable,
+    );
+    let report = |clock: Arc<TraceClock>| group.report_worker_soft_telemetry(
+        group, route.clone(), id.clone(), fence.clone(), worker, deadline(), clock,
+    );
+    let report_clock = trace();
+    let binding = report(report_clock.clone()).await.unwrap();
+    let expiry = binding.lease_expires_at;
+    assert!(expiry < shift(start, 5));
+    assert_eq!(binding.expires_at, expiry);
+    assert_eq!(report(report_clock.change_last(expiry)).await.unwrap_err(), ReadFailure::PermissionDenied);
+
+    let read = |clock: Arc<TraceClock>| group.read_worker_soft_telemetry(
+        group, group, route.clone(), id.clone(), coordinator, deadline(), clock,
+    );
+    let read_clock = trace();
+    let auth = read(read_clock.clone()).await.unwrap();
+    assert_eq!(auth.member.unwrap().lease.fence, *fence);
+    assert_eq!(auth.revision.expires_at, expiry);
+    assert!(auth.reauthorized_at > auth.revision.observed_at);
+    assert_eq!(read(read_clock.change_last(expiry)).await.unwrap_err(), ReadFailure::PermissionDenied);
+    assert_eq!(
+        read(read_clock.change_last(auth.revision.observed_at)).await.unwrap_err(),
+        ReadFailure::Unavailable,
+    );
+}
+
 fn observation(response: wire::ReadWorkerSoftTelemetryResponse) -> wire::WorkerSoftTelemetryObservation {
     match response.result {
         Some(wire::read_worker_soft_telemetry_response::Result::Observation(o)) => o,
@@ -1061,6 +1137,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await
         .unwrap();
     let host = boot.into_committed().await.unwrap();
+    let worker_group = Arc::downgrade(&host.group(GROUP).unwrap());
     let user_cfg = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
         .validate()
         .unwrap()
@@ -3118,6 +3195,10 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     assert_eq!(read_a2.lease.as_ref().unwrap().lifecycle, 2);
     assert_eq!(read_a2.sample, Some(sample_a2_seq1.clone()));
     assert_eq!(read_a2.cut.as_ref().unwrap().applied, Some(applied_before.clone()));
+    assert_eq!(
+        read_a2.cut.as_ref().unwrap().expires_at,
+        Some(wire_time(shift(advancing.current(), 5))),
+    );
     let mut point_after_client = registry_client.clone();
     let point_after = point_after_client
         .get_worker(wire::GetWorkerRequest {
@@ -3408,12 +3489,38 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     )
     .await;
     assert!(report_accepted(&accepted));
-    assert_eq!(
-        observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await).sample,
-        Some(sample_c.clone())
-    );
-    // Real wall-clock lease expiry: advance the trusted clock 5s and reject
-    // renewal of worker-c's 1.5s lease while the root floor is still live.
+    let read_c = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    assert_eq!(read_c.sample, Some(sample_c.clone()));
+    let original_expiry = read_c.lease.unwrap().committed_expires_at.unwrap();
+    assert_eq!(read_c.cut.unwrap().expires_at.unwrap(), original_expiry);
+    worker_publication_boundaries(
+        &worker_group.upgrade().unwrap(), &worker_route, &fence_c,
+        worker_c_leaf, coord2_leaf, advancing.current(),
+    ).await;
+    // The same Ready fence renews from 1.5s to 3s. The old sample still
+    // expires at 1.5s even though the committed Worker lease is now longer.
+    let renewed = worker_mutate(
+        &mut worker_c_client, false, &worker_route, b"w-c-renew", &w_c,
+        WorkerAction::Renew { expected: fence_c.clone(), lease_millis: 3000 },
+        w_deadline(),
+    ).await;
+    let renewed_expiry = wire_time(shift(advancing.current(), 3));
+    assert_eq!(worker_member(&renewed).lease.as_ref().unwrap().committed_expires_at, Some(renewed_expiry));
+    let retained = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    assert_eq!(retained.sample, Some(sample_c));
+    assert_eq!(retained.lease.unwrap().committed_expires_at, Some(renewed_expiry));
+    assert_eq!(retained.cut.unwrap().expires_at, Some(original_expiry));
+    advancing.offset.store(2, Ordering::Release);
+    assert_absent(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await, "worker-c");
+    let fresh = wire_soft_sample(2, 1024);
+    let accepted = worker_report_soft(
+        &mut worker_c_client, &worker_route, &fence_c, fresh.clone(), w_deadline(),
+    ).await;
+    assert!(report_accepted(&accepted));
+    let observed = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    assert_eq!(observed.sample, Some(fresh));
+    assert_eq!(observed.cut.unwrap().expires_at, Some(renewed_expiry));
+    // At 5s the renewed lease has also expired while the root floor is live.
     advancing.offset.store(5, Ordering::Release);
     let stale_lease = worker_mutate(
         &mut worker_c_client,
@@ -3437,7 +3544,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         &mut worker_c_client,
         &worker_route,
         &fence_c,
-        wire_soft_sample(2, 512),
+        wire_soft_sample(3, 512),
         w_deadline(),
     )
     .await;

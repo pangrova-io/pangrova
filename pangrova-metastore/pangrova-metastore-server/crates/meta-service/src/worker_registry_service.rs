@@ -2,7 +2,7 @@
 //! continuations are one-use; watches never retain a Raft writer or a cache.
 use std::{collections::BTreeMap,io,sync::{Arc,Mutex}};
 use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute,InstantValue,TypedResponse},worker_model::WORKER_REGISTRY_SCOPE,worker_telemetry_model::WorkerSoftTelemetryStamp,watch_model::WatchChange};
-use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,WorkerPoint,WorkerPointRequest,WorkerListRequest,WorkerListLimits,WorkerListSession,WorkerWatchRequest,WorkerOperationStatus,WorkerTelemetryRequest,WorkerPrivatePeerRequest,read_deadline::ReadDeadline}};
+use meta_raft::{node::RunningGroup,state_machine::{check_publication,ReadFailure,TrustedReadClock,WorkerPoint,WorkerPointRequest,WorkerListRequest,WorkerListLimits,WorkerListSession,WorkerWatchRequest,WorkerOperationStatus,WorkerTelemetryRequest,WorkerPrivatePeerRequest,read_deadline::ReadDeadline}};
 use prost::Message;
 use tonic::{Request,Response,Status};
 use tokio::sync::{Semaphore,mpsc};
@@ -66,7 +66,11 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
    let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
    let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;
    let binding=target.report_worker_soft_telemetry(&self.root,r,worker_id,expected,cert,d,self.clock.clone()).await?;
-   let accepted={let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;store.accept(&binding,&sample)};
+   let accepted={
+    let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;
+    check_publication(d,self.clock.as_ref(),binding.observed_at,binding.expires_at)?;
+    store.accept(&binding,&sample)
+   };
    if !accepted{return Err(ReadFailure::Unavailable)}
    Ok(R::Accepted(wire::WorkerSoftTelemetryAccepted{}))
   }.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));
@@ -82,16 +86,24 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
    let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
    let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;
    let auth=target.read_worker_soft_telemetry(&self.root,&coordinator,r,worker_id.clone(),cert,d,self.clock.clone()).await?;
-   let cut=c::cut(auth.revision.clone());
+   let mut revision=auth.revision;
+   let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;
+   check_publication(d,self.clock.as_ref(),auth.reauthorized_at,revision.expires_at)?;
    match auth.member{
-    None=>{self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?.remove(&worker_id);Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(cut),worker_id}))},
+    None=>{store.remove(&worker_id);Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(c::cut(revision)),worker_id}))},
     Some(member)=>{
-     let binding=WorkerSoftTelemetryStamp{route:auth.revision.route.clone(),generation:auth.revision.generation,activation_version:auth.revision.activation_version,applied:auth.revision.applied,observed_at:auth.revision.observed_at,expires_at:auth.revision.expires_at,worker_id:worker_id.clone(),fence:member.lease.fence.clone(),static_revision:member.lease.registration_revision,static_record_sha256:member.lease.registration_record_sha256,lease_revision:member.lease.revision,lease_expires_at:member.lease.expires_at};
+     let binding=WorkerSoftTelemetryStamp{route:revision.route.clone(),generation:revision.generation,activation_version:revision.activation_version,applied:revision.applied,observed_at:revision.observed_at,expires_at:revision.expires_at,worker_id:worker_id.clone(),fence:member.lease.fence.clone(),static_revision:member.lease.registration_revision,static_record_sha256:member.lease.registration_record_sha256,lease_revision:member.lease.revision,lease_expires_at:member.lease.expires_at};
      binding.validate().map_err(|_|ReadFailure::Unavailable)?;
-     let sample={let mut store=self.telemetry.lock().map_err(|_|ReadFailure::Unavailable)?;store.current(&binding)};
+     let sample=store.current(&binding);
+     drop(store);
      match sample{
-      Some(sample)=>Ok(R::Observation(wire::WorkerSoftTelemetryObservation{cut:Some(cut),lease:Some(c::lease(member.lease)),worker_id,sample:Some(c::encode_soft_telemetry(&sample).map_err(|_|ReadFailure::Unavailable)?)})),
-      None=>Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(cut),worker_id})),
+      Some((sample,original_expiry))=>{
+       revision.expires_at=revision.expires_at.min(original_expiry);
+       let sample=c::encode_soft_telemetry(&sample).map_err(|_|ReadFailure::Unavailable)?;
+       check_publication(d,self.clock.as_ref(),auth.reauthorized_at,revision.expires_at)?;
+       Ok(R::Observation(wire::WorkerSoftTelemetryObservation{cut:Some(c::cut(revision)),lease:Some(c::lease(member.lease)),worker_id,sample:Some(sample)}))
+      }
+      None=>Ok(R::Absent(wire::WorkerSoftTelemetryAbsent{cut:Some(c::cut(revision)),worker_id})),
      }
     }
    }

@@ -62,8 +62,9 @@ pub(super) fn deadline_check(
     checked_at(deadline, clock, observed).map(|_| ())
 }
 /// A read can finish after the last ReadIndex observation. Check both
-/// bounds at one trusted instant before returning a Coordinator result.
-pub(super) fn check_publication(
+/// bounds at one trusted instant before releasing an authorized result,
+/// including after the service waits for a local store lock.
+pub fn check_publication(
     deadline: ReadDeadline,
     clock: &dyn TrustedReadClock,
     observed: InstantValue,

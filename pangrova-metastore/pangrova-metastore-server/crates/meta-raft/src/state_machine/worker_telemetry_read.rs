@@ -5,7 +5,7 @@ use crate::ActualRaft;
 use super::{
     apply_core::{Inner, Selected},
     authority_read::{authorize_live as authorize, authorize_worker_self_root, exact_membership, short_deadline_until, WorkerSelfCut},
-    read::{deadline_check, exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
+    read::{check_publication, exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
     read_deadline::ReadDeadline,
     worker_read::WorkerReadRevision,
 };
@@ -29,6 +29,9 @@ pub struct WorkerTelemetryReadMember { pub lease: WorkerLeaseRecord }
 pub struct WorkerTelemetryReadAuthorization {
     pub revision: WorkerReadRevision,
     pub member: Option<WorkerTelemetryReadMember>,
+    /// The service may have to wait for the local telemetry store after
+    /// reauthorization. The original Worker selection predates this floor.
+    pub reauthorized_at: InstantValue,
 }
 
 struct CurrentWorker {
@@ -174,7 +177,9 @@ pub(crate) async fn report_worker_soft_telemetry(
     }
     expected.validate().map_err(|_| ReadFailure::PermissionDenied)?;
     let before = report_snapshot(root, worker, &route, &worker_id, &expected, certificate, deadline, clock.clone()).await?;
-    let after = report_snapshot(root, worker, &route, &worker_id, &expected, certificate, deadline, clock.clone()).await?;
+    let expires = before.lease.expires_at.min(before.cut.ordinary_floor.1);
+    let bounded = short_deadline_until(deadline, expires, clock.as_ref())?;
+    let after = report_snapshot(root, worker, &route, &worker_id, &expected, certificate, bounded, clock.clone()).await?;
     if before.cut != after.cut
         || !before.root_applied.at_or_before(after.root_applied)
         || !before.worker_applied.at_or_before(after.worker_applied)
@@ -186,14 +191,14 @@ pub(crate) async fn report_worker_soft_telemetry(
     {
         return Err(ReadFailure::Unavailable);
     }
-    deadline_check(deadline, clock.as_ref(), Some(after.observed))?;
+    check_publication(deadline, clock.as_ref(), after.observed, bounded.absolute)?;
     let binding = WorkerSoftTelemetryStamp {
         route: after.cut.target,
         generation: after.generation,
         activation_version: after.activation_version,
         applied: after.worker_applied,
         observed_at: after.observed,
-        expires_at: deadline.absolute,
+        expires_at: bounded.absolute,
         worker_id,
         fence: after.lease.fence.clone(),
         static_revision: after.lease.registration_revision,
@@ -233,31 +238,26 @@ pub(crate) async fn read_worker_soft_telemetry(
             Ok(current) => current,
             Err(e) => return Ok(Err(e)),
         };
+        let member = current.lease
+            .filter(|lease| lease.lifecycle == WorkerLifecycle::Ready && lease.expires_at > observed)
+            .map(|lease| WorkerTelemetryReadMember { lease });
+        let expires_at = member.as_ref()
+            .map_or(deadline.absolute, |m| deadline.absolute.min(m.lease.expires_at));
         let revision = WorkerReadRevision {
             route: route_view,
             activation_version: current.activation_version,
             generation: current.generation,
             applied,
             observed_at: observed,
-            expires_at: deadline.absolute,
+            expires_at,
         };
-        let member = current.lease
-            .filter(|lease| lease.lifecycle == WorkerLifecycle::Ready && lease.expires_at > observed)
-            .map(|lease| WorkerTelemetryReadMember { lease });
         Ok(Ok((revision, member)))
     }).await?;
     let after = authorize(root, coordinator, before.cut.target.clone(), certificate, deadline, clock.clone()).await?;
-    if before.cut != after.cut
-        || before.fence != after.fence
-        || before.member_revision != after.member_revision
-        || before.credential_revision != after.credential_revision
-        || before.member_expires_at != after.member_expires_at
-        || !before.root_applied.at_or_before(after.root_applied)
-        || !before.registry_applied.at_or_before(after.registry_applied)
-        || after.observed < selected.observed
-    {
+    if !before.unchanged_at(&after, selected.observed) {
         return Err(ReadFailure::Unavailable);
     }
-    deadline_check(deadline, clock.as_ref(), Some(selected.observed))?;
-    Ok(WorkerTelemetryReadAuthorization { revision: selected.value.0, member: selected.value.1 })
+    let (revision, member) = selected.value;
+    check_publication(deadline, clock.as_ref(), after.observed, revision.expires_at)?;
+    Ok(WorkerTelemetryReadAuthorization { revision, member, reauthorized_at: after.observed })
 }
