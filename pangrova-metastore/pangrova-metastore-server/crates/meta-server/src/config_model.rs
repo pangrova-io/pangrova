@@ -178,6 +178,14 @@ pub(crate) mod tests {
         assert!(OperatorConfig::parse(&serde_json::to_vec(&nested).unwrap()).is_err());
         let mut number=fixture();number["groups"][0]["node_id"]=serde_json::json!(1.5);
         assert!(OperatorConfig::parse(&serde_json::to_vec(&number).unwrap()).is_err());
+        for legacy in ["postgres","postgresql","jdbc_url","zookeeper","zk","etcd","recovery_daemon","java_recovery_daemon","legacy_pg","fallback_backend"] {
+            let mut value=fixture();
+            value[legacy]=serde_json::json!({"enabled":true});
+            assert!(OperatorConfig::parse(&serde_json::to_vec(&value).unwrap()).is_err(),"legacy key {legacy} must be rejected");
+        }
+        let mut legacy_nested=fixture();
+        legacy_nested["authority"]["postgres"]=serde_json::json!({"jdbc_url":"jdbc:postgresql://localhost/meta"});
+        assert!(OperatorConfig::parse(&serde_json::to_vec(&legacy_nested).unwrap()).is_err());
         let duplicate=String::from_utf8(valid.clone()).unwrap().replacen("{","{\"peer_bind\":\"127.0.0.1:1\",",1);
         assert!(serde_json::from_str::<serde_json::Value>(&duplicate).is_ok()); // actual duplicate, not malformed JSON
         assert!(OperatorConfig::parse(duplicate.as_bytes()).is_err());

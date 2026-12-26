@@ -1,0 +1,2 @@
+# Pangrova MetaServer service account. Install as /etc/sysusers.d/pangrova-meta.conf.
+u pangrova-meta - "Pangrova MetaServer" /var/lib/pangrova-meta -

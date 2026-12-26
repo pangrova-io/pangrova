@@ -31,6 +31,37 @@
 {{- end }}
 {{- if lt (int .Values.terminationGracePeriodSeconds) 60 }}{{ fail "termination grace must cover actual configured graceful shutdown" }}{{ end }}
 {{- if gt (len .Release.Name) 30 }}{{ fail "release name too long for stable voter DNS" }}{{ end }}
+{{- $probeReady := .Values.probeReady | default dict }}
+{{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString (default 0 (get $probeReady "timeoutMs")))) }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
+{{- if gt (int (get $probeReady "timeoutMs")) 10000 }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
+{{- $probeRoot := dict }}
+{{- $clients := .Values.clients | default list }}
+{{- if eq $profile "root" }}
+{{- $probeRoot = get $probeReady "root" | default dict }}
+{{- if not $probeRoot }}{{ fail "explicit probeReady.root readiness inputs required for root profile" }}{{ end }}
+{{- range $key := list "clusterHex" "groupHex" "scopeIdHex" }}
+{{- $value := default "" (get $probeRoot $key) }}
+{{- if or (not (regexMatch "^([0-9a-f]{2})+$" $value)) (gt (len $value) 256) }}{{ fail (printf "probeReady.root.%s must be bounded lowercase even hex" $key) }}{{ end }}
+{{- end }}
+{{- range $key := list "ownerEpoch" "directoryRevision" "authorityEpoch" }}
+{{- if not (gt (int (default 0 (get $probeRoot $key))) 0) }}{{ fail (printf "probeReady.root.%s must be a positive integer" $key) }}{{ end }}
+{{- end }}
+{{- $probeCa := default "" (get $probeRoot "caPem") }}
+{{- $probeCert := default "" (get $probeRoot "clientCertificatePem") }}
+{{- $probeKey := default "" (get $probeRoot "clientPrivateKeyPem") }}
+{{- range $path := list $probeCa $probeCert $probeKey }}
+{{- if not (regexMatch "^/pangrova-meta-input/[a-z0-9][a-z0-9._-]*$" $path) }}{{ fail "probeReady.root certificate paths must be bounded files under /pangrova-meta-input/" }}{{ end }}
+{{- end }}
+{{- if or (eq $probeCa $probeCert) (eq $probeCa $probeKey) (eq $probeCert $probeKey) }}{{ fail "probeReady.root CA, client certificate and client key must be separate files" }}{{ end }}
+{{- range $client := $clients }}
+{{- if or (empty (default "" $client.namespace)) (empty $client.podLabels) }}{{ fail "explicit client namespace and pod selector required" }}{{ end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (default "" $client.namespace)) }}{{ fail "invalid client namespace selector" }}{{ end }}
+{{- end }}
+{{- else }}
+{{- if hasKey $probeReady "root" }}{{ fail "remote-only profile cannot declare root readiness probe inputs" }}{{ end }}
+{{- if gt (len $clients) 0 }}{{ fail "remote-only profile cannot declare client ingress selectors" }}{{ end }}
+{{- end }}
+{{- range $legacy := list "postgres" "postgresql" "zookeeper" "zk" "etcd" "jdbc" "recoveryDaemon" "recovery_daemon" "legacyPg" }}{{ if hasKey $.Values $legacy }}{{ fail (printf "legacy PostgreSQL/ZooKeeper/recovery-daemon setting %s is forbidden in zero-PG Meta deployment" $legacy) }}{{ end }}{{ end }}
 {{- $root := . }}
 {{- $names := dict }}
 {{- $secrets := dict }}
@@ -61,7 +92,19 @@
 {{- if $v.bootstrapTargetSecret }}{{ fail "ordinary serve never mounts fresh target bootstrap inputs" }}{{ end }}
 {{- end }}
 {{- end }}
+{{- if eq $profile "root" }}
+{{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$" (default "" $v.probeTlsServerName)) }}{{ fail "root voters require explicit probeTlsServerName for real readiness" }}{{ end }}
+{{- if not (regexMatch "^[0-9a-f]{64}$" (default "" $v.probeServerLeafSha256Hex)) }}{{ fail "root voters require exact probeServerLeafSha256Hex for real readiness" }}{{ end }}
+{{- else }}
+{{- if or $v.probeTlsServerName $v.probeServerLeafSha256Hex }}{{ fail "remote-only profile uses probe-remote-ready and does not accept root probe TLS fields" }}{{ end }}
+{{- end }}
 {{- $name := printf "%s-%s" $root.Release.Name $v.name }}
+{{- $probeScript := "" }}
+{{- if eq $profile "root" }}
+{{- $probeScript = printf "exec /usr/local/bin/meta-server probe-ready \"https://127.0.0.1:9403\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" %s %s %s %s" $v.probeTlsServerName $v.probeServerLeafSha256Hex (get $probeRoot "caPem") (get $probeRoot "clientCertificatePem") (get $probeRoot "clientPrivateKeyPem") (get $probeRoot "clusterHex") (get $probeRoot "groupHex") (get $probeRoot "scopeIdHex") (toString (get $probeRoot "ownerEpoch")) (toString (get $probeRoot "directoryRevision")) (toString (get $probeRoot "authorityEpoch")) (toString $root.Values.probeReady.timeoutMs) }}
+{{- else }}
+{{- $probeScript = printf "exec /usr/local/bin/meta-server probe-remote-ready /pangrova-meta-input/config.json \"$(cat /pangrova-meta-input/group-id.hex)\" \"$(cat /pangrova-meta-input/process-incarnation.hex)\" %s" (toString $root.Values.probeReady.timeoutMs) }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -145,7 +188,7 @@ spec:
               # Kubernetes projected files are symlinks: copy only the exact
               # named per-voter inputs into an owner-only real tmpfs directory.
               {{- if eq $profile "root" }}
-              for name in config.json root-group.hex process-incarnation.hex peer-ca.pem peer-cert.pem peer-key.pem user-ca.pem user-cert.pem user-key.pem provider-ca.pem provider-admin-cert.pem provider-admin-key.pem; do
+              for name in config.json root-group.hex process-incarnation.hex peer-ca.pem peer-cert.pem peer-key.pem user-ca.pem user-cert.pem user-key.pem provider-ca.pem provider-admin-cert.pem provider-admin-key.pem probe-cert.pem probe-key.pem; do
                 test -s "/input/$name"
                 test "$(wc -c < "/input/$name")" -le 1048576
                 install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
@@ -236,13 +279,28 @@ spec:
             - name: user
               containerPort: 9403
             {{- end }}
-          # This chart is an isolated candidate. Do not promote listener liveness
-          # to business readiness; the genuine authenticated readiness probe +
-          # S35/S36 owner integration are mandatory before enabling client traffic.
+          # Genuine authenticated application readiness; liveness/startup only
+          # check the local peer listener and never require consensus quorum.
+          startupProbe:
+            tcpSocket:
+              port: peer
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: peer
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
           readinessProbe:
             exec:
-              command: ["/bin/sh", "-c", "exit 1"]
+              command: ["/bin/sh", "-ec", {{ $probeScript | quote }}]
+            initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
           resources:
             {{- toYaml $root.Values.resources | nindent 12 }}
           volumeMounts:
@@ -260,7 +318,7 @@ spec:
                   name: {{ $v.secretName | quote }}
                   items:
                     {{- if eq $profile "root" }}
-                    {{- range (list "config.json" "root-group.hex" "process-incarnation.hex" "peer-ca.pem" "peer-cert.pem" "peer-key.pem" "user-ca.pem" "user-cert.pem" "user-key.pem" "provider-ca.pem" "provider-admin-cert.pem" "provider-admin-key.pem") }}
+                    {{- range (list "config.json" "root-group.hex" "process-incarnation.hex" "peer-ca.pem" "peer-cert.pem" "peer-key.pem" "user-ca.pem" "user-cert.pem" "user-key.pem" "provider-ca.pem" "provider-admin-cert.pem" "provider-admin-key.pem" "probe-cert.pem" "probe-key.pem") }}
                     - key: {{ . | quote }}
                       path: {{ . | quote }}
                     {{- end }}
@@ -359,6 +417,18 @@ spec:
       ports:
         - protocol: TCP
           port: 9403
+    {{- range $client := $clients }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $client.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $client.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9403
+    {{- end }}
     {{- else }}
     - from:
         {{- range .Values.rootPeers.cidrs }}

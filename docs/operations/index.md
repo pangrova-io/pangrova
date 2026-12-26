@@ -14,6 +14,7 @@ sidebar_position: 1
 | Docker Compose | Dev/test clusters | [Docker](../deployment/docker.md) |
 | Kubernetes (Helm) | Production, HA | [Helm / Kubernetes](../deployment/helm-kubernetes.md) |
 | Bare-metal distributed | Production with S3/OSS/MinIO | [Distributed](../deployment/distributed.md) |
+| Rust MetaServer | Zero-PostgreSQL metadata authority candidate | [Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md), [release verification](../deployment/meta-server-release.md), [Kubernetes](../deployment/meta-server-kubernetes.md) |
 
 ## Configuration
 
@@ -35,6 +36,7 @@ sidebar_position: 1
 | Resource Management | [Resource Management](../architecture/resource-management.md) |
 | Resilience & SOPs | [Resilience](../architecture/resilience.md) |
 | Failure recovery | [Operational resilience and runbooks](game-day/index.md) |
+| MetaServer day-2 | [MetaServer operations runbook](meta-server-runbook.md) |
 
 ## Release Verification
 

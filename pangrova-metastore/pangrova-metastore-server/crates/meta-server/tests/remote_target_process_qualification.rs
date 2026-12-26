@@ -921,6 +921,19 @@ fn cli_command(args: &[String]) -> Command {
     command
 }
 
+fn run_probe_remote_ready(config: &Path, process: &[u8], timeout_ms: u64) -> std::process::Output {
+    Command::new(BIN)
+        .args([
+            "probe-remote-ready",
+            &config.display().to_string(),
+            &hex(TARGET_GROUP),
+            &hex(process),
+            &timeout_ms.to_string(),
+        ])
+        .output()
+        .expect("execute meta-server probe-remote-ready")
+}
+
 fn target_args(
     mode: &str,
     config: &Path,
@@ -1787,6 +1800,15 @@ async fn three_voter_remote_target_scenario() {
     voter1.wait_for_event("bootstrap_ready", Duration::from_secs(30));
     voter0.assert_no_event(&["listener_ready"], Duration::from_millis(1200));
     voter1.assert_no_event(&["listener_ready"], Duration::from_millis(1200));
+    // A pending target is not a Ready active placement: the authenticated
+    // placement readiness probe must fail closed before root activation.
+    let pending_probe = run_probe_remote_ready(&target_configs[0], &target_processes[0], 1500);
+    assert!(
+        !pending_probe.status.success(),
+        "pending target unexpectedly passed probe-remote-ready: {} {}",
+        String::from_utf8_lossy(&pending_probe.stdout),
+        String::from_utf8_lossy(&pending_probe.stderr)
+    );
     assert_pending(
         &read_group_status(&mut groups_client, &root_route, TARGET_GROUP, &clock).await,
         "after 2/3 bootstrap with third witness missing",
@@ -1852,6 +1874,37 @@ async fn three_voter_remote_target_scenario() {
         assert!(ready["applied_index"].as_u64().unwrap() > 0);
         assert_eq!(ready["result"], serde_json::json!("ok"));
     }
+
+    // Activated remote voters pass the genuine pinned-mTLS readiness probe;
+    // a foreign process incarnation and a root-profile config fail closed.
+    for node in 0..3 {
+        let probe = run_probe_remote_ready(&target_configs[node], &target_processes[node], 3000);
+        assert!(
+            probe.status.success(),
+            "probe-remote-ready failed for active target {}: {}",
+            node,
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let proof: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(proof["ready"], serde_json::json!(true));
+        assert_eq!(proof["group_id_hex"], serde_json::json!(hex(TARGET_GROUP)));
+        assert!(proof["applied_index"].as_u64().unwrap() > 0);
+        assert!(proof["observed_epoch_second"].as_i64().unwrap() > 0);
+        assert!(proof["expires_epoch_second"].as_i64().unwrap() > proof["observed_epoch_second"].as_i64().unwrap());
+    }
+    let foreign_probe = run_probe_remote_ready(&target_configs[0], b"foreign-proc", 1500);
+    assert!(!foreign_probe.status.success(), "foreign process passed probe-remote-ready");
+    let wrong_group_probe = Command::new(BIN)
+        .args([
+            "probe-remote-ready",
+            &target_configs[0].display().to_string(),
+            &hex(b"not-the-target-group"),
+            &hex(&target_processes[0]),
+            "1500",
+        ])
+        .output()
+        .expect("execute wrong group probe");
+    assert!(!wrong_group_probe.status.success(), "wrong group passed probe-remote-ready");
 
     let (active_route, _) = find_admin_route(&mut admin, &clock, admin_leaf).await;
     let qualified_observation =

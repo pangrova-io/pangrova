@@ -31,7 +31,17 @@ use sha2::{Digest, Sha256};
 #[path = "support/pki.rs"]
 mod pki;
 
-const BIN: &str = env!("CARGO_BIN_EXE_meta-server");
+const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
+
+/// Qualification may extract a verified release artifact and point the
+/// process tests at that exact binary. Unset means the Cargo-built executable.
+fn bin_path() -> PathBuf {
+    match std::env::var_os("PANGROVA_META_TEST_BINARY") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(DEFAULT_BIN),
+    }
+}
+
 
 struct TempRoot(PathBuf);
 impl Drop for TempRoot {
@@ -348,7 +358,7 @@ fn run_probe_ready(
     directory_rev: u64,
     timeout_ms: u64,
 ) -> std::process::Output {
-    Command::new(BIN)
+    Command::new(bin_path())
         .args([
             "probe-ready",
             &format!("https://{user_addr}"),
@@ -437,6 +447,24 @@ fn percentiles_us(samples: &mut [u128]) -> (u128, u128, u128) {
     samples.sort_unstable();
     let idx = |pct: usize| -> usize { ((samples.len() - 1) * pct) / 100 };
     (samples[idx(50)], samples[idx(95)], samples[idx(99)])
+}
+
+fn process_executable(pid: u32) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/exe")).expect("read running process executable link")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .expect("query running process command");
+        assert!(out.status.success(), "ps command failed: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let command = text.split_whitespace().next().expect("running process command path");
+        fs::canonicalize(command).expect("canonical running process executable")
+    }
 }
 
 fn process_rss_kib(pid: u32) -> u64 {
@@ -597,7 +625,7 @@ fn setup_cluster_fixture(
 }
 
 fn spawn_fresh(dir: &Path, node_id: u64, manifest: &Path, genesis: &Path, key: &Path, key_sha: [u8; 32]) -> ManagedProcess {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin_path());
     cmd.args([
         "fresh-root",
         &dir.join(format!("config-{node_id}.json")).display().to_string(),
@@ -612,7 +640,7 @@ fn spawn_fresh(dir: &Path, node_id: u64, manifest: &Path, genesis: &Path, key: &
 }
 
 fn spawn_serve(dir: &Path, node_id: u64) -> ManagedProcess {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin_path());
     cmd.args([
         "serve",
         &dir.join(format!("config-{node_id}.json")).display().to_string(),
@@ -626,13 +654,27 @@ fn spawn_serve(dir: &Path, node_id: u64) -> ManagedProcess {
 async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Gate 1: Provenance of exact compiled executable
-    let bin_bytes = fs::read(BIN).expect("read compiled meta-server executable");
+    let bin_bytes = fs::read(bin_path()).expect("read compiled meta-server executable");
     let bin_sha = hex(&Sha256::digest(&bin_bytes));
-    let ver = Command::new(BIN).arg("--version").output().expect("run --version");
+    let ver = Command::new(bin_path()).arg("--version").output().expect("run --version");
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).unwrap();
     assert!(ver_text.starts_with("meta-server "), "{ver_text}");
-    eprintln!("BARE_METAL_PROVENANCE bin={BIN} sha256={bin_sha} version={}", ver_text.trim());
+    eprintln!(
+        "BARE_METAL_PROVENANCE bin={} sha256={bin_sha} version={} pid={pid0}",
+        bin_path().display(),
+        ver_text.trim()
+    );
+    // Running process identity must be the same verified executable bytes.
+    assert_eq!(
+        process_executable(pid0),
+        fs::canonicalize(bin_path()).unwrap(),
+        "running process executable differs from verified meta-server artifact"
+    );
+    if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
+        assert_eq!(bin_sha, expected, "release artifact binary digest differs from running process");
+        eprintln!("BARE_METAL_RELEASE_IDENTITY verified=true sha256={expected}");
+    }
 
     let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
         setup_cluster_fixture("single", 1);

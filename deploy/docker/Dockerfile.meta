@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# MetaServer container image. Build context is an extracted, verified
+# pangrova-meta-<version>-<target>.tar.gz release artifact:
+#   tar -xzf pangrova-meta-<version>-<target>.tar.gz
+#   docker build -f deploy/docker/Dockerfile.meta --build-arg SOURCE_COMMIT=<sha> \
+#     -t registry.invalid/pangrova-meta:<version> pangrova-meta-<version>-<target>
+# The runtime executable path matches bare metal and the Helm chart:
+#   /usr/local/bin/meta-server
+FROM ubuntu:22.04@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956 AS release
+ARG SOURCE_COMMIT
+LABEL org.opencontainers.image.title="Pangrova MetaServer" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      org.opencontainers.image.description="Standalone zero-database Rust metadata authority"
+RUN mkdir -p /var/lib/pangrova-meta /pangrova-meta-input /pangrova-meta-data /etc/pangrova-meta /usr/share/doc/pangrova-meta \
+    && chown -R 10001:10001 /var/lib/pangrova-meta /pangrova-meta-input /pangrova-meta-data
+COPY bin/meta-server /usr/local/bin/meta-server
+COPY config/ /etc/pangrova-meta/config/
+COPY deploy/systemd/probe-ready.sh /usr/local/bin/pangrova-meta-probe-ready.sh
+COPY README.md LICENSE NOTICE /usr/share/doc/pangrova-meta/
+RUN chmod 0755 /usr/local/bin/meta-server /usr/local/bin/pangrova-meta-probe-ready.sh \
+    && chmod 0644 /etc/pangrova-meta/config/* /usr/share/doc/pangrova-meta/*
+USER 10001:10001
+STOPSIGNAL SIGTERM
+WORKDIR /var/lib/pangrova-meta
+EXPOSE 9402 9403
+ENTRYPOINT ["/usr/local/bin/meta-server"]

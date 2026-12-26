@@ -22,6 +22,8 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'deployment/planning', label: 'Planning'},
         {type: 'doc', id: 'deployment/distributed', label: 'Distributed'},
         {type: 'doc', id: 'deployment/meta-server-bare-metal', label: 'MetaServer on Bare Metal'},
+        {type: 'doc', id: 'deployment/meta-server-release', label: 'MetaServer Release Verification'},
+        {type: 'doc', id: 'deployment/meta-server-kubernetes', label: 'MetaServer on Kubernetes'},
         {type: 'doc', id: 'deployment/production-checklist', label: 'Production Checklist'},
       ],
     },
@@ -144,6 +146,7 @@ const sidebars: SidebarsConfig = {
       link: {type: 'doc', id: 'operations/index'},
       items: [
         {type: 'doc', id: 'operations/day-2', label: 'Day-2 Operations & SOPs'},
+        {type: 'doc', id: 'operations/meta-server-runbook', label: 'MetaServer Operations Runbook'},
         {
           type: 'category',
           label: 'Failure Recovery Runbooks',

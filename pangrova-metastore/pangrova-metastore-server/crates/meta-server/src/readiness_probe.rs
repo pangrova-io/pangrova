@@ -2,6 +2,8 @@
 //! Requires a fresh authorized leader ReadIndex observation; never accepts a
 //! live PID, open port, or TLS handshake alone as readiness.
 use std::{io, path::Path, sync::Arc, time::Duration};
+use meta_service::remote_directory_client::RemoteDirectoryClient;
+use tokio::sync::Semaphore;
 use meta_protocol::{command_model::InstantValue, root_directory_model::ROOT_DIRECTORY_SCOPE, rpc as wire};
 use meta_raft::state_machine::TrustedReadClock;
 use meta_service::peer_tls::PinnedPeerVerifier;
@@ -10,6 +12,7 @@ use tonic::transport::{ClientTlsConfig, Endpoint, Identity};
 use crate::{config_model::{TLS_FILE_MAX, hex, invalid, read_local}, system_clock::SystemReadClock};
 
 pub const USAGE: &str = "meta-server probe-ready <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <client.pem> <client.key> <cluster-hex> <group-hex> <scope-id-hex> <owner-epoch> <directory-rev> <authority-epoch> <timeout-ms>";
+pub const REMOTE_USAGE: &str = "meta-server probe-remote-ready <config.json> <group-id-hex> <process-incarnation-hex> <timeout-ms>";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadinessProof {
@@ -36,6 +39,10 @@ impl ReadinessProof {
 
 fn ioerr(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn parse_timeout(text: &str) -> io::Result<Duration> {
@@ -123,6 +130,111 @@ pub async fn run(args: &[String]) -> io::Result<ReadinessProof> {
     run_with_clock(args, &SystemReadClock::default()).await
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteReadinessProof {
+    pub group_id_hex: String,
+    pub applied_term: u64,
+    pub applied_node_id: u64,
+    pub applied_index: u64,
+    pub observed_epoch_second: i64,
+    pub expires_epoch_second: i64,
+}
+
+impl RemoteReadinessProof {
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "ready": true,
+            "group_id_hex": self.group_id_hex,
+            "applied_term": self.applied_term,
+            "applied_node_id": self.applied_node_id,
+            "applied_index": self.applied_index,
+            "observed_epoch_second": self.observed_epoch_second,
+            "expires_epoch_second": self.expires_epoch_second,
+        })
+        .to_string()
+    }
+}
+
+/// Genuine readiness for a non-root remote placement host. It obtains one
+/// fresh read-only qualified placement observation for this host's pinned
+/// root seeds over the production pinned-mTLS peer role. Pending, unqualified,
+/// revoked, foreign or unavailable placements fail closed.
+pub async fn run_remote(args: &[String]) -> io::Result<RemoteReadinessProof> {
+    run_remote_with_clock(args, Arc::new(SystemReadClock::default())).await
+}
+
+pub(crate) async fn run_remote_with_clock(
+    args: &[String],
+    clock: Arc<dyn TrustedReadClock>,
+) -> io::Result<RemoteReadinessProof> {
+    if args.len() != 5 || args.iter().any(|v| v.len() > 4096) || args[0] != "probe-remote-ready" {
+        return Err(invalid(REMOTE_USAGE));
+    }
+    let cap = parse_timeout(&args[4])?;
+    let group = hex(&args[2])?;
+    let process = hex(&args[3])?;
+    let mut validated = crate::config::OperatorConfig::load(Path::new(&args[1]))?.validate()?;
+    let remote = validated.take_remote_authority()?;
+    let crate::config::ValidatedHost {
+        tls,
+        groups,
+        connect,
+        peer_rpc,
+        root_directory_requests,
+        ..
+    } = validated;
+    let placement = groups
+        .iter()
+        .find(|group_config| group_config.placement.group_id == group)
+        .map(|group_config| group_config.placement.clone())
+        .ok_or_else(|| invalid("configured local remote group absent"))?;
+    let tls = crate::runtime::trust(tls)?;
+    let leaf = tls.leaf;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client = RemoteDirectoryClient::new(
+        remote.seeds,
+        tls.identity,
+        leaf,
+        process.clone(),
+        tls.roots,
+        provider,
+        clock.clone(),
+        connect,
+        peer_rpc.min(cap),
+        Arc::new(Semaphore::new(root_directory_requests)),
+    )?;
+    let now = clock.now()?;
+    let absolute = wall_deadline(now, cap)?;
+    let deadline = meta_raft::state_machine::read_deadline::ReadDeadline::start(now, absolute)
+        .map_err(|error| ioerr(format!("remote readiness deadline rejected: {error:?}")))?;
+    let verified = tokio::time::timeout(cap, client.current(&placement, deadline))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote readiness probe timed out"))??;
+    if verified.descriptor.cluster_incarnation != placement.cluster_incarnation
+        || verified.descriptor.group_id != placement.group_id
+        || !verified.descriptor.replica_nodes.iter().any(|node| {
+            node.voter
+                && node.placement == placement
+                && node.peer_certificate_sha256 == leaf
+                && node.process_incarnation == process
+        })
+    {
+        return Err(invalid("remote readiness placement differs from local enrollment"));
+    }
+    verified
+        .qualified
+        .require_descriptor(&verified.descriptor, verified.root_applied)
+        .map_err(ioerr)?;
+    Ok(RemoteReadinessProof {
+        group_id_hex: hex_encode(&placement.group_id),
+        applied_term: verified.root_applied.term,
+        applied_node_id: verified.root_applied.node_id,
+        applied_index: verified.root_applied.index,
+        observed_epoch_second: now.epoch_second,
+        expires_epoch_second: absolute.epoch_second,
+    })
+}
+
 pub(crate) async fn run_with_clock(args: &[String], clock: &dyn TrustedReadClock) -> io::Result<ReadinessProof> {
     if args.len() != 14 || args.iter().any(|v| v.len() > 4096) || args[0] != "probe-ready" {
         return Err(invalid(USAGE));
@@ -201,6 +313,19 @@ pub(crate) async fn run_with_clock(args: &[String], clock: &dyn TrustedReadClock
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_readiness_probe_requires_exact_command_bounds() {
+        let clock = Arc::new(SystemReadClock::default());
+        for bad in [
+            vec!["probe-remote-ready".to_string()],
+            vec!["probe-ready".to_string(), "a".into(), "b".into(), "c".into(), "3000".into()],
+            vec!["probe-remote-ready".to_string(), "/missing".into(), "00".into(), "00".into(), "0".into()],
+            vec!["probe-remote-ready".to_string(), "/missing".into(), "00".into(), "00".into(), "10001".into()],
+        ] {
+            assert!(run_remote_with_clock(&bad, clock.clone()).await.is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn readiness_probe_bounds_and_response_verification() {

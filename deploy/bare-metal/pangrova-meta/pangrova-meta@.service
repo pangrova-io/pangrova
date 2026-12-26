@@ -1,0 +1,40 @@
+[Unit]
+Description=Pangrova MetaServer voter %i
+After=network-online.target local-fs.target
+Wants=network-online.target
+ConditionPathExists=/etc/pangrova-meta/%i/meta-server.env
+
+[Service]
+Type=exec
+User=pangrova-meta
+Group=pangrova-meta
+EnvironmentFile=/etc/pangrova-meta/%i/meta-server.env
+Environment=META_EXTRA_ARGS=
+ExecStart=/usr/local/bin/meta-server $META_MODE $META_CONFIG $META_GROUP_HEX $META_PROCESS_HEX $META_EXTRA_ARGS
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=180
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/etc/pangrova-meta
+ReadWritePaths=/var/lib/pangrova-meta
+MemoryAccounting=true
+MemoryMax=2G
+CPUAccounting=true
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

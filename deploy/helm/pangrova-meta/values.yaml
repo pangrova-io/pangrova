@@ -43,3 +43,17 @@ storage:
   size: 20Gi
   storageClassName: ""
 terminationGracePeriodSeconds: 180
+
+# Readiness probes use real authenticated MetaServer application reads:
+# - root profile: meta-server probe-ready over the user listener with an enrolled
+#   read-only probe certificate; probeReady.root must be supplied by the operator
+#   and each voter supplies probeTlsServerName + probeServerLeafSha256Hex.
+# - remote profile: meta-server probe-remote-ready over the pinned root peer
+#   placement read; pending/unqualified placements fail closed.
+# Liveness/startup use only the local peer listener and never require quorum.
+probeReady:
+  timeoutMs: 2000
+# Explicit authorized client workloads allowed to call the root user listener
+# (port 9403). Each selector requires namespace + podLabels; empty means no
+# generic client ingress.
+clients: []

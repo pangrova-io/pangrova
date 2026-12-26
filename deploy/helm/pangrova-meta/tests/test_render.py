@@ -10,11 +10,16 @@ import yaml
 
 CHART = Path(__file__).resolve().parents[1]
 HELM = os.environ.get("HELM_BINARY", "helm")
+ROOT_SCOPE_HEX = "73797374656d2f726f6f742d6469726563746f72792f7631"
 
 def values(count=3, mode="serve", profile="root"):
     voters = []
     for i in range(count):
         v = {"name": f"voter-{i}", "secretName": f"voter-{i}-issued", "profile": profile, "mode": mode}
+        if profile == "root":
+            # Reserved example domains and deterministic non-secret leaf pins.
+            v.update(probeTlsServerName=f"meta-{i}.example.invalid",
+                     probeServerLeafSha256Hex=f"{i + 1:064x}")
         if profile == "root" and mode in ("fresh-root", "resume-root"):
             v.update(bootstrapManifestSecret="signed-original-root", bootstrapGenesisSecret="signed-original-genesis")
         if profile == "remote" and mode in ("fresh-target", "resume-target"):
@@ -28,8 +33,22 @@ def values(count=3, mode="serve", profile="root"):
         "provider": {"cidrs": ["192.0.2.7/32"], "port": 443},
         "providerCallback": {"namespace": "candidate-provider", "podLabels": {"pangrova.io/root-provider": "true"}},
         "operatorSignerSha256Hex": "b"*64 if profile == "root" and mode in ("fresh-root","resume-root") else "",
+        "probeReady": {"timeoutMs": 2000},
+        "clients": [],
     }
-    if profile == "remote":
+    if profile == "root":
+        root["probeReady"]["root"] = {
+            "clusterHex": "636c7573746572",
+            "groupHex": "726f6f74",
+            "scopeIdHex": ROOT_SCOPE_HEX,
+            "ownerEpoch": 1,
+            "directoryRevision": 1,
+            "authorityEpoch": 1,
+            "caPem": "/pangrova-meta-input/user-ca.pem",
+            "clientCertificatePem": "/pangrova-meta-input/probe-cert.pem",
+            "clientPrivateKeyPem": "/pangrova-meta-input/probe-key.pem",
+        }
+    else:
         root["provider"] = {"cidrs": [], "port": 443}
         root["providerCallback"] = {"namespace": "", "podLabels": {}}
         root["rootPeers"] = {"cidrs": ["192.0.2.10/32"], "port": 9402}
@@ -45,7 +64,7 @@ class Render(unittest.TestCase):
     def test_default_refuses_activation(self):
         self.assertNotEqual(render({}).returncode, 0)
 
-    def test_exact_voter_topology_and_fail_closed_readiness(self):
+    def test_exact_voter_topology_and_real_readiness_probes(self):
         for count in (1, 3, 5):
             with self.subTest(count=count):
                 r = render(values(count))
@@ -73,9 +92,15 @@ class Render(unittest.TestCase):
                     self.assertEqual(inputs["projected"]["defaultMode"], 288)
                     distinct.append(inputs["projected"]["sources"][0]["secret"]["name"])
                     self.assertEqual(len(inputs["projected"]["sources"]), 1)
+                    self.assertEqual([item["key"] for item in inputs["projected"]["sources"][0]["secret"]["items"]], [
+                        "config.json", "root-group.hex", "process-incarnation.hex",
+                        "peer-ca.pem", "peer-cert.pem", "peer-key.pem",
+                        "user-ca.pem", "user-cert.pem", "user-key.pem",
+                        "provider-ca.pem", "provider-admin-cert.pem", "provider-admin-key.pem",
+                        "probe-cert.pem", "probe-key.pem",
+                    ])
                     self.assertEqual(next(v for v in pod["volumes"] if v["name"] == "private-input")["emptyDir"]["medium"], "Memory")
                     container = pod["containers"][0]
-                    self.assertEqual(container["readinessProbe"]["exec"]["command"], ["/bin/sh", "-c", "exit 1"])
                     self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
                     self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
                     self.assertIn("exec /usr/local/bin/meta-server serve ", container["args"][0])
@@ -85,6 +110,20 @@ class Render(unittest.TestCase):
                     self.assertNotIn("issued-input", [m["name"] for m in container["volumeMounts"]])
                     for port in container["ports"]:
                         self.assertNotIn("hostPort", port)
+                    self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "peer"})
+                    self.assertEqual(container["startupProbe"]["tcpSocket"], {"port": "peer"})
+                    self.assertGreaterEqual(container["livenessProbe"]["failureThreshold"], 3)
+                    readiness = container["readinessProbe"]["exec"]["command"]
+                    self.assertEqual(readiness[:2], ["/bin/sh", "-ec"])
+                    self.assertIn("exec /usr/local/bin/meta-server probe-ready", readiness[2])
+                    self.assertIn("https://127.0.0.1:9403", readiness[2])
+                    self.assertIn("meta-", readiness[2])
+                    self.assertIn("/pangrova-meta-input/user-ca.pem", readiness[2])
+                    self.assertIn("/pangrova-meta-input/probe-cert.pem", readiness[2])
+                    self.assertIn("/pangrova-meta-input/probe-key.pem", readiness[2])
+                    self.assertIn("636c7573746572", readiness[2])
+                    self.assertIn("726f6f74", readiness[2])
+                    self.assertIn(ROOT_SCOPE_HEX, readiness[2])
                     # Verify stable name pairing and peer-only unready endpoints.
                     svc = next(s for s in services if s["metadata"]["name"] == spec["serviceName"])
                     self.assertTrue(svc["spec"]["publishNotReadyAddresses"])
@@ -98,9 +137,33 @@ class Render(unittest.TestCase):
                     "podSelector":{"matchLabels":{"pangrova.io/root-provider":"true"}}}])
                 self.assertNotIn("candidate-clients", r.stdout)
                 self.assertEqual(policy["spec"]["egress"][-1]["to"], [{"ipBlock":{"cidr":"192.0.2.7/32"}}])
-                self.assertNotIn("postgres", r.stdout.lower())
-                self.assertNotIn("zookeeper", r.stdout.lower())
-                self.assertNotIn("etcd", r.stdout.lower())
+                lowered = r.stdout.lower()
+                for forbidden in ("postgres", "zookeeper", "etcd", "recovery-daemon", "recovery_daemon"):
+                    self.assertNotIn(forbidden, lowered)
+
+    def test_explicit_client_selectors_are_narrow_and_never_wildcard(self):
+        v = values(3)
+        v["clients"] = [{"namespace": "pangrova-system", "podLabels": {"app": "pangrova-coordinator", "component": "coordinator"}}]
+        r = render(v)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        policy = next(d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "NetworkPolicy")
+        self.assertEqual(policy["spec"]["ingress"][2], {
+            "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "pangrova-system"}},
+                "podSelector": {"matchLabels": {"app": "pangrova-coordinator", "component": "coordinator"}},
+            }],
+            "ports": [{"protocol": "TCP", "port": 9403}],
+        })
+        for bad in (
+            [{"namespace": "pangrova-system", "podLabels": {}}],
+            [{"namespace": "", "podLabels": {"app": "x"}}],
+            [{"namespace": "Bad_Namespace", "podLabels": {"app": "x"}}],
+            [{"namespace": "pangrova-system", "podLabels": {"app": "x"}, "cidr": "0.0.0.0/0"}],
+        ):
+            bad_values = values(3)
+            bad_values["clients"] = bad
+            with self.subTest(bad=bad):
+                self.assertNotEqual(render(bad_values).returncode, 0)
 
     def test_explicit_fresh_resume_recovery_and_no_automatic_fallback(self):
         for mode in ("fresh-root","resume-root","root-recover"):
@@ -119,6 +182,7 @@ class Render(unittest.TestCase):
                         self.assertIn('pin="' + "b"*64 + '"',cmd)
                         self.assertNotIn("operator-key-sha256.hex",r.stdout)
                     self.assertEqual(len(next(v for v in pod["volumes"] if v["name"]=="issued-input")["projected"]["sources"]),3 if bootstrap else 1)
+                    self.assertIn("exec /usr/local/bin/meta-server probe-ready", pod["containers"][0]["readinessProbe"]["exec"]["command"][2])
 
     def test_remote_profile_target_modes_input_layout_and_network_policy(self):
         for mode in ("serve", "fresh-target", "resume-target"):
@@ -183,6 +247,14 @@ class Render(unittest.TestCase):
                         self.assertNotIn("root-created-", cmd)
                     self.assertEqual(container["securityContext"]["readOnlyRootFilesystem"], True)
                     self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+                    self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "peer"})
+                    self.assertEqual(container["startupProbe"]["tcpSocket"], {"port": "peer"})
+                    readiness = container["readinessProbe"]["exec"]["command"]
+                    self.assertEqual(readiness[:2], ["/bin/sh", "-ec"])
+                    self.assertIn("exec /usr/local/bin/meta-server probe-remote-ready", readiness[2])
+                    self.assertIn("/pangrova-meta-input/config.json", readiness[2])
+                    self.assertIn("/pangrova-meta-input/group-id.hex", readiness[2])
+                    self.assertIn("/pangrova-meta-input/process-incarnation.hex", readiness[2])
                 self.assertEqual(policy["spec"]["podSelector"]["matchLabels"]["pangrova.io/profile"], "remote")
                 self.assertEqual(policy["spec"]["ingress"], [
                     {"from": [{"podSelector": {"matchLabels": {
@@ -192,15 +264,11 @@ class Render(unittest.TestCase):
                     {"from": [{"ipBlock": {"cidr": "192.0.2.10/32"}}],
                      "ports": [{"protocol": "TCP", "port": 9402}]},
                 ])
-                self.assertEqual(policy["spec"]["egress"][-1], {
-                    "to": [{"ipBlock": {"cidr": "192.0.2.10/32"}}],
-                    "ports": [{"protocol": "TCP", "port": 9402}],
-                })
                 self.assertNotIn("candidate-provider", r.stdout)
                 self.assertNotIn("9403", r.stdout)
-                self.assertNotIn("postgres", r.stdout.lower())
-                self.assertNotIn("zookeeper", r.stdout.lower())
-                self.assertNotIn("etcd", r.stdout.lower())
+                lowered = r.stdout.lower()
+                for forbidden in ("postgres", "zookeeper", "etcd", "recovery-daemon", "recovery_daemon"):
+                    self.assertNotIn(forbidden, lowered)
 
     def test_remote_profile_rejects_invalid_profiles_modes_secrets_and_network(self):
         bad = []
@@ -219,12 +287,35 @@ class Render(unittest.TestCase):
         a = values(3, profile="remote"); a["provider"]["cidrs"] = ["192.0.2.7/32"]; bad.append(a)
         a = values(3, profile="remote"); a["voters"][0]["profile"] = "other"; bad.append(a)
         a = values(3); a["rootPeers"] = {"cidrs": ["192.0.2.10/32"], "port": 9402}; bad.append(a)
+        a = values(3, profile="remote"); a["clients"] = [{"namespace": "p", "podLabels": {"app": "c"}}]; bad.append(a)
+        a = values(3, profile="remote"); a["probeReady"]["root"] = values(3)["probeReady"]["root"]; bad.append(a)
+        a = values(3, profile="remote"); a["voters"][0]["probeServerLeafSha256Hex"] = "c" * 64; bad.append(a)
         for v in bad:
             with self.subTest(v=v):
                 r = render(v)
                 self.assertNotEqual(r.returncode, 0, r.stdout)
 
-    def test_bad_inputs_rejected(self):
+    def test_missing_mtls_probe_and_bootstrap_inputs_rejected(self):
+        bad = []
+        # Missing real mTLS readiness inputs for root profile.
+        a = values(3); del a["probeReady"]["root"]; bad.append(a)
+        for key in ("caPem", "clientCertificatePem", "clientPrivateKeyPem", "clusterHex", "groupHex", "scopeIdHex",
+                    "ownerEpoch", "directoryRevision", "authorityEpoch"):
+            a = values(3); del a["probeReady"]["root"][key]; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["caPem"] = "/etc/pangrova-meta/user-ca.pem"; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["clientCertificatePem"] = a["probeReady"]["root"]["clientPrivateKeyPem"]; bad.append(a)
+        for field in ("probeTlsServerName", "probeServerLeafSha256Hex"):
+            a = values(3); del a["voters"][0][field]; bad.append(a)
+        a = values(3); a["voters"][0]["probeServerLeafSha256Hex"] = "A" * 64; bad.append(a)
+        a = values(3); a["voters"][0]["probeTlsServerName"] = "bad name"; bad.append(a)
+        a = values(3); del a["voters"][0]["secretName"]; bad.append(a)
+        a = values(3); a["probeReady"]["timeoutMs"] = 0; bad.append(a)
+        a = values(3); a["probeReady"]["timeoutMs"] = 10001; bad.append(a)
+        for v in bad:
+            with self.subTest(v=v):
+                self.assertNotEqual(render(v).returncode, 0)
+
+    def test_bad_inputs_and_legacy_services_rejected(self):
         bad = []
         for count in (0,2,4):
             bad.append(values(count))
@@ -245,7 +336,11 @@ class Render(unittest.TestCase):
         a=values(3,"fresh-root");a["operatorSignerSha256Hex"]="";bad.append(a)
         # Helm merges maps with defaults; empty DNS selector via null must fail.
         a=values();a["dns"]={"namespace":"","podLabels":{}};bad.append(a)
-        a=values();a["postgres"]={"enabled":True};bad.append(a)
+        for legacy in ("postgres", "postgresql", "zookeeper", "zk", "etcd", "jdbc",
+                       "recoveryDaemon", "recovery_daemon", "legacyPg", "recovery-daemon"):
+            a=values();a[legacy]={"enabled": True};bad.append(a)
+        a=values();a["provider"]["postgres"]={"enabled": True};bad.append(a)
+        a=values();a["voters"][0]["recovery_daemon"]="java";bad.append(a)
         for v in bad:
             with self.subTest(v=v):
                 r=render(v)

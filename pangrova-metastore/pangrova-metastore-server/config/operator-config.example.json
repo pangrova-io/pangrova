@@ -1,0 +1,144 @@
+{
+  "cluster_incarnation_hex": "636c7573746572",
+  "storage_root": "/var/lib/pangrova-meta/root",
+  "peer_bind": "0.0.0.0:9402",
+  "tls": {
+    "ca_pem": "/etc/pangrova-meta/root/peer-ca.pem",
+    "certificate_pem": "/etc/pangrova-meta/root/peer-cert.pem",
+    "private_key_pem": "/etc/pangrova-meta/root/peer-key.pem"
+  },
+  "authority": {
+    "kind": "root",
+    "user_listener": {
+      "bind": "0.0.0.0:9403",
+      "tls": {
+        "ca_pem": "/etc/pangrova-meta/root/user-ca.pem",
+        "certificate_pem": "/etc/pangrova-meta/root/user-cert.pem",
+        "private_key_pem": "/etc/pangrova-meta/root/user-key.pem"
+      },
+      "requests": 16,
+      "per_connection": 8,
+      "admin_requests": 8,
+      "provider_control_requests": 2,
+      "admission": {
+        "max_connections": 8,
+        "worker_list_sessions": 4,
+        "worker_scan_bytes": 8388608,
+        "catalog_sessions": 2,
+        "catalog_capture_records": 512,
+        "catalog_capture_bytes": 8388608,
+        "catalog_total_bytes": 100663296,
+        "catalog_workflow_millis": 60000,
+        "source_requests": 4,
+        "source_bootstrap_requests": 1,
+        "group_provision_requests": 1,
+        "query_journal_requests": 4,
+        "task_window_requests": 4
+      }
+    },
+    "backup_provider": {
+      "https_uri": "https://provider.example.invalid:443",
+      "dns_name": "provider.example.invalid",
+      "certificate_sha256_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "ca_pem": "/etc/pangrova-meta/root/provider-ca.pem",
+      "admin_certificate_pem": "/etc/pangrova-meta/root/provider-admin-cert.pem",
+      "admin_private_key_pem": "/etc/pangrova-meta/root/provider-admin-key.pem",
+      "max_captured_witness_bytes": 269485865,
+      "captured_witness_spool_bytes": 1094851748,
+      "captured_witness_scope_bytes": 1094851748
+    }
+  },
+  "host": {
+    "max_groups": 2,
+    "blocking_workers": 4,
+    "peer_requests": 8,
+    "max_per_connection": 4,
+    "max_raft_queue_slots": 128,
+    "max_buffered_payload_bytes": 4294967296,
+    "connect_ms": 1000,
+    "peer_rpc_ms": 2000,
+    "startup_ms": 60000,
+    "shutdown_ms": 30000,
+    "peer_recovery_requests": 2,
+    "peer_role_requests": 2,
+    "root_directory_requests": 4,
+    "provider_io_workers": 2,
+    "recovery_operation_ms": 120000,
+    "ack_persistence_ms": 5000
+  },
+  "groups": [
+    {
+      "group_id_hex": "726f6f74",
+      "node_id": 0,
+      "storage_generation": 1,
+      "directory_component": "group-root",
+      "storage": {
+        "batch_entries": 512,
+        "batch_key_bytes": 4096,
+        "batch_value_bytes": 4194304,
+        "batch_total_bytes": 67108864,
+        "log_entries": 128,
+        "log_bytes": 8388608,
+        "log_page_entries": 2,
+        "log_page_bytes": 3145728,
+        "recovery_ms": 60000,
+        "max_live_index": 4096,
+        "max_live_term": 1024,
+        "max_entry_payload_bytes": 2097408,
+        "max_command_bytes": 2097152,
+        "supported_features": 201,
+        "membership": {
+          "max_configs": 4,
+          "max_voters_per_config": 16,
+          "max_nodes": 32,
+          "max_endpoint_bytes": 256,
+          "max_payload_bytes": 4096
+        },
+        "apply": {
+          "max_anchors": 16,
+          "max_receipt_bytes": 32768,
+          "scan_records": 17,
+          "scan_bytes": 33554432
+        },
+        "snapshot": {
+          "max_manifest_bytes": 65536,
+          "max_records": 512,
+          "max_stream_bytes": 16777216,
+          "max_key_bytes": 2048,
+          "max_value_bytes": 4194304
+        },
+        "artifact": {
+          "stage_records": 16,
+          "stage_bytes": 4194304,
+          "artifact_files": 32,
+          "artifact_bytes": 67108864,
+          "max_inactive_records": 1024,
+          "max_inactive_bytes": 33554432,
+          "gc_records": 16,
+          "gc_bytes": 4194304,
+          "uniqueness_records": 512,
+          "uniqueness_bytes": 16777216
+        }
+      },
+      "raft": {
+        "election_min_ms": 150,
+        "election_max_ms": 300,
+        "heartbeat_ms": 50,
+        "heartbeat_min_ms": 10,
+        "install_snapshot_timeout_ms": 10000,
+        "max_payload_entries": 2,
+        "max_append_entries": 2,
+        "replication_lag_threshold": 64,
+        "snapshot_logs_since_last": 64,
+        "snapshot_max_chunk_size": 65536,
+        "max_in_snapshot_log_to_keep": 16,
+        "purge_batch_size": 8,
+        "api_channel_size": 16,
+        "api_batch_capacity": 2,
+        "api_batch_linger_ms": 0,
+        "notification_channel_size": 16,
+        "state_machine_channel_size": 16
+      }
+    }
+  ]
+}
