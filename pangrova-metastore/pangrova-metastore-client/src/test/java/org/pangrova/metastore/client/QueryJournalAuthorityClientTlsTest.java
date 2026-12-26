@@ -93,6 +93,31 @@ final class QueryJournalAuthorityClientTlsTest {
     }
 
     @Test
+    void retainedExecutionCountsScalarsWithoutNarrowingHistoricalProcessNames() throws IOException {
+        var service = new FixtureService();
+        String scalar = Character.toString(0x1F680);
+        String query = scalar.repeat(128);
+        String coordinator = "c".repeat(4096);
+        String incarnation = "i".repeat(4096);
+        var anchor = new ExecutionAnchor(query, coordinator, incarnation, 5, Instant.ofEpochSecond(1),
+                Instant.ofEpochSecond(100));
+        var owner = new SourceCatalogIntentCodec.DdlOwner(anchor, "04".repeat(32), 6);
+        var body = service.acceptedBody(null, owner);
+        var historical = QueryJournalAcceptedRecordCodec.decode(body, 65536).owner();
+        assertEquals(query, historical.queryId());
+        assertEquals(coordinator, historical.coordinatorId());
+        assertEquals(incarnation, historical.coordinatorIncarnation());
+
+        // Replace only the first framed string with 129 scalars in the same 512 bytes.
+        var excess = ByteString.copyFromUtf8(scalar.repeat(127) + "\u00e9\u00e9");
+        assertEquals(512, excess.size());
+        var changed = body.substring(0, Short.BYTES).concat(excess)
+                .concat(body.substring(Short.BYTES + excess.size()));
+        assertEquals(body.size(), changed.size());
+        assertThrows(IOException.class, () -> QueryJournalAcceptedRecordCodec.decode(changed, 65536));
+    }
+
+    @Test
     void exactSelectedStarterAndOriginalDeadlineAllowOnlyOneClaim() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
@@ -374,8 +399,12 @@ final class QueryJournalAuthorityClientTlsTest {
         }
 
         private ByteString acceptedBody(Long terminalTimestamp) {
+            return acceptedBody(terminalTimestamp, draft.owner());
+        }
+
+        private ByteString acceptedBody(Long terminalTimestamp, SourceCatalogIntentCodec.DdlOwner historical) {
             try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
-                SourceCatalogIntentCodec.writeOwner(out, draft.owner());
+                SourceCatalogIntentCodec.writeOwner(out, historical);
                 SourceIssuerIntentCodec.writeOwner(out, draft.subject());
                 out.write(HexFormat.of().parseHex(draft.idempotencySha256()));
                 out.write(HexFormat.of().parseHex(draft.requestFingerprint()));

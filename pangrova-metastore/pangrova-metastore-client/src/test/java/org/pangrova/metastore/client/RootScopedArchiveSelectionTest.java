@@ -233,6 +233,27 @@ final class RootScopedArchiveSelectionTest {
     }
 
     @Test
+    void ordinaryExecutionCannotIssueSnapshotRolesOrGrants() {
+        var wrong = new AnchorFence("query-1", "operator", "incarnation", 5, now.minusSeconds(1), expires);
+        var target = RootSnapshotTarget.newBuilder()
+                .setClusterIncarnation(ByteString.copyFrom(WORKER.clusterIncarnation()))
+                .setGroupId(ByteString.copyFrom(WORKER.groupId()))
+                .setNodeId(0).setStorageGeneration(1).build();
+        byte[] scope = WORKER.scopeId();
+        byte[] role = RECORD.toByteArray();
+        assertThrows(IllegalArgumentException.class,
+                () -> admin.issueRole(null, wrong, 1, expires, WORKER, deadline, budget()));
+        assertThrows(IllegalArgumentException.class,
+                () -> admin.issueRecoveryRole(scope, CUT, wrong, expires, WORKER, deadline, budget()));
+        assertThrows(IllegalArgumentException.class,
+                () -> admin.issueGrant(WORKER, role, null, wrong, target, CUT, expires, deadline, budget()));
+        assertThrows(IllegalArgumentException.class, () -> admin.issueRecoveryGrant(
+                scope, CUT, WORKER, role, null, wrong, target, CUT, expires, deadline, budget()));
+        assertEquals(0, reads);
+        assertEquals(0, writes);
+    }
+
+    @Test
     void invalidAnchorScopeOrCapabilityCannotDispatch() {
         var selected = selection();
         var wrong = new AnchorFence("other", "operator", "incarnation", 5, now.minusSeconds(1), expires);

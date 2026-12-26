@@ -29,7 +29,6 @@ public final class QueryJournalIntentCodec {
     private static final byte[] TERMINAL_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-TERMINAL-DRAFT-V17\0");
     private static final byte[] START_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-START-V17\0");
     private static final long MAX_OBJECT_BYTES = Long.MAX_VALUE;
-    private static final int MAX_QUERY_BYTES = 512;
     private static final int MAX_KEY_PREFIX_BYTES = 800;
     private static final int TERMINAL_COMMIT = 11;
 
@@ -79,7 +78,7 @@ public final class QueryJournalIntentCodec {
         public Selector {
             requireEvent(eventId);
             digestBytes(draftSha256);
-            requireQuery(queryId);
+            AnchorIdentity.requireOrdinaryExecution(queryId);
         }
     }
 
@@ -147,7 +146,7 @@ public final class QueryJournalIntentCodec {
             org.pangrova.common.enums.StorageType provider, String queryId, UUID eventId,
             byte[] content) {
         Objects.requireNonNull(content);
-        requireQuery(queryId);
+        AnchorIdentity.requireOrdinaryExecution(queryId);
         requireEvent(eventId);
         digestBytes(scopeSha256);
         Objects.requireNonNull(provider);
@@ -277,7 +276,7 @@ public final class QueryJournalIntentCodec {
     private static byte[] operationId(int tag, Selector selector) {
         return hash(OP_DOMAIN, encode(out -> {
             out.writeByte(tag);
-            text(out, selector.queryId(), MAX_QUERY_BYTES);
+            text(out, selector.queryId(), AnchorIdentity.MAX_ID_UTF8_BYTES);
             SourceIssuerIntentCodec.writeUuid(out, selector.eventId());
         }));
     }
@@ -314,7 +313,7 @@ public final class QueryJournalIntentCodec {
     }
 
     private static void writeSelector(DataOutputStream out, Selector selector) throws IOException {
-        text(out, selector.queryId(), MAX_QUERY_BYTES);
+        text(out, selector.queryId(), AnchorIdentity.MAX_ID_UTF8_BYTES);
         SourceIssuerIntentCodec.writeUuid(out, selector.eventId());
         out.write(digestBytes(selector.draftSha256()));
     }
@@ -329,12 +328,6 @@ public final class QueryJournalIntentCodec {
         target.requireMatches(original, MAX_OBJECT_BYTES);
         out.write(digestBytes(startSha256));
         ImmutableRootRefCodec.writeObject(out, original);
-    }
-
-    private static void requireQuery(String query) {
-        if (query == null || query.codePointCount(0, query.length()) > 128
-                || "system/root-recovery/v1".equals(query)) throw invalid();
-        encode(out -> text(out, query, MAX_QUERY_BYTES));
     }
 
     private static void requireEvent(UUID event) {

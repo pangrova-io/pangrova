@@ -117,8 +117,7 @@ final class CoordinatorMembershipIntentCodec {
     }
 
     static void requireIdentity(CoordinatorProcessIdentity identity) {
-        text(identity.getCoordinatorId(), 128);
-        text(identity.getIncarnation(), 64);
+        AnchorIdentity.requireProcess(identity.getCoordinatorId(), identity.getIncarnation());
     }
 
     static void requireFence(CoordinatorProcessFence fence) {
@@ -248,6 +247,7 @@ final class CoordinatorMembershipIntentCodec {
     private static void registration(DataOutputStream out, CoordinatorRegistration value) throws IOException {
         require(value.hasIdentity() && value.hasHttpPort() && value.getHttpPort() > 0
                 && value.getHttpPort() <= MAX_TCP_PORT, "missing exact Coordinator registration");
+        requireIdentity(value.getIdentity());
         identity(out, value.getIdentity());
         frame(out, text(value.getHost(), 256));
         out.writeShort(value.getHttpPort());
@@ -258,12 +258,11 @@ final class CoordinatorMembershipIntentCodec {
     }
 
     private static void identity(DataOutputStream out, CoordinatorProcessIdentity value) throws IOException {
-        requireIdentity(value);
-        frame(out, text(value.getCoordinatorId(), 128));
-        frame(out, text(value.getIncarnation(), 64));
+        frame(out, value.getCoordinatorId().getBytes(StandardCharsets.UTF_8));
+        frame(out, value.getIncarnation().getBytes(StandardCharsets.UTF_8));
     }
 
-    private static void fence(DataOutputStream out, CoordinatorProcessFence value) throws IOException {
+    static void fence(DataOutputStream out, CoordinatorProcessFence value) throws IOException {
         requireFence(value);
         identity(out, value.getIdentity());
         out.writeLong(value.getGeneration());

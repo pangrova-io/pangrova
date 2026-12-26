@@ -32,7 +32,7 @@ import java.util.Optional;
 @Internal
 public final class SourceCatalogIntentCodec {
     private static final int SOURCE_CATALOG_DISCRIMINATOR = 27;
-    private static final int MAX_QUERY_BYTES = 128;
+    private static final int MAX_QUERY_OPERATION_BYTES = 128;
     private static final int MAX_FRAME_BYTES = 0xffff;
     private static final int MAX_OWNER_TEXT = 4096;
     private static final int MAX_CATALOG_TEXT = 2048;
@@ -75,7 +75,8 @@ public final class SourceCatalogIntentCodec {
         public DdlOwner {
             Objects.requireNonNull(anchor);
             digestBytes(coordinatorCertificate);
-            if (enrollmentRevision <= 0 || anchor.executionId().equals("system/root-recovery/v1")) throw invalid();
+            if (enrollmentRevision <= 0) throw invalid();
+            AnchorIdentity.requireOrdinaryExecution(anchor.executionId());
         }
     }
 
@@ -143,7 +144,7 @@ public final class SourceCatalogIntentCodec {
 
     private static byte[] operationId(DraftIntent original, int action) {
         return hash(OPERATION_DOMAIN, encode(out -> {
-            frame(out, utf8(original.queryId(), MAX_QUERY_BYTES));
+            frame(out, utf8(original.queryId(), MAX_QUERY_OPERATION_BYTES));
             out.writeByte(action);
         }));
     }
@@ -184,7 +185,7 @@ public final class SourceCatalogIntentCodec {
     }
 
     private static void writeStable(DataOutputStream out, DraftIntent original) throws IOException {
-        frame(out, utf8(original.queryId(), MAX_QUERY_BYTES));
+        frame(out, utf8(original.queryId(), MAX_QUERY_OPERATION_BYTES));
         text(out, original.tenant(), MAX_CATALOG_TEXT);
         text(out, original.principal(), MAX_CATALOG_TEXT);
         out.writeByte(original.expectedPrevious().isPresent() ? 1 : 0);

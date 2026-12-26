@@ -46,6 +46,7 @@ import org.pangrova.protocol.meta.v1.RootScopeReceiptPolicy;
 import org.pangrova.protocol.meta.v1.RootSecuritySourceScopePolicy;
 import org.pangrova.protocol.meta.v1.RootSourceAuthorityCheckpoint;
 import org.pangrova.protocol.meta.v1.RootSourceFramePolicy;
+import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
 import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 import org.pangrova.protocol.meta.v1.RootWorkerScopePolicy;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
@@ -448,7 +449,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
 
-            qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
+            var workerRoles = qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
 
             // 6. Enroll the exact Coordinator and Worker root actor identities through root recovery authority.
             List<ByteString> coordScopes = List.of(COORD_SCOPE, SOURCE_SCOPE, WORKER_SCOPE);
@@ -671,11 +672,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             WorkerWatchCursor preRestartCursor = toWireCursor(discoveryB.selected().orElseThrow().cursor());
             coordAClient.close();
             coordBClient.close();
+            adminFinal.close();
             server.stopGracefully();
             LiveMetaServerProcess restarted = LiveMetaServerProcess.start(binary, List.of("serve",
                     configPath.toString(), hex(GROUP), hex(PROCESS)));
             processes.add(restarted);
             restarted.awaitListenerReady(Duration.ofSeconds(30));
+            MetaClient adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
+            Instant roleDeadline = deadline(10);
+            var retained = readWorkerRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev),
+                    workerRoute, roleDeadline, call(roleDeadline));
+            assertEquals(workerRoles.getCurrent(), retained.getCurrent());
+            assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
+            assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
                     watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
@@ -851,8 +860,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
     }
 
-    private static void qualifyScopedArchiveRole(RootRecoveryAuthorityClient admin, MetaRoute target,
-            RootRecoveryAuthorityClient.AnchorFence anchor, Instant expiry, byte[] administrator) {
+    private static RootSnapshotSlotObservation qualifyScopedArchiveRole(RootRecoveryAuthorityClient admin,
+            MetaRoute target, RootRecoveryAuthorityClient.AnchorFence anchor, Instant expiry, byte[] administrator) {
         Instant d = deadline(10);
         var workflow = call(d);
         var selection = assertInstanceOf(SnapshotSlot.class,
@@ -864,19 +873,37 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         var issued = snapshot(admin.issueScopedArchiveRole(selection, anchor, 2, expiry,
                 target, NoPending.EXPECTED, d, workflow));
         assertFalse(issued.replay());
-        var observed = assertInstanceOf(SnapshotSlot.class,
-                admin.readRoleSlot(target, NoPending.EXPECTED, d, workflow)).observation();
-        assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256());
+        // The identical intent would replay the first receipt. A different
+        // expiry keeps the old empty CAS preimage but changes the intent.
+        var stale = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                admin.issueScopedArchiveRole(selection, anchor, 2, expiry.minus(1, ChronoUnit.MICROS),
+                        target, NoPending.EXPECTED, d, workflow));
+        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED, stale.reason());
+        var observed = readWorkerRoles(admin, target, d, workflow);
+        assertTrue(Long.compareUnsigned(observed.getApplied().getIndex(), issued.appliedRevision()) > 0);
         assertEquals(before.getCurrent(), observed.getCurrent());
-        assertFalse(observed.hasPending());
         var role = observed.getOrdinaryScoped();
-        assertTrue(role.getActive());
-        assertEquals(2, role.getRole().getCapabilities());
+        assertEquals(role.getIssued(), role.getChanged());
         assertEquals(before.getScopedArchive(), role.getScopedOrdinary());
         assertArrayEquals(administrator, role.getCertificateSha256().toByteArray());
         assertArrayEquals(issued.recordSha256(), role.getRecordSha256().toByteArray());
         assertEquals(issued.recordRevision(), role.getChanged().getIndex());
         assertEquals(expiry, MetaWireCodec.decodeInstant(role.getExpiresAt()));
+        return observed;
+    }
+
+    private static RootSnapshotSlotObservation readWorkerRoles(RootRecoveryAuthorityClient admin, MetaRoute target,
+            Instant deadline, MetaCallDeadline workflow) {
+        var observed = assertInstanceOf(SnapshotSlot.class,
+                admin.readRoleSlot(target, NoPending.EXPECTED, deadline, workflow)).observation();
+        assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
+        var install = observed.getCurrent();
+        assertTrue(install.getActive() && install.hasQualified());
+        assertEquals(1, install.getRole().getCapabilities());
+        var retention = observed.getOrdinaryScoped();
+        assertTrue(retention.getActive() && retention.hasScopedOrdinary());
+        assertEquals(2, retention.getRole().getCapabilities());
+        return observed;
     }
 
     private static void stageRecovery(RootRecoveryAuthorityClient admin, ByteString pendingScopeId,

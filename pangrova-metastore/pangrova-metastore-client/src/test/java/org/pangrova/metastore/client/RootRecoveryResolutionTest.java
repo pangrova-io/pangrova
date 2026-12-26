@@ -12,13 +12,20 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
+import org.pangrova.protocol.meta.v1.CurrentRootRecoveryActor;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadRootRecoveryActorRequest;
+import org.pangrova.protocol.meta.v1.ReadRootRecoveryActorResponse;
 import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse;
 import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapResponse;
 import org.pangrova.protocol.meta.v1.RootActorMutationReceipt;
+import org.pangrova.protocol.meta.v1.RootEnrollActor;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootRecoveryAnchorMutationReceipt;
 import org.pangrova.protocol.meta.v1.RootRecoveryControlServiceGrpc;
 import org.pangrova.protocol.meta.v1.RootRecoveryMutationRequest;
 import org.pangrova.protocol.meta.v1.RootRecoveryMutationResponse;
@@ -70,6 +77,7 @@ final class RootRecoveryResolutionTest {
     private ResolveRootRecoveryOperationRequest observedRoot;
     private ResolveSourceBootstrapRequest observedSource;
     private ResolveRootRecoveryOperationResponse rootReply;
+    private CurrentRootRecoveryActor actorReply;
     private ResolveSourceBootstrapResponse sourceReply;
     private int reads;
     private int mutations;
@@ -80,6 +88,14 @@ final class RootRecoveryResolutionTest {
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name).directExecutor()
                 .addService(new RootRecoveryControlServiceGrpc.RootRecoveryControlServiceImplBase() {
+                    @Override
+                    public void readRootRecoveryActor(ReadRootRecoveryActorRequest request,
+                            StreamObserver<ReadRootRecoveryActorResponse> observer) {
+                        reads++;
+                        observer.onNext(ReadRootRecoveryActorResponse.newBuilder().setActor(actorReply).build());
+                        observer.onCompleted();
+                    }
+
                     @Override
                     public void resolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest request,
                             StreamObserver<ResolveRootRecoveryOperationResponse> observer) {
@@ -162,6 +178,87 @@ final class RootRecoveryResolutionTest {
                     () -> RootSnapshotSlotChecks.requireObservation(request, changed.build(), status));
             assertEquals(Status.Code.DATA_LOSS, error.getStatus().getCode());
         }
+    }
+
+    @Test
+    void originalActorAndFenceRejectLossyIdentifiersBeforeDispatch() {
+        var client = new RootRecoveryAuthorityClient(channel, ROOT, ADMIN, 7);
+        var actor = RootEnrollActor.newBuilder().setCertificateSha256(TARGET)
+                .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_ADMINISTRATOR)
+                .setLogicalId("admin").setProcessIncarnation("one").setRegistryAuthorityEpoch(1)
+                .addAllowedScopeIds(ByteString.copyFrom(ROOT.scopeId())).build();
+        assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                "system/root-recovery/v1", null, "one", 1, ORIGINAL, status));
+        assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                "system/root-recovery/v1", "admin", null, 1, ORIGINAL, status));
+        for (String bad : List.of("x".repeat(129), "\u3000", "a" + (char) 0,
+                "a" + Character.MIN_HIGH_SURROGATE, Character.MIN_LOW_SURROGATE + "a")) {
+            assertThrows(IllegalArgumentException.class, () -> client.enroll(OPERATION.toByteArray(),
+                    actor.toBuilder().setLogicalId(bad).build(), status, workflow()));
+            assertThrows(IllegalArgumentException.class, () -> client.resolveEnroll(OPERATION.toByteArray(),
+                    actor.toBuilder().setProcessIncarnation(bad).build(), ORIGINAL, status, workflow()));
+            assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                    bad, "admin", "one", 1, ORIGINAL, status));
+            assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                    "system/root-recovery/v1", bad, "one", 1, ORIGINAL, status));
+            assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                    "system/root-recovery/v1", "admin", bad, 1, ORIGINAL, status));
+        }
+        assertThrows(IllegalArgumentException.class, () -> client.enroll(OPERATION.toByteArray(),
+                actor.toBuilder().setProcessIncarnation("i".repeat(65)).build(), status, workflow()));
+        assertThrows(IllegalArgumentException.class, () -> new RootRecoveryAuthorityClient.AnchorFence(
+                "system/root-recovery/v1", "admin", "i".repeat(65), 1, ORIGINAL, status));
+        assertEquals(0, reads);
+    }
+
+    @Test
+    void originalEnrollmentActorObservationAndCommittedAnchorKeepExactScalarLimits() {
+        String scalar = Character.toString(0x1F680);
+        String id = scalar.repeat(128);
+        String incarnation = scalar.repeat(64);
+        var client = new RootRecoveryAuthorityClient(channel, ROOT, ADMIN, 7);
+        var actor = RootEnrollActor.newBuilder().setCertificateSha256(TARGET)
+                .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_ADMINISTRATOR)
+                .setLogicalId(id).setProcessIncarnation(incarnation).setRegistryAuthorityEpoch(1)
+                .addAllowedScopeIds(ByteString.copyFrom(ROOT.scopeId())).build();
+        var original = MetaWireCodec.encodeInstant(ORIGINAL.truncatedTo(ChronoUnit.MICROS));
+        rootReply = ResolveRootRecoveryOperationResponse.newBuilder().setActor(RootActorMutationReceipt.newBuilder()
+                .setOperationId(OPERATION).setIntentSha256(TARGET).setOriginalDeadline(original)
+                .setAppliedRevision(8).setActive(true).setCertificateSha256(TARGET)).build();
+        assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class,
+                client.resolveEnroll(OPERATION.toByteArray(), actor, ORIGINAL, status, workflow()));
+        assertEquals(actor, observedRoot.getOriginal().getEnroll());
+
+        var selected = new RootRecoveryAuthorityClient(channel, ROOT, TARGET, 8);
+        actorReply = CurrentRootRecoveryActor.newBuilder().setRoute(MetaWireCodec.encodeRoute(ROOT))
+                .setCertificateSha256(TARGET).setEnrollmentRevision(8).setApplied(CUT).setObservedAt(original)
+                .setLogicalId(id).setProcessIncarnation(incarnation).build();
+        var observed = assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class,
+                selected.readAdministrator(status, workflow()));
+        assertEquals(id, observed.logicalId());
+        assertEquals(incarnation, observed.processIncarnation());
+        actorReply = actorReply.toBuilder().setLogicalId(id + "x").build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> selected.readAdministrator(status, workflow())).getStatus().getCode());
+
+        var anchor = CurrentExecutionAnchor.newBuilder().setExecutionId("system/root-recovery/v1")
+                .setOwnerId(id).setOwnerIncarnation(incarnation).setFencingToken(1)
+                .setAcquiredAt(MetaWireCodec.encodeInstant(Instant.ofEpochSecond(9)))
+                .setExpiresAt(MetaWireCodec.encodeInstant(Instant.ofEpochSecond(14)));
+        var acquire = ByteString.copyFromUtf8("acquire");
+        var receipt = RootRecoveryAnchorMutationReceipt.newBuilder().setOperationId(acquire)
+                .setIntentSha256(TARGET).setAppliedRevision(10).setOriginalDeadline(original)
+                .setAnchorVersion(1).setAnchor(anchor);
+        rootReply = ResolveRootRecoveryOperationResponse.newBuilder().setAnchor(receipt).build();
+        var fence = assertInstanceOf(RootRecoveryAuthorityClient.AnchorReceipt.class, selected.resolveAcquireAnchor(
+                acquire.toByteArray(), 5000, ORIGINAL, status, workflow())).anchor().wire();
+        assertEquals(id, fence.getOwnerId());
+        assertEquals(incarnation, fence.getOwnerIncarnation());
+        rootReply = rootReply.toBuilder().setAnchor(receipt.setAnchor(anchor.setOwnerIncarnation(incarnation + "x")))
+                .build();
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                selected.resolveAcquireAnchor(acquire.toByteArray(), 5000, ORIGINAL, status, workflow()))
+                .getStatus().getCode());
     }
 
     @Test

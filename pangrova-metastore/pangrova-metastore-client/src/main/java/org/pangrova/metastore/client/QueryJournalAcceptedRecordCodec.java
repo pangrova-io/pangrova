@@ -47,8 +47,10 @@ public final class QueryJournalAcceptedRecordCodec {
         if (bytes.isEmpty() || bytes.size() > MAX_RECORD || maximumEventBytes <= 0
                 || maximumEventBytes > Integer.MAX_VALUE) throw invalid();
         try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
-            String query = text(in, MAX_OWNER_BYTES, false);
-            if (query.equals("system/root-recovery/v1")) throw invalid();
+            String query = text(in, AnchorIdentity.MAX_ID_UTF8_BYTES, false);
+            AnchorIdentity.requireOrdinaryExecution(query);
+            // Only the execution ID is scope-checked in a retained DDL owner.
+            // Historical process names keep the original 4096-byte text limit.
             var owner = new HistoricalOwner(query, text(in, MAX_OWNER_BYTES, false),
                     text(in, MAX_OWNER_BYTES, false), positive(in),
                     hash(in), positive(in));

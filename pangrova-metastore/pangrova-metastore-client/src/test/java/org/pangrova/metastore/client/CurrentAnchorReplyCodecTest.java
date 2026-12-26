@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
@@ -46,6 +47,54 @@ final class CurrentAnchorReplyCodecTest {
         assertEquals(2, result.expiresAt().getNano());
         assertTrue(CurrentAnchorReplyCodec.decode(request, ReadCurrentExecutionAnchorResponse.newBuilder()
                 .setObservation(observation().setAbsent(CurrentAnchorAbsent.getDefaultInstance())).build()).isEmpty());
+    }
+
+    @Test
+    void supplementaryIdentifiersPreserveAllBytesAtBothScalarLimits() {
+        String scalar = Character.toString(0x1F680);
+        String id = scalar.repeat(128);
+        String incarnation = scalar.repeat(64);
+        var request = CurrentAnchorReplyCodec.request(route(), id, Instant.ofEpochSecond(12), OptionalLong.empty());
+        var live = CurrentExecutionAnchor.newBuilder().setExecutionId(id).setOwnerId(id)
+                .setOwnerIncarnation(incarnation).setFencingToken(1)
+                .setAcquiredAt(at(9, 0)).setExpiresAt(at(11, 0)).build();
+        assertEquals(512, request.getExecutionIdBytes().size());
+        assertEquals(512, live.getOwnerIdBytes().size());
+        assertEquals(256, live.getOwnerIncarnationBytes().size());
+        var response = ReadCurrentExecutionAnchorResponse.newBuilder()
+                .setObservation(observation().setExecutionId(id).setLive(live)).build();
+        var result = CurrentAnchorReplyCodec.decode(request,
+                CurrentAnchorReplyCodec.parseCanonical(response.toByteArray())).orElseThrow();
+        assertEquals(id, result.executionId());
+        assertEquals(id, result.ownerId());
+        assertEquals(incarnation, result.ownerIncarnation());
+        AnchorIdentity.requireOrdinaryExecution(id);
+        CoordinatorMembershipIntentCodec.requireIdentity(CoordinatorProcessIdentity.newBuilder()
+                .setCoordinatorId(id).setIncarnation(incarnation).build());
+        // Only ordinary execution ownership excludes the dedicated recovery execution.
+        CurrentAnchorReplyCodec.request(route(), "system/root-recovery/v1", Instant.ofEpochSecond(12),
+                OptionalLong.empty());
+        assertThrows(IllegalArgumentException.class, () ->
+                AnchorIdentity.requireOrdinaryExecution("system/root-recovery/v1"));
+    }
+
+    @Test
+    void malformedAndOverlongIdentifiersCannotBecomeAnotherProtobufName() {
+        var owner = CoordinatorProcessIdentity.newBuilder().setCoordinatorId("owner").setIncarnation("one").build();
+        assertThrows(IllegalArgumentException.class, () -> CurrentAnchorReplyCodec.request(
+                route(), null, Instant.ofEpochSecond(12), OptionalLong.empty()));
+        for (String bad : Arrays.asList("", "\u3000", "a" + (char) 0, "x" + Character.MIN_HIGH_SURROGATE,
+                Character.MIN_LOW_SURROGATE + "x", "x".repeat(129))) {
+            assertThrows(IllegalArgumentException.class, () -> CurrentAnchorReplyCodec.request(
+                    route(), bad, Instant.ofEpochSecond(12), OptionalLong.empty()));
+            assertThrows(IllegalArgumentException.class, () -> AnchorIdentity.requireOrdinaryExecution(bad));
+            assertThrows(IllegalArgumentException.class, () -> CoordinatorMembershipIntentCodec.requireIdentity(
+                    owner.toBuilder().setCoordinatorId(bad).build()));
+            assertThrows(IllegalArgumentException.class, () -> CoordinatorMembershipIntentCodec.requireIdentity(
+                    owner.toBuilder().setIncarnation(bad).build()));
+        }
+        assertThrows(IllegalArgumentException.class, () -> CoordinatorMembershipIntentCodec.requireIdentity(
+                owner.toBuilder().setIncarnation("x".repeat(65)).build()));
     }
 
     @Test

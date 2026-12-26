@@ -192,6 +192,17 @@ retain their unsigned 64-bit representation. Both timestamp fields are
 required. The nanosecond fraction must be between 0 and 999,999,999. Each
 operation selects its own precision and deadline before encoding. The
 execution-anchor decoder checks the anchor identity and lease separately.
+The Java client checks execution and process IDs against the server limit
+of 128 Unicode scalar values and process incarnations against 64. It rejects
+unpaired surrogates before encoding. It treats a malformed identity in a
+server reply as data loss. A scoped role write with a stale slot selection
+and a new intent is denied. Reading the slot after restart returns the
+original role alongside the independent installation role. To issue any
+snapshot role or grant, the client requires the dedicated root recovery
+execution ID. The server checks the current actor and fence. A retained DDL
+owner uses the ordinary execution ID rules, including the reserved recovery
+name exclusion. Its historical coordinator name and incarnation keep their
+original 4096-byte limits.
 
 The Java issuer, catalog, publication and file registry clients share the
 generated `SourceAuthorityService` mutation protocol. Each client enforces

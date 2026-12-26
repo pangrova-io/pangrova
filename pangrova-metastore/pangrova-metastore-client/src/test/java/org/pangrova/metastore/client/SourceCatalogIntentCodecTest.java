@@ -119,6 +119,18 @@ class SourceCatalogIntentCodecTest {
         assertThat(prior.executionId()).isEqualTo(original.queryId());
     }
 
+    @Test
+    void ordinaryDdlExecutionIdRejectsExcessScalarsAndLossyUtf16BeforeEncoding() {
+        var owner = original().owner();
+        for (String id : List.of("q".repeat(129), "q" + Character.MIN_HIGH_SURROGATE,
+                Character.MIN_LOW_SURROGATE + "q", "q" + (char) 0)) {
+            var anchor = new ExecutionAnchor(id, "coord", "inc", 3, Instant.ofEpochSecond(1),
+                    Instant.ofEpochSecond(200));
+            assertThatThrownBy(() -> new DdlOwner(anchor, owner.coordinatorCertificate(), owner.enrollmentRevision()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private static DraftIntent original() {
         var storage = new CatalogStorageContract("lance", 1, CatalogRouting.REQUIRE_STANDARD_BINDING,
                 CatalogRouting.REQUIRE_STANDARD_BINDING, CatalogRouting.REQUIRE_STANDARD_BINDING);

@@ -77,7 +77,7 @@ public final class ExecutionOwnerClient {
 
     /** Exact current persisted row, even expired/yielded; typed unavailable is not known absence. */
     public ReadExecutionOwnershipResponse read(String executionId, Instant deadline) {
-        ExecutionOwnerIntentCodec.requireExecution(executionId);
+        AnchorIdentity.requireOrdinaryExecution(executionId);
         var request = ReadExecutionOwnershipRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(route)).setExecutionId(executionId)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline.truncatedTo(ChronoUnit.MICROS))).build();
@@ -270,8 +270,8 @@ public final class ExecutionOwnerClient {
     }
 
     private static void requireAnchor(CurrentExecutionAnchor anchor, String executionId) {
-        ExecutionOwnerIntentCodec.requireExecution(executionId);
-        ExecutionOwnerIntentCodec.requireIdentity(anchor.getOwnerId(), anchor.getOwnerIncarnation());
+        AnchorIdentity.requireOrdinaryExecution(executionId);
+        AnchorIdentity.requireProcess(anchor.getOwnerId(), anchor.getOwnerIncarnation());
         var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
         var expiry = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
         ExecutionOwnerIntentCodec.requireMicros(acquired);

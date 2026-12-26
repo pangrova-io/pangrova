@@ -7,23 +7,17 @@ import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Single strict Java conversion from the qualified Meta response to original owner value. */
 final class CurrentAnchorReplyCodec {
-    private static final int MAX_ID_UTF8_BYTES = 4096;
-    private static final int MAX_EXECUTION_ID_CHARACTERS = 128;
-    private static final int MAX_OWNER_ID_CHARACTERS = 128;
-    private static final int MAX_INCARNATION_CHARACTERS = 64;
-
     private CurrentAnchorReplyCodec() {}
 
     static ReadCurrentExecutionAnchorRequest request(
             MetaRoute route, String executionId, Instant deadline, OptionalLong minimumRevision) {
-        requireId(executionId, MAX_EXECUTION_ID_CHARACTERS);
+        AnchorIdentity.requireId(executionId);
         var builder = ReadCurrentExecutionAnchorRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(route))
                 .setExecutionId(executionId)
@@ -35,14 +29,6 @@ final class CurrentAnchorReplyCodec {
             builder.setMinimumAppliedRevision(minimumRevision.getAsLong());
         }
         return builder.build();
-    }
-
-    private static void requireId(String id, int maxCharacters) {
-        if (id.isBlank() || id.indexOf(0) >= 0 || id.codePointCount(0, id.length()) > maxCharacters
-                || !StandardCharsets.UTF_8.newEncoder().canEncode(id)
-                || id.getBytes(StandardCharsets.UTF_8).length > MAX_ID_UTF8_BYTES) {
-            throw new IllegalArgumentException("Invalid original identifier");
-        }
     }
 
     static final int MAX_WIRE_BYTES = 16_384;
@@ -77,8 +63,7 @@ final class CurrentAnchorReplyCodec {
                         || !live.hasAcquiredAt() || !live.hasExpiresAt()) {
                     throw new IllegalStateException("Meta live anchor does not match the exact request");
                 }
-                requireId(live.getOwnerId(), MAX_OWNER_ID_CHARACTERS);
-                requireId(live.getOwnerIncarnation(), MAX_INCARNATION_CHARACTERS);
+                AnchorIdentity.requireProcess(live.getOwnerId(), live.getOwnerIncarnation());
                 ExecutionAnchor anchor = new ExecutionAnchor(live.getExecutionId(), live.getOwnerId(),
                         live.getOwnerIncarnation(), live.getFencingToken(),
                         MetaWireCodec.decodeInstant(live.getAcquiredAt()), MetaWireCodec.decodeInstant(live.getExpiresAt()));

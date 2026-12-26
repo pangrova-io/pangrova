@@ -65,7 +65,6 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
  */
 @Internal
 public final class RootRecoveryAuthorityClient {
-    private static final String ROOT_EXECUTION = "system/root-recovery/v1";
     private static final ByteString ROOT_SCOPE = ByteString.copyFromUtf8("system/root-directory/v1");
     private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
     private static final int MAX_ID_BYTES = 128;
@@ -114,9 +113,8 @@ public final class RootRecoveryAuthorityClient {
     public record AnchorFence(String executionId, String ownerId, String ownerIncarnation, long fencingToken,
             Instant acquiredAt, Instant expiresAt) {
         public AnchorFence {
-            requireText(executionId, "anchor execution ID");
-            requireText(ownerId, "anchor owner ID");
-            requireText(ownerIncarnation, "anchor owner incarnation");
+            AnchorIdentity.requireId(executionId);
+            AnchorIdentity.requireProcess(ownerId, ownerIncarnation);
             if (fencingToken <= 0 || acquiredAt == null || expiresAt == null
                     || !acquiredAt.isBefore(expiresAt)) {
                 throw new IllegalArgumentException("Invalid root recovery anchor fence");
@@ -332,8 +330,7 @@ public final class RootRecoveryAuthorityClient {
         var selector = slotRequest(targetRoute, expected, chosen, archiveRoleSelector());
         MetaWireCodec.requireKnown(slot);
         RootSnapshotSlotChecks.requireObservation(selector, slot, chosen);
-        if (!ROOT_EXECUTION.equals(anchor.executionId())
-                || anchor.acquiredAt().isAfter(MetaWireCodec.decodeInstant(slot.getObservedAt()))
+        if (anchor.acquiredAt().isAfter(MetaWireCodec.decodeInstant(slot.getObservedAt()))
                 || expiry.isAfter(anchor.expiresAt())) {
             throw new IllegalArgumentException("Scoped role requires its covering recovery anchor");
         }
@@ -551,13 +548,17 @@ public final class RootRecoveryAuthorityClient {
         if (!actor.getRoute().equals(route)
                 || !actor.getCertificateSha256().equals(localLeaf)
                 || !actor.hasEnrollmentRevision() || actor.getEnrollmentRevision() == 0
-                || actor.getLogicalId().isBlank() || actor.getProcessIncarnation().isBlank()
                 || !actor.hasApplied() || !actor.getApplied().hasTerm()
                 || !actor.getApplied().hasNodeId() || !actor.getApplied().hasIndex()
                 || actor.getApplied().getIndex() == 0
                 || Long.compareUnsigned(actor.getApplied().getIndex(),
                         expectedRoute.directoryRevision()) < 0
                 || !actor.hasObservedAt()) {
+            throw invalid("Changed current root recovery actor");
+        }
+        try {
+            AnchorIdentity.requireProcess(actor.getLogicalId(), actor.getProcessIncarnation());
+        } catch (IllegalArgumentException malformed) {
             throw invalid("Changed current root recovery actor");
         }
         Instant observed = MetaWireCodec.decodeInstant(actor.getObservedAt());
@@ -622,15 +623,20 @@ public final class RootRecoveryAuthorityClient {
             throw invalid("Root recovery anchor receipt does not bind the original operation");
         }
         CurrentExecutionAnchor wire = receipt.getAnchor();
-        if (!ROOT_EXECUTION.equals(wire.getExecutionId())
+        if (!AnchorIdentity.ROOT_RECOVERY_EXECUTION.equals(wire.getExecutionId())
                 || !wire.hasFencingToken() || wire.getFencingToken() <= 0
                 || !wire.hasAcquiredAt() || !wire.hasExpiresAt()) {
             throw invalid("Incomplete root recovery anchor receipt");
         }
         Instant acquired = MetaWireCodec.decodeInstant(wire.getAcquiredAt());
         Instant expires = MetaWireCodec.decodeInstant(wire.getExpiresAt());
-        var anchor = new AnchorFence(wire.getExecutionId(), wire.getOwnerId(), wire.getOwnerIncarnation(),
-                wire.getFencingToken(), acquired, expires);
+        AnchorFence anchor;
+        try {
+            anchor = new AnchorFence(wire.getExecutionId(), wire.getOwnerId(), wire.getOwnerIncarnation(),
+                    wire.getFencingToken(), acquired, expires);
+        } catch (IllegalArgumentException malformed) {
+            throw invalid("Invalid root recovery anchor receipt");
+        }
         return new AnchorReceipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
                 receipt.getAppliedRevision(),
                 MetaWireCodec.decodeInstant(receipt.getOriginalDeadline()), anchor,
@@ -648,7 +654,9 @@ public final class RootRecoveryAuthorityClient {
     }
 
     private static void requireAnchor(AnchorFence anchor) {
-        if (anchor == null) throw new IllegalArgumentException("Missing root recovery anchor");
+        if (anchor == null || !AnchorIdentity.ROOT_RECOVERY_EXECUTION.equals(anchor.executionId())) {
+            throw new IllegalArgumentException("Dedicated root recovery anchor required");
+        }
     }
 
     private static void requireTarget(RootSnapshotTarget target, MetaRoute targetRoute) {
@@ -833,8 +841,7 @@ public final class RootRecoveryAuthorityClient {
                 || role == RootEnrollmentRole.UNRECOGNIZED) {
             throw new IllegalArgumentException("Invalid root actor role");
         }
-        requireText(actor.getLogicalId(), "actor logical ID");
-        requireText(actor.getProcessIncarnation(), "actor process incarnation");
+        AnchorIdentity.requireProcess(actor.getLogicalId(), actor.getProcessIncarnation());
         if (actor.hasWorkerAdmissionDomainId()) {
             requireText(actor.getWorkerAdmissionDomainId(), "worker admission domain ID");
         }
