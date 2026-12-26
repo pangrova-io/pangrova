@@ -82,7 +82,7 @@
 
     <!-- protoc's immutable Meta messages serialize through GeneratedMessage.writeReplace,
          encoding repeated strings in the protobuf payload, not LazyStringArrayList.
-         MetaGeneratedSerializationTest round-trips both exact repeated fields. -->
+         MetaGeneratedSerializationTest round-trips every exact repeated field below. -->
     <Match>
         <Class name="org.pangrova.protocol.meta.v1.WorkerRegistration"/>
         <Field name="dataLocality_" type="com.google.protobuf.LazyStringArrayList"/>
@@ -91,6 +91,25 @@
     <Match>
         <Class name="org.pangrova.protocol.meta.v1.WorkerStagePreparation"/>
         <Field name="allowedMimeTypes_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog"/>
+        <Field name="allowedTenants_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.SourceCatalogAclObservation"/>
+        <Or>
+            <Field name="allowedCatalogs_" type="com.google.protobuf.LazyStringArrayList"/>
+            <Field name="allowedSchemas_" type="com.google.protobuf.LazyStringArrayList"/>
+            <Field name="directRoles_" type="com.google.protobuf.LazyStringArrayList"/>
+        </Or>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerSoftTelemetry"/>
+        <Field name="cachedFilePaths_" type="com.google.protobuf.LazyStringArrayList"/>
         <Bug pattern="SE_BAD_FIELD"/>
     </Match>
 

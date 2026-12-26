@@ -72,8 +72,9 @@ Only bounded namespace/profile cells reach Raft; file bytes, multipart state,
 directory pages, per-object versions and manifests remain in native formats and
 object storage, and provider credentials are never accepted or returned by Meta.
 
-The typed `SourceAuthorityService` mutation actions (intents 41/42) and
-`ReadFileRegistry` RPC expose recorded mutations and bounded point/list reads
+The typed `pangrova.protocol.meta.v1.SourceAuthorityService` mutation actions
+(intents 41/42) and the `SourceAuthorityService/ReadFileRegistry` RPC expose
+recorded mutations and bounded point/list reads
 for an authenticated current Coordinator actor over the existing source route,
 with `ReadRoute` echo and applied/observed cuts; reads require no read-only
 fallback. The Java `FileRegistryAuthorityClient`/canonical intent codec bind the
@@ -137,7 +138,7 @@ physical writer is the admitted backup provider. If the leader fails after
 capture and before a provider ACK commits, the new leader cannot reuse the old
 leader's node-local capture artifact. It resumes only from durable
 ACK/VERIFIED state without repeating a PUT. Otherwise it may commit an
-explicit `Abandon` action bound to the exact attempt sequence, reservation
+explicit `RootBackupAction::Abandon` action bound to the exact attempt sequence, reservation
 revision, capture digests, current holder fence and still-selected recovery
 purpose, then recapture at the current applied frontier under the next
 never-reused sequence and fresh provider object keys. Abandon never changes a
@@ -191,18 +192,18 @@ masks or DDL grants.
 ### Meta-managed Iceberg catalog bindings
 
 In explicit Meta mode a serving Iceberg catalog is Meta-managed only when its
-verified current Meta catalog descriptor records the `InternalMetaManaged`
+verified current Meta catalog descriptor records the `ManagedNativeAuthority::InternalMetaManaged`
 native-format owner with a bounded native namespace id and its materialized
 configuration selects `type=meta` (or `catalog-type=meta`). The catalog cell
 verifier decodes the managed source feature pair and this owner marker;
 baseline materialization rejects a mismatch between the descriptor owner and the
-configured selector. A descriptor with `ExternalProvider` ownership remains an
+configured selector. A descriptor with `ManagedNativeAuthority::ExternalProvider` ownership remains an
 external Iceberg catalog, keeps its configured JDBC/REST/Hadoop catalog as the
 sole commit authority, and never receives the managed authority port.
 
 For a managed catalog, `MetaIcebergCatalog` implements the official Apache
-Iceberg 1.12.0 `BaseMetastoreCatalog`/`SupportsNamespaces` and
-`MetaIcebergTableOperations` extends `BaseMetastoreTableOperations`. The SDK
+Iceberg 1.12.0 `org.apache.iceberg.BaseMetastoreCatalog`/`org.apache.iceberg.catalog.SupportsNamespaces` and
+`MetaIcebergTableOperations` extends `org.apache.iceberg.BaseMetastoreTableOperations`. The SDK
 continues to write and own metadata JSON, manifests, snapshots, history,
 statistics and data files in the warehouse; Meta stores only bounded namespace
 bindings and the per-table UUID, location, current/previous metadata-location

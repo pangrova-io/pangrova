@@ -1,5 +1,7 @@
 package org.pangrova.metadata.api.catalog;
 
+import org.pangrova.common.api.annotation.Experimental;
+
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -10,6 +12,7 @@ import java.util.Set;
  * implementation reads the authenticated SourceAuthority protocol; no local
  * catalog projection or JDBC policy is consulted as a fallback.
  */
+@Experimental
 public interface CatalogMetadataAuthority {
     /** Reads one fresh authoritative view for the authenticated session identity. */
     CatalogAccess read(String tenantId, String principal);

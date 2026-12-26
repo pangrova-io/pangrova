@@ -2,7 +2,10 @@ package org.pangrova.protocol.descriptor;
 
 import com.google.protobuf.Message;
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.meta.v1.WorkerStagePreparation;
 
 import java.io.ByteArrayInputStream;
@@ -32,6 +35,37 @@ class MetaGeneratedSerializationTest {
                 .addAllowedMimeTypes("application/octet-stream")
                 .build();
         verifyRoundTrip(original, WorkerStagePreparation.class);
+    }
+
+    @Test
+    void aclCatalogSerializesAllowedTenantsThroughProtobufPayload() throws Exception {
+        SourceCatalogAclCatalog original = SourceCatalogAclCatalog.newBuilder()
+                .addAllowedTenants("tenant-a")
+                .addAllowedTenants("tenant-β")
+                .build();
+        verifyRoundTrip(original, SourceCatalogAclCatalog.class);
+    }
+
+    @Test
+    void aclObservationSerializesRepeatedVisibilityAndRolesThroughProtobufPayload() throws Exception {
+        SourceCatalogAclObservation original = SourceCatalogAclObservation.newBuilder()
+                .addAllowedCatalogs("catalog-a")
+                .addAllowedCatalogs("catalog-β")
+                .addAllowedSchemas("schema-a")
+                .addAllowedSchemas("schema-β")
+                .addDirectRoles("role-a")
+                .addDirectRoles("role-β")
+                .build();
+        verifyRoundTrip(original, SourceCatalogAclObservation.class);
+    }
+
+    @Test
+    void softTelemetrySerializesCachedFilePathsThroughProtobufPayload() throws Exception {
+        WorkerSoftTelemetry original = WorkerSoftTelemetry.newBuilder()
+                .addCachedFilePaths("/cache/a.parquet")
+                .addCachedFilePaths("/cache/β.parquet")
+                .build();
+        verifyRoundTrip(original, WorkerSoftTelemetry.class);
     }
 
     private static <T extends Message> void verifyRoundTrip(T original, Class<T> type) throws Exception {

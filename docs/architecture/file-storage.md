@@ -468,8 +468,8 @@ provider) into SQL DDL permission checks, `FileSpaceAccessService`,
 revocation is visible on the next authority read; no PostgreSQL
 tenant/role/grant lookup is used for those wired FILE decisions in Meta mode.
 
-The Coordinator still composes directory index/refresh, `StageImportJob`/
-multipart FILE ingress, original physical grants/receipts, exact
+The Coordinator still composes directory index/refresh, the Stage-import job
+lifecycle/multipart FILE ingress, original physical grants/receipts, exact
 retention/cleanup and the public Stage-import tenant resolver from the existing
 File Server components in Meta mode; a file-authority or ACL read does not
 claim those lifecycle owners are migrated. File bytes, part receipts, versions
