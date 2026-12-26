@@ -2,38 +2,15 @@
 //! root directory and original immutable archive owner. No caller-chosen
 //! location, digest-only authority, new provider write or recovery fallback.
 use crate::ActualRaft;
-use std::{io,sync::{Arc,Mutex},io::Read};
+use std::{io,sync::Arc,io::Read};
+#[cfg(test)] use std::sync::Mutex;
 use sha2::{Digest,Sha256};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},storage_model::PersistedLogId,root_directory_model::{self,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  receipt::admission::{ReceiptAdmissionIntent,ReceiptAdmissionPurpose,ReceiptAdmissionActorCut},receipt::archive::{ReceiptKind,transfer::ProviderIdentity,index::{WitnessProofSource,OriginalReadWitness,OriginalReadUse},retention::{ArchiveAdmissionEvidence,AdmissionDecision,resolve_admission,resolve_historical_admission}},worker_model::WorkerIdentity,
  immutable_root_ref::ImmutableObjectRef,immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH};
 use meta_storage::{Family,ReadView};
-use super::{TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},read::with_verified_view,read_deadline::ReadDeadline,authority_read::{self,decode_scope,decode_group,exact_membership,VerifiedActorContext},root_control_read::load_root_actor,root_backup_read::BackupAuthorityObservation};
+use super::{OperationClock,TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},read::with_verified_view,read_deadline::ReadDeadline,authority_read::{self,decode_scope,decode_group,exact_membership,VerifiedActorContext},root_control_read::load_root_actor,root_backup_read::BackupAuthorityObservation};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-/// One private cumulative actual trusted clock for the entire admitted cold
-/// operation, including every proof section, original SDK range and final
-/// selected authority. It has no authorization power and never reanchors.
-struct AccumulatedObservation{latest:InstantValue,failed:bool}
-pub struct ReceiptAdmissionObservationClock{source:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,latest:Mutex<AccumulatedObservation>}
-impl ReceiptAdmissionObservationClock{
- pub fn new(source:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,minimum:InstantValue)->io::Result<Arc<Self>>{
-  let now=source.now()?;deadline.check(now,Some(minimum)).map_err(|_|err("cold original clock expired or regressed"))?;
-  if now.nano%1000!=0{return Err(err("cold original clock precision differs"))}
-  Ok(Arc::new(Self{source,deadline,latest:Mutex::new(AccumulatedObservation{latest:now,failed:false})}))
- }
- pub fn same_source(&self,source:&Arc<dyn TrustedReadClock>)->bool{Arc::ptr_eq(&self.source,source)}
-}
-impl TrustedReadClock for ReceiptAdmissionObservationClock{
- fn now(&self)->io::Result<InstantValue>{
-  // The actual source sample and comparison share one private lock. A
-  // concurrent spool/range cannot obtain a sample then publish it out of order.
-  let mut state=self.latest.lock().map_err(|_|err("cold accumulated observation poisoned"))?;
-  if state.failed{return Err(err("cold accumulated observation already failed"))}
-  let now=match self.source.now(){Ok(v)=>v,Err(e)=>{state.failed=true;return Err(e)}};
-  if now.nano%1000!=0||self.deadline.check(now,Some(state.latest)).is_err(){state.failed=true;return Err(err("cold accumulated clock expired, regressed or differs in precision"))}
-  state.latest=now;Ok(now)
- }
-}
 fn selected_operation_expiry(purpose:ReceiptAdmissionPurpose,original:Option<InstantValue>,requested:InstantValue,now:InstantValue)->Result<InstantValue,ReadFailure>{
  let end=if purpose.is_mutation(){requested.min(original.ok_or(ReadFailure::PermissionDenied)?)}else{requested};
  if now>=end{return Err(ReadFailure::DeadlineExceeded)}Ok(end)
@@ -102,7 +79,7 @@ impl ReceiptAdmissionSelection{
   Ok(result)
  }
 }
-pub struct ReceiptAdmissionResult{pub selected:ReceiptAdmissionSelection,pub evidence:Option<ArchiveAdmissionEvidence>,pub decision:AdmissionDecision,pub(crate) clock:Arc<ReceiptAdmissionObservationClock>}
+pub struct ReceiptAdmissionResult{pub selected:ReceiptAdmissionSelection,pub evidence:Option<ArchiveAdmissionEvidence>,pub decision:AdmissionDecision,pub(crate) clock:Arc<OperationClock>}
 impl ReceiptAdmissionResult{
  /// Keep the actual accumulated source through the original proposal owner;
  /// narrowing the existing deadline never reanchors the observation clock.
@@ -124,7 +101,7 @@ fn select_provider_peer(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clust
  if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
  if !descriptor.replica_nodes.iter().any(|n|n.voter&&n.peer_certificate_sha256==peer){return Ok(Err(ReadFailure::PermissionDenied))}
  let a=match load_root_actor(inner,view,selected,cluster,group,applied,now,root,provider,RootActorRole::BackupProvider)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
- Ok(Ok((ProviderIdentity{certificate_sha256:provider,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,process_sha256:a.permanent_process_sha256},a.enrollment.logical_id,a.enrollment.process_incarnation)))
+ Ok(Ok((super::root_backup_read::provider_identity(&a),a.enrollment.logical_id,a.enrollment.process_incarnation)))
 }
 async fn coordinator_context(root:&ActualRaft,request:&ReceiptAdmissionRequest,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<VerifiedActorContext>,ReadFailure>{
  match &*request.intent{
@@ -295,7 +272,7 @@ pub(crate) async fn verify_receipt_admission_range(raft:&ActualRaft,claim:Receip
  })).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)?.map_err(|_|ReadFailure::PermissionDenied)?;
  let after=select_receipt_admission(raft,request,deadline,clock.clone(),Some((provider,peer))).await?;
  if !before.same_current(&after)||!claim.require_selected(&after,deadline).map_err(|_|ReadFailure::PermissionDenied)?{return Err(ReadFailure::PermissionDenied)}
- Ok(BackupAuthorityObservation{applied:after.archive.applied,expires_at:after.expires_at,provider:after.provider.ok_or(ReadFailure::Unavailable)?,provider_logical_id:after.provider_logical_id.ok_or(ReadFailure::Unavailable)?,provider_process_incarnation:after.provider_process.ok_or(ReadFailure::Unavailable)?,preview_claim_id:None})
+ Ok(BackupAuthorityObservation{publication:super::ReadPublication::new(deadline,after.latest_observed,after.expires_at),applied:after.archive.applied,expires_at:after.expires_at,provider:after.provider.ok_or(ReadFailure::Unavailable)?,provider_logical_id:after.provider_logical_id.ok_or(ReadFailure::Unavailable)?,provider_process_incarnation:after.provider_process.ok_or(ReadFailure::Unavailable)?,preview_claim_id:None})
 }
 
 #[cfg(test)]mod tests{
@@ -304,10 +281,27 @@ pub(crate) async fn verify_receipt_admission_range(raft:&ActualRaft,claim:Receip
  struct FixtureClock(Mutex<InstantValue>);impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{Ok(*self.0.lock().unwrap())}}
  #[test]fn same_cold_clock_rejects_rollback_above_initial_during_all_ranges(){
   let actual=Arc::new(FixtureClock(Mutex::new(t(1))));let deadline=ReadDeadline::start(t(1),t(9)).unwrap();
-  let clock=ReceiptAdmissionObservationClock::new(actual.clone(),deadline,t(1)).unwrap();
+  let clock=OperationClock::new(actual.clone(),deadline,t(1)).unwrap();
   assert_eq!(clock.now().unwrap(),t(1));*actual.0.lock().unwrap()=t(4);assert_eq!(clock.now().unwrap(),t(4));
   *actual.0.lock().unwrap()=t(3);assert!(clock.now().is_err());assert!(clock.now().is_err());
   *actual.0.lock().unwrap()=t(5);assert!(clock.now().is_err(),"a recovered source cannot resurrect the failed workflow");
+ }
+ #[test]
+ fn reverse_receipt_delivery_uses_the_accumulated_clock_after_verification() {
+    use crate::state_machine::ReadPublication;
+    let source = Arc::new(FixtureClock(Mutex::new(t(10))));
+    let deadline = ReadDeadline::start(t(10), t(15)).unwrap();
+    let clock = OperationClock::new(source.clone(), deadline, t(10)).unwrap();
+    *source.0.lock().unwrap() = t(11);
+    let latest = clock.now().unwrap();
+    let proof = ReadPublication::new(deadline, latest, t(14));
+    *source.0.lock().unwrap() = t(13);
+    assert_eq!(proof.check(clock.as_ref()), Ok(()));
+    *source.0.lock().unwrap() = t(12);
+    assert_eq!(proof.check(source.as_ref()), Ok(()));
+    assert_eq!(proof.check(clock.as_ref()), Err(ReadFailure::Unavailable));
+    *source.0.lock().unwrap() = t(13);
+    assert_eq!(proof.check(clock.as_ref()), Err(ReadFailure::Unavailable));
  }
  #[test]fn original_mutation_bounds_provider_deadline_and_latest_context_clock(){
   let p=ReceiptAdmissionPurpose::ExecutionMutation;let r=ReceiptAdmissionPurpose::ExecutionResolve;

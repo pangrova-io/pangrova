@@ -1,7 +1,7 @@
 //! Capabilities consumed by the three archive paths. The host injects one
 //! provider instance. Holding a permit alone never authorizes an object read.
 use super::{
-    read_deadline::ReadDeadline, LocalRootRecoveryIdentity, ReceiptAdmissionObservationClock,
+    read_deadline::ReadDeadline, LocalRootRecoveryIdentity, OperationClock,
     ReceiptAdmissionSelection, RootRecoveryArchiveSession, SnapshotArchiveSession,
 };
 use crate::peer::VerifiedPeer;
@@ -26,7 +26,7 @@ pub trait ReceiptAdmissionAuthority: ProviderIoBudget {
         target: &GroupPlacementIdentity,
         selected: ReceiptAdmissionSelection,
         deadline: ReadDeadline,
-        clock: Arc<ReceiptAdmissionObservationClock>,
+        clock: Arc<OperationClock>,
     ) -> io::Result<Box<dyn WitnessedArchiveReader + Send>>;
 }
 

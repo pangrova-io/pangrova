@@ -6,8 +6,9 @@ use meta_protocol::{storage_model::PersistedLogId,command_model::{TypedCommand,T
 use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},coverage_extension_read::{read_current_coverage_extension,read_after_known_coverage_admit}};
 pub use crate::state_machine::coverage_extension_read::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted};
 impl RunningGroup{
- pub async fn read_coverage_extension_authority(&self,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CoverageExtensionAuthorityObservation,ReadFailure>{
-  Ok(read_current_coverage_extension(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await?.observation)
+ pub async fn read_coverage_extension_authority(&self,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CoverageExtensionAuthorityObservation,crate::state_machine::ReadPublication),ReadFailure>{
+  let cut=read_current_coverage_extension(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await?;
+  Ok((cut.observation,cut.publication))
  }
  #[allow(clippy::too_many_arguments)]
  pub async fn admit_coverage_extension(&self,start:CoverageExtensionStartClaim,provider:[u8;32],original_peer:[u8;32],claim_id:[u8;32],provider_revision:u64,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CoverageExtensionAdmitted,ReadFailure>{
@@ -16,11 +17,14 @@ impl RunningGroup{
   let original_provider=before.observation.provider.clone();let command=before.admission.ok_or(ReadFailure::Unavailable)?;
   // Same actual bounded root gate. No special upper reserve for arbitrary
   // coverage; if the original bounded capacity is exhausted, no SDK I/O.
+  let deadline = before.publication.continuation(clock.as_ref())?;
   let (id,response)=self.submit_root_control_with_id(TypedCommand::ArchiveControl(command),deadline,clock.clone()).await?;
   let state_sha=match response{TypedResponse::ArchiveControl{applied_revision,outcome:ArchiveControlOutcome::Updated{state_sha256},..} if applied_revision==id.index=>state_sha256,_=>return Err(ReadFailure::Unavailable)};
-  let after=read_after_known_coverage_admit(&self.raft,start.clone(),id,state_sha,claim_id,provider,original_peer,self.limits.snapshot,deadline,clock).await?;
+  // The exact Updated is already durable. A failed verification cannot
+  // prove that admission was rejected or authorize another extension.
+  let after=read_after_known_coverage_admit(&self.raft,start.clone(),id,state_sha,claim_id,provider,original_peer,self.limits.snapshot,deadline,clock).await.map_err(|_|ReadFailure::Unavailable)?;
   if after.observation.provider!=original_provider||after.selected.admitted!=Some(id)||after.selected.admitted_preimage_sha256!=Some(start.progress){return Err(ReadFailure::Unavailable)}
-  Ok(CoverageExtensionAdmitted{admission:ExtensionAdmission{started:start.started,admitted:id,deadline:start.absolute_deadline,provider:original_provider,prior_progress_sha256:start.progress,claim:claim_id},
+  Ok(CoverageExtensionAdmitted{publication:after.publication,admission:ExtensionAdmission{started:start.started,admitted:id,deadline:start.absolute_deadline,provider:original_provider,prior_progress_sha256:start.progress,claim:claim_id},
    admitted_progress:after.selected.progress_sha256,expires_at:after.observation.expires_at,provider_logical_id:after.observation.provider_logical_id,provider_process_incarnation:after.observation.provider_process_incarnation})
  }
 }

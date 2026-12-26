@@ -547,7 +547,7 @@ pub(crate) mod tests{
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.permits.clone()}
  }
  impl ReceiptAdmissionAuthority for FixtureRecoveryProvider {
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::OperationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
  }
  impl RootRecoveryAuthority for FixtureRecoveryProvider {
   fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
@@ -646,7 +646,7 @@ pub(crate) mod tests{
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.provider.lock().unwrap().provider_io_permits()}
  }
  impl ReceiptAdmissionAuthority for FixtureFloorObservation {
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::OperationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
  }
  impl RootRecoveryAuthority for FixtureFloorObservation {
   fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_root_recovery(target,peer,manifest,deadline)}

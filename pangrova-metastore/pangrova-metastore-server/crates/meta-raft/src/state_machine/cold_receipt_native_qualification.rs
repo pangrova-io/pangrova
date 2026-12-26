@@ -44,7 +44,7 @@ impl super::super::ProviderIoBudget for ActualColdAuthority {
  fn provider_io_permits(&self)->Arc<Semaphore>{self.0.permits.clone()}
 }
 impl super::super::ReceiptAdmissionAuthority for ActualColdAuthority {
- fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:super::super::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<super::super::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
+ fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:super::super::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<super::super::OperationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
   if target!=&self.0.placement{return Err(error("different physical cold owner"))}
   Ok(Box::new(ColdSession{owner:self.0.clone(),selected,deadline,clock,rt:tokio::runtime::Handle::current()}))
  }
@@ -56,7 +56,7 @@ impl super::super::RootRecoveryAuthority for ActualColdAuthority {
  fn open_root_recovery(&self,_:&GroupPlacementIdentity,_:&crate::peer::VerifiedPeer,_:&meta_protocol::snapshot_model::SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn super::super::RootRecoveryArchiveSession>>{Err(error("no backup fallback in cold fixture"))}
  fn open_floor_recovery(&self,_:&GroupPlacementIdentity,_:&super::super::LocalRootRecoveryIdentity,_:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,_:ReadDeadline)->io::Result<Box<dyn super::super::RootRecoveryArchiveSession>>{Err(error("no floor fallback in cold fixture"))}
 }
-struct ColdSession{owner:Arc<ActualColdProvider>,selected:super::super::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<super::super::ReceiptAdmissionObservationClock>,rt:tokio::runtime::Handle}
+struct ColdSession{owner:Arc<ActualColdProvider>,selected:super::super::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<super::super::OperationClock>,rt:tokio::runtime::Handle}
 impl WitnessedArchiveReader for ColdSession{
  fn new_witness(&mut self,root:[u8;32],budget:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{if self.selected.archive.root_commitment()?!=root{return Err(CodecError::Inconsistent)}Ok(Box::new(ProofBuilder{root,count:0,raw:Vec::new(),budget}))}
  fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{

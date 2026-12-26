@@ -10,7 +10,7 @@ use meta_protocol::{
     receipt::archive::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ProviderDispatch,ProviderIdentity,ProviderAdmission,OriginalProviderSlotKind},transfer::{ArchiveAuthority,SlotPhase,SlotKind},index::{OriginalReadWitness,OriginalReadUse,WitnessProofSource},captured_roster::CapturedArchiveScope},
 };
 use meta_storage::{Family,ReadView};
-use super::{apply_core::Selected,root_control_read::{CurrentRootActor,load_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
+use super::{apply_core::Selected,root_control_read::{CurrentRootActor,RootActorSelection,select_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
     read::{with_verified_view,TrustedReadClock,ReadFailure},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -43,13 +43,20 @@ pub enum BackupAuthorityClaim{
  Preflight{slot:BackupSlotClaim,expected_applied:PersistedLogId},
  Preview(BackupStartedClaim),Verify(BackupVerifyClaim),Read(BackupRangeClaim),
 }
- fn require_claim_deadline(original:InstantValue,actual:InstantValue,captured:bool)->bool{if captured{actual<=original}else{actual==original}}
+pub(super) fn require_claim_deadline(
+    original: InstantValue,
+    actual: InstantValue,
+    continuation: bool,
+) -> bool {
+    if continuation { actual <= original } else { actual == original }
+}
 impl BackupAuthorityClaim{
  pub fn route(&self)->&MetaScopeRoute{match self{Self::Preflight{slot,..}=>&slot.route,Self::Preview(v)=>&v.slot.route,Self::Verify(v)=>&v.started.slot.route,Self::Read(v)=>&v.route}}
  pub fn absolute_deadline(&self)->InstantValue{match self{Self::Preflight{slot,..}=>slot.absolute_deadline,Self::Preview(v)=>v.slot.absolute_deadline,Self::Verify(v)=>v.absolute_deadline,Self::Read(v)=>v.absolute_deadline}}
 }
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Debug)]
 pub struct BackupAuthorityObservation{
+ pub publication:crate::state_machine::ReadPublication,
  pub applied:PersistedLogId,pub expires_at:InstantValue,pub provider:ProviderIdentity,
  pub provider_logical_id:String,pub provider_process_incarnation:String,pub preview_claim_id:Option<[u8;32]>,
 }
@@ -59,7 +66,7 @@ pub(super) struct CapturedWitnessCut{scope:CapturedArchiveScope,budget:meta_prot
 #[derive(Clone,Debug)]
 pub struct CapturedWitnessPreflight{pub maximum_bytes:u64,pub expires_at:InstantValue,pub selected_provider:ProviderIdentity}
 enum WitnessAdmission{None,HeaderOnly,Verified(Box<CapturedWitnessCut>)}
-fn provider(a:&CurrentRootActor)->ProviderIdentity{ProviderIdentity{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,process_sha256:a.permanent_process_sha256}}
+pub(super) fn provider_identity(a:&CurrentRootActor)->ProviderIdentity{ProviderIdentity{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,process_sha256:a.permanent_process_sha256}}
 fn actual_owner(f:&RootCaptureFacts)->ArchiveAuthority{ArchiveAuthority{actor:f.actor.clone(),credential_sha256:f.credential,scoped_role_sha256:f.role_sha256}}
 fn load_backup(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(u64,RootBackupTransfer)>{
  let raw=view.read(Family::State,&meta_protocol::receipt::archive::root_backup::root_backup_key(selected.generation).map_err(err)?).map_err(err)?.ok_or_else(||err("original root backup state absent"))?;
@@ -93,11 +100,13 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
  provider_certificate:[u8;32],original_peer_certificate:[u8;32],snapshot:meta_protocol::snapshot_model::SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedBackupOperation,ReadFailure>{
   let ordinary=match &claim{BackupAuthorityClaim::Preflight{slot,..}=>slot.kind.archive_kind().is_some(),BackupAuthorityClaim::Preview(v)=>v.slot.kind.archive_kind().is_some(),BackupAuthorityClaim::Verify(v)=>v.started.slot.kind.archive_kind().is_some(),BackupAuthorityClaim::Read(_)=>false};
   if ordinary{return super::receipt_archive_provider_read::read_current_receipt_authority(raft,local,claim,provider_certificate,original_peer_certificate,snapshot,deadline,clock).await}
+  let mut deadline = deadline;
   let verified=if let BackupAuthorityClaim::Read(v)=&claim{match &v.selection{
    BackupRangeSelection::CapturedWitnessHeader{..}=>return Err(ReadFailure::PermissionDenied),
    BackupRangeSelection::CapturedWitness{scope_route,witness,usage}=>{
     let mut header=v.clone();header.selection=BackupRangeSelection::CapturedWitnessHeader{scope_route:scope_route.clone(),witness_length:witness.len(),witness_sha256:witness.sha256(),usage:*usage};
     let observed=read_current_backup_authority_inner(raft,local.clone(),BackupAuthorityClaim::Read(header),provider_certificate,original_peer_certificate,snapshot,deadline,clock.clone(),WitnessAdmission::HeaderOnly).await?;
+    deadline = observed.observation.publication.continuation(clock.as_ref())?;
     let cut=observed.captured_preflight.ok_or(ReadFailure::PermissionDenied)?;let source=witness.clone();let verify=cut.clone();
     // Local sealed spool proof is verified only after selected preflight
     // and outside the Raft/DB state gate. No external provider I/O here.
@@ -116,18 +125,16 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
     claim.route().group_id!=local.group_id||!require_claim_deadline(claim.absolute_deadline(),deadline.absolute,captured)||provider_certificate==original_peer_certificate||original_peer_certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let route=claim.route();
-  let provider_actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,route,provider_certificate,RootActorRole::BackupProvider)?{
+  let RootActorSelection{actor:provider_actor,marker,..}=match select_root_actor(inner,view,selected,cluster,group,applied,observed,route,provider_certificate,RootActorRole::BackupProvider)?{
    Ok(v)=>v,Err(e)=>return Ok(Err(e)),
   };
   if provider_actor.enrollment.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]{return Ok(Err(ReadFailure::PermissionDenied))}
-  let provider=provider(&provider_actor);
+  let provider=provider_identity(&provider_actor);
   let(backup_revision,backup)=load_backup(view,selected,applied)?;
   if let Some(attempt)=&backup.attempt{attempt.capture.require_manifest(&attempt.canonical_manifest,snapshot,&cluster,&group).map_err(err)?;}
   // Explicit manifest selection, not historical root release status. The
   // previous proven floor remains readable while a new scope backup proceeds.
   let released=if let BackupAuthorityClaim::Read(read)=&claim{
-   let raw=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?.ok_or_else(||err("original root marker absent"))?;
-   let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
    if marker.retention_released.is_some(){
     let key=meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(err)?;
     let raw=view.read(Family::State,&key).map_err(err)?.ok_or_else(||err("original proven floor absent"))?;
@@ -247,7 +254,7 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
     }
    },
   }
-  Ok(Ok(AuthorizedBackupOperation{observation:BackupAuthorityObservation{applied,expires_at,provider,
+  Ok(Ok(AuthorizedBackupOperation{observation:BackupAuthorityObservation{publication:super::ReadPublication::new(deadline,observed,expires_at),applied,expires_at,provider,
       provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id},admission,captured_preflight}))
  }).await?;
  Ok(cut.value)

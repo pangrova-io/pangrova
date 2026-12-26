@@ -12,7 +12,7 @@ pub struct WorkerExecutionAuthorityObservation{
 pub(crate) async fn read_worker_execution_authority(root:&ActualRaft,root_route:MetaScopeRoute,registry:MetaScopeRoute,intent:WorkerExecutionProofIntent,
  certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<WorkerExecutionAuthorityObservation,ReadFailure>{
  let initial=clock.now().map_err(|_|ReadFailure::Unavailable)?;
- let clock=super::super::ReceiptAdmissionObservationClock::new(clock,deadline,initial).map_err(|_|ReadFailure::Unavailable)?;
+ let clock=super::super::OperationClock::new(clock,deadline,initial).map_err(|_|ReadFailure::Unavailable)?;
  let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   if root_route.scope_id!=ROOT_DIRECTORY_SCOPE||registry.scope_id!=meta_protocol::worker_model::WORKER_REGISTRY_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
   let EnrolledActor { target: source, transport: actor, execution, .. } =
@@ -86,7 +86,7 @@ mod tests {
     fn worker_delivery_keeps_the_final_cumulative_sample_and_the_earliest_limit() {
         let deadline = ReadDeadline::start(time(10), time(15)).unwrap();
         let source = Arc::new(Samples::at(&[10, 11, 12]));
-        let cumulative = crate::state_machine::ReceiptAdmissionObservationClock::new(
+        let cumulative = crate::state_machine::OperationClock::new(
             source, deadline, time(10),
         ).unwrap();
         let publication = worker_publication(deadline, cumulative.as_ref(), time(10), time(14)).unwrap();

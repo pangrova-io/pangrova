@@ -35,7 +35,8 @@ impl CoverageExtensionAuthorityClaim{
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageExtensionAuthorityObservation{
  pub applied:PersistedLogId,pub expires_at:InstantValue,pub provider:ProviderIdentity,pub preview_claim_id:Option<[u8;32]>,pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageExtensionAdmitted{
+#[derive(Clone,Debug)]pub struct CoverageExtensionAdmitted{
+ pub publication:crate::state_machine::ReadPublication,
  pub admission:ExtensionAdmission,pub admitted_progress:[u8;32],pub expires_at:InstantValue,pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
 
@@ -46,7 +47,7 @@ use meta_state_machine::{CoverageExtensionPurpose,SelectedCoverageExtension};
 use meta_storage::Family;
 use std::{io,sync::Arc};
 fn error(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-pub(crate) struct AuthorizedCoverageExtension{pub observation:CoverageExtensionAuthorityObservation,pub selected:SelectedCoverageExtension,pub admission:Option<ArchiveControlCommand>}
+pub(crate) struct AuthorizedCoverageExtension{pub publication:super::ReadPublication,pub observation:CoverageExtensionAuthorityObservation,pub selected:SelectedCoverageExtension,pub admission:Option<ArchiveControlCommand>}
 enum CoverageSelection{
  Current(CoverageExtensionAuthorityClaim),
  // Private continuation of an actual first known committed Updated only.
@@ -67,7 +68,12 @@ fn matches_original_admission(s:&ExtensionAdmission,v:&SelectedCoverageExtension
 #[allow(clippy::too_many_arguments)]
 async fn read(raft:&ActualRaft,selection:CoverageSelection,provider_certificate:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
  let start=selection.start();start.validate().map_err(|_|ReadFailure::PermissionDenied)?;
- if original_peer!=selection.owner().credential_sha256||provider_certificate==[0;32]||deadline.absolute_deadline()!=selection.absolute(){return Err(ReadFailure::PermissionDenied)}
+ // Only the private continuation of a known committed admission can
+ // carry a shorter remaining budget. External requests must match exactly.
+ let deadline_matches = super::root_backup_read::require_claim_deadline(
+    selection.absolute(), deadline.absolute_deadline(), matches!(&selection,CoverageSelection::AfterAdmission{..}),
+ );
+ if original_peer!=selection.owner().credential_sha256||provider_certificate==[0;32]||!deadline_matches{return Err(ReadFailure::PermissionDenied)}
  if let CoverageSelection::Current(v)=&selection{v.validate().map_err(|_|ReadFailure::PermissionDenied)?;}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let start=selection.start();let owner=selection.owner();let route=&start.route;
@@ -78,7 +84,7 @@ async fn read(raft:&ActualRaft,selection:CoverageSelection,provider_certificate:
   let root=ScopeRoute::decode(&root_raw).map_err(error)?.binding().map_err(error)?;
   let provider_actor=match load_root_actor(inner,view,selected,cluster,group,applied,now,&root,provider_certificate,RootActorRole::BackupProvider)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if provider_actor.enrollment.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]{return Ok(Err(ReadFailure::PermissionDenied))}
-  let provider=ProviderIdentity{certificate_sha256:provider_actor.enrollment.certificate_sha256,enrollment_revision:provider_actor.enrollment_revision,enrollment_sha256:provider_actor.enrollment_sha256,process_sha256:provider_actor.permanent_process_sha256};
+  let provider=super::root_backup_read::provider_identity(&provider_actor);
   let key=state_model::route_key(g,&route.scope_id).map_err(error)?;
   let Some(raw)=view.read(Family::State,&key).map_err(error)?else{return Ok(Err(ReadFailure::StaleRoute))};
   let(rev,actual,activation)=state_model::decode_route(&raw).map_err(error)?;
@@ -106,7 +112,7 @@ async fn read(raft:&ActualRaft,selection:CoverageSelection,provider_certificate:
     (None,None)
    },
   };
-  Ok(Ok(AuthorizedCoverageExtension{observation:CoverageExtensionAuthorityObservation{applied,expires_at:picked.expires_at,provider,
+  Ok(Ok(AuthorizedCoverageExtension{publication:super::ReadPublication::new(deadline,now,picked.expires_at),observation:CoverageExtensionAuthorityObservation{applied,expires_at:picked.expires_at,provider,
    provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id},
    selected:picked,admission}))
  }).await?;Ok(cut.value)
@@ -153,7 +159,7 @@ async fn witness_cut(raft:&ActualRaft,claim:CoverageWitnessClaim,provider_certif
   let route=&claim.scope_route;let g=selected.generation;
   if route.group_id!=group||route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
   let provider_actor=match load_root_actor(inner,view,selected,cluster,group,applied,now,&claim.root_route,provider_certificate,RootActorRole::BackupProvider)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  let provider=ProviderIdentity{certificate_sha256:provider_actor.enrollment.certificate_sha256,enrollment_revision:provider_actor.enrollment_revision,enrollment_sha256:provider_actor.enrollment_sha256,process_sha256:provider_actor.permanent_process_sha256};
+  let provider=super::root_backup_read::provider_identity(&provider_actor);
   let key=state_model::route_key(g,&route.scope_id).map_err(error)?;
   let Some(raw)=view.read(Family::State,&key).map_err(error)?else{return Ok(Err(ReadFailure::StaleRoute))};
   let(rev,actual,activation)=state_model::decode_route(&raw).map_err(error)?;
@@ -163,7 +169,7 @@ async fn witness_cut(raft:&ActualRaft,claim:CoverageWitnessClaim,provider_certif
   let per_page=current.archive_limits.max_object_bytes.min(MAX_PAGE_BYTES as u64);
   let budget=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1).checked_mul(per_page).ok_or_else(||error("coverage witness signed byte bound overflow"))?};
   if claim.witness_length>OriginalReadWitness::maximum_stream_bytes(budget).map_err(error)?{return Ok(Err(ReadFailure::PermissionDenied))}
-  let observation=BackupAuthorityObservation{applied,expires_at:current.expires_at,provider,provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id:None};
+  let observation=BackupAuthorityObservation{publication:super::ReadPublication::new(deadline,now,current.expires_at),applied,expires_at:current.expires_at,provider,provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id:None};
   Ok(Ok(CoverageWitnessCut{selected:current,budget,observation}))
  }).await?;Ok(cut.value)
 }
@@ -179,6 +185,7 @@ pub(crate) async fn current_coverage_witness_preflight(raft:&ActualRaft,claim:Co
 pub(crate) async fn current_coverage_witness(raft:&ActualRaft,claim:CoverageWitnessClaim,source:Arc<dyn WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
  if source.len()!=claim.witness_length||source.sha256()!=claim.witness_sha256{return Err(ReadFailure::PermissionDenied)}
  let before=witness_cut(raft,claim.clone(),provider,original_peer,snapshot,deadline,clock.clone()).await?;
+ let deadline = before.observation.publication.continuation(clock.as_ref())?;
  let selected=before.selected.clone();let budget=before.budget;let target=claim.original.clone();let usage=claim.usage;
  // Exact pending cursor path, not just any reachable page. Verification
  // owns the bounded spool and service permit outside the Raft/DB gate.
@@ -217,7 +224,7 @@ pub(crate) async fn read_coverage_maintenance_work(raft:&ActualRaft,credential:[
   let root_route=ScopeRoute::decode(&root_raw).map_err(error)?.binding().map_err(error)?;
   let administrator=match load_root_actor(inner,view,selected,cluster,group,applied,now,&root_route,credential,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let provider_actor=match load_root_actor(inner,view,selected,cluster,group,applied,now,&root_route,provider_certificate,RootActorRole::BackupProvider)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  let provider=ProviderIdentity{certificate_sha256:provider_actor.enrollment.certificate_sha256,enrollment_revision:provider_actor.enrollment_revision,enrollment_sha256:provider_actor.enrollment_sha256,process_sha256:provider_actor.permanent_process_sha256};
+  let provider=super::root_backup_read::provider_identity(&provider_actor);
   // Reuse the original root ordinary role selection (never pending grant).
   let key=snapshot_admin_role::role_key(g,ROOT_DIRECTORY_SCOPE).map_err(error)?;
   let Some(raw)=view.read(Family::State,&key).map_err(error)?else{return Ok(Err(ReadFailure::PermissionDenied))};

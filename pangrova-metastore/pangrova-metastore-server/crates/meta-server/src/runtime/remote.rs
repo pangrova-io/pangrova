@@ -44,7 +44,7 @@ impl meta_raft::state_machine::ReceiptAdmissionAuthority for RemoteNoArchiveAuth
         _: &GroupPlacementIdentity,
         _: meta_raft::state_machine::ReceiptAdmissionSelection,
         _: ReadDeadline,
-        _: Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,
+        _: Arc<meta_raft::state_machine::OperationClock>,
     ) -> io::Result<
         Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader + Send>,
     > {

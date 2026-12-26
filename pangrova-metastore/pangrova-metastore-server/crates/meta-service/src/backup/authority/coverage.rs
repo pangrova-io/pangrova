@@ -22,21 +22,15 @@ impl BackupAuthorityService {
                 CoverageExtensionAuthorityClaim::Reconcile(coverage_reconcile(r)?)
             }
         };
-        let deadline = self.deadline(claim.absolute_deadline())?;
+        let (deadline, clock) = self.operation(claim.absolute_deadline())?;
         let _permit = self
             .admission
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("root provider admission bound"))?;
         let is_preview = matches!(&claim, CoverageExtensionAuthorityClaim::Preview(_));
-        let obs = self
+        let (obs, publication) = self
             .root
-            .read_coverage_extension_authority(
-                claim,
-                provider,
-                caller,
-                deadline,
-                self.clock.clone(),
-            )
+            .read_coverage_extension_authority(claim, provider, caller, deadline, clock.clone())
             .await
             .map_err(status)?;
         let p = obs.provider;
@@ -58,16 +52,16 @@ impl BackupAuthorityService {
             }
             _ => return Err(status(ReadFailure::Unavailable)),
         };
-        Ok(Response::new(
-            wire::MetaCoverageExtensionAuthorityObservation {
-                request: Some(raw),
-                observed_applied: Some(wire_log(obs.applied)),
-                expires_at: Some(wire_time(obs.expires_at)),
-                selected: Some(selected),
-                provider_logical_id: obs.provider_logical_id,
-                provider_process_incarnation: obs.provider_process_incarnation,
-            },
-        ))
+        let response = wire::MetaCoverageExtensionAuthorityObservation {
+            request: Some(raw),
+            observed_applied: Some(wire_log(obs.applied)),
+            expires_at: Some(wire_time(obs.expires_at)),
+            selected: Some(selected),
+            provider_logical_id: obs.provider_logical_id,
+            provider_process_incarnation: obs.provider_process_incarnation,
+        };
+        publication.check(clock.as_ref()).map_err(status)?;
+        Ok(Response::new(response))
     }
     pub(super) async fn admit_current_coverage_extension(
         &self,
@@ -83,7 +77,7 @@ impl BackupAuthorityService {
             raw.provider_enrollment_revision,
             "current provider enrollment revision",
         )?;
-        let deadline = self.deadline(claim.absolute_deadline)?;
+        let (deadline, clock) = self.operation(claim.absolute_deadline)?;
         let _permit = self
             .admission
             .try_acquire()
@@ -97,17 +91,19 @@ impl BackupAuthorityService {
                 claim_id,
                 revision,
                 deadline,
-                self.clock.clone(),
+                clock.clone(),
             )
             .await
             .map_err(status)?;
-        Ok(Response::new(wire::MetaCoverageExtensionAdmitResponse {
+        let response = wire::MetaCoverageExtensionAdmitResponse {
             original_start: original,
             admission: Some(wire_coverage_admission(admitted.admission)),
             admitted_progress_sha256: admitted.admitted_progress.to_vec(),
             expires_at: Some(wire_time(admitted.expires_at)),
             provider_logical_id: admitted.provider_logical_id,
             provider_process_incarnation: admitted.provider_process_incarnation,
-        }))
+        };
+        check_admitted(admitted.publication, clock.as_ref())?;
+        Ok(Response::new(response))
     }
 }

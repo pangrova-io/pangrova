@@ -209,7 +209,7 @@ impl BackupProviderClient{
   if !matches!(&input.captured_archive_member,Some(M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),None,deadline,None).await
  }
- pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::OperationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),Some(intent),deadline,Some(clock.as_ref())).await
  }

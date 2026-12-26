@@ -531,6 +531,14 @@ in that queue leaves the reservation intact. START, single-use provider
 admission, ACK and VERIFY are durable Raft transitions. Only the admitted
 backup provider writes the physical object.
 
+A reverse authorization request keeps one sequence of trusted clock samples
+through preflight, proof streaming, blocking verification, final selection
+and response construction. A clock rollback invalidates the request even if
+the last sample is newer than the header. Each phase retains the earlier
+deadline and any shorter authorization limit. Once an admission may have
+committed, a failed final check or inconsistent success receipt leaves the
+outcome unknown. Reconcile the original operation before any further action.
+
 For a retention extension, the Java provider verifies the current enrollment
 against the original admission before and after the storage SDK operation.
 A changed provider identity prevents a new write or a positive acknowledgement

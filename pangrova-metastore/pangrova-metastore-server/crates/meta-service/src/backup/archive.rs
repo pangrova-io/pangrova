@@ -51,7 +51,7 @@ impl ProviderIoBudget for RootArchiveAuthority {
  fn provider_io_permits(&self)->Arc<Semaphore>{self.permits.clone()}
 }
 impl ReceiptAdmissionAuthority for RootArchiveAuthority {
- fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:meta_raft::state_machine::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
+ fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:meta_raft::state_machine::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::OperationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
   let(binding,root)=self.bound_target(target)?;
   if !clock.same_source(&self.clock){return Err(err("receipt admission must be the same current physical root/clock owner"))}
   let current=self.runtime.block_on(root.receipt_admission_selection(selected.request.clone(),deadline,clock.clone())).map_err(|e|err(format!("{e:?}")))?;
@@ -199,7 +199,7 @@ impl Seek for ProviderReader{
  }
 }
 
-struct ColdReceiptSession{binding:BackupProviderClient,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>,intent:Option<Arc<super::spool::SealedWitness>>}
+struct ColdReceiptSession{binding:BackupProviderClient,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::OperationClock>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>,intent:Option<Arc<super::spool::SealedWitness>>}
 impl ColdReceiptSession{
  fn fresh(&self)->io::Result<meta_raft::state_machine::ReceiptAdmissionSelection>{
   self.deadline.check(self.clock.now()?,Some(self.selected.observed)).map_err(|_|err("cold receipt permission expired"))?;

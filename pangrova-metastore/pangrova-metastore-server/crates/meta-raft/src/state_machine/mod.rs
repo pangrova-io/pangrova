@@ -24,7 +24,7 @@ mod read_index_qualification;
 pub mod read_deadline;
 mod read;
 mod current_anchor_read;
-pub use read::{ReadPublication,check_publication,install_read_diagnostics,ReadDiagnostic,ReadFailure,TrustedReadClock};
+pub use read::{OperationClock,ReadPublication,check_publication,install_read_diagnostics,ReadDiagnostic,ReadFailure,TrustedReadClock};
 pub use current_anchor_read::{AnchorRequest,AnchorOutcome};
 
 #[cfg(test)]
@@ -126,4 +126,4 @@ pub(crate) mod coverage_extension_read;
 pub(crate) mod receipt_archive_provider_read;
 
 pub(crate) mod receipt_admission_read;
-pub use receipt_admission_read::{ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,ReceiptAdmissionObservationClock};
+pub use receipt_admission_read::{ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight};

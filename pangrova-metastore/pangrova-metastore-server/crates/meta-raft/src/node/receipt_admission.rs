@@ -1,7 +1,7 @@
 //! One actual current selected cold original receipt admission owner.
 use std::sync::Arc;
 use meta_protocol::receipt::archive::{index::{WitnessProofSource,WitnessedArchiveReader,WitnessProofBuilder,OriginalReadUse,traversal::{read_admission_evidence,read_historical_admission_evidence}},retention::AdmissionDecision};
-use crate::state_machine::{self,ReadFailure,TrustedReadClock,ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,ReceiptAdmissionObservationClock,read_deadline::ReadDeadline,root_backup_read::BackupAuthorityObservation};
+use crate::state_machine::{self,ReadFailure,TrustedReadClock,ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,OperationClock,read_deadline::ReadDeadline,root_backup_read::BackupAuthorityObservation};
 use super::RunningGroup;
 struct ColdReader(Box<dyn WitnessedArchiveReader+Send>);
 impl WitnessedArchiveReader for ColdReader{
@@ -16,7 +16,7 @@ impl RunningGroup{
  pub(crate) async fn cold_receipt_admission(&self,request:ReceiptAdmissionRequest,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptAdmissionResult,ReadFailure>{
   let initial=clock.now().map_err(|_|ReadFailure::Unavailable)?;
   let (authority,actual_clock)=tokio::time::timeout_at(deadline.monotonic_end(),self.state.receipt_provider_authority(self.receiver.db_for_startup())).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)?;
-  let clock=ReceiptAdmissionObservationClock::new(actual_clock,deadline,initial).map_err(|_|ReadFailure::Unavailable)?;
+  let clock=OperationClock::new(actual_clock,deadline,initial).map_err(|_|ReadFailure::Unavailable)?;
   let before=self.receipt_admission_selection(request.clone(),deadline,clock.clone()).await?;
   if before.archive.hot_receipt.is_some(){let decision=before.decide(None).map_err(|_|ReadFailure::Unavailable)?;return Ok(ReceiptAdmissionResult{selected:before,evidence:None,decision,clock})}
   if before.archive.root.count==0{

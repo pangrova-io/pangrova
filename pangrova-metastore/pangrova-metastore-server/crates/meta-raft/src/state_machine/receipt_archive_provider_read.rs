@@ -52,7 +52,7 @@ fn selected_receipt_scope(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clu
   let pa=match load_root_actor(inner,view,selected,cluster,group,applied,now,&root_route,provider_certificate,RootActorRole::BackupProvider)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if let Err(e)=load_root_actor(inner,view,selected,cluster,group,applied,now,&root_route,original_peer_certificate,RootActorRole::Administrator)?{return Ok(Err(e))}
   if pa.enrollment.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]||!terminal_archive_scope(&route.scope_id){return Ok(Err(ReadFailure::PermissionDenied))}
-  let provider=ProviderIdentity{certificate_sha256:provider_certificate,enrollment_revision:pa.enrollment_revision,enrollment_sha256:pa.enrollment_sha256,process_sha256:pa.permanent_process_sha256};
+  let provider=super::root_backup_read::provider_identity(&pa);
   let rk=state_model::route_key(g,&route.scope_id).map_err(err)?;let route_raw=need(view,Family::State,&rk)?;let(rev,actual,activation)=state_model::decode_route(&route_raw).map_err(err)?;prior(rev,applied)?;
   if actual!=*route{return Ok(Err(ReadFailure::PermissionDenied))}
   let raw=need(view,Family::State,&state_model::clock_key(g,&route.scope_id).map_err(err)?)?;let(rev,scope_clock)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,applied)?;
@@ -149,7 +149,7 @@ pub(super) async fn read_current_receipt_authority(raft:&ActualRaft,local:GroupP
    },
    BackupAuthorityClaim::Read(_)=>return Ok(Err(ReadFailure::PermissionDenied)),
   }
-  Ok(Ok(AuthorizedBackupOperation{observation:BackupAuthorityObservation{applied,expires_at:expires,provider,provider_logical_id,provider_process_incarnation,preview_claim_id},admission,captured_preflight:None}))
+  Ok(Ok(AuthorizedBackupOperation{observation:BackupAuthorityObservation{publication:super::ReadPublication::new(deadline,now,expires),applied,expires_at:expires,provider,provider_logical_id,provider_process_incarnation,preview_claim_id},admission,captured_preflight:None}))
  }).await?;
  Ok(cut.value)
 }
@@ -165,7 +165,7 @@ fn index_budget(limits:ArchiveLimits)->io::Result<PathReadLimits>{
  let page=limits.max_object_bytes.min(MAX_PAGE_BYTES as u64);
  Ok(PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1).checked_mul(page).ok_or_else(||err("receipt index witness byte bound"))?})
 }
-struct ReceiptIndexCut{selected:ReceiptScopeCut,applied:PersistedLogId,budget:PathReadLimits}
+struct ReceiptIndexCut{publication:super::ReadPublication,selected:ReceiptScopeCut,applied:PersistedLogId,budget:PathReadLimits}
 #[allow(clippy::too_many_arguments)]
 async fn index_path_cut(raft:&ActualRaft,claim:ReceiptIndexPathClaim,provider:[u8;32],caller:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptIndexCut,ReadFailure>{
  if claim.root_route.scope_id!=ROOT_DIRECTORY_SCOPE||claim.operation.is_empty()||claim.operation.len()>128||claim.sequence==0||claim.witness_length<34||claim.witness_sha256==[0;32]||claim.root_commitment==[0;32]||claim.expected_applied.index==0||claim.offset!=0||claim.length==0||u64::try_from(claim.original.size_bytes).ok()!=Some(claim.length)||deadline.absolute_deadline()>claim.absolute_deadline{return Err(ReadFailure::PermissionDenied)}
@@ -177,10 +177,10 @@ async fn index_path_cut(raft:&ActualRaft,claim:ReceiptIndexPathClaim,provider:[u
     active.route!=claim.scope_route||!matches!(&active.receipt.phase,SlotPhase::Verified(..))||context.root.count==0||claim.required_through!=horizon||claim.required_through<claim.absolute_deadline||claim.original.validate(context.limits.max_object_bytes).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
   let budget=index_budget(context.limits)?;
   if claim.witness_length>OriginalReadWitness::maximum_stream_bytes(budget).map_err(err)?{return Ok(Err(ReadFailure::PermissionDenied))}
-  Ok(Ok(ReceiptIndexCut{selected:context,applied,budget}))
+  Ok(Ok(ReceiptIndexCut{publication:super::ReadPublication::new(deadline,now,context.expires),selected:context,applied,budget}))
  }).await?;Ok(cut.value)
 }
-fn index_observation(c:ReceiptIndexCut)->BackupAuthorityObservation{BackupAuthorityObservation{applied:c.applied,expires_at:c.selected.expires,provider:c.selected.provider,provider_logical_id:c.selected.provider_logical_id,provider_process_incarnation:c.selected.provider_process_incarnation,preview_claim_id:None}}
+fn index_observation(c:ReceiptIndexCut)->BackupAuthorityObservation{BackupAuthorityObservation{publication:c.publication,applied:c.applied,expires_at:c.selected.expires,provider:c.selected.provider,provider_logical_id:c.selected.provider_logical_id,provider_process_incarnation:c.selected.provider_process_incarnation,preview_claim_id:None}}
 pub(crate) async fn receipt_index_witness_preflight(raft:&ActualRaft,claim:ReceiptIndexPathClaim,provider:[u8;32],caller:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CapturedWitnessPreflight,ReadFailure>{
  let c=index_path_cut(raft,claim,provider,caller,snapshot,deadline,clock).await?;
  Ok(CapturedWitnessPreflight{maximum_bytes:OriginalReadWitness::maximum_stream_bytes(c.budget).map_err(|_|ReadFailure::Unavailable)?,expires_at:c.selected.expires,selected_provider:c.selected.provider})
@@ -189,6 +189,7 @@ pub(crate) async fn receipt_index_witness_preflight(raft:&ActualRaft,claim:Recei
 pub(crate) async fn receipt_index_witness(raft:&ActualRaft,claim:ReceiptIndexPathClaim,source:Arc<dyn WitnessProofSource>,provider:[u8;32],caller:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
  if source.len()!=claim.witness_length||source.sha256()!=claim.witness_sha256{return Err(ReadFailure::PermissionDenied)}
  let before=index_path_cut(raft,claim.clone(),provider,caller,snapshot,deadline,clock.clone()).await?;
+ let deadline = before.publication.continuation(clock.as_ref())?;
  let selected=before.selected.clone();let operation=claim.operation.clone();let object=claim.original.clone();let usage=OriginalReadUse::Range{offset:claim.offset,length:claim.length};let budget=before.budget;
  // Same bounded sealed spool owned by the admitted transport. No external
  // I/O or provider permission while an incomplete path is being validated.

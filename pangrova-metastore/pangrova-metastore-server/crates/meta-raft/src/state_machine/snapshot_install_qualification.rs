@@ -11,7 +11,7 @@ impl ProviderIoBudget for DenySnapshotAuthority {
  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{provider_fixture_permits()}
 }
 impl ReceiptAdmissionAuthority for DenySnapshotAuthority {
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::OperationClock>)->std::io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
 }
 impl SnapshotInstallAuthority for DenySnapshotAuthority {
  fn open_snapshot_install(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(io::Error::other("fixture has no original snapshot install grant"))}

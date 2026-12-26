@@ -67,6 +67,21 @@ impl ReadPublication {
         self.checked_at(clock).map(|_| ())
     }
 
+    /// Bound the next proof or proposal by the same selected authority.
+    /// Preserve both original upper bounds and fence every subsequent sample
+    /// at this observation. A new authorization cannot renew the first one.
+    pub(crate) fn continuation(
+        self,
+        clock: &dyn TrustedReadClock,
+    ) -> Result<ReadDeadline, ReadFailure> {
+        let latest = self.checked_at(clock)?;
+        let bounded = self.narrow(latest, self.expires_at)?;
+        Ok(ReadDeadline {
+            start_wall: latest,
+            ..bounded
+        })
+    }
+
     /// The original intent, caller and validated authority must all still
     /// cover a proposal when it leaves the queue. Narrow only the local
     /// wait and submission bound, never the replicated intent or status read.
@@ -74,8 +89,16 @@ impl ReadPublication {
         self,
         original: InstantValue,
     ) -> Result<ReadDeadline, ReadFailure> {
+        self.narrow(self.reauthorized_at, self.expires_at.min(original))
+    }
+
+    fn narrow(
+        self,
+        observed: InstantValue,
+        upper: InstantValue,
+    ) -> Result<ReadDeadline, ReadFailure> {
         self.deadline
-            .shorten_recovery_to(self.reauthorized_at, self.expires_at.min(original))
+            .shorten_recovery_to(observed, upper)
             .map_err(|failure| match failure {
                 DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
                 DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,
@@ -139,5 +162,41 @@ mod tests {
             check_publication(deadline, &Clock(expiry), checked, expiry),
             Err(ReadFailure::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn provider_continuation_preserves_the_first_expiry_and_latest_sample() {
+        let at = |epoch_second| InstantValue {
+            epoch_second,
+            nano: 0,
+        };
+        let d = ReadDeadline::start(at(10), at(15)).unwrap();
+        let initial = ReadPublication::new(d, at(11), at(14));
+        assert!(matches!(
+            initial.continuation(&Clock(at(10))),
+            Err(ReadFailure::Unavailable)
+        ));
+        assert!(matches!(
+            initial.continuation(&Clock(at(14))),
+            Err(ReadFailure::PermissionDenied)
+        ));
+        let next = initial.continuation(&Clock(at(12))).unwrap();
+        assert!(next.monotonic_end() <= d.monotonic_end());
+        assert_eq!(next.absolute_deadline(), at(14));
+        assert_eq!(
+            next.check(at(11), None),
+            Err(DeadlineFailure::ClockRegressed)
+        );
+        let renewed = ReadPublication::new(next, at(13), at(20));
+        assert_eq!(renewed.check(&Clock(at(13))), Ok(()));
+        assert_eq!(
+            renewed.check(&Clock(at(14))),
+            Err(ReadFailure::DeadlineExceeded)
+        );
+        let shorter = ReadPublication::new(d, at(11), at(20))
+            .continuation(&Clock(at(12)))
+            .unwrap();
+        assert_eq!(shorter.absolute_deadline(), at(15));
+        assert!(shorter.monotonic_end() <= d.monotonic_end());
     }
 }

@@ -101,7 +101,7 @@ impl RunningGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state_machine::ReceiptAdmissionObservationClock;
+    use crate::state_machine::OperationClock;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     fn at(epoch_second: i64) -> InstantValue {
@@ -119,7 +119,7 @@ mod tests {
     fn cold_task_window_publication_keeps_accumulated_samples_and_the_shorter_deadline() {
         let source = Arc::new(Clock(AtomicI64::new(10)));
         let deadline = ReadDeadline::start(at(10), at(15)).unwrap();
-        let clock = ReceiptAdmissionObservationClock::new(source.clone(), deadline, at(10)).unwrap();
+        let clock = OperationClock::new(source.clone(), deadline, at(10)).unwrap();
         source.0.store(11, Ordering::SeqCst);
         let latest = clock.now().unwrap();
         let expiry = at(13);

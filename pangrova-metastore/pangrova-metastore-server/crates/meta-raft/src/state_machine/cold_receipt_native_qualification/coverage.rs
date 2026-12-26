@@ -116,7 +116,7 @@ pub(super) async fn qualify(
     };
     let certificate = provider.certificate_sha256;
     let caller = owner.credential_sha256;
-    let preview = group
+    let (preview, preview_proof) = group
         .read_coverage_extension_authority(
             Claim::Preview(start.clone()),
             certificate,
@@ -126,6 +126,7 @@ pub(super) async fn qualify(
         )
         .await
         .unwrap();
+    preview_proof.check(clock.as_ref()).unwrap();
     assert_eq!(&preview.provider, provider);
     let claim = preview.preview_claim_id.unwrap();
     assert_eq!(claim, selected.extension_claim(kind, provider).unwrap());
@@ -171,7 +172,8 @@ pub(super) async fn qualify(
             clock.clone(),
         )
     };
-    let observed = read(request.clone(), caller).await.unwrap();
+    let (observed, proof) = read(request.clone(), caller).await.unwrap();
+    proof.check(clock.as_ref()).unwrap();
     assert_eq!(&observed.provider, provider);
     assert_eq!(observed.provider_logical_id, admitted.provider_logical_id);
     assert_eq!(
@@ -200,6 +202,8 @@ pub(super) async fn qualify(
         read(changed, caller).await.unwrap_err(),
         ReadFailure::PermissionDenied
     );
-    assert_eq!(read(request, caller).await.unwrap(), observed);
+    let (again, repeated_proof) = read(request, caller).await.unwrap();
+    repeated_proof.check(clock.as_ref()).unwrap();
+    assert_eq!(again, observed);
     assert_eq!(safety(), preserved);
 }
