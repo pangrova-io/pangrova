@@ -1,8 +1,9 @@
 //! Remote-only target placements and explicit signed target bootstrap.
 //! Readiness requires a fresh qualified root cut and local durable evidence.
 use super::{
-    absolute_after, end_after, fail, remaining, startup_error, trust, HostAuthority, HostMonitor,
-    RunningHost, Tls,
+    absolute_after, end_after, fail,
+    placement::{expected_membership, require_placement},
+    remaining, startup_error, trust, HostMonitor, RunningHost, Tls,
 };
 use crate::{
     bootstrap_input::PendingTargetBootstrapInput,
@@ -10,10 +11,8 @@ use crate::{
     remote_root_authority::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
 };
 use meta_protocol::{
-    command_model::TypedResponse,
-    root_directory_model::GroupDescriptor,
-    state_model::GroupPlacementIdentity,
-    storage_model::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
+    command_model::TypedResponse, state_model::GroupPlacementIdentity,
+    storage_model::PersistedLogId,
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, PreparedGroup, RunningGroup},
@@ -122,19 +121,6 @@ fn remote_recovery(
         recovery_timeout: timeout,
     }
 }
-fn remote_membership(descriptor: &GroupDescriptor) -> PersistedStoredMembership {
-    PersistedStoredMembership {
-        log_id: Some(descriptor.membership_log_id),
-        membership: PersistedMembership {
-            configs: descriptor.voter_configs.clone(),
-            nodes: descriptor
-                .replica_nodes
-                .iter()
-                .map(|n| (n.placement.node_id, n.peer_endpoint.clone()))
-                .collect(),
-        },
-    }
-}
 
 pub struct RemoteRunningHost {
     pub(super) host: RunningHost,
@@ -204,15 +190,19 @@ pub async fn start_remote_host(
                 storage,
                 raft,
             } = spec;
-            let grant = timeout_at(end, active.authorize_local(&placement, tls.leaf))
-                .await
-                .map_err(|_| fail("remote placement authorization deadline"))??;
-            if grant.placement != placement
-                || grant.peer_leaf_sha256 != tls.leaf
-                || grant.process_incarnation != actual_process_incarnation
-            {
-                return Err(fail("current remote placement enrollment differs"));
-            }
+            let grant = timeout_at(
+                end,
+                require_placement(
+                    active.as_ref(),
+                    &placement,
+                    tls.leaf,
+                    actual_process_incarnation,
+                    None,
+                    "current remote placement enrollment differs",
+                ),
+            )
+            .await
+            .map_err(|_| fail("remote placement authorization deadline"))??;
             let network = tls.peer_network(
                 &placement,
                 active.clone(),
@@ -244,16 +234,19 @@ pub async fn start_remote_host(
             )
             .await
             .map_err(|_| fail("remote existing group recovery deadline"))??;
-            let fresh = timeout_at(end, active.authorize_local(&placement, tls.leaf))
-                .await
-                .map_err(|_| fail("remote placement reauthorization deadline"))??;
-            if !grant.same_enrollment(&fresh)
-                || fresh.placement != placement
-                || fresh.peer_leaf_sha256 != tls.leaf
-                || fresh.process_incarnation != actual_process_incarnation
-            {
-                return Err(fail("remote group enrollment changed during durable open"));
-            }
+            let fresh = timeout_at(
+                end,
+                require_placement(
+                    active.as_ref(),
+                    &placement,
+                    tls.leaf,
+                    actual_process_incarnation,
+                    Some(&grant),
+                    "remote group enrollment changed during durable open",
+                ),
+            )
+            .await
+            .map_err(|_| fail("remote placement reauthorization deadline"))??;
             let node = prepared
                 .authorize_existing_target(
                     &fresh.descriptor,
@@ -303,14 +296,17 @@ pub async fn start_remote_host(
             .await?;
         for node in running.groups.values() {
             node.wait_for_recovery(remaining(end)?).await?;
-            let now = active.authorize_local(node.placement(), tls.leaf).await?;
-            if now.placement != *node.placement()
-                || now.peer_leaf_sha256 != tls.leaf
-                || now.process_incarnation != actual_process_incarnation
-            {
-                return Err(fail("remote group enrollment changed during recovery"));
-            }
-            node.require_current_membership(&now.membership).await?;
+            let now = require_placement(
+                active.as_ref(),
+                node.placement(),
+                tls.leaf,
+                actual_process_incarnation,
+                None,
+                "remote group enrollment changed during recovery",
+            )
+            .await?;
+            node.require_current_membership(&expected_membership(&now.descriptor))
+                .await?;
             node.require_qualified_target(&now.qualified).await?;
         }
         if !running.peer_running() {
@@ -446,7 +442,7 @@ impl PendingTargetHost {
                         .group()
                         .ok_or_else(|| fail("exact local target owner absent"))?;
                     group
-                        .require_current_membership(&remote_membership(&placement.descriptor))
+                        .require_current_membership(&expected_membership(&placement.descriptor))
                         .await?;
                     group.require_qualified_target(&placement.qualified).await?;
                     return Ok(placement);

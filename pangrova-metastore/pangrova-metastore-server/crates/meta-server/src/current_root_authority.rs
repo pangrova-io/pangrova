@@ -3,8 +3,9 @@
 //! roster or cached route fallback. Root election uses local committed state;
 //! nonroot placement always obtains a fresh root quorum ReadIndex.
 pub(crate) mod transition;
-use crate::runtime::{HostAuthority,LocalPlacementGrant};
-use meta_protocol::{command_model::InstantValue,root_directory_model::{GroupDescriptor,ReplicaNode},state_model::GroupPlacementIdentity,storage_model::PersistedStoredMembership};
+use crate::runtime::placement::LocalPlacementAuthorizer;
+use meta_service::peer::directory::VerifiedActivePlacement;
+use meta_protocol::{command_model::InstantValue,root_directory_model::{GroupDescriptor,ReplicaNode},state_model::GroupPlacementIdentity,group_provision_model::GroupProvisionWitness};
 use meta_raft::{node::RunningGroup,peer::{VerifiedPeer,PeerRole},state_machine::{TrustedReadClock,read_deadline::ReadDeadline}};
 use meta_service::peer::authority::{
     descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
@@ -48,20 +49,49 @@ impl PeerEndpointResolver for CurrentRootAuthority{
   async move{let d=self.descriptor(&local.group_id,&local.cluster_incarnation).await?;Self::exact_node(&d,local)?;descriptor_endpoint(&d,local,target)}
  }
 }
-impl HostAuthority for CurrentRootAuthority{
- fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a{
-  async move{
-   let root=self.root()?;
-   let local=root.local_root_peer_descriptor().await?;
-   let own=Self::exact_node(&local,root.placement())?;
-   if own.peer_certificate_sha256!=actual_peer_leaf_sha256{return Err(denied())}
-   let cut=root.current_colocated_placement(placement.clone(),own.process_incarnation.clone(),actual_peer_leaf_sha256,self.deadline()?,self.clock.clone()).await.map_err(|_|unavailable())?;
-   let (_,d)=GroupDescriptor::decode(&cut.group_descriptor).map_err(|_|denied())?;
-   let meta_protocol::group_provision_model::GroupProvisionWitness::Qualified(qualified)=meta_protocol::group_provision_model::GroupProvisionWitness::decode(cut.qualified_witness.as_deref().ok_or_else(denied)?).map_err(|_|denied())? else{return Err(denied())};
-   qualified.require_descriptor(&d,cut.applied).map_err(|_|denied())?;
-   let n=Self::exact_node(&d,placement)?;if n.peer_certificate_sha256!=actual_peer_leaf_sha256||n.process_incarnation!=own.process_incarnation{return Err(denied())}
-   let membership=PersistedStoredMembership{log_id:Some(d.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:d.voter_configs.clone(),nodes:d.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
-   Ok(LocalPlacementGrant{placement:placement.clone(),process_incarnation:n.process_incarnation.clone(),membership,peer_leaf_sha256:actual_peer_leaf_sha256,descriptor:d,qualified,root_applied:cut.applied})
-  }
- }
+impl LocalPlacementAuthorizer for CurrentRootAuthority {
+    async fn authorize_local(
+        &self,
+        placement: &GroupPlacementIdentity,
+        actual_peer_leaf_sha256: [u8; 32],
+    ) -> io::Result<VerifiedActivePlacement> {
+        let root = self.root()?;
+        let local = root.local_root_peer_descriptor().await?;
+        let own = Self::exact_node(&local, root.placement())?;
+        if own.peer_certificate_sha256 != actual_peer_leaf_sha256 {
+            return Err(denied());
+        }
+        let cut = root
+            .current_colocated_placement(
+                placement.clone(),
+                own.process_incarnation.clone(),
+                actual_peer_leaf_sha256,
+                self.deadline()?,
+                self.clock.clone(),
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        let (_, descriptor) =
+            GroupDescriptor::decode(&cut.group_descriptor).map_err(|_| denied())?;
+        let GroupProvisionWitness::Qualified(qualified) =
+            GroupProvisionWitness::decode(cut.qualified_witness.as_deref().ok_or_else(denied)?)
+                .map_err(|_| denied())?
+        else {
+            return Err(denied());
+        };
+        qualified
+            .require_descriptor(&descriptor, cut.applied)
+            .map_err(|_| denied())?;
+        let node = Self::exact_node(&descriptor, placement)?;
+        if node.peer_certificate_sha256 != actual_peer_leaf_sha256
+            || node.process_incarnation != own.process_incarnation
+        {
+            return Err(denied());
+        }
+        Ok(VerifiedActivePlacement {
+            descriptor,
+            qualified,
+            root_applied: cut.applied,
+        })
+    }
 }

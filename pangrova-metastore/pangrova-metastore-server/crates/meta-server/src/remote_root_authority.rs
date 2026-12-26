@@ -2,13 +2,13 @@
 //! current root quorum observation over the authenticated peer role; no
 //! cached directory or locally minted membership/placement grant.
 use std::{future::Future,io,sync::Arc};
-use meta_protocol::{state_model::GroupPlacementIdentity,root_directory_model::{GroupDescriptor,ReplicaNode},storage_model::{PersistedMembership,PersistedStoredMembership}};
+use meta_protocol::{state_model::GroupPlacementIdentity,root_directory_model::{GroupDescriptor,ReplicaNode}};
 use meta_raft::peer::{VerifiedPeer,PeerRole};
 use meta_service::peer::{
     authority::{descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver},
-    directory::RemoteDirectoryClient,
+    directory::{RemoteDirectoryClient, VerifiedActivePlacement},
 };
-use super::runtime::{HostAuthority,LocalPlacementGrant};
+use crate::runtime::placement::LocalPlacementAuthorizer;
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current original remote placement denied")}
 pub struct RemoteRootAuthority{client:Arc<RemoteDirectoryClient>,local:Vec<GroupPlacementIdentity>}
 impl RemoteRootAuthority{
@@ -17,10 +17,10 @@ impl RemoteRootAuthority{
   for(i,p)in local.iter().enumerate(){p.encode().map_err(|_|denied())?;if local[..i].iter().any(|x|x.group_id==p.group_id){return Err(denied())}}
   Ok(Self{client,local})
  }
- pub async fn current_qualified(&self,local:&GroupPlacementIdentity)->io::Result<meta_service::peer::directory::VerifiedActivePlacement>{
+ pub async fn current_qualified(&self,local:&GroupPlacementIdentity)->io::Result<VerifiedActivePlacement>{
   self.current_qualified_until(local,self.client.deadline()?).await
  }
- pub(crate) async fn current_qualified_until(&self,local:&GroupPlacementIdentity,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_service::peer::directory::VerifiedActivePlacement>{
+ pub(crate) async fn current_qualified_until(&self,local:&GroupPlacementIdentity,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<VerifiedActivePlacement>{
   if !self.local.contains(local){return Err(denied())}
   self.client.current(local,deadline).await
  }
@@ -45,16 +45,19 @@ impl CommittedPeerResolver for RemoteRootAuthority{
   }
  }
 }
-impl HostAuthority for RemoteRootAuthority{
- fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a{
-  async move{
-   if actual_peer_leaf_sha256!=self.client.certificate(){return Err(denied())}
-   let current=self.current_qualified(placement).await?;let d=current.descriptor;let n=self.self_node(&d,placement)?;
-   let membership=PersistedStoredMembership{log_id:Some(d.membership_log_id),membership:PersistedMembership{configs:d.voter_configs.clone(),
-    nodes:d.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
-   Ok(LocalPlacementGrant{placement:placement.clone(),process_incarnation:n.process_incarnation.clone(),membership,peer_leaf_sha256:n.peer_certificate_sha256,descriptor:d,qualified:current.qualified,root_applied:current.root_applied})
-  }
- }
+impl LocalPlacementAuthorizer for RemoteRootAuthority {
+    async fn authorize_local(
+        &self,
+        placement: &GroupPlacementIdentity,
+        actual_peer_leaf_sha256: [u8; 32],
+    ) -> io::Result<VerifiedActivePlacement> {
+        if actual_peer_leaf_sha256 != self.client.certificate() {
+            return Err(denied());
+        }
+        let current = self.current_qualified(placement).await?;
+        self.self_node(&current.descriptor, placement)?;
+        Ok(current)
+    }
 }
 
 /// Explicit pending target transport owner. The same RemoteDirectoryClient

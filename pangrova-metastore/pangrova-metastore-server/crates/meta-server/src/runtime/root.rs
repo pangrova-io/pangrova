@@ -1,6 +1,8 @@
 //! Root genesis, committed restart and activation of verified target groups.
 use super::{
-    end_after, fail, remaining, startup_error, trust, HostAuthority, HostMonitor, RunningHost,
+    end_after, fail,
+    placement::{expected_membership, require_placement},
+    remaining, startup_error, trust, HostMonitor, RunningHost,
 };
 use crate::{
     config::ValidatedHost,
@@ -639,13 +641,15 @@ pub async fn start_existing_root(
         // root quorum authorize other colocated placements. Same global
         // host permit/liveness and listener registration, no second server.
         for spec in validated.groups {
-            let grant = current.authorize_local(&spec.placement, tls.leaf).await?;
-            if grant.placement != spec.placement
-                || grant.peer_leaf_sha256 != tls.leaf
-                || grant.process_incarnation != actual_process_incarnation
-            {
-                return Err(fail("current colocated group placement/process denied"));
-            }
+            let grant = require_placement(
+                current.as_ref(),
+                &spec.placement,
+                tls.leaf,
+                actual_process_incarnation,
+                None,
+                "current colocated group placement/process denied",
+            )
+            .await?;
             let network = tls.peer_network(
                 &spec.placement,
                 current.clone(),
@@ -664,12 +668,15 @@ pub async fn start_existing_root(
                 assembly.context(spec.placement.clone()),
             )
             .await?;
-            let fresh = current.authorize_local(&spec.placement, tls.leaf).await?;
-            if !grant.same_enrollment(&fresh) {
-                return Err(fail(
-                    "colocated group enrollment changed during durable open",
-                ));
-            }
+            let fresh = require_placement(
+                current.as_ref(),
+                &spec.placement,
+                tls.leaf,
+                actual_process_incarnation,
+                Some(&grant),
+                "colocated group enrollment changed during durable open",
+            )
+            .await?;
             let node = prepared
                 .authorize_existing_target(
                     &fresh.descriptor,
@@ -686,15 +693,17 @@ pub async fn start_existing_root(
                 .insert(node.placement().group_id.clone(), node.clone());
             registration.register(node.clone())?;
             node.wait_for_recovery(remaining(end)?).await?;
-            let now = current.authorize_local(node.placement(), tls.leaf).await?;
-            if !fresh.same_enrollment(&now)
-                || now.placement != *node.placement()
-                || now.peer_leaf_sha256 != tls.leaf
-                || now.process_incarnation != actual_process_incarnation
-            {
-                return Err(fail("colocated group enrollment changed during recovery"));
-            }
-            node.require_current_membership(&now.membership).await?;
+            let now = require_placement(
+                current.as_ref(),
+                node.placement(),
+                tls.leaf,
+                actual_process_incarnation,
+                Some(&fresh),
+                "colocated group enrollment changed during recovery",
+            )
+            .await?;
+            node.require_current_membership(&expected_membership(&now.descriptor))
+                .await?;
         }
         // Existing roots authorize and reopen colocated groups only after
         // their peer listener starts. Observe the completed local roster.

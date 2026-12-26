@@ -326,6 +326,16 @@ of five seconds and the per-seed timeout. Replacing the client when
 credentials, trust roots, process identity or configured seeds change
 also discards its TLS sessions.
 
+When reopening an existing non-root group, the host checks local placement
+before opening storage, after opening it and after recovery. Each observation
+uses the process incarnation, certificate and physical storage generation.
+A colocated host reads its own root quorum. A remote host consults the
+authenticated root directory. The two observations around the durable open
+must agree on the complete descriptor and qualification witness, and the
+applied root position cannot regress. The host also checks the recovered
+membership against the current directory. Resolving a peer endpoint or
+accepting an inbound Raft connection cannot authorize a local open.
+
 During explicit target bootstrap, inbound and outbound Raft traffic use
 only the current, independently verified pending witness. A separate root
 query observes activation. After the host verifies the qualified placement,

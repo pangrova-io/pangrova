@@ -2,6 +2,7 @@
 //! Only the explicit root and target bootstrap paths may create physical groups.
 mod activation;
 mod monitor;
+pub(crate) mod placement;
 mod remote;
 mod root;
 mod user;
@@ -17,10 +18,7 @@ use crate::config::PeerTlsMaterial;
 use activation::GroupActivationConfig;
 #[cfg(test)]
 use meta_protocol::storage_model::PersistedLogId;
-use meta_protocol::{
-    command_model::InstantValue, state_model::GroupPlacementIdentity,
-    storage_model::PersistedStoredMembership,
-};
+use meta_protocol::{command_model::InstantValue, state_model::GroupPlacementIdentity};
 use meta_raft::{
     node::{PeerTransportLimits, RunningGroup},
     peer::PeerFrameGuard,
@@ -101,36 +99,6 @@ async fn confirm_listener(
     Ok(())
 }
 
-/// Internal verified result only from the actual trusted startup authority.
-/// A local JSON config cannot mint this grant or bypass current assignment.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LocalPlacementGrant {
-    pub placement: GroupPlacementIdentity,
-    pub process_incarnation: Vec<u8>,
-    pub membership: PersistedStoredMembership,
-    pub peer_leaf_sha256: [u8; 32],
-    pub descriptor: meta_protocol::root_directory_model::GroupDescriptor,
-    pub qualified: meta_protocol::group_provision_model::QualifiedGroupProvision,
-    pub root_applied: meta_protocol::storage_model::PersistedLogId,
-}
-impl LocalPlacementGrant {
-    fn same_enrollment(&self, newer: &Self) -> bool {
-        self.placement == newer.placement
-            && self.process_incarnation == newer.process_incarnation
-            && self.membership == newer.membership
-            && self.peer_leaf_sha256 == newer.peer_leaf_sha256
-            && self.descriptor == newer.descriptor
-            && self.qualified == newer.qualified
-            && self.root_applied.at_or_before(newer.root_applied)
-    }
-}
-pub trait HostAuthority: CommittedPeerResolver + PeerEndpointResolver {
-    fn authorize_local<'a>(
-        &'a self,
-        placement: &'a GroupPlacementIdentity,
-        actual_peer_leaf_sha256: [u8; 32],
-    ) -> impl Future<Output = io::Result<LocalPlacementGrant>> + Send + 'a;
-}
 pub(crate) struct Tls {
     pub(crate) roots: Arc<RootCertStore>,
     pub(crate) ca: Certificate,
