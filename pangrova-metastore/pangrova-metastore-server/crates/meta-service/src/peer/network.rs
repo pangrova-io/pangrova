@@ -3,14 +3,16 @@
 //! stable endpoint and certificate; every call rechecks exact route identity.
 //! No arbitrary endpoint from a caller, no default network/permission fallback.
 
+mod channel;
 mod recovery;
 mod snapshot;
 use super::{
     authority::{PeerEndpoint, PeerEndpointResolver},
     codec::{encode_id, encode_vote, id, optional_id, reverse_route, vote, wire_route},
-    remaining, required, unavailable, Client,
+    remaining, required, unavailable,
 };
-use crate::transport::tls::PinnedPeerVerifier;
+use crate::transport::tls::ClientIdentity;
+use channel::{Client, Transport};
 use meta_protocol::{
     receipt::archive::{backup_proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
     root_directory_model::ReplicaNode,
@@ -42,10 +44,7 @@ use openraft::{
 use rustls::{crypto::CryptoProvider, RootCertStore};
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
-use tonic::{
-    transport::{ClientTlsConfig, Endpoint, Identity},
-    Request,
-};
+use tonic::Request;
 
 /// Narrow object-safe host port for the SAME already-constructed actual
 /// peer factory. Root bootstrap and committed restart use their existing
@@ -84,7 +83,7 @@ struct Settings<R> {
     resolver: R,
     roots: Arc<RootCertStore>,
     provider: Arc<CryptoProvider>,
-    identity: Identity,
+    identity: ClientIdentity,
     guard: PeerFrameGuard,
     limits: PeerTransportLimits,
     connect_timeout: Duration,
@@ -97,7 +96,7 @@ pub struct PeerConnection<R> {
     settings: Arc<Settings<R>>,
     target: u64,
     membership_address: String,
-    channel: Option<(PeerEndpoint, Client)>,
+    channel: Option<(PeerEndpoint, Transport)>,
 }
 fn deadline(ttl: Duration) -> io::Result<Instant> {
     Instant::now()
@@ -124,7 +123,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
         resolver: R,
         roots: Arc<RootCertStore>,
         provider: Arc<CryptoProvider>,
-        identity: Identity,
+        identity: ClientIdentity,
         guard: PeerFrameGuard,
         limits: PeerTransportLimits,
         connect_timeout: Duration,
@@ -165,7 +164,7 @@ impl<R: PeerEndpointResolver> RaftNetworkFactory<MetaConfig> for PeerNetworkFact
     }
 }
 impl<R: PeerEndpointResolver> PeerConnection<R> {
-    async fn client(&mut self) -> io::Result<(PeerEndpoint, Client)> {
+    async fn client(&mut self) -> io::Result<(PeerEndpoint, Transport)> {
         let e = match self
             .settings
             .resolver
@@ -192,53 +191,54 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
             self.channel = None;
             return Err(unavailable());
         }
-        if let Some((cached, client)) = &self.channel {
+        if let Some((cached, transport)) = &self.channel {
             if *cached == e {
-                return Ok((e, client.clone()));
+                if !transport.session.current() {
+                    self.channel = None;
+                    return Err(unavailable());
+                }
+                return Ok((e, transport.clone()));
             }
         }
         // Different current identity/cert/revision => discard the whole TLS
         // connection/config (including any old resumption state).
         self.channel = None;
-        let ep = Endpoint::from_shared(e.https_uri.clone()).map_err(|_| unavailable())?;
-        if ep.uri().scheme_str() != Some("https")
-            || ep.uri().host() != Some(e.dns_name.as_str())
-            || ep.uri().path() != "/"
-            || ep.uri().query().is_some()
-        {
-            return Err(unavailable());
-        }
-        let pin = PinnedPeerVerifier::new(
+        let transport = Transport::connect(
+            &e,
             self.settings.roots.clone(),
-            e.server_leaf_sha256,
             self.settings.provider.clone(),
-        )?;
-        let tls = ClientTlsConfig::new()
-            .domain_name(e.dns_name.clone())
-            .identity(self.settings.identity.clone());
-        let channel = ep
-            .connect_timeout(self.settings.connect_timeout)
-            .tls_config_with_verifier(tls, pin)
-            .map_err(|_| unavailable())?
-            .connect()
+            self.settings.identity.clone(),
+            self.settings.connect_timeout,
+            self.settings.limits.grpc_message_bytes,
+        )
+        .await?;
+        // Never publish a socket before the post-handshake route check.
+        self.confirm(&e, &transport).await?;
+        self.channel = Some((e.clone(), transport.clone()));
+        Ok((e, transport))
+    }
+    async fn confirm(&self, expected: &PeerEndpoint, transport: &Transport) -> io::Result<()> {
+        let actual = self
+            .settings
+            .resolver
+            .resolve_endpoint(&self.settings.local, self.target)
             .await
             .map_err(|_| unavailable())?;
-        let size = self.settings.limits.grpc_message_bytes;
-        let client = Client::new(channel)
-            .max_encoding_message_size(size)
-            .max_decoding_message_size(size);
-        // Enrollment may change during the TLS handshake.
-        self.require_current(&e).await?;
-        self.channel = Some((e.clone(), client.clone()));
-        Ok((e, client))
+        if actual != *expected || !transport.session.current() {
+            return Err(unavailable());
+        }
+        Ok(())
     }
     async fn require_current(&mut self, expected: &PeerEndpoint) -> io::Result<()> {
-        if matches!(self.settings.resolver.resolve_endpoint(&self.settings.local,self.target).await,Ok(ref actual) if actual==expected)
-        {
-            return Ok(());
+        // A cancelled confirmation drops this connection. No other session
+        // can be installed while this RPC holds the exclusive Raft handle.
+        let (endpoint, transport) = self.channel.take().ok_or_else(unavailable)?;
+        if endpoint != *expected {
+            return Err(unavailable());
         }
-        self.channel = None;
-        Err(unavailable())
+        self.confirm(expected, &transport).await?;
+        self.channel = Some((endpoint, transport));
+        Ok(())
     }
     async fn vote_rpc(
         &mut self,
@@ -246,7 +246,8 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
         end: Instant,
         pre: bool,
     ) -> Result<VoteResponse<MetaConfig>, RPCError<MetaConfig>> {
-        let (endpoint, mut client) = self.client().await.map_err(rpc_error)?;
+        let (endpoint, transport) = self.client().await.map_err(rpc_error)?;
+        let mut client = transport.client;
         if endpoint.remote_role != PeerRole::Voter {
             return Err(rpc_error("vote target is not an exact current voter"));
         }
@@ -282,7 +283,8 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
         rpc: AppendEntriesRequest<MetaConfig>,
         end: Instant,
     ) -> Result<AppendResult<MetaConfig>, RPCError<MetaConfig>> {
-        let (endpoint, mut client) = self.client().await.map_err(rpc_error)?;
+        let (endpoint, transport) = self.client().await.map_err(rpc_error)?;
+        let mut client = transport.client;
         let limits = self.settings.limits;
         if rpc.entries.len() > limits.max_append_entries {
             return Err(rpc_error("peer append count"));

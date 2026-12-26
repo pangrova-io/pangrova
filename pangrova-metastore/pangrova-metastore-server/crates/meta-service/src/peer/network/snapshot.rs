@@ -1,6 +1,34 @@
 //! Single-owner transfer with bounded blocking reads and cancellation.
 use super::*;
-use tokio_stream::wrappers::ReceiverStream;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::sync::mpsc::Receiver;
+use tokio_stream::Stream;
+
+// Validate at dequeue, after disk I/O and HTTP/2 backpressure. Closing the
+// receiver wakes the bounded producer. Expiry also retires the same session
+// used to validate the response, even if an early ACK races the last frame.
+pub(super) struct Frames {
+    pub(super) receiver: Receiver<wire::PeerSnapshotFrame>,
+    pub(super) session: channel::Session,
+    pub(super) end: Instant,
+}
+impl Stream for Frames {
+    type Item = wire::PeerSnapshotFrame;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let frame = self.receiver.poll_recv(cx);
+        if matches!(frame, Poll::Ready(Some(_)))
+            && (remaining(self.end).is_err() || !self.session.current())
+        {
+            self.receiver.close();
+            return Poll::Ready(None);
+        }
+        frame
+    }
+}
+
 // A canceled/timed-out RPC drops this guard, aborting the async producer.
 // An already submitted blocking chunk read may finish under its owned permit;
 // no further chunks can start, and no successful response is fabricated.
@@ -17,7 +45,8 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
         snapshot: SnapshotOf<MetaConfig, SnapshotData>,
         end: Instant,
     ) -> Result<SnapshotResponse<MetaConfig>, StreamingError<MetaConfig>> {
-        let (endpoint, mut client) = self.client().await.map_err(stream_error)?;
+        let (endpoint, transport) = self.client().await.map_err(stream_error)?;
+        let mut client = transport.client;
         let limits = self.settings.limits;
         let permit = self
             .settings
@@ -76,6 +105,9 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
                     .acquire_owned()
                     .await
                     .map_err(|_| unavailable())?;
+                if tx.is_closed() {
+                    return Err(unavailable());
+                }
                 let (returned, chunk) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let chunk = source.next_chunk()?;
@@ -98,14 +130,18 @@ impl<R: PeerEndpointResolver> PeerConnection<R> {
             }
         });
         let _abort = AbortProducer(producer.abort_handle());
-        let mut req = Request::new(ReceiverStream::new(rx));
+        let mut req = Request::new(Frames {
+            receiver: rx,
+            session: transport.session,
+            end,
+        });
         req.set_timeout(remaining(end).map_err(stream_error)?);
         let reply = client
             .install_snapshot(req)
             .await
             .map_err(stream_error)?
             .into_inner();
-        // ReceiverStream is dropped on completion/error; producer cannot
+        // The frame receiver is dropped on completion/error; producer cannot
         // continue reading indefinitely, and join preserves actual outcome.
         let sent = producer.await.map_err(stream_error)?;
         sent.map_err(stream_error)?;

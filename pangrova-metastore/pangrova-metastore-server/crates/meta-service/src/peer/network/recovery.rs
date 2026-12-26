@@ -19,7 +19,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
             membership_address: remote.peer_endpoint.clone(),
             channel: None,
         };
-        let (endpoint, client) = connection.client().await?;
+        let (endpoint, transport) = connection.client().await?;
         if endpoint.remote != remote.placement
             || endpoint.remote_role != PeerRole::Voter
             || endpoint.membership_log_id != membership
@@ -27,7 +27,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
         {
             return Err(unavailable());
         }
-        Ok((connection, endpoint, client))
+        Ok((connection, endpoint, transport.client))
     }
 
     /// Exact same trusted directory/connection verifier as Raft transport.

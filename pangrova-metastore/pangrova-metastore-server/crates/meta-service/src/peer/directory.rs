@@ -5,8 +5,7 @@ mod channel;
 #[cfg(test)]
 mod connection_tests;
 #[cfg(test)]
-#[path = "../../../testing/peer_transport.rs"]
-mod transport_fixture;
+use super::transport_fixture;
 use super::Client;
 use crate::{codec::wire_time, transport::tls::ClientIdentity};
 use channel::Seed;

@@ -5,6 +5,11 @@ mod codec;
 pub mod directory;
 pub mod network;
 pub mod service;
+#[cfg(test)]
+use directory::{RemoteDirectoryClient, RootDirectorySeed};
+#[cfg(test)]
+#[path = "../../testing/peer_transport.rs"]
+mod transport_fixture;
 
 use std::{io, time::Duration};
 use tokio::time::Instant;

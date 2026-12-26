@@ -19,6 +19,16 @@ pub(crate) fn certificate<T>(req:&Request<T>)->Result<[u8;32],Status>{
 }
 
 
+/// Opaque handshake identity. Holding a weak reference prevents address
+/// reuse while a caller still compares against the previous presentation.
+pub(crate) struct PeerGeneration(std::sync::Weak<PresentedChain>);
+
+impl PeerGeneration {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 #[derive(Debug)]
 struct PresentedChain {
     leaf: CertificateDer<'static>,
@@ -73,6 +83,16 @@ impl PinnedPeerVerifier{
         self.presented.as_ref().is_some_and(|state| {
             state.lock().map(|identity| identity.rejected).unwrap_or(true)
         })
+    }
+
+    /// Every successful handshake installs a fresh Arc, even for the same
+    /// leaf pin. A rejected chain or signature never yields a generation.
+    pub(crate) fn generation(&self) -> Option<PeerGeneration> {
+        let identity = self.presented.as_ref()?.lock().ok()?;
+        if identity.rejected {
+            return None;
+        }
+        Some(PeerGeneration(Arc::downgrade(identity.chain.as_ref()?)))
     }
 
     pub(crate) fn current_at(&self, now: UnixTime) -> bool {

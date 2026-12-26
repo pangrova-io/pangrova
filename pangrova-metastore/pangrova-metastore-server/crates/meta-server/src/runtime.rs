@@ -32,6 +32,7 @@ use meta_service::{
         service::PeerService,
     },
     root_backup_supervisor::RootBackupRunResult,
+    transport::tls::ClientIdentity,
 };
 use monitor::HostState;
 use rustls::{
@@ -123,7 +124,9 @@ impl Tls {
         let local = placement.clone();
         let roots = self.roots.clone();
         let identity = self.identity.clone();
+        let chain = self.chain.clone();
         move |guard, limits| {
+            let identity = ClientIdentity::new(identity, chain, roots.clone(), crypto.clone())?;
             let network = PeerNetworkFactory::new(
                 local, resolver, roots, crypto, identity, guard, limits, connect, permits,
             )?;

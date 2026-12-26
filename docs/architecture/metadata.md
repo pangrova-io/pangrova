@@ -40,6 +40,17 @@ names of immutable files remain with their existing owners. The gRPC
 decoder checks that a supplied SHA-256 value has exactly 32 bytes and
 preserves it verbatim.
 
+An outgoing Raft channel is bound to one resolved member and its pinned
+server certificate. Reuse requires the same committed endpoint. Each call
+checks both TLS chains at dispatch and again with the current route before
+accepting the reply. Snapshot headers and chunks also check the connection
+when leaving the bounded send queue. An expired certificate ends that
+transfer and retires only its own connection. Certificate verification is
+reused only for the same immutable client identity and roots, the exact
+server handshake and the same whole-second WebPKI timestamp. Every new
+certificate presentation requires verification, even for the same leaf.
+These checks issue no additional directory requests.
+
 For `GetWorker`, the Root directory selects the authenticated certificate's
 role and enrollment on the same committed view. A Worker can read only
 its own ID and cannot supply an expected fence or a minimum applied log

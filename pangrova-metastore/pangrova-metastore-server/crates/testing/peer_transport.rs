@@ -269,6 +269,22 @@ impl Host {
         timeout: Duration,
         alternate: Option<SocketAddr>,
     ) -> Self {
+        Self::start_with_transport(listener, timeout, alternate)
+            .await
+            .0
+    }
+
+    pub(super) async fn start_with_transport(
+        listener: TcpListener,
+        timeout: Duration,
+        alternate: Option<SocketAddr>,
+    ) -> (
+        Self,
+        RootDirectorySeed,
+        Arc<RootCertStore>,
+        Identity,
+        Arc<[CertificateDer<'static>]>,
+    ) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "directory-{}-{}",
@@ -313,13 +329,16 @@ impl Host {
             next.certificate_sha256 = [8; 32];
             seeds.push(next);
         }
+        let roots = Arc::new(roots);
+        let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let chain: Arc<[CertificateDer<'static>]> = chain.into();
         let client = RemoteDirectoryClient::new(
             seeds,
-            identity,
-            chain.into(),
+            identity.clone(),
+            chain.clone(),
             b"group-process".to_vec(),
-            Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            roots.clone(),
+            crypto,
             Arc::new(Clock),
             timeout,
             timeout,
@@ -342,7 +361,7 @@ impl Host {
         let (stop, shutdown) = oneshot::channel();
         let service = Directory {
             calls: calls.clone(),
-            seed,
+            seed: seed.clone(),
             requester,
         };
         let router = Server::builder()
@@ -352,12 +371,13 @@ impl Host {
         let join = tokio::spawn(router.serve_with_incoming_shutdown(incoming, async move {
             let _ = shutdown.await;
         }));
-        Self {
+        let host = Self {
             client: Arc::new(client),
             calls,
             stop,
             join,
-        }
+        };
+        (host, seed, roots, identity, chain)
     }
     pub(super) fn counts(&self) -> (usize, usize, usize) {
         (
