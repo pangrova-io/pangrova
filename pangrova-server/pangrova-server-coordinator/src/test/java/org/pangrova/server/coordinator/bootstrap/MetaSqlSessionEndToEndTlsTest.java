@@ -171,7 +171,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                     "SET 'schema' = 'analytics'", session, request, 600_000L, anchor);
             assertThat(accepted.newExecution()).isTrue();
             assertThat(accepted.acceptance().receipt().queryId()).isEqualTo(queryId);
-            assertThat(fixture.objects.puts.get()).isPositive();
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+            assertThat(fixture.objects.putBudget).isPositive().isLessThan(Duration.ofSeconds(3));
+            assertThat(fixture.objects.statBudget).isPositive().isLessThan(Duration.ofSeconds(3));
+            assertThat(fixture.objects.readBudget).isPositive().isLessThanOrEqualTo(fixture.objects.statBudget);
+            assertThat(fixture.state.journal(queryId).acknowledgedReads).isEqualTo(1);
             assertThat(fixture.state.journal(queryId).accepted).isTrue();
 
             var committed = fixture.store.set(session,
@@ -215,6 +219,78 @@ final class MetaSqlSessionEndToEndTlsTest {
                     new QueryAcceptanceRequest(PRINCIPAL, Sha256Digests.sha256Hex("absent-key"),
                             request.requestFingerprint(), null, true),
                     "SET 'schema' = 'analytics'")).isEmpty();
+        }
+    }
+
+    @Test
+    void failedReadbackRetainsExactAcknowledgmentAndReplayCannotUploadAgain() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "readback-key");
+            fixture.objects.failOpen = true;
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("fixture readback failed");
+            var journal = fixture.state.journal(queryId);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+            assertThat(journal.acknowledged.version()).isEqualTo("journal-v1");
+            assertThat(journal.accepted).isFalse();
+            assertThat(journal.acknowledgedReads).isEqualTo(1);
+            assertThat(fixture.objects.readBudget).isPositive();
+            fixture.objects.failOpen = false;
+            assertSqlSessionFailure(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor),
+                    SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+        }
+    }
+
+    @Test
+    void losingForegroundDuringPutStillAcknowledgesWithoutReadback() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            fixture.objects.loseForegroundOnPut = true;
+            assertAcceptedDenied(fixture, queryId, session, anchor, sql);
+            var journal = fixture.state.journal(queryId);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+            assertThat(journal.acknowledged.version()).isEqualTo("journal-v1");
+            assertThat(journal.accepted).isFalse();
+            assertThat(journal.acknowledgedReads).isZero();
+            assertThat(fixture.objects.statBudget).isNull();
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void acknowledgedSelectionMustMatchOriginalVersionAndRevisionBeforeIo() throws Exception {
+        try (var fixture = new Fixture()) {
+            for (boolean changeVersion : List.of(true, false)) {
+                fixture.state.changedVersion = changeVersion;
+                fixture.state.changedRevision = !changeVersion;
+                var opened = fixture.openSession();
+                var queryId = UUID.randomUUID().toString();
+                var anchor = fixture.registerAnchor(queryId);
+                String sql = "SET 'schema' = 'analytics'";
+                var session = fixture.session(queryId, opened, opened.properties(), sql);
+                var request = fixture.acceptanceRequest(session, "different-" + queryId);
+                assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("ACK does not match");
+                var journal = fixture.state.journal(queryId);
+                assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+                assertThat(journal.acknowledgedReads).isEqualTo(1);
+                assertThat(fixture.objects.statBudget).isNull();
+                assertThat(fixture.objects.readBudget).isNull();
+            }
+            assertThat(fixture.objects.puts.get()).isEqualTo(2);
         }
     }
 
@@ -471,7 +547,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
             store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
             provider = new CoordinatorMetaQueryJournalAcceptedAssignments(
-                    new CoordinatorMetaQueryJournalAcceptedAssignments.Authorities(process, () -> { },
+                    new CoordinatorMetaQueryJournalAcceptedAssignments.Authorities(process, objects::requireLive,
                             sourceRoute, issuer, coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
@@ -555,6 +631,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile boolean tenantActive = true;
         volatile boolean denyFreeze;
         volatile String policyScopeOverride;
+        volatile boolean changedVersion;
+        volatile boolean changedRevision;
         final Map<String, ExecutionAnchor> anchors = new ConcurrentHashMap<>();
         final Map<UUID, SessionRecord> sessions = new ConcurrentHashMap<>();
         final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
@@ -648,7 +726,9 @@ final class MetaSqlSessionEndToEndTlsTest {
         final DraftRecord draft;
         String phase = "RESERVED";
         String startSha;
-        byte[] startDeadline;
+        AnchorInstant startDeadline;
+        long acknowledgedRevision;
+        int acknowledgedReads;
         ObjectRefData acknowledged;
         boolean accepted;
         JournalState(DraftRecord draft) { this.draft = draft; }
@@ -1183,7 +1263,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var actor = new QueryJournalIntentCodec.ProviderActor(actorCert, actorRevision);
             journal.startSha = QueryJournalIntentCodec.startCommitment(selector, actor, target(journal.draft()),
                     false, deadline);
-            journal.startDeadline = new byte[0];
+            journal.startDeadline = request.getAbsoluteDeadline();
             journal.phase = "STARTED";
             return reply(request, queryId, eventId, 3, true);
         }
@@ -1211,7 +1291,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             }
             journal.acknowledged = ref;
             journal.phase = "ACKNOWLEDGED";
-            return reply(request, queryId, eventId, 4, false);
+            var response = reply(request, queryId, eventId, 4, false);
+            journal.acknowledgedRevision = response.getReceipt().getAppliedRevision();
+            return response;
         }
 
         private QueryJournalMutationResponse verify(QueryJournalMutationRequest request, byte[] body) {
@@ -1349,11 +1431,21 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setOriginalEventAcceptanceSha256(hexBytes(journal.draft().acceptanceSha()))
                         .setProviderPolicy(policy)
                         .setOriginalLiveValidThrough(at(liveThrough));
-                if (journal.phase.equals("STARTED") && journal.startSha != null) {
-                    observation.setOriginalStartSha256(hexBytes(journal.startSha));
+                if (journal.startSha != null) {
+                    observation.setOriginalStartSha256(hexBytes(journal.startSha))
+                            .setOriginalStartCertificateSha256(hexBytes(state.providerLeaf))
+                            .setOriginalStartEnrollmentRevision(state.providerEnrollmentRevision)
+                            .setOriginalStartDeadline(journal.startDeadline);
                 }
-                if (journal.acknowledged != null && !journal.phase.equals("STARTED")) {
-                    observation.setCanonicalAcknowledgedRef(bytes(encodeRef(journal.acknowledged)));
+                if (journal.acknowledged != null) {
+                    journal.acknowledgedReads++;
+                    var ref = journal.acknowledged;
+                    if (state.changedVersion) {
+                        ref = new ObjectRefData(ref.provider(), ref.scopeHex(), ref.objectKey(),
+                                "other-version", ref.size(), ref.contentSha());
+                    }
+                    observation.setPrimaryRevision(journal.acknowledgedRevision - (state.changedRevision ? 1 : 0))
+                            .setCanonicalAcknowledgedRef(bytes(encodeRef(ref)));
                 }
                 out.onNext(ReadQueryJournalTransferResponse.newBuilder().setObservation(observation).build());
             } catch (RuntimeException failure) {
@@ -1578,7 +1670,18 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong puts = new AtomicLong();
         final AtomicLong sequence = new AtomicLong();
         volatile boolean failPut;
+        volatile boolean failOpen;
+        volatile boolean loseForegroundOnPut;
+        Duration putBudget;
+        Duration statBudget;
+        Duration readBudget;
         private final ObjectStoreAccessor accessor;
+
+        void requireLive() {
+            if (loseForegroundOnPut && puts.get() > 0) {
+                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            }
+        }
 
         MemoryObjects() {
             accessor = (ObjectStoreAccessor) Proxy.newProxyInstance(
@@ -1599,6 +1702,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                             yield existing;
                         }
                         case "putReservedRevision" -> {
+                            putBudget = (Duration) args[5];
                             if (failPut) throw new IOException("fixture provider write failure");
                             ObjectLocation route = (ObjectLocation) args[0];
                             String path = (String) args[1];
@@ -1611,6 +1715,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                             yield revision;
                         }
                         case "statReservedRevision" -> {
+                            statBudget = args.length == 3 ? (Duration) args[2] : Duration.ZERO;
                             ObjectLocation route = (ObjectLocation) args[0];
                             ExactObjectRevision revision = (ExactObjectRevision) args[1];
                             String path = route.requireRevisionPath(StorageType.S3, revision);
@@ -1623,6 +1728,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                                     revision.versionId(), null, revision.versionId());
                         }
                         case "openRevisionRange" -> {
+                            readBudget = args.length == 5 ? (Duration) args[4] : Duration.ZERO;
+                            if (failOpen) throw new IOException("fixture readback failed");
                             ObjectLocation route = (ObjectLocation) args[0];
                             ExactObjectRevision revision = (ExactObjectRevision) args[1];
                             long offset = (Long) args[2];

@@ -4,11 +4,11 @@ import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.client.query.SqlSessionProperties;
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -18,6 +18,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedTransfer;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.Draft;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
@@ -35,6 +36,7 @@ import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferPhase;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
 import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
@@ -54,7 +56,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -78,7 +79,6 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             CoordinatorMetaQueryJournalAcceptedAssignments.class);
     private static final Duration DEFAULT_CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
-    private static final Duration MAX_EVENT_IO = Duration.ofSeconds(10);
     private static final String CONTENT_TYPE = "application/json";
 
     /** Exact selected channels/roles; never an inferred or fallback authority. */
@@ -160,8 +160,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         authorities.requireLive().run();
-        Instant now = Instant.now();
-        Instant deadline = now.plus(callTimeout).truncatedTo(ChronoUnit.MICROS);
+        Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         if (request.explicitKey()) {
             Optional<QueryAcceptanceAdmission> replay = replayAccepted(sql,
                     new SourceIssuerIntentCodec.Owner(owner.tenantId(), owner.principal()),
@@ -191,7 +190,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         authorities.requireLive().run();
-        Instant deadline = Instant.now().plus(callTimeout).truncatedTo(ChronoUnit.MICROS);
+        Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         return replayAccepted(sql,
                 new SourceIssuerIntentCodec.Owner(session.tenantId(), request.principal()),
                 request, deadline).map(QueryAcceptanceAdmission::acceptance);
@@ -221,6 +220,18 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
                     location.revisionScopeSha256(), location.profile().type(), queryId, eventId, content);
             Draft draft = fields.withTarget(target);
             Selector selector = draft.selector();
+            String prefix = location.baseKey() + "/";
+            String key = target.target().objectKey();
+            if (!key.startsWith(prefix)) {
+                throw new IllegalStateException("Meta query journal target is outside the configured root");
+            }
+            String path = key.substring(prefix.length());
+            ObjectStoreAccessor accessor = accessorProvider.accessor(location.profile());
+            var intent = ReservedObjectTransfer.preflight(accessor, location, path,
+                    content.length, target.contentSha256());
+            if (!intent.target().equals(target.target())) {
+                throw new IllegalStateException("Meta query journal target differs from configured route");
+            }
             var coordinator = authorities.coordinatorJournal();
             reserve(coordinator, draft, journalDeadline);
             var provider = authorities.providerJournal();
@@ -228,17 +239,43 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             SourceAuthorityActorClient.VerifiedCurrentActor actorProof =
                     provider.currentProviderActor(journalDeadline, providerWorkflow);
             ProviderActor providerActor = provider.requireProviderActor(actorProof, providerWorkflow);
-            var transfer = verifyTransfer(provider, selector, target, content, journalDeadline,
-                    providerWorkflow);
+            var transfer = readTransfer(provider, selector, draft, journalDeadline, providerWorkflow);
+            if (transfer.observation().getPhase() != QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_RESERVED) {
+                throw new IllegalStateException("Meta query journal transfer is not reserved");
+            }
             Instant startDeadline = startDeadline(transfer, journalDeadline, Instant.now());
             String startSha = start(provider, selector, actorProof, providerActor, transfer,
                     startDeadline, providerWorkflow);
-            ObjectRef original = upload(content, queryId, eventId, target, frozen, anchor);
-            acknowledgeAndVerify(provider, selector, providerActor, transfer, original, startSha,
-                    frozen, anchor);
+            authorities.requireLive().run();
+            provider.requireProviderActor(actorProof, providerWorkflow);
+            var revision = ReservedObjectTransfer.putOriginal(accessor, location, path, intent.target(),
+                    new ByteArrayInputStream(content), CONTENT_TYPE,
+                    Duration.ofNanos(transfer.remainingNanos(providerWorkflow)));
+            var original = new ObjectRef(revision, target.contentSha256());
+            long acknowledged = acknowledge(provider, selector, providerActor, target, original, startSha);
+
+            authorities.requireLive().run();
+            Instant verifyDeadline = boundedDeadline(frozen, anchor, callTimeout);
+            var verification = MetaCallDeadline.start(verifyDeadline, MAX_CALL_TIMEOUT);
+            var selected = readTransfer(provider, selector, draft, verifyDeadline, verification);
+            selected.requirePhysicalVerification(verification);
+            var observation = selected.observation();
+            if (observation.getPrimaryRevision() != acknowledged
+                    || !selected.acknowledged().orElseThrow().equals(original)
+                    || !observation.getOriginalStartSha256().equals(
+                            ByteString.copyFrom(HexFormat.of().parseHex(startSha)))
+                    || !observation.getProviderPolicy().equals(transfer.observation().getProviderPolicy())) {
+                throw new IllegalStateException("Meta query journal ACK does not match the original transfer");
+            }
+            Instant expiry = decode(observation.getObservationExpiresAt());
+            verification.limit(expiry);
+            verifyContent(accessor, selected, original, verification);
+            verify(provider, selector, providerActor, target, original, startSha, expiry, verification);
             commit(coordinator, selector, issued.ddlOwner(), frozen, anchor);
             return new QueryAcceptanceAdmission(true,
                     QueryAcceptance.pending(request, queryId, retentionMs));
+        } catch (IOException failure) {
+            throw new IllegalStateException("Meta query journal event provider I/O failed", failure);
         } catch (SqlSessionException failure) {
             LOG.warn("event=meta_query_journal_acceptance_denied queryId={} reason={}",
                     queryId, failure.reason());
@@ -331,9 +368,8 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         }
     }
 
-    private QueryJournalAuthorityClient.VerifiedTransfer verifyTransfer(QueryJournalAuthorityClient provider,
-            Selector selector, ObjectTarget target, byte[] content, Instant deadline,
-            MetaCallDeadline workflow) {
+    private VerifiedTransfer readTransfer(QueryJournalAuthorityClient provider, Selector selector,
+            Draft draft, Instant deadline, MetaCallDeadline workflow) {
         QueryJournalAuthorityClient.TransferRead read;
         try {
             read = provider.readTransfer(selector, false,
@@ -345,21 +381,19 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         if (read instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
             throw unavailable("transfer read", unavailable.reason());
         }
-        if (!(read instanceof QueryJournalAuthorityClient.VerifiedTransfer verified)) {
+        if (!(read instanceof VerifiedTransfer verified)) {
             throw new IllegalStateException("Meta query journal transfer read has no verified value");
         }
         verified.requireLive(workflow);
-        if (!verified.exactTarget().equals(target)) {
+        if (!verified.exactTarget().equals(draft.target())) {
             throw new IllegalStateException("Meta query journal transfer target differs from configured route");
         }
         var observation = verified.observation();
-        if (observation.getPhaseValue() != 1
-                || !observation.getOriginalDraftSha256().equals(
-                        ByteString.copyFrom(HexFormat.of().parseHex(selector.draftSha256())))
-                || !observation.hasProviderPolicy()) {
-            throw new IllegalStateException("Meta query journal transfer is not the original reserved phase");
+        if (!observation.getOriginalEventAcceptanceSha256().equals(
+                ByteString.copyFrom(HexFormat.of().parseHex(draft.acceptanceSha256())))) {
+            throw new IllegalStateException("Meta query journal transfer differs from original event");
         }
-        validatePolicy(observation.getProviderPolicy(), content.length);
+        validatePolicy(observation.getProviderPolicy(), draft.target().target().sizeBytes());
         if (!observation.hasOriginalLiveValidThrough()
                 || !decode(observation.getOriginalLiveValidThrough()).isAfter(Instant.now())) {
             throw new IllegalStateException("Meta query journal transfer live window expired");
@@ -367,7 +401,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         return verified;
     }
 
-    private void validatePolicy(QueryJournalProviderPolicyObservation policy, int contentLength) {
+    private void validatePolicy(QueryJournalProviderPolicyObservation policy, long contentLength) {
         RootScopeArchivePolicy.Provider provider = switch (location.profile().type()) {
             case S3 -> RootScopeArchivePolicy.Provider.S3;
             case OSS -> RootScopeArchivePolicy.Provider.OSS;
@@ -384,7 +418,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         }
     }
 
-    private static Instant startDeadline(QueryJournalAuthorityClient.VerifiedTransfer transfer,
+    private static Instant startDeadline(VerifiedTransfer transfer,
             Instant maximum, Instant now) {
         Instant liveThrough = decode(transfer.observation().getOriginalLiveValidThrough());
         Instant deadline = liveThrough.isBefore(maximum) ? liveThrough : maximum;
@@ -396,7 +430,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
 
     private String start(QueryJournalAuthorityClient provider, Selector selector,
             SourceAuthorityActorClient.VerifiedCurrentActor actorProof, ProviderActor actor,
-            QueryJournalAuthorityClient.VerifiedTransfer transfer, Instant deadline,
+            VerifiedTransfer transfer, Instant deadline,
             MetaCallDeadline workflow) {
         var result = provider.mutate(
                 QueryJournalIntentCodec.start(selector, actor, false, deadline), workflow);
@@ -409,59 +443,46 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         return entered.claimStart(selector, actorProof, transfer, false, deadline, workflow);
     }
 
-    private ObjectRef upload(byte[] content, String queryId, UUID eventId, ObjectTarget target,
-            FrozenAdmission frozen, ExecutionAnchor anchor) {
-        String relativePath = relativePath(queryId, eventId, target.contentSha256());
-        if (!location.key(relativePath).equals(target.target().objectKey())) {
-            throw new IllegalStateException("Meta query journal target key differs from configured route");
-        }
-        Instant deadline = boundedDeadline(frozen, anchor, MAX_EVENT_IO);
-        Runnable live = () -> {
-            authorities.requireLive().run();
-            if (!Instant.now().isBefore(deadline)) {
-                throw new IllegalStateException("Meta query journal event I/O deadline expired");
-            }
-        };
-        try {
-            ObjectStoreAccessor accessor = accessorProvider.accessor(location.profile());
-            var intent = ReservedObjectTransfer.preflight(accessor, location, relativePath,
-                    content.length, target.contentSha256());
-            live.run();
-            Duration remaining = Duration.between(Instant.now(), deadline);
-            Duration io = remaining.compareTo(MAX_EVENT_IO) < 0 ? remaining : MAX_EVENT_IO;
-            if (io.isZero() || io.isNegative()) {
-                throw new IllegalStateException("Meta query journal event I/O deadline expired");
-            }
-            ExactObjectRevision original = ReservedObjectTransfer.putOriginal(accessor, location, relativePath,
-                    intent.target(), new ByteArrayInputStream(content), CONTENT_TYPE, io);
-            var verified = ReservedObjectTransfer.verifyOriginal(accessor, location, relativePath, intent,
-                    original, live);
-            if (!Sha256Digests.equalSha256(verified.sha256(), target.contentSha256())) {
-                throw new IllegalStateException("Meta query journal event readback digest changed");
-            }
-            return new ObjectRef(verified.revision(), target.contentSha256());
-        } catch (IOException failure) {
-            throw new IllegalStateException("Meta query journal event provider I/O failed", failure);
-        }
-    }
-
-    private void acknowledgeAndVerify(QueryJournalAuthorityClient provider, Selector selector,
-            ProviderActor actor, QueryJournalAuthorityClient.VerifiedTransfer transfer, ObjectRef original,
-            String startSha, FrozenAdmission frozen, ExecutionAnchor anchor) {
-        Instant ackDeadline = boundedDeadline(frozen, anchor, callTimeout);
+    private long acknowledge(QueryJournalAuthorityClient provider, Selector selector,
+            ProviderActor actor, ObjectTarget target, ObjectRef original, String startSha) {
+        // Persist the exact version before any readback, even if foreground ownership ended during PUT.
+        Instant ackDeadline = MetaCallDeadline.absoluteAfter(callTimeout);
         MetaCallDeadline ackWorkflow = MetaCallDeadline.start(ackDeadline, MAX_CALL_TIMEOUT);
         var ack = provider.mutate(QueryJournalIntentCodec.acknowledge(selector, actor, startSha,
-                transfer.exactTarget(), original, false, ackDeadline), ackWorkflow);
+                target, original, false, ackDeadline), ackWorkflow);
         if (ack instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
             throw unavailable("acknowledge", unavailable.reason());
         }
-        if (!(ack instanceof QueryJournalAuthorityClient.Committed)) {
+        if (!(ack instanceof QueryJournalAuthorityClient.Committed committed)) {
             throw new IllegalStateException("Meta query journal acknowledge did not commit");
         }
-        Instant verifyDeadline = boundedDeadline(frozen, anchor, callTimeout);
-        MetaCallDeadline verifyWorkflow = MetaCallDeadline.start(verifyDeadline, MAX_CALL_TIMEOUT);
+        return committed.receipt().getAppliedRevision();
+    }
+
+    private void verifyContent(ObjectStoreAccessor accessor, VerifiedTransfer selected, ObjectRef original,
+            MetaCallDeadline workflow) throws IOException {
+        var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("coordinator-meta-journal");
+        try {
+            ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original.revision(),
+                    original.contentSha256(), selected.exactTarget().target().sizeBytes(), bytes -> {
+                        if (bytes != selected.exactTarget().target().sizeBytes()) {
+                            throw new IllegalStateException("Journal readback differs from the admitted byte count");
+                        }
+                    },
+                    () -> Duration.ofNanos(selected.remainingNanos(workflow)), cancellation, () -> {
+                        authorities.requireLive().run();
+                        selected.requirePhysicalVerification(workflow);
+                    });
+        } finally {
+            cancellation.shutdownNow();
+        }
+    }
+
+    private static void verify(QueryJournalAuthorityClient provider, Selector selector,
+            ProviderActor actor, ObjectTarget target, ObjectRef original, String startSha,
+            Instant verifyDeadline, MetaCallDeadline verifyWorkflow) {
         var verify = provider.mutate(QueryJournalIntentCodec.verify(selector, actor, startSha,
-                transfer.exactTarget(), original, selector.draftSha256(), false, verifyDeadline),
+                target, original, selector.draftSha256(), false, verifyDeadline),
                 verifyWorkflow);
         if (verify instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
             throw unavailable("verify", unavailable.reason());
@@ -519,12 +540,6 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         return deadline;
-    }
-
-    private static String relativePath(String queryId, UUID eventId, String contentSha256) {
-        String event = eventId.toString().replace("-", "");
-        return Sha256Digests.sha256Hex(queryId.getBytes(StandardCharsets.UTF_8))
-                + "/" + event + "/" + contentSha256 + ".json";
     }
 
     private static Instant decode(AnchorInstant value) {

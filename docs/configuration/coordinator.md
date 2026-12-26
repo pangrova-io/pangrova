@@ -176,7 +176,18 @@ sequence. The Coordinator channel handles reserve and commit. The
 AuthenticationIssuer channel reads retained acceptance. The dedicated
 QueryJournalProvider channel handles START, ACK and VERIFY. The Coordinator
 process uploads and reads immutable events through the
-configured versioned object route. `SET` through
+configured versioned object route.
+
+The upload has only the time remaining on the original START grant. Once
+the provider returns an exact version, the Coordinator records that version
+with ACK before attempting a readback. If local admission closes during
+the upload, ACK can preserve the known version but grants no permission
+to perform more I/O. Verification requires a fresh live-owner observation
+of the acknowledged revision, original START, version and provider policy.
+A readback failure leaves the acknowledged version available for recovery.
+Replaying the receipt does not authorize a second upload.
+
+`SET` through
 `MetaSqlSessionStore` requires the same original query execution anchor,
 Coordinator enrollment/Ready lease, `FreezeQuery` admission, accepted query
 journal record bound to its idempotency index and the qualified journal provider
