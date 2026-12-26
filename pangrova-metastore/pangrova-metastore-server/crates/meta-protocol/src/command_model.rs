@@ -12,13 +12,9 @@ const INTENT_DOMAIN:&[u8]=b"PANGROVA-META-INTENT-V1\0RENEW_OWNED\0";
 pub(crate) const MAX_ID_BYTES:usize=128;
 pub(crate) const MAX_TEXT_BYTES:usize=4096;
 
-#[derive(Clone,Copy,Debug,Eq,Ord,PartialEq,PartialOrd,Serialize,Deserialize)]
-pub struct InstantValue { pub epoch_second:i64, pub nano:u32 }
-impl InstantValue {
-    pub fn validate(self)->Result<(),CodecError>{if !(-31557014167219200..=31556889864403199).contains(&self.epoch_second)||self.nano>=1_000_000_000{return Err(CodecError::Bounds)}Ok(())}
-    pub(crate) fn append(self,p:&mut Vec<u8>){p.extend(self.epoch_second.to_be_bytes());p.extend(self.nano.to_be_bytes());}
-    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let t=Self{epoch_second:r.u64()? as i64,nano:r.u32()?};t.validate()?;Ok(t)}
-}
+// Keep the public protocol type stable for persisted commands and RPCs.
+pub use crate::codec::InstantValue;
+
 fn java_blank(c:char)->bool {matches!(c,'\u{0009}'..='\u{000d}'|'\u{001c}'..='\u{001f}'|'\u{0020}'|'\u{1680}'|'\u{2000}'..='\u{2006}'|'\u{2008}'..='\u{200a}'|'\u{2028}'..='\u{2029}'|'\u{205f}'|'\u{3000}')}
 pub(crate) fn text(s:&str)->Result<(),CodecError>{if s.len()>MAX_TEXT_BYTES||s.chars().all(java_blank){Err(CodecError::Bounds)}else{Ok(())}}
 pub(crate) fn opaque(b:&[u8])->Result<(),CodecError>{if b.is_empty()||b.len()>MAX_ID_BYTES{Err(CodecError::Bounds)}else{Ok(())}}

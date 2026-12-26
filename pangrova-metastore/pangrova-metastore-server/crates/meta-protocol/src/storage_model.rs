@@ -1,7 +1,7 @@
 //! Isolated V17 S09 persisted model candidate. No network or OpenRaft dependency.
 //! The physical storage still has four CFs; this is a typed codec, not a new authority.
 use sha2::{Digest, Sha256};
-use std::{fmt, ops::{Bound, RangeBounds}};
+use std::ops::{Bound, RangeBounds};
 
 pub const STORAGE_FORMAT: &[u8] = b"pangrova-meta-storage-v1-advanced-leader";
 pub const VOTE_KEY: &[u8] = b"\x01raft-vote";
@@ -21,10 +21,8 @@ pub fn max_encoded_envelope_bytes(max_payload: usize) -> Result<usize, CodecErro
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
 pub enum Kind { ScopeRecoveryQualified=64,GroupProvisionWitness=66,RootGroupReceipt=67,GroupBootstrapMarker=68,RootEmergencyReceipt=57, ExecutionExpiryIndex=69, QueryJournalAcceptance=75, QueryJournalIdempotency=76, QueryJournalReceipt=77, QueryJournalProviderPolicy=78, SourceScopePolicy=65, SourceDomainBudget = 52, SourceCatalogDescriptor = 50, SourceSqlQueryAdmission = 47, SourceSqlSession = 46, SourceSubjectAttestation = 45, SourceAuthorityReceipt = 41, SourcePublicationState = 40, SourceAcl = 39, LogId = 1, Vote = 2, StoredMembership = 3, Entry = 4, ActiveGeneration = 5, RouteState = 6, AnchorState = 7, OwnerIndex = 8, #[cfg(test)] RenewalReceipt = 9, ClockFloor = 10, SnapshotManifest = 11, GroupPlacementIdentity = 12, WorkerRegistration = 13, WorkerLease = 14, WorkerReceipt = 15, WorkerRetiredIdentity = 16, ReceiptBudget = 17, WorkerRegistryBudget = 18, ArchiveRoot = 19, ArchiveRetentionPolicy = 20, ArchiveTransferState = 21, ArchiveSafetyBarrier = 24, WatchEvent = 29, WatchWatermark = 30, CoordinatorMember = 25, CoordinatorReceipt = 26, CoordinatorRetiredIdentity = 27, CoordinatorRegistryBudget = 28, DirectoryGroup = 31, DirectoryScope = 32, DirectoryTransfer = 33, CoordinatorCredentialIndex = 34, DirectoryBudget = 35, SnapshotInstallGrant = 36, RootActorEnrollment = 37, SnapshotArchiveAdminRole = 38, RootActorReceipt = 42, RootActorProcess = 43, RootGenesisCommitment = 44, RootGenesisHistory = 51 , RootScopeReceipt=48, GroupScopeCapacity=49, ScopeRecoveryPending=53, RootRecoveryAnchorReceipt=55, RootBackupTransfer=54, GroupRecoveryFloor=56, ExecutionTokenHighwater=58, ExecutionOwnerBudget=59, ExecutionOwnerReceipt=60, ExecutionProtection=61, ExecutionReadWindow=62, ExecutionReadWindowIndex=63, TaskWindowRoot=70, TaskWindowSlot=71, TaskWindowReceipt=72 }
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum CodecError { Truncated, Bounds, Kind, Schema, Feature, Checksum, Inconsistent, NonCanonical, Utf8 }
-impl fmt::Display for CodecError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "invalid persisted Meta value: {self:?}") } }
-impl std::error::Error for CodecError {}
+pub use crate::codec::CodecError;
+pub(crate) use crate::codec::Cursor;
 
 /// Envelopes have one stable versioned type header and a domain-separated
 /// checksum. They are not arbitrary Protobuf/serde encodings or intent hashes.
@@ -60,17 +58,6 @@ pub(crate) fn decode(kind: Kind, encoded: &[u8], supported_features: u64, max_pa
     let mut digest = Sha256::new(); digest.update(CHECKSUM_DOMAIN); digest.update(&encoded[..encoded.len()-CHECKSUM_LEN]);
     if digest.finalize().as_slice() != checksum { return Err(CodecError::Checksum); }
     Ok((revision, required, payload))
-}
-
-pub(crate) struct Cursor<'a> { pub(crate) rest: &'a [u8] }
-impl<'a> Cursor<'a> {
-    pub(crate) fn new(rest: &'a [u8]) -> Self { Self { rest } }
-    pub(crate) fn take(&mut self, amount: usize) -> Result<&'a [u8], CodecError> { let (head, tail) = self.rest.split_at_checked(amount).ok_or(CodecError::Truncated)?; self.rest = tail; Ok(head) }
-    pub(crate) fn u8(&mut self) -> Result<u8, CodecError> { Ok(self.take(1)?[0]) }
-    pub(crate) fn u16(&mut self) -> Result<u16, CodecError> { Ok(u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| CodecError::Truncated)?)) }
-    pub(crate) fn u32(&mut self) -> Result<u32, CodecError> { Ok(u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| CodecError::Truncated)?)) }
-    pub(crate) fn u64(&mut self) -> Result<u64, CodecError> { Ok(u64::from_be_bytes(self.take(8)?.try_into().map_err(|_| CodecError::Truncated)?)) }
-    pub(crate) fn finish(self) -> Result<(), CodecError> { if self.rest.is_empty() { Ok(()) } else { Err(CodecError::NonCanonical) } }
 }
 
 /// The exact unsigned index is the only normal raft_log CF key.

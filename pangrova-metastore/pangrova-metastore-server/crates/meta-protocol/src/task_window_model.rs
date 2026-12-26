@@ -59,10 +59,6 @@ fn read_bound_text(r: &mut Cursor<'_>, max_chars: usize, max_bytes: usize) -> Re
     bound_text(&value, max_chars)?;
     Ok(value)
 }
-fn micros(t: InstantValue) -> Result<(), CodecError> {
-    t.validate()?;
-    if t.nano % 1000 != 0 { Err(CodecError::NonCanonical) } else { Ok(()) }
-}
 fn flag(r: &mut Cursor<'_>) -> Result<bool, CodecError> {
     match r.u8()? { 0 => Ok(false), 1 => Ok(true), _ => Err(CodecError::NonCanonical) }
 }
@@ -808,7 +804,7 @@ impl TaskWindowRoot {
         self.owner_fence.validate()?;
         self.quota.validate()?;
         self.roster.validate()?;
-        micros(self.expiry)?;
+        self.expiry.validate_micros()?;
         if self.owner_fence.execution_id != self.identity.execution_id { return Err(bad()); }
         if self.roster.expected_slots > self.quota.slot_count { return Err(CodecError::Bounds); }
         self.coverage.validate(self.roster.expected_slots)?;
@@ -1105,7 +1101,7 @@ impl TaskWindowAction {
                 { return Err(CodecError::Bounds); }
                 nz(plan_roster_sha256)?; nz(participant_set_sha256)?;
                 manifest_ref_canonical_bytes(roster_manifest)?;
-                micros(*expires_at)?;
+                expires_at.validate_micros()?;
             }
             Self::Reserve { slot_index, task_id, roster_entry_sha256, credit_cost, attempt_id, .. } => {
                 if *slot_index >= MAX_TASK_WINDOW_SLOTS || *credit_cost == 0 || *credit_cost > MAX_TASK_WINDOW_CREDITS { return Err(CodecError::Bounds); }
@@ -1341,7 +1337,7 @@ impl TaskWindowIntent {
         opaque(&self.operation_id)?;
         self.identity.validate()?;
         append_fence(&self.owner, &mut Vec::new())?;
-        micros(self.absolute_deadline)?;
+        self.absolute_deadline.validate_micros()?;
         self.action.validate(&self.identity)
     }
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -1427,7 +1423,7 @@ impl TaskWindowCommand {
             || self.certificate_sha256 == [0; 32]
             || self.enrollment_revision == 0
             || self.activation_version == 0
-            || micros(self.observed_at).is_err()
+            || self.observed_at.validate_micros().is_err()
             || self.observed_at >= intent.absolute_deadline
             || intent.digest()? != self.intent_sha256
         { return Err(bad()); }
@@ -1569,7 +1565,7 @@ impl TaskWindowReceipt {
     fn validate(&self) -> Result<(), CodecError> {
         opaque(&self.operation_id)?;
         nz(&self.intent_sha256)?;
-        micros(self.absolute_deadline)?;
+        self.absolute_deadline.validate_micros()?;
         append_fence(&self.owner, &mut Vec::new())?;
         self.identity.validate()?;
         if self.applied_revision == 0 || self.confirmed_frontier > MAX_TASK_WINDOW_SLOTS
@@ -1587,7 +1583,7 @@ impl TaskWindowReceipt {
                     || *expected_slots == 0 || *expected_slots > *slot_count
                 { return Err(CodecError::Bounds); }
                 nz(plan_roster_sha256)?; nz(participant_set_sha256)?;
-                read_manifest_ref_bytes(roster_manifest)?; micros(*expires_at)?;
+                read_manifest_ref_bytes(roster_manifest)?; expires_at.validate_micros()?;
             }
             TaskWindowReceiptOutcome::Reserved {
                 owner_fence, slot_index, task_id, attempt_number, attempt_id,

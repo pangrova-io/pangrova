@@ -65,16 +65,16 @@ pub fn archive_safety_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,16,s,
 pub fn clock_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,5,s,&[])}
 pub fn receipt_budget_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,6,s,&[])}
 fn identity(s:&str,max:usize)->Result<(),CodecError>{text(s)?;if s.chars().count()>max||s.contains('\0'){return Err(CodecError::Bounds)}Ok(())}
-fn micros(v:InstantValue)->Result<(),CodecError>{v.validate()?;if v.nano%1000!=0{return Err(CodecError::NonCanonical)}Ok(())}
-pub fn plus_millis(v:InstantValue,ms:i64)->Result<InstantValue,CodecError>{
-    micros(v)?;if ms<=0{return Err(CodecError::Bounds)}
-    let nanos=u64::from(v.nano)+(ms%1000) as u64*1_000_000;
-    let epoch_second=v.epoch_second.checked_add(ms/1000).and_then(|x|x.checked_add((nanos/1_000_000_000) as i64)).ok_or(CodecError::Bounds)?;
-    let out=InstantValue{epoch_second,nano:(nanos%1_000_000_000) as u32};micros(out)?;Ok(out)
+pub fn plus_millis(v: InstantValue, ms: i64) -> Result<InstantValue, CodecError> {
+    v.validate_micros()?;
+    if ms <= 0 {
+        return Err(CodecError::Bounds);
+    }
+    v.checked_add_millis(ms as u64)
 }
 pub(crate) fn append_anchor(a:&AnchorReceipt,p:&mut Vec<u8>)->Result<(),CodecError>{
     identity(&a.execution_id,128)?;identity(&a.owner_id,128)?;identity(&a.owner_incarnation,64)?;
-    micros(a.acquired_at)?;micros(a.expires_at)?;if a.fencing_token<=0||a.expires_at<a.acquired_at{return Err(CodecError::Inconsistent)}
+    a.acquired_at.validate_micros()?;a.expires_at.validate_micros()?;if a.fencing_token<=0||a.expires_at<a.acquired_at{return Err(CodecError::Inconsistent)}
     for s in [&a.execution_id,&a.owner_id,&a.owner_incarnation]{framed(p,s.as_bytes())?;}
     p.extend(a.fencing_token.to_be_bytes());a.acquired_at.append(p);a.expires_at.append(p);Ok(())
 }
@@ -117,9 +117,9 @@ pub fn decode_route(bytes:&[u8])->Result<(u64,MetaScopeRoute,u64),CodecError>{
     let(rev,_,p)=decode(Kind::RouteState,bytes,0,MAX_STATE)?;
     let mut c=Cursor::new(p);let r=MetaScopeRoute::read(&mut c)?;let a=c.u64()?;c.finish()?;if a==0{return Err(CodecError::Bounds)}Ok((rev,r,a))
 }
-pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{micros(t)?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,0,&p,12)}
+pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{t.validate_micros()?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,0,&p,12)}
 pub fn decode_clock(b:&[u8])->Result<(u64,InstantValue),CodecError>{
-    let(rev,_,p)=decode(Kind::ClockFloor,b,0,12)?;let mut c=Cursor::new(p);let t=InstantValue::read(&mut c)?;c.finish()?;micros(t)?;Ok((rev,t))
+    let(rev,_,p)=decode(Kind::ClockFloor,b,0,12)?;let mut c=Cursor::new(p);let t=InstantValue::read(&mut c)?;c.finish()?;t.validate_micros()?;Ok((rev,t))
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct OwnerIndex {pub token:i64,pub version:i64}
@@ -264,7 +264,7 @@ fn terminal(response:TypedResponse)->RenewalPlan{RenewalPlan{response,changes:ve
 /// one pinned selected generation. Effective bounds come from durable policy.
 #[cfg(test)]
 pub fn plan_renew_owned(input:RenewalInput<'_>,cmd:&RenewOwnedCommand,revision:u64)->Result<RenewalPlan,CodecError>{
-    cmd.validate()?;micros(cmd.observed_at)?;micros(input.clock_floor)?;input.route.validate()?;input.receipt_budget.validate()?;
+    cmd.validate()?;cmd.observed_at.validate_micros()?;input.clock_floor.validate_micros()?;input.route.validate()?;input.receipt_budget.validate()?;
     let max_anchors=input.receipt_budget.max_roster_anchors as usize;let max_receipt=input.receipt_budget.max_receipt_payload as usize;
     let reject=|reason|TypedResponse::Rejected{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,reason};
     let admit=|response:TypedResponse,changes:Vec<AnchorState>|->Result<RenewalPlan,CodecError>{

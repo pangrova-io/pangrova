@@ -10,12 +10,10 @@ use serde::{Serialize,Deserialize};
 pub const COORDINATOR_REGISTRY_SCOPE:&[u8]=b"system/coordinator-registry/v1";
 const STATIC_DOMAIN:&[u8]=b"PANGROVA-META-COORDINATOR-REGISTRATION-V1\0";
 fn valid_text(value:&str,max_chars:usize)->Result<(),CodecError>{text(value)?;if value.chars().count()>max_chars||value.contains('\0'){return Err(CodecError::Bounds)}Ok(())}
-fn micros(t:InstantValue)->Result<(),CodecError>{t.validate()?;if t.nano%1000!=0{return Err(CodecError::NonCanonical)}Ok(())}
-fn millis(t:InstantValue)->Result<i64,CodecError>{micros(t)?;t.epoch_second.checked_mul(1000).and_then(|v|v.checked_add(i64::from(t.nano/1_000_000))).ok_or(CodecError::Bounds)}
+fn millis(t:InstantValue)->Result<i64,CodecError>{t.validate_micros()?;t.epoch_second.checked_mul(1000).and_then(|v|v.checked_add(i64::from(t.nano/1_000_000))).ok_or(CodecError::Bounds)}
 fn extend(now:InstantValue,ttl:i64,max:i64)->Result<InstantValue,CodecError>{
-    micros(now)?;if ttl<=0||max<=0||ttl>max{return Err(CodecError::Bounds)}
-    let nanos=u64::from(now.nano)+(ttl%1000) as u64*1_000_000;
-    let t=InstantValue{epoch_second:now.epoch_second.checked_add(ttl/1000).and_then(|x|x.checked_add((nanos/1_000_000_000) as i64)).ok_or(CodecError::Bounds)?,nano:(nanos%1_000_000_000) as u32};micros(t)?;Ok(t)
+    now.validate_micros()?;if ttl<=0||max<=0||ttl>max{return Err(CodecError::Bounds)}
+    now.checked_add_millis(ttl as u64)
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct CoordinatorIdentity{pub coordinator_id:String,pub incarnation:String}
@@ -61,7 +59,7 @@ pub struct CoordinatorMember{
 }
 impl CoordinatorMember{
  pub fn validate(&self)->Result<(),CodecError>{
-  self.registration.digest()?;self.fence.validate()?;micros(self.expires_at)?;
+  self.registration.digest()?;self.fence.validate()?;self.expires_at.validate_micros()?;
   if self.fence.identity!=self.registration.identity||self.version<=0||self.registration_revision==0||
      self.last_heartbeat_ms<self.registered_at_ms||self.invalidation_mark.is_some_and(|v|v.validate().is_err())||
      (self.invalidation_qualified&&self.invalidation_mark.is_none())||
@@ -73,7 +71,7 @@ impl CoordinatorMember{
  pub fn operational_status(&self)->OperationalStatus{match self.lifecycle{CoordinatorLifecycle::Draining=>OperationalStatus::Draining,CoordinatorLifecycle::Retired=>OperationalStatus::Offline,_=>OperationalStatus::Online}}
  fn bump(&mut self)->Result<(),CodecError>{self.version=self.version.checked_add(1).ok_or(CodecError::Bounds)?;Ok(())}
  fn exact_live(&self,expected:&CoordinatorFence,now:InstantValue)->Result<(),CodecError>{
-   self.validate()?;expected.validate()?;micros(now)?;
+   self.validate()?;expected.validate()?;now.validate_micros()?;
    if self.fence!=*expected||self.lifecycle==CoordinatorLifecycle::Retired||self.expires_at<=now||millis(now)?<self.last_heartbeat_ms{return Err(CodecError::Inconsistent)}Ok(())
  }
 }
@@ -88,9 +86,9 @@ pub struct CoordinatorSnapshot{
  pub status:OperationalStatus,pub capabilities:Option<String>,pub version:i64,
 }
 pub fn project_snapshot(member:&CoordinatorMember,control:Option<&ControlLoopObservation>,now:InstantValue)->Result<CoordinatorSnapshot,CodecError>{
- member.validate()?;micros(now)?;
+ member.validate()?;now.validate_micros()?;
  let (role,epoch)=if member.lifecycle==CoordinatorLifecycle::Retired{(ControlRole::Stopped,0)}else{
-   match control{Some(c)=>{c.holder.validate()?;micros(c.expires_at)?;if c.epoch<=0{return Err(CodecError::Inconsistent)}
+   match control{Some(c)=>{c.holder.validate()?;c.expires_at.validate_micros()?;if c.epoch<=0{return Err(CodecError::Inconsistent)}
    (if c.holder==member.fence.identity&&c.expires_at>now&&member.expires_at>now{ControlRole::Leader}else{ControlRole::Standby},c.epoch)},None=>(ControlRole::Standby,0)}
  };
  Ok(CoordinatorSnapshot{coordinator_id:member.registration.identity.coordinator_id.clone(),host:member.registration.host.clone(),http_port:member.registration.http_port,role,epoch,
@@ -344,7 +342,7 @@ pub struct CoordinatorMembershipCommand{pub route:MetaScopeRoute,pub canonical_i
 impl CoordinatorMembershipCommand{
  pub const REQUIRED_FEATURES:u64=FEATURE_COORDINATOR|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::root_directory_model::FEATURE_ROOT_DIRECTORY;
  pub fn from_intent(intent:&CoordinatorMembershipIntent,route:MetaScopeRoute,observed_at:InstantValue,activation_version:u64,archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>)->Result<Self,CodecError>{let mut canonical_intent=Vec::new();intent.append(&mut canonical_intent)?;let v=Self{route,canonical_intent,intent_sha256:intent.digest()?,observed_at,activation_version,archive_evidence};v.intent()?;Ok(v)}
- pub fn intent(&self)->Result<CoordinatorMembershipIntent,CodecError>{let mut c=Cursor::new(&self.canonical_intent);let v=CoordinatorMembershipIntent::read(&mut c)?;c.finish()?;let mut exact=Vec::new();v.append(&mut exact)?;self.route.validate()?;micros(self.observed_at)?;if self.route.scope_id!=COORDINATOR_REGISTRY_SCOPE||self.activation_version==0||self.observed_at>=v.absolute_deadline||exact!=self.canonical_intent||v.digest()?!=self.intent_sha256{return Err(CodecError::Inconsistent)}Ok(v)}
+ pub fn intent(&self)->Result<CoordinatorMembershipIntent,CodecError>{let mut c=Cursor::new(&self.canonical_intent);let v=CoordinatorMembershipIntent::read(&mut c)?;c.finish()?;let mut exact=Vec::new();v.append(&mut exact)?;self.route.validate()?;self.observed_at.validate_micros()?;if self.route.scope_id!=COORDINATOR_REGISTRY_SCOPE||self.activation_version==0||self.observed_at>=v.absolute_deadline||exact!=self.canonical_intent||v.digest()?!=self.intent_sha256{return Err(CodecError::Inconsistent)}Ok(v)}
  pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{self.intent()?;let mut p=Vec::new();self.route.append(&mut p)?;framed(&mut p,&self.canonical_intent)?;p.extend(self.intent_sha256);self.observed_at.append(&mut p);crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
  pub fn decode_payload(p:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut c=Cursor::new(p);let v=Self{route:MetaScopeRoute::read(&mut c)?,canonical_intent:read_frame(&mut c,MAX_COORDINATOR_RECORD_PAYLOAD)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(&mut c)?,archive_evidence:crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut c,max)?,activation_version};c.finish()?;v.intent()?;Ok(v)}
 }
@@ -357,7 +355,7 @@ pub enum CoordinatorMembershipRejection{PermissionDenied,StaleRoute,ClockRegress
 pub struct CoordinatorMembershipReceipt{pub operation_id:Vec<u8>,pub intent_sha256:[u8;32],pub absolute_deadline:InstantValue,pub applied_revision:u64,pub fence:CoordinatorFence,pub lifecycle:CoordinatorLifecycle,pub static_sha256:[u8;32],pub static_revision:u64,pub expires_at:InstantValue,pub member_version:i64}
 impl CoordinatorMembershipReceipt{
  pub fn from_member(operation_id:Vec<u8>,intent_sha256:[u8;32],absolute_deadline:InstantValue,applied_revision:u64,member:&CoordinatorMember)->Result<Self,CodecError>{let v=Self{operation_id,intent_sha256,absolute_deadline,applied_revision,fence:member.fence.clone(),lifecycle:member.lifecycle,static_sha256:member.registration.digest()?,static_revision:member.registration_revision,expires_at:member.expires_at,member_version:member.version};v.encode(1024)?;Ok(v)}
- pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;micros(self.expires_at)?;if self.applied_revision==0||self.static_revision==0||self.static_revision>self.applied_revision||self.member_version<=0||[self.intent_sha256,self.static_sha256].contains(&[0;32]){return Err(CodecError::Inconsistent)}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);append_fence(&self.fence,&mut p)?;p.push(match self.lifecycle{CoordinatorLifecycle::Registered=>1,CoordinatorLifecycle::Ready=>2,CoordinatorLifecycle::Draining=>3,CoordinatorLifecycle::Retired=>4});p.extend(self.static_sha256);p.extend(self.static_revision.to_be_bytes());self.expires_at.append(&mut p);p.extend(self.member_version.to_be_bytes());encode(Kind::CoordinatorReceipt,self.applied_revision,FEATURE_COORDINATOR,&p,max)}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;self.expires_at.validate_micros()?;if self.applied_revision==0||self.static_revision==0||self.static_revision>self.applied_revision||self.member_version<=0||[self.intent_sha256,self.static_sha256].contains(&[0;32]){return Err(CodecError::Inconsistent)}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);append_fence(&self.fence,&mut p)?;p.push(match self.lifecycle{CoordinatorLifecycle::Registered=>1,CoordinatorLifecycle::Ready=>2,CoordinatorLifecycle::Draining=>3,CoordinatorLifecycle::Retired=>4});p.extend(self.static_sha256);p.extend(self.static_revision.to_be_bytes());self.expires_at.append(&mut p);p.extend(self.member_version.to_be_bytes());encode(Kind::CoordinatorReceipt,self.applied_revision,FEATURE_COORDINATOR,&p,max)}
  pub fn decode(bytes:&[u8],max:usize)->Result<Self,CodecError>{let(rev,f,p)=decode(Kind::CoordinatorReceipt,bytes,FEATURE_COORDINATOR,max)?;if f!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{operation_id:read_frame(&mut c,128)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,absolute_deadline:InstantValue::read(&mut c)?,applied_revision:rev,fence:read_fence(&mut c)?,lifecycle:match c.u8()?{1=>CoordinatorLifecycle::Registered,2=>CoordinatorLifecycle::Ready,3=>CoordinatorLifecycle::Draining,4=>CoordinatorLifecycle::Retired,_=>return Err(CodecError::NonCanonical)},static_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,static_revision:c.u64()?,expires_at:InstantValue::read(&mut c)?,member_version:c.u64()? as i64};c.finish()?;if v.encode(max)?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)}
 }
 #[cfg(test)]

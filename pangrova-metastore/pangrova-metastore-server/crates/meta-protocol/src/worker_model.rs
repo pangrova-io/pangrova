@@ -390,13 +390,6 @@ pub struct WorkerInput<'a> {
     pub receipt_budget:&'a ReceiptBudget,
     pub worker_budget:&'a WorkerRegistryBudget,
 }
-fn deadline(t:InstantValue,millis:i64)->Result<InstantValue,CodecError>{
-    let nano=u64::from(t.nano)+(millis%1000) as u64*1_000_000;
-    let second=t.epoch_second.checked_add(millis/1000)
-        .and_then(|s|s.checked_add((nano/1_000_000_000) as i64)).ok_or(CodecError::Bounds)?;
-    let out=InstantValue{epoch_second:second,nano:(nano%1_000_000_000) as u32};
-    out.validate()?; Ok(out)
-}
 fn member_outcome(m:&WorkerMember)->Result<WorkerOutcome,CodecError>{
     let mut bytes=Vec::new(); m.registration.append(&mut bytes)?;
     let (_,lease)=m.split_records()?;
@@ -526,7 +519,7 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
         }
     };
     if lease>input.worker_budget.max_lease_millis{return admit_plan(input,cmd,reject(WorkerRejection::Capacity,true))}
-    let expires=if lease==0 {current.ok_or(CodecError::Inconsistent)?.expires_at}else{deadline(cmd.observed_at,lease)?};
+    let expires=if lease==0 {current.ok_or(CodecError::Inconsistent)?.expires_at}else{cmd.observed_at.checked_add_millis(u64::try_from(lease).map_err(|_|CodecError::Bounds)?)?};
     // Live refresh and renewal never shorten an already committed deadline.
     let expires_at=if live && current.is_some_and(|m|m.fence==fence) {expires.max(current.unwrap().expires_at)} else {expires};
     let registration_changed=current.is_none_or(|old|old.registration!=registration||old.fence!=fence);

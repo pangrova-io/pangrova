@@ -80,7 +80,7 @@ impl SnapshotStreamDeadline{
   /// Exact bounded current operation remainder plus one complete next
   /// configured window. Same signed base policy on every selected cut.
   pub fn protection_target(self,base:InstantValue,observed:InstantValue,absolute:InstantValue)->Result<InstantValue,DeadlineFailure>{
-   for v in [base,observed,absolute]{if v.validate().is_err()||v.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}}
+   for v in [base,observed,absolute]{if v.validate_micros().is_err(){return Err(DeadlineFailure::ClockRegressed)}}
    let micros=|v:InstantValue|i128::from(v.epoch_second)*1_000_000+i128::from(v.nano/1000);
    let remainder=micros(absolute)-micros(observed);
    if remainder<=0||remainder>i128::try_from(self.cap.as_micros()).map_err(|_|DeadlineFailure::Exceeded)?||base<=observed{return Err(DeadlineFailure::Exceeded)}
@@ -92,11 +92,11 @@ impl SnapshotStreamDeadline{
   /// the complete requested operation. Only already-known immutable ACK
   /// custody may reduce the deadline to a shorter current authorization.
   pub fn require_current_authorization(self,authorized:InstantValue,operation_end:InstantValue)->Result<(),DeadlineFailure>{
-   for v in [authorized,operation_end]{if v.validate().is_err()||v.nano%1000!=0{return Err(DeadlineFailure::ClockRegressed)}}
+   for v in [authorized,operation_end]{if v.validate_micros().is_err(){return Err(DeadlineFailure::ClockRegressed)}}
    if authorized<operation_end{return Err(DeadlineFailure::Exceeded)}Ok(())
   }
   pub fn require_next_authorization(self,authorized:InstantValue,operation_end:InstantValue)->Result<(),DeadlineFailure>{
-   if authorized.validate().is_err()||authorized.nano%1000!=0||authorized<=self.extend(operation_end)?{return Err(DeadlineFailure::Exceeded)}Ok(())
+   if authorized.validate_micros().is_err()||authorized<=self.extend(operation_end)?{return Err(DeadlineFailure::Exceeded)}Ok(())
   }
   pub fn requires_refresh(self,now:InstantValue,retained:InstantValue,authorized:InstantValue,invalidated:bool)->Result<bool,DeadlineFailure>{
    let before=self.due_before(now)?;Ok(invalidated||retained<=before||authorized<=before)

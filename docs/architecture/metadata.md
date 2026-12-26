@@ -32,6 +32,13 @@ responsibilities.
 | `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
 | `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
 
+The protocol codec stores signed epoch seconds and nanoseconds exactly.
+Operations requiring microsecond alignment reject finer values without
+rounding. Duration arithmetic checks both the carry into the next second
+and the timestamp range. The Raft read path samples the host's trusted clock
+at the read barrier and again before publication. A clock failure or regression
+makes the result unavailable. Expiry at the publication boundary denies access.
+
 Meta v1 checks the exact frame before handing it to a caller. In the
 recovery mutation, snapshot role, grant and slot version, and coverage
 observation, an active oneof member occupies its group's lowest tag

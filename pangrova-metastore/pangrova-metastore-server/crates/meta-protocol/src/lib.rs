@@ -1,3 +1,4 @@
+mod codec;
 pub mod storage_model;
 pub mod command_model;
 pub mod entry_model;

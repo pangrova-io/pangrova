@@ -22,12 +22,6 @@ fn uuid_text(id:[u8;16])->String{
     let h:String=id.iter().map(|b|format!("{b:02x}")).collect();
     format!("{}-{}-{}-{}-{}",&h[..8],&h[8..12],&h[12..16],&h[16..20],&h[20..])
 }
-fn plus_millis(t:InstantValue,n:u64)->Result<InstantValue,CodecError>{
-    t.validate()?;let nanos=u64::from(t.nano)+(n%1000)*1_000_000;
-    let epoch_second=t.epoch_second.checked_add(i64::try_from(n/1000).map_err(|_|CodecError::Bounds)?)
-      .and_then(|s|s.checked_add((nanos/1_000_000_000)as i64)).ok_or(CodecError::Bounds)?;
-    let v=InstantValue{epoch_second,nano:(nanos%1_000_000_000)as u32};v.validate()?;Ok(v)
-}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SqlOwner{pub tenant:String,pub principal:String}
 impl SqlOwner{
@@ -208,7 +202,7 @@ impl SqlSessionHead{
     fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         self.owner.append(p)?;require_hash(&self.open_key_sha256)?;
         if self.session_id==[0;16]||self.current_revision>MAX_REVISION||self.lifetime_ms<1000||self.lifetime_ms>MAX_LIFETIME_MS
-            ||plus_millis(self.opened_at,self.lifetime_ms)?!=self.expires_at{return Err(CodecError::Inconsistent);}
+            ||self.opened_at.checked_add_millis(self.lifetime_ms)?!=self.expires_at{return Err(CodecError::Inconsistent);}
         p.extend(self.session_id);p.extend(self.current_revision.to_be_bytes());self.opened_at.append(p);self.expires_at.append(p);
         match self.closed_at{None=>p.push(0),Some(at)=>{at.validate()?;if at<self.opened_at{return Err(CodecError::Inconsistent);}p.push(1);at.append(p);}}
         p.extend(self.open_key_sha256);p.extend(self.lifetime_ms.to_be_bytes());Ok(())
@@ -218,7 +212,7 @@ impl SqlSessionHead{
             closed_at:match r.u8()?{0=>None,1=>Some(InstantValue::read(r)?),_=>return Err(CodecError::NonCanonical)},
             open_key_sha256:hash(r)?,lifetime_ms:r.u64()?};v.append(&mut Vec::new())?;Ok(v)
     }
-    pub fn replay_until(&self)->Result<InstantValue,CodecError>{plus_millis(self.expires_at,168*60*60*1000)}
+    pub fn replay_until(&self)->Result<InstantValue,CodecError>{self.expires_at.checked_add_millis(168*60*60*1000)}
     pub fn require_active(&self,owner:&SqlOwner,session:[u8;16],revision:u64,now:InstantValue)->Result<(),CodecError>{
         self.append(&mut Vec::new())?;now.validate()?;
         if &self.owner!=owner||self.session_id!=session||self.current_revision!=revision||self.closed_at.is_some()||now<self.opened_at||now>=self.expires_at{return Err(CodecError::Inconsistent);}Ok(())
@@ -408,7 +402,7 @@ impl CurrentSessionIssuer<'_>{
 
 pub fn plan_open(owner:&SqlOwner,id:[u8;16],key_digest:Hash,properties:SqlProperties,lifetime_ms:u64,now:InstantValue)
  ->Result<(SqlSessionHead,SqlSessionRevision),CodecError>{
-    let expires_at=plus_millis(now,lifetime_ms)?;
+    let expires_at=now.checked_add_millis(lifetime_ms)?;
     let head=SqlSessionHead{owner:owner.clone(),session_id:id,current_revision:0,opened_at:now,expires_at,closed_at:None,open_key_sha256:key_digest,lifetime_ms};
     let revision=SqlSessionRevision{session_id:id,revision:0,properties,assigned_operation:None};
     head.append(&mut Vec::new())?;revision.append(&mut Vec::new())?;Ok((head,revision))

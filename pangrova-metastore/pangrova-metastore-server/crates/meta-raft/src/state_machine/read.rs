@@ -1,11 +1,14 @@
 //! Actual strongly consistent typed reads, shared by the real group owner.
 //! No cached watch, detached source or public generic KV path.
+mod clock;
 mod diagnostics;
+pub use clock::{check_publication, TrustedReadClock};
+pub(super) use clock::{checked_at, checked_clock, deadline_check};
 pub use diagnostics::{install_read_diagnostics, ReadDiagnostic};
 
 use super::{
     apply_core::{Inner, Selected},
-    read_deadline::{DeadlineFailure, ReadDeadline},
+    read_deadline::ReadDeadline,
 };
 use crate::codec::log_from_library;
 use crate::ActualRaft;
@@ -21,9 +24,6 @@ use openraft::{
 };
 use std::{io, sync::Arc, time::Duration};
 
-pub trait TrustedReadClock: Send + Sync + 'static {
-    fn now(&self) -> io::Result<InstantValue>;
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadFailure {
     PermissionDenied,
@@ -34,46 +34,6 @@ pub enum ReadFailure {
 }
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
-}
-pub(super) fn checked_clock(clock: &dyn TrustedReadClock) -> Result<InstantValue, ReadFailure> {
-    let now = clock.now().map_err(|_| ReadFailure::Unavailable)?;
-    if now.validate().is_err() || now.nano % 1000 != 0 {
-        return Err(ReadFailure::Unavailable);
-    }
-    Ok(now)
-}
-pub(super) fn checked_at(
-    deadline: ReadDeadline,
-    clock: &dyn TrustedReadClock,
-    observed: Option<InstantValue>,
-) -> Result<InstantValue, ReadFailure> {
-    let wall = checked_clock(clock)?;
-    match deadline.check(wall, observed) {
-        Ok(()) => Ok(wall),
-        Err(DeadlineFailure::Exceeded) => Err(ReadFailure::DeadlineExceeded),
-        Err(DeadlineFailure::ClockRegressed) => Err(ReadFailure::Unavailable),
-    }
-}
-pub(super) fn deadline_check(
-    deadline: ReadDeadline,
-    clock: &dyn TrustedReadClock,
-    observed: Option<InstantValue>,
-) -> Result<(), ReadFailure> {
-    checked_at(deadline, clock, observed).map(|_| ())
-}
-/// A read can finish after the last ReadIndex observation. Check both
-/// bounds at one trusted instant before releasing an authorized result,
-/// including after the service waits for a local store lock.
-pub fn check_publication(
-    deadline: ReadDeadline,
-    clock: &dyn TrustedReadClock,
-    observed: InstantValue,
-    expires: InstantValue,
-) -> Result<(), ReadFailure> {
-    if checked_at(deadline, clock, Some(observed))? >= expires {
-        return Err(ReadFailure::PermissionDenied);
-    }
-    Ok(())
 }
 pub(super) struct PinnedResult<T> {
     pub(super) value: T,
@@ -263,39 +223,4 @@ pub(super) fn exact_scope(
         return Ok(Err(ReadFailure::Unavailable));
     }
     Ok(Ok(()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Clock(InstantValue);
-    impl TrustedReadClock for Clock {
-        fn now(&self) -> io::Result<InstantValue> {
-            Ok(self.0)
-        }
-    }
-
-    #[test]
-    fn publication_is_fenced_by_the_latest_authorization_sample() {
-        let instant = |us| InstantValue {
-            epoch_second: 42,
-            nano: us * 1_000u32,
-        };
-        let deadline = ReadDeadline::start(instant(1), instant(999_999)).unwrap();
-        let checked = instant(300);
-        let expiry = instant(400);
-        assert_eq!(
-            check_publication(deadline, &Clock(checked), checked, expiry),
-            Ok(())
-        );
-        assert_eq!(
-            deadline_check(deadline, &Clock(instant(299)), Some(checked)),
-            Err(ReadFailure::Unavailable)
-        );
-        assert_eq!(
-            check_publication(deadline, &Clock(expiry), checked, expiry),
-            Err(ReadFailure::PermissionDenied)
-        );
-    }
 }
