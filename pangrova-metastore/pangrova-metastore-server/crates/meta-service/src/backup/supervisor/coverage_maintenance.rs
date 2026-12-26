@@ -9,7 +9,7 @@ use meta_protocol::{storage_model::CodecError,receipt::archive::{captured_roster
 
 struct CoverageReader{
  work:CoverageMaintenanceWork,client:BackupProviderClient,minimum:InstantValue,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,
- runtime:tokio::runtime::Handle,spool:Arc<crate::witness_spool::WitnessSpoolPool>,permit:Arc<OwnedSemaphorePermit>,cancel:Arc<AtomicBool>,
+ runtime:tokio::runtime::Handle,spool:Arc<crate::backup::spool::WitnessSpoolPool>,permit:Arc<OwnedSemaphorePermit>,cancel:Arc<AtomicBool>,
 }
 fn denied(_:impl std::fmt::Display)->CodecError{CodecError::Inconsistent}
 impl CoverageReader{
@@ -22,8 +22,8 @@ impl CoverageReader{
   let budget=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1)*self.work.limits.max_object_bytes.min(MAX_PAGE_BYTES as u64)};
   progress.require_next_original_read_source(&self.work.root,&self.work.transfer,self.work.applied,witness,object,usage,self.work.limits,budget)?;
   let(offset,length,use_tag)=match usage{OriginalReadUse::Range{offset,length}=>(offset,length,1),OriginalReadUse::FixedRetention=>(0,0,2)};
-  let selected=wire::MetaCoverageCurrentWitness{scope_route:Some(wire_route(&self.work.route)),expected_progress_sha256:progress.commitment()?.to_vec(),current_owner:Some(wire_owner(&self.work.owner)),usage:use_tag};
-  let input=wire::MetaBackupReadClaim{route:Some(wire_route(&self.work.root_route)),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),
+  let selected=wire::MetaCoverageCurrentWitness{scope_route:Some(wire_route(self.work.route.clone())),expected_progress_sha256:progress.commitment()?.to_vec(),current_owner:Some(wire_owner(&self.work.owner)),usage:use_tag};
+  let input=wire::MetaBackupReadClaim{route:Some(wire_route(self.work.root_route.clone())),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),
     captured_archive_member:Some(wire::meta_backup_read_claim::CapturedArchiveMember::CoverageCurrentWitness(selected))};
   let out=self.runtime.block_on(self.client.read_current_witness_range(input,witness,self.deadline)).map_err(denied)?;
   self.check().map_err(denied)?;Ok(out)
@@ -52,7 +52,7 @@ impl OriginalCoverageReader for CoverageReader{
 fn coverage_slot(v:CoverageExtensionKind)->i32{match v{CoverageExtensionKind::Page=>1,CoverageExtensionKind::Receipt=>2}}
 fn start_wire(work:&CoverageMaintenanceWork,slot:&ExtensionSlot,kind:CoverageExtensionKind,progress:[u8;32],started:PersistedLogId,absolute:InstantValue)->io::Result<wire::MetaCoverageExtensionStart>{
  let p=work.progress.as_ref().ok_or_else(||err("actual current coverage progress absent"))?;
- Ok(wire::MetaCoverageExtensionStart{scope_route:Some(wire_route(&work.route)),expected_progress_sha256:progress.to_vec(),slot:coverage_slot(kind),
+ Ok(wire::MetaCoverageExtensionStart{scope_route:Some(wire_route(work.route.clone())),expected_progress_sha256:progress.to_vec(),slot:coverage_slot(kind),
  original:Some(wire_ref(&slot.original)),original_owner:Some(wire_owner(&p.identity.actor)),started_at:Some(wire_log(started)),absolute_deadline:Some(wire_time(absolute)),
  prior_observed_at:Some(wire_time(slot.before.observed_at)),prior_required_through:Some(wire_time(slot.before.required_through)),prior_retained_through:Some(wire_time(slot.before.retained_through)),required_through:Some(wire_time(p.identity.required))})
 }
@@ -160,7 +160,7 @@ impl RootBackupSupervisor{
        !matches!(slot.phase,ExtensionPhase::Started{at,deadline} if at==id&&deadline==single.absolute_deadline()){return Err(err("known original coverage START changed"))}
      let start=start_wire(&current,slot,kind,p.commitment().map_err(err)?,id,single.absolute_deadline())?;
      let(ack,retention)=self.upload.extend_coverage_retention_once(start,single,permit).await?;
-     let a=crate::backup_authority_service::coverage_extension::coverage_admission(ack.admission).map_err(err)?;
+     let a=crate::backup::codec::coverage::coverage_admission(ack.admission).map_err(err)?;
      let expected=ack.admitted_progress_sha256.try_into().map_err(|_|err("exact admitted progress digest"))?;
      self.observe_coverage(&current,slot,kind,&a,expected,ExtensionObservation::OriginalAckReadback,retention,single).await?;continue
     }

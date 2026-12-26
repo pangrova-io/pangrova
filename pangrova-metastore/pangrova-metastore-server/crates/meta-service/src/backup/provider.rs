@@ -8,7 +8,7 @@ use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use sha2::{Digest,Sha256};
 use tonic::{Request,transport::Channel};
-use super::{transport::tls::ClientIdentity,codec::time};
+use crate::{transport::tls::ClientIdentity,codec::time};
 mod channel;
 use channel::{Connection, ProviderTransport};
 const CONTROL:usize=16*1024;
@@ -20,11 +20,11 @@ use meta_protocol::receipt::archive::transfer::ProviderIdentity;
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
 pub struct RootProviderResolver{
- root:std::sync::Weak<meta_raft::node::RunningGroup>,pub(super) network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
+ root:std::sync::Weak<meta_raft::node::RunningGroup>,pub(super) network:Arc<dyn crate::peer::network::RootRecoveryPeerClient>,
  pub(super) certificate:[u8;32],pub(super) clock:Arc<dyn TrustedReadClock>,
 }
 impl RootProviderResolver{
- pub fn new(root:&Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
+ pub fn new(root:&Arc<meta_raft::node::RunningGroup>,network:Arc<dyn crate::peer::network::RootRecoveryPeerClient>,
   certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
   if certificate==[0;32]{return Err(invalid())}// The physical snapshot authority retains the provider client; a
   // strong resolver backreference would keep its RocksDB owner alive.
@@ -230,7 +230,7 @@ impl BackupProviderClient{
    let (mut stream,mut producer)=if captured{
     let(frames,producer)=captured_frames(input,witness,intent)?;
     let mut req=Request::new(frames);req.set_timeout(deadline.remaining_monotonic());
-    let stream=c.max_encoding_message_size(super::backup_authority_service::CAPTURED_CONTROL).read_captured_archive_range(req).await;
+    let stream=c.max_encoding_message_size(super::spool::CAPTURED_CONTROL).read_captured_archive_range(req).await;
     (stream.map_err(|_|invalid())?.into_inner(),Some(producer))
    }else{
     let mut req=Request::new(input);req.set_timeout(deadline.remaining_monotonic());
@@ -266,7 +266,7 @@ impl BackupProviderClient{
 fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt::archive::index::WitnessProofSource>)
  ->io::Result<(tokio_stream::wrappers::ReceiverStream<wire::MetaBackupCapturedReadFrame>,tokio::task::JoinHandle<io::Result<()>>)>{
  use wire::{meta_backup_captured_read_frame::Value,MetaBackupCapturedReadFrame as Frame,MetaBackupCapturedReadHeader,MetaBackupWitnessChunk};
- use super::witness_spool::{MAX_CANONICAL_WITNESS_BYTES,WITNESS_CHUNK_BYTES};
+ use super::spool::{MAX_CANONICAL_WITNESS_BYTES,WITNESS_CHUNK_BYTES};
  let(len,digest,reader)=match witness{
   Some(w)=>{if w.len()==0||w.len()>MAX_CANONICAL_WITNESS_BYTES{return Err(invalid())}(w.len(),w.sha256(),Some(w.open_reader().map_err(|_|invalid())?))},
   None=>(0,Sha256::digest([]).into(),None),

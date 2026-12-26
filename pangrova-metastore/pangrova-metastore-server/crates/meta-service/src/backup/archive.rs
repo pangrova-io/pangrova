@@ -4,28 +4,24 @@
 use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock}};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
  snapshot_model::{SnapshotManifest,SnapshotLimits},storage_model::{CodecError,PersistedLogId},
- immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
+ immutable_root_ref::{ImmutableObjectRef},
  receipt::archive::{ArchiveRoot,captured_roster::CapturedArchiveScope,transfer::SlotKind,index::{OriginalReadWitness,OriginalReadUse,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::OriginalCoverageReader},snapshot_proof::AuthorizedSnapshotArchiveReader,safety::FixedRetentionEvidence},
  group_recovery_floor::GroupRecoveryFloor};
 use meta_raft::{node::RunningGroup,peer::VerifiedPeer,state_machine::{RootBackupSessionFacts,LocalRootRecoveryIdentity,RootRecoveryArchiveSession,
  RootRecoveryBackupReader,ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,TrustedReadClock,read_deadline::ReadDeadline}};
-use super::{backup_provider_client::BackupProviderClient,codec::wire_time};
+use super::{provider::BackupProviderClient,codec::{wire_ref,receipt::wire_purpose}};
+use crate::codec::{wire_time,wire_route};
 use sha2::{Digest,Sha256};
 use tokio::{runtime::Handle,sync::Semaphore};
 const CHUNK:usize=1024*1024;
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
 fn codec(_:io::Error)->CodecError{CodecError::Inconsistent}
-pub(super) fn wire_route(v:&MetaScopeRoute)->wire::ReadRoute{wire::ReadRoute{cluster_incarnation:v.cluster_incarnation.clone(),group_id:v.group_id.clone(),scope_id:v.scope_id.clone(),
- owner_epoch:Some(v.owner_epoch),directory_revision:Some(v.directory_revision),authority_epoch:Some(v.authority_epoch)}}
-pub(super) fn wire_ref(v:&ImmutableObjectRef)->wire::MetaBackupObjectRevision{wire::MetaBackupObjectRevision{target:Some(wire::MetaBackupObjectTarget{
- provider:match v.provider{ObjectProvider::S3=>1,ObjectProvider::Oss=>2},provider_scope_sha256:v.scope_sha256.to_vec(),object_key:v.object_key.clone(),
- size_bytes:Some(v.size_bytes),content_sha256:v.content_sha256.to_vec()}),version_id:v.version_id.clone()}}
 // This authority is itself retained by the physical state-machine owner.
 // Its bound backreference must never keep that owner alive after shutdown.
 pub struct RootArchiveAuthority{binding:OnceLock<BackupProviderClient>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
- clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>}
+ clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>}
 impl RootArchiveAuthority{
- pub fn new(local:LocalRootRecoveryIdentity,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
+ pub fn new(local:LocalRootRecoveryIdentity,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>)->io::Result<Self>{
   if local.certificate_sha256==[0;32]||local.process_incarnation.is_empty()||permits.is_closed(){return Err(err("invalid actual root provider admission"))}
   Ok(Self{binding:OnceLock::new(),local,limits,clock,permits,runtime,spool})
  }
@@ -83,7 +79,7 @@ impl RootRecoveryAuthority for RootArchiveAuthority {
 }
 #[derive(Clone)]
 struct Session{binding:BackupProviderClient,local:LocalRootRecoveryIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,
- original:RootBackupSessionFacts,selected_scope:Option<MetaScopeRoute>,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>}
+ original:RootBackupSessionFacts,selected_scope:Option<MetaScopeRoute>,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>}
 impl Session{
  fn fresh(&self)->io::Result<RootBackupSessionFacts>{
   self.deadline.check(self.clock.now()?,None).map_err(|_|err("root provider operation expired"))?;
@@ -107,7 +103,7 @@ impl Session{
   // by the time the authoritative leader performs its later observation.
   let required=before.retained_through;
   if required<minimum||required<before.required_horizon{return Err(err("original immutable retention no longer covers current policy"))}
-  let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&before.route)),canonical_snapshot_manifest_sha256:self.manifest.to_vec(),
+  let claim=wire::MetaBackupReadClaim{route:Some(wire_route(before.route.clone())),canonical_snapshot_manifest_sha256:self.manifest.to_vec(),
    original:Some(wire_ref(v)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:selection};
   let result=if claim.captured_archive_member.is_some(){self.runtime.block_on(self.binding.read_captured_range(claim,witness,self.deadline))?}else{self.runtime.block_on(self.binding.read_range(claim,self.deadline))?};
   let after=self.fresh()?;if result.2<after.required_horizon{return Err(err("provider retention no longer covers current selected horizon"))}Ok(result)
@@ -120,17 +116,17 @@ impl Session{
  }
  fn witness_range(&self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource,minimum:InstantValue)->Result<(Vec<u8>,InstantValue,InstantValue),CodecError>{
   use wire::meta_backup_read_claim::CapturedArchiveMember as M;
-  let scope=self.captured_scope()?;let budget=super::backup_authority_service::witness_limits();
+  let scope=self.captured_scope()?;let budget=super::spool::witness_limits();
   OriginalReadWitness::require_source(witness,&scope.root,&scope.transfer,object,usage,scope.limits,budget)?;
   let(offset,length,usage)=match usage{OriginalReadUse::Range{offset,length}=>(offset,length,1),OriginalReadUse::FixedRetention=>(0,0,2)};
-  self.range_selected(object,offset,length,minimum,Some(M::CapturedWitness(wire::MetaBackupCapturedWitness{scope_route:Some(wire_route(&scope.route)),usage})),Some(witness)).map_err(codec)
+  self.range_selected(object,offset,length,minimum,Some(M::CapturedWitness(wire::MetaBackupCapturedWitness{scope_route:Some(wire_route(scope.route.clone())),usage})),Some(witness)).map_err(codec)
  }
  fn custody_range(&self,scope:&CapturedArchiveScope,sequence:u64,kind:SlotKind,object:&ImmutableObjectRef,usage:OriginalReadUse,minimum:InstantValue)->Result<(Vec<u8>,InstantValue,InstantValue),CodecError>{
   use wire::meta_backup_read_claim::CapturedArchiveMember as M;
   if self.captured_scope()?!=scope{return Err(CodecError::Inconsistent)}
   scope.require_custody_target(sequence,kind,object,usage)?;
   let(offset,length,usage)=match usage{OriginalReadUse::Range{offset,length}=>(offset,length,1),OriginalReadUse::FixedRetention=>(0,0,2)};
-  self.range_selected(object,offset,length,minimum,Some(M::CapturedCustody(wire::MetaBackupKnownCustody{scope_route:Some(wire_route(&scope.route)),transfer_sequence:Some(sequence),slot:match kind{SlotKind::Receipt=>1,SlotKind::Index=>2},usage})),None).map_err(codec)
+  self.range_selected(object,offset,length,minimum,Some(M::CapturedCustody(wire::MetaBackupKnownCustody{scope_route:Some(wire_route(scope.route.clone())),transfer_sequence:Some(sequence),slot:match kind{SlotKind::Receipt=>1,SlotKind::Index=>2},usage})),None).map_err(codec)
  }
 }
 impl WitnessedArchiveReader for Session{
@@ -203,7 +199,7 @@ impl Seek for ProviderReader{
  }
 }
 
-struct ColdReceiptSession{binding:BackupProviderClient,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>,intent:Option<Arc<super::witness_spool::SealedWitness>>}
+struct ColdReceiptSession{binding:BackupProviderClient,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::spool::WitnessSpoolPool>,intent:Option<Arc<super::spool::SealedWitness>>}
 impl ColdReceiptSession{
  fn fresh(&self)->io::Result<meta_raft::state_machine::ReceiptAdmissionSelection>{
   self.deadline.check(self.clock.now()?,Some(self.selected.observed)).map_err(|_|err("cold receipt permission expired"))?;
@@ -230,9 +226,9 @@ impl WitnessedArchiveReader for ColdReceiptSession{
    OriginalReadWitness::require_receipt_admission_source(witness,&current.archive.root,&current.archive.transfer,&operation,purpose.kind(),digest,object,usage,current.archive.limits,current.path_budget())?;
   }
   let required=current.required_through().map_err(codec)?;
-  use meta_protocol::receipt::admission::ReceiptAdmissionPurpose as P;
-  let selection=wire::MetaReceiptAdmissionWitness{scope_route:Some(wire_route(&current.request.route)),purpose:match purpose{P::TaskWindowMutation=>7,P::TaskWindowResolve=>8,P::WorkerMutation=>1,P::WorkerResolve=>2,P::ExecutionMutation=>3,P::ExecutionResolve=>4,P::QueryJournalMutation=>5,P::QueryJournalResolve=>6,P::SourceAuthorityMutation=>9,P::SourceAuthorityResolve=>10,P::SourceBootstrapMutation=>11,P::SourceBootstrapResolve=>12,P::SourceAuthorityHistoryRead=>13},receipt_kind:match purpose.kind(){meta_protocol::receipt::archive::ReceiptKind::TaskWindow=>14,meta_protocol::receipt::archive::ReceiptKind::Worker=>2,meta_protocol::receipt::archive::ReceiptKind::SourceAuthority=>4,meta_protocol::receipt::archive::ReceiptKind::ExecutionOwner=>10,meta_protocol::receipt::archive::ReceiptKind::QueryJournal=>13,_=>return Err(CodecError::Inconsistent)},archive_operation_id:operation,stable_intent_sha256:digest.to_vec(),original_user_certificate_sha256:current.request.user_certificate.to_vec(),original_user_authority_sha256:current.actor_sha256.to_vec(),original_absolute_deadline:intent.absolute_deadline().map(wire_time),root_commitment_sha256:current.archive.root_commitment()?.to_vec(),expected_applied:Some(crate::codec::wire_log(current.archive.applied))};
-  let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&current.root_route)),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:Some(M::ReceiptAdmissionWitness(selection))};
+  let (purpose,receipt_kind)=wire_purpose(purpose)?;
+  let selection=wire::MetaReceiptAdmissionWitness{scope_route:Some(wire_route(current.request.route.clone())),purpose,receipt_kind,archive_operation_id:operation,stable_intent_sha256:digest.to_vec(),original_user_certificate_sha256:current.request.user_certificate.to_vec(),original_user_authority_sha256:current.actor_sha256.to_vec(),original_absolute_deadline:intent.absolute_deadline().map(wire_time),root_commitment_sha256:current.archive.root_commitment()?.to_vec(),expected_applied:Some(crate::codec::wire_log(current.archive.applied))};
+  let claim=wire::MetaBackupReadClaim{route:Some(wire_route(current.root_route.clone())),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:Some(M::ReceiptAdmissionWitness(selection))};
   let sealed=self.intent.as_ref().ok_or(CodecError::Inconsistent)?;
   let result=self.runtime.block_on(self.binding.read_receipt_admission_range(claim,sealed.as_ref(),witness,self.deadline,self.clock.clone())).map_err(codec)?;
   let after=self.fresh().map_err(codec)?;if result.2<after.required_through().map_err(codec)?{return Err(CodecError::Inconsistent)}

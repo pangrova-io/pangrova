@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
-#[path = "../../../../testing/pki.rs"]
+#[path = "../../../../../testing/pki.rs"]
 mod pki;
 
 fn deadline() -> ReadDeadline {

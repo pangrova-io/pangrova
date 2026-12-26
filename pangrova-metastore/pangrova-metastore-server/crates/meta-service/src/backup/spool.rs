@@ -3,6 +3,8 @@
 //! with the last open descriptor, including timeout/cancellation.
 use std::{collections::BTreeMap,fs::{File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}}};
 use sha2::{Digest,Sha256};
+pub(super) const CAPTURED_CONTROL:usize=WITNESS_CHUNK_BYTES+4096;
+pub(super) fn witness_limits()->PathReadLimits{PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64}}
 pub const WITNESS_CHUNK_BYTES:usize=64*1024;
 pub const MAX_CANONICAL_WITNESS_BYTES:u64=(meta_protocol::authenticated_index::DEPTH as u64+1)*meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64+34+7*(meta_protocol::authenticated_index::DEPTH as u64+1);
 pub const MAX_CANONICAL_ADMISSION_SPOOL_BYTES:u64=MAX_CANONICAL_WITNESS_BYTES+meta_protocol::receipt::admission::MAX_COLD_RECEIPT_INTENT_BYTES as u64;

@@ -13,7 +13,7 @@ use meta_protocol::rpc::{
     root_directory_read_service_server::RootDirectoryReadServiceServer,
 };
 use meta_raft::state_machine::read_deadline::ReadDeadline;
-use meta_service::root_backup_supervisor::RootBackupRunResult;
+use meta_service::backup::supervisor::RootBackupRunResult;
 use meta_service::{
     transport::listener::bounded_incoming, registry::WorkerRegistryTransport,
 };
@@ -308,7 +308,7 @@ impl RunningHost {
             clock.clone(),
             Arc::new(Semaphore::new(cfg.admin_requests)),
         );
-        let provider = meta_service::backup_authority_service::BackupAuthorityService::new(
+        let provider = meta_service::backup::authority::BackupAuthorityService::new(
             root.clone(),
             clock.clone(),
             Arc::new(Semaphore::new(cfg.provider_control_requests)),

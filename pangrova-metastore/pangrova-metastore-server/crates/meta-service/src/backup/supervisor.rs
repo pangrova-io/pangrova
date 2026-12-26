@@ -6,16 +6,15 @@
 //! authorize a fresh capture under a new immutable sequence.
 use std::{io::{self,Read,Cursor},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
- snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
+ snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef},
  receipt::archive::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
- root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission,OriginalProviderSlotKind},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
+ root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
  root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,floor_advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
 use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryAuthority,
  TrustedReadClock,RootBackupRecoveryStatus,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
-use super::{backup_provider_client::{BackupProviderClient,SealedBackupSource},peer::network::RootRecoveryPeerClient,
- codec::{wire_time,time,wire_log},backup_authority_service::{reference,admission,wire_admission},
- backup_archive_authority::{wire_route,wire_ref}};
+use crate::{peer::network::RootRecoveryPeerClient,codec::{wire_time,time,wire_log,wire_route}};
+use super::{provider::{BackupProviderClient,SealedBackupSource},codec::{reference,admission,wire_admission,wire_ref,wire_slot,wire_owner}};
 const CHUNK:usize=1024*1024;
 struct CancelWitness(Arc<AtomicBool>);
 impl Drop for CancelWitness{fn drop(&mut self){self.0.store(true,Ordering::Release)}}
@@ -31,15 +30,9 @@ fn witness_guard(permit:Arc<OwnedSemaphorePermit>,cancel:Arc<AtomicBool>,clock:A
 }
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
 fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(||err("incomplete original provider response"))}
-fn wire_owner(v:&ArchiveAuthority)->wire::MetaBackupOwner{wire::MetaBackupOwner{execution_id:v.actor.execution_id.clone(),owner_id:v.actor.owner_id.clone(),
- owner_incarnation:v.actor.owner_incarnation.clone(),fencing_token:Some(v.actor.fencing_token),certificate_sha256:v.credential_sha256.to_vec(),scoped_role_sha256:v.scoped_role_sha256.to_vec()}}
-fn wire_slot(v:&BackupSlotClaim)->wire::MetaBackupSlotClaim{wire::MetaBackupSlotClaim{route:Some(wire_route(&v.route)),sequence:Some(v.sequence),
- slot:match v.kind{OriginalProviderSlotKind::BackupManifest=>1,OriginalProviderSlotKind::BackupContent=>2,OriginalProviderSlotKind::Receipt=>3,OriginalProviderSlotKind::Index=>4},archive_operation_id:v.archive_operation_id.clone().unwrap_or_default(),target:Some(wire::MetaBackupObjectTarget{
- provider:match v.target.provider{ObjectProvider::S3=>1,ObjectProvider::Oss=>2},provider_scope_sha256:v.target.scope_sha256.to_vec(),object_key:v.target.object_key.clone(),
- size_bytes:Some(v.target.size_bytes),content_sha256:v.target.content_sha256.to_vec()}),owner:Some(wire_owner(&v.owner)),absolute_deadline:Some(wire_time(v.absolute_deadline)),required_through:Some(wire_time(v.required_through))}}
 pub struct RootBackupSupervisor{root:Arc<RunningGroup>,upload:BackupProviderClient,read:BackupProviderClient,network:Arc<dyn RootRecoveryPeerClient>,
  authority:Arc<dyn RootRecoveryAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
- io:Arc<Semaphore>,workflow:RootMaintenanceAdmission,window:RecoveryMaintenanceWindow,ack_timeout:Duration,provider_certificate:[u8;32],spool:Arc<super::witness_spool::WitnessSpoolPool>}
+ io:Arc<Semaphore>,workflow:RootMaintenanceAdmission,window:RecoveryMaintenanceWindow,ack_timeout:Duration,provider_certificate:[u8;32],spool:Arc<super::spool::WitnessSpoolPool>}
 #[derive(Debug)]
 pub struct RootBackupRunResult{pub released_at:PersistedLogId,pub floor_hydration:io::Result<bool>}
 struct KnownSlot{original:ImmutableObjectRef,retention:FixedRetentionEvidence}
@@ -47,7 +40,7 @@ impl RootBackupSupervisor{
  #[allow(clippy::too_many_arguments)]
  pub fn new(root:Arc<RunningGroup>,upload:BackupProviderClient,read:BackupProviderClient,
   authority:Arc<dyn RootRecoveryAuthority>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
-  ack_timeout:Duration,recovery_cap:Duration,spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
+  ack_timeout:Duration,recovery_cap:Duration,spool:Arc<super::spool::WitnessSpoolPool>)->io::Result<Self>{
   // Administrator and voter use different mTLS identities with the same
   // actual group, selected provider, network factory and trusted clock.
   let resolver=upload.resolver();
@@ -220,7 +213,7 @@ impl RootBackupSupervisor{
 
 }
 fn read_claim(p:&RootBackupPlan,object:&ImmutableObjectRef,offset:u64,length:u64,horizon:InstantValue,deadline:ReadDeadline)->wire::MetaBackupReadClaim{
- wire::MetaBackupReadClaim{route:Some(wire_route(p.route())),canonical_snapshot_manifest_sha256:p.capture().manifest_sha256.to_vec(),original:Some(wire_ref(object)),
+ wire::MetaBackupReadClaim{route:Some(wire_route(p.route().clone())),canonical_snapshot_manifest_sha256:p.capture().manifest_sha256.to_vec(),original:Some(wire_ref(object)),
  absolute_deadline:Some(wire_time(deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(horizon)),captured_archive_member:None}
 }
 fn read_object(client:&BackupProviderClient,rt:&tokio::runtime::Handle,p:&RootBackupPlan,object:&ImmutableObjectRef,

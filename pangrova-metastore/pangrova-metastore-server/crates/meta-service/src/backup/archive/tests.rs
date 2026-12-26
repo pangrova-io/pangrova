@@ -12,8 +12,8 @@ impl TrustedReadClock for NoClock {
 
 #[tokio::test]
 async fn receipt_snapshot_and_recovery_share_one_bounded_provider() {
-    let root = crate::witness_spool::tests::test_dir("pangrova-role-pool");
-    let spool = crate::witness_spool::WitnessSpoolPool::new(&root, 8, 16, 8).unwrap();
+    let root = crate::backup::spool::tests::test_dir("pangrova-role-pool");
+    let spool = crate::backup::spool::WitnessSpoolPool::new(&root, 8, 16, 8).unwrap();
     let limits = SnapshotLimits {
         membership: MembershipLimits {
             max_configs: 2,

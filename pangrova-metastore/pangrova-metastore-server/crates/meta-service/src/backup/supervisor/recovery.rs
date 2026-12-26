@@ -109,7 +109,7 @@ impl RootBackupSupervisor {
                         return Err(err("completed exact original manifest bound"));
                     }
                     let claim = wire::MetaBackupReadClaim {
-                        route: Some(wire_route(&route)),
+                        route: Some(wire_route(route.clone())),
                         canonical_snapshot_manifest_sha256: original.content_sha256.to_vec(),
                         original: Some(wire_ref(original)),
                         absolute_deadline: Some(wire_time(deadline.absolute_deadline())),

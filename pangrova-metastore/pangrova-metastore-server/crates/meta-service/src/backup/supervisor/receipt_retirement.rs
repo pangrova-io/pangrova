@@ -1,6 +1,7 @@
 //! One terminal receipt per elected local maintenance turn. The Raft owner
 //! reselects the exact durable phase after every commit and on restart.
 use super::*;
+use meta_protocol::receipt::archive::transfer::OriginalProviderSlotKind;
 use meta_protocol::{
     immutable_index_pages::PathReadLimits,
     receipt::archive::index::{
@@ -15,7 +16,7 @@ struct IndexReader<'a> {
     work: &'a ReceiptRetirementWork,
     client: BackupProviderClient,
     runtime: tokio::runtime::Handle,
-    spool: Arc<crate::witness_spool::WitnessSpoolPool>,
+    spool: Arc<crate::backup::spool::WitnessSpoolPool>,
     check: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
 }
 impl WitnessedArchiveReader for IndexReader<'_> {
@@ -41,7 +42,7 @@ impl WitnessedArchiveReader for IndexReader<'_> {
         (self.check)().map_err(|_| CodecError::Inconsistent)?;
         let claim = self.work.index_claim(object, usage, witness)?;
         let selected = wire::MetaReceiptIndexPathWitness {
-            scope_route: Some(wire_route(&claim.scope_route)),
+            scope_route: Some(wire_route(claim.scope_route.clone())),
             transfer_sequence: Some(claim.sequence),
             archive_operation_id: claim.operation,
             current_owner: Some(wire_owner(&claim.owner)),
@@ -49,7 +50,7 @@ impl WitnessedArchiveReader for IndexReader<'_> {
             expected_applied: Some(wire_log(claim.expected_applied)),
         };
         let input = wire::MetaBackupReadClaim {
-            route: Some(wire_route(&claim.root_route)),
+            route: Some(wire_route(claim.root_route.clone())),
             canonical_snapshot_manifest_sha256: Vec::new(),
             original: Some(wire_ref(&claim.original)),
             absolute_deadline: Some(wire_time(claim.absolute_deadline)),

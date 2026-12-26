@@ -2,13 +2,13 @@
 //! and distinct read-only same-version reconciliation. No re-use of PUT
 //! objects, no latest HEAD, no current-role inference from an old reply.
 use super::*;
-use crate::backup_authority_service::coverage_extension::{coverage_start,coverage_admission,coverage_reconcile};
+use crate::backup::codec::coverage::{coverage_start,coverage_admission,coverage_reconcile};
 use meta_protocol::receipt::archive::safety::FixedRetentionEvidence;
 const CONTROL:usize=16*1024;
 fn readback(raw:Option<&wire::MetaCoverageExtensionReadback>,original:Option<&wire::MetaBackupObjectRevision>,required_through:InstantValue,prior:InstantValue,minimum_observed:InstantValue,clock:&dyn TrustedReadClock)->io::Result<FixedRetentionEvidence>{
  let raw=required(raw)?;let expected=required(original)?;
  if raw.original.as_ref()!=Some(expected){return Err(invalid())}
- let reference=crate::backup_authority_service::reference(Some(expected.clone())).map_err(|_|invalid())?;
+ let reference=crate::backup::codec::reference(Some(expected.clone())).map_err(|_|invalid())?;
  let observed=time(required(raw.observed_at)?).map_err(|_|invalid())?;
  let retained=time(required(raw.retained_through)?).map_err(|_|invalid())?;
  if raw.observed_content_sha256.as_slice()!=reference.content_sha256||observed<minimum_observed||observed>clock.now()?||retained<prior{return Err(invalid())}

@@ -2,16 +2,16 @@ use crate::{config::PeerTlsMaterial,runtime::{self,Tls}};
 use std::{io,sync::Arc,time::Duration};
 use meta_protocol::snapshot_model::SnapshotLimits;
 use meta_raft::{node::{RunningGroup,GroupRecoveryRuntime},state_machine::{TrustedReadClock,LocalRootRecoveryIdentity,PeerArchiveAuthority}};
-use meta_service::{backup_archive_authority::RootArchiveAuthority,backup_provider_client::{BackupProviderClient,RootProviderResolver},peer::network::RootRecoveryPeerClient,
- root_backup_supervisor::RootBackupSupervisor};
+use meta_service::{backup::archive::RootArchiveAuthority,backup::provider::{BackupProviderClient,RootProviderResolver},peer::network::RootRecoveryPeerClient,
+ backup::supervisor::RootBackupSupervisor};
 use rustls::crypto::CryptoProvider;
 use meta_service::transport::tls::ClientIdentity;
 use tokio::{runtime::Handle,sync::Semaphore};
-pub(crate) struct ProviderConfig{pub https:String,pub dns:String,pub certificate:[u8;32],pub admin:PeerTlsMaterial,pub spool:Arc<meta_service::witness_spool::WitnessSpoolPool>}
+pub(crate) struct ProviderConfig{pub https:String,pub dns:String,pub certificate:[u8;32],pub admin:PeerTlsMaterial,pub spool:Arc<meta_service::backup::spool::WitnessSpoolPool>}
 pub(crate) struct RootProviderAssembly{
  authority:Arc<RootArchiveAuthority>,admin:Tls,peer_identity:ClientIdentity,
  https:String,dns:String,certificate:[u8;32],local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,crypto:Arc<CryptoProvider>,
- limits:SnapshotLimits,connect:Duration,recovery:Duration,ack:Duration,spool:Arc<meta_service::witness_spool::WitnessSpoolPool>,
+ limits:SnapshotLimits,connect:Duration,recovery:Duration,ack:Duration,spool:Arc<meta_service::backup::spool::WitnessSpoolPool>,
 }
 impl RootProviderAssembly{
  #[allow(clippy::too_many_arguments)]
@@ -39,6 +39,6 @@ impl RootProviderAssembly{
   self.authority.bind(read.clone())?;
   RootBackupSupervisor::new(root,upload,read,self.authority.clone(),self.local.clone(),self.limits,self.ack,self.recovery,self.spool.clone())
  }
- pub fn witness_spool(&self)->Arc<meta_service::witness_spool::WitnessSpoolPool>{self.spool.clone()}
+ pub fn witness_spool(&self)->Arc<meta_service::backup::spool::WitnessSpoolPool>{self.spool.clone()}
  pub fn admin_certificate(&self)->[u8;32]{self.admin.leaf}
 }

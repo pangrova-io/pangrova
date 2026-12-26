@@ -491,6 +491,15 @@ rather than the read-intent digest. A production Source read or preflight with a
 root obtains the exact current provider proof without caller-supplied
 internal evidence; a missing or unhealthy provider remains unavailable.
 
+The Rust `meta_service::backup` module separates reverse authorization,
+provider transport, archive reads, witness spooling and lifecycle supervision.
+They share one codec for immutable object versions, provider admissions and
+coverage claims. Only the provider performs physical object operations.
+A cold receipt request must match its typed purpose and receipt kind.
+The original deadline is required except for Worker resolution and historical
+SQL session reads, which omit it. The authority rejects inconsistent headers
+before reserving storage for their proofs.
+
 The root backup supervisor retires one eligible terminal receipt at a time.
 It selects the committed phase again after each transition. Before either
 the receipt or index upload, the current role and recovery floor must cover

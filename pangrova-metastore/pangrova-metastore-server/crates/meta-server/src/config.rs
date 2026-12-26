@@ -131,14 +131,14 @@ impl OperatorConfig{
         if provider_tls.certificate==tls.certificate||provider_tls.key==tls.key||provider_tls.certificate==user_listener.tls.certificate||provider_tls.key==user_listener.tls.key{
             return Err(invalid("separate actual original backup admin TLS credential required"))
         }
-        if p.max_captured_witness_bytes!=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
+        if p.max_captured_witness_bytes!=meta_service::backup::spool::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
         let simultaneous=u64::try_from(host.provider_io_workers.checked_add(user_listener.provider_control_requests).ok_or_else(||invalid("captured witness worker count overflow"))?).map_err(other)?;
-        let required_spool=simultaneous.checked_mul(meta_service::witness_spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
+        let required_spool=simultaneous.checked_mul(meta_service::backup::spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
         // Both local builders and independent reverse verifiers can use the
         // same selected scope. Reserving their complete actual concurrency
         // prevents outgoing proofs from consuming their own reverse quota.
         if required_spool>p.captured_witness_scope_bytes||required_spool>p.captured_witness_spool_bytes{return Err(invalid("captured witness spool cannot cover actual concurrent outbound and reverse proof owners"))}
-        let spool=meta_service::witness_spool::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
+        let spool=meta_service::backup::spool::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
         // Disk proof quota is independent of in-memory incremental page
         // parser resources; charge actual bounded outbound and reverse concurrency.
         // Bound decoded original typed intent, raw body, canonical recheck and
@@ -268,11 +268,11 @@ mod tests{
         insufficient_source["groups"][0]["storage"]["apply"]["scan_bytes"]=serde_json::json!(8*1024*1024);
         assert!(validate(&insufficient_source).err().unwrap().to_string().contains("all original SQL session quota heads"));
         assert!(!root.join("group-zero").exists());
-        let maximum=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES;
+        let maximum=meta_service::backup::spool::MAX_CANONICAL_WITNESS_BYTES;
         let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
         assert!(validate(&under).err().unwrap().to_string().contains("full legal canonical"));
         for field in ["captured_witness_scope_bytes","captured_witness_spool_bytes"]{
-            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*meta_service::witness_spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES-1);
+            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*meta_service::backup::spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES-1);
             assert!(validate(&insufficient).err().unwrap().to_string().contains("actual concurrent outbound and reverse"));
         }
         let mut overflow=fixture.clone();overflow["authority"]["backup_provider"]["captured_witness_spool_bytes"]=serde_json::json!(u64::MAX);

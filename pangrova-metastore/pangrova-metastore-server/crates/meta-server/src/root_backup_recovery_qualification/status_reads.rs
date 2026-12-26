@@ -4,7 +4,7 @@
 use super::{
     recovery_deadline, runtime::RunningUserHost, Ordering, ProviderCounters, TrustedReadClock,
 };
-use meta_service::root_backup_supervisor::RootBackupRunResult;
+use meta_service::backup::supervisor::RootBackupRunResult;
 use std::{future::Future, io};
 
 async fn checked(

@@ -31,7 +31,7 @@ use meta_service::{
         network::PeerNetworkFactory,
         service::PeerService,
     },
-    root_backup_supervisor::RootBackupRunResult,
+    backup::supervisor::RootBackupRunResult,
     transport::tls::ClientIdentity,
 };
 use monitor::HostState;
@@ -201,10 +201,10 @@ pub struct RunningHost {
     peer_task: Option<JoinHandle<io::Result<()>>>,
     shutdown: Duration,
     recovery: Option<(
-        Arc<meta_service::root_backup_supervisor::RootBackupSupervisor>,
+        Arc<meta_service::backup::supervisor::RootBackupSupervisor>,
         [u8; 32],
     )>,
-    witness_spool: Option<Arc<meta_service::witness_spool::WitnessSpoolPool>>,
+    witness_spool: Option<Arc<meta_service::backup::spool::WitnessSpoolPool>>,
     recovery_operation: Duration,
     #[cfg(test)]
     provider_budget: Option<Arc<Semaphore>>,
