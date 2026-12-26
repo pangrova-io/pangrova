@@ -28,12 +28,11 @@ use meta_protocol::{
     storage_model::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
 use meta_raft::state_machine::{read_deadline::ReadDeadline, TrustedReadClock};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    net::{SocketAddr, TcpListener as StdListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicI64, Ordering},
@@ -49,179 +48,19 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../../testing/pki.rs"]
-mod pki;
+use crate::qualification::{
+    hex, mtls_channel, pem_leaf, private, private_file, reserve_addrs, run_qualification, shift,
+    storage_limits,
+    wire::{from_wire_log, from_wire_time, wire_log, wire_route, wire_time},
+    AdvancingClock, Fixture,
+};
+use crate::pki;
 
 static NEXT_QUALIFICATION_PATH: AtomicI64 = AtomicI64::new(0);
 const CLUSTER: &[u8] = b"remote-host-qualification";
 const ROOT_GROUP: &[u8] = b"root";
 const TARGET_GROUP: &[u8] = b"data";
 const FEATURES: u64 = 201;
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private(path: &Path) {
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(path).unwrap();
-}
-
-fn private_file(path: &Path, bytes: &[u8]) {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).unwrap().write_all(bytes).unwrap();
-}
-
-fn pem_leaf(path: &Path) -> [u8; 32] {
-    let raw = fs::read(path).unwrap();
-    let leaf = CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();
-    Sha256::digest(leaf.as_ref()).into()
-}
-
-fn hex(values: &[u8]) -> String {
-    values.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn shift(t: InstantValue, seconds: i64) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second + seconds,
-        nano: t.nano,
-    }
-}
-
-fn wire_time(t: InstantValue) -> wire::AnchorInstant {
-    wire::AnchorInstant {
-        epoch_second: Some(t.epoch_second),
-        nano: Some(t.nano),
-    }
-}
-
-fn from_wire_time(t: &wire::AnchorInstant) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second.unwrap(),
-        nano: t.nano.unwrap(),
-    }
-}
-
-fn wire_log(id: PersistedLogId) -> wire::RaftLogId {
-    wire::RaftLogId {
-        term: Some(id.term),
-        node_id: Some(id.node_id),
-        index: Some(id.index),
-    }
-}
-
-fn from_wire_log(id: &wire::RaftLogId) -> PersistedLogId {
-    PersistedLogId {
-        term: id.term.unwrap(),
-        node_id: id.node_id.unwrap(),
-        index: id.index.unwrap(),
-    }
-}
-
-fn wire_route(r: &MetaScopeRoute) -> wire::ReadRoute {
-    wire::ReadRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: Some(r.owner_epoch),
-        directory_revision: Some(r.directory_revision),
-        authority_epoch: Some(r.authority_epoch),
-    }
-}
-
-fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
-    let sockets: Vec<StdListener> = (0..count)
-        .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-    drop(sockets);
-    addrs
-}
-
-struct AdvancingClock {
-    base: InstantValue,
-    offset: AtomicI64,
-}
-impl AdvancingClock {
-    fn new(base: InstantValue) -> Self {
-        Self {
-            base,
-            offset: AtomicI64::new(0),
-        }
-    }
-    fn current(&self) -> InstantValue {
-        InstantValue {
-            epoch_second: self.base.epoch_second + self.offset.load(Ordering::Acquire),
-            nano: self.base.nano,
-        }
-    }
-}
-impl TrustedReadClock for AdvancingClock {
-    fn now(&self) -> std::io::Result<InstantValue> {
-        Ok(self.current())
-    }
-}
-
-fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
-        .unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
-        .max(5 * 1024 * 1024);
-    let key = meta_protocol::state_model::max_state_key_bytes();
-    let record = key.checked_add(value).unwrap();
-    let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
-    st["supported_features"] = serde_json::json!(FEATURES);
-    st["batch_entries"] = serde_json::json!(4096);
-    st["batch_key_bytes"] = serde_json::json!(32768);
-    st["batch_value_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["batch_total_bytes"] = serde_json::json!(512u64 * 1024 * 1024);
-    st["log_entries"] = serde_json::json!(512);
-    st["log_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
-    st["log_page_entries"] = serde_json::json!(4);
-    st["log_page_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["recovery_ms"] = serde_json::json!(60000);
-    st["max_live_index"] = serde_json::json!(8192);
-    st["max_live_term"] = serde_json::json!(1024);
-    st["max_entry_payload_bytes"] = serde_json::json!(4_750_000u64);
-    st["max_command_bytes"] = serde_json::json!(4_700_000u64);
-    st["membership"] = serde_json::json!({
-        "max_configs": 4, "max_voters_per_config": 16, "max_nodes": 32,
-        "max_endpoint_bytes": 256, "max_payload_bytes": 4096
-    });
-    st["apply"] = serde_json::json!({
-        "max_anchors": 16, "max_receipt_bytes": 262144,
-        "scan_records": 512, "scan_bytes": record.max(8 * 1024 * 1024)
-    });
-    st["snapshot"] = serde_json::json!({
-        "max_manifest_bytes": 131072, "max_records": 2048,
-        "max_stream_bytes": 64u64 * 1024 * 1024,
-        "max_key_bytes": 16384, "max_value_bytes": value
-    });
-    st["artifact"] = serde_json::json!({
-        "stage_records": 64, "stage_bytes": mutation.max(16usize * 1024 * 1024),
-        "artifact_files": 64, "artifact_bytes": 256u64 * 1024 * 1024,
-        "max_inactive_records": 2048, "max_inactive_bytes": 128u64 * 1024 * 1024,
-        "gc_records": 64, "gc_bytes": mutation.max(16usize * 1024 * 1024),
-        "uniqueness_records": 2048, "uniqueness_bytes": 128u64 * 1024 * 1024
-    });
-}
 
 fn root_config(
     dir: &Path,
@@ -289,7 +128,7 @@ fn root_config(
     j["host"]["shutdown_ms"] = serde_json::json!(240000);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
-    storage_limits(&mut j["groups"][0]["storage"]);
+    storage_limits(&mut j["groups"][0]["storage"], FEATURES);
     j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
@@ -346,7 +185,7 @@ fn target_config(
     j["host"]["shutdown_ms"] = serde_json::json!(240000);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
-    storage_limits(&mut j["groups"][0]["storage"]);
+    storage_limits(&mut j["groups"][0]["storage"], FEATURES);
     j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
@@ -425,23 +264,6 @@ async fn start_active_voter(
     .validate()
     .unwrap();
     runtime::start_remote_host(config, &processes[node], clock, crypto).await
-}
-
-async fn admin_channel(root: &Path, address: SocketAddr, cert_name: &str) -> Channel {
-    let tls = ClientTlsConfig::new()
-        .domain_name("127.0.0.1")
-        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
-        .identity(Identity::from_pem(
-            fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
-            fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
-        ));
-    Endpoint::from_shared(format!("https://{address}"))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 struct StoredObject {
@@ -760,28 +582,6 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
 }
 
 
-fn run_qualification<F, Fut>(name: &'static str, run: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + 'static,
-{
-    std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
-                .thread_stack_size(64 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 #[test]
 fn actual_remote_host_startup_pending_activation_and_denials() {
     run_qualification("meta-remote-host-qualification-1v", || {
@@ -1007,7 +807,7 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         })
     };
 
-    let admin_channel = admin_channel(dir, root_user, "admin").await;
+    let admin_channel = mtls_channel(dir, root_user, "admin").await;
     let mut admin =
         wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_channel.clone());
     let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));

@@ -16,8 +16,15 @@ pub mod remote_root_authority;
 mod user_admission;
 
 #[cfg(test)]
+#[path = "../../testing/pki.rs"]
+mod pki;
+
+#[cfg(test)]
 #[path = "../../testing/backup.rs"]
 mod backup_test;
+
+#[cfg(test)]
+mod qualification;
 
 #[cfg(test)] mod signed_cluster_qualification;
 #[cfg(test)] mod registry_membership_qualification;

@@ -65,10 +65,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    net::{SocketAddr, TcpListener as StdListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -81,148 +81,20 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../../testing/pki.rs"]
-mod pki;
+use crate::qualification::{
+    hex, mtls_channel, private, reserve_addrs, run_qualification, shift, storage_limits,
+    wire::{
+        from_wire_log, from_wire_route, from_wire_time, wire_deadline, wire_log, wire_route,
+        wire_time,
+    },
+    AdvancingClock, Fixture,
+};
+use crate::pki;
 
 const CLUSTER: &[u8] = b"budget-admission-qualification";
 const ROOT_GROUP: &[u8] = b"root";
 const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048;
 const DOMAIN: &str = "11111111-1111-1111-1111-111111111111";
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private(path: &Path) {
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(path).unwrap();
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn shift(t: InstantValue, seconds: i64) -> InstantValue {
-    InstantValue { epoch_second: t.epoch_second + seconds, nano: t.nano }
-}
-
-fn wire_time(t: InstantValue) -> wire::AnchorInstant {
-    wire::AnchorInstant { epoch_second: Some(t.epoch_second), nano: Some(t.nano) }
-}
-
-fn from_wire_time(t: &wire::AnchorInstant) -> InstantValue {
-    InstantValue { epoch_second: t.epoch_second.unwrap(), nano: t.nano.unwrap() }
-}
-
-fn wire_log(id: PersistedLogId) -> wire::RaftLogId {
-    wire::RaftLogId { term: Some(id.term), node_id: Some(id.node_id), index: Some(id.index) }
-}
-
-fn from_wire_log(id: &wire::RaftLogId) -> PersistedLogId {
-    PersistedLogId { term: id.term.unwrap(), node_id: id.node_id.unwrap(), index: id.index.unwrap() }
-}
-
-fn wire_route(r: &MetaScopeRoute) -> wire::ReadRoute {
-    wire::ReadRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: Some(r.owner_epoch),
-        directory_revision: Some(r.directory_revision),
-        authority_epoch: Some(r.authority_epoch),
-    }
-}
-
-fn from_wire_route(r: &wire::ReadRoute) -> MetaScopeRoute {
-    MetaScopeRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: r.owner_epoch.unwrap(),
-        directory_revision: r.directory_revision.unwrap(),
-        authority_epoch: r.authority_epoch.unwrap(),
-    }
-}
-
-fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
-    let sockets: Vec<StdListener> = (0..count)
-        .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-    drop(sockets);
-    addrs
-}
-
-struct AdvancingClock {
-    base: InstantValue,
-    offset: AtomicI64,
-}
-impl AdvancingClock {
-    fn new(base: InstantValue) -> Self {
-        Self { base, offset: AtomicI64::new(0) }
-    }
-    fn current(&self) -> InstantValue {
-        InstantValue { epoch_second: self.base.epoch_second + self.offset.load(Ordering::Acquire), nano: self.base.nano }
-    }
-}
-impl TrustedReadClock for AdvancingClock {
-    fn now(&self) -> std::io::Result<InstantValue> {
-        Ok(self.current())
-    }
-}
-
-fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
-        .unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
-        .max(5 * 1024 * 1024);
-    let key = meta_protocol::state_model::max_state_key_bytes();
-    let record = key.checked_add(value).unwrap();
-    let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
-    st["supported_features"] = serde_json::json!(FEATURES);
-    st["batch_entries"] = serde_json::json!(4096);
-    st["batch_key_bytes"] = serde_json::json!(32768);
-    st["batch_value_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["batch_total_bytes"] = serde_json::json!(512u64 * 1024 * 1024);
-    st["log_entries"] = serde_json::json!(512);
-    st["log_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
-    st["log_page_entries"] = serde_json::json!(4);
-    st["log_page_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["recovery_ms"] = serde_json::json!(60000);
-    st["max_live_index"] = serde_json::json!(8192);
-    st["max_live_term"] = serde_json::json!(1024);
-    st["max_entry_payload_bytes"] = serde_json::json!(4_750_000u64);
-    st["max_command_bytes"] = serde_json::json!(4_700_000u64);
-    st["membership"] = serde_json::json!({
-        "max_configs": 4, "max_voters_per_config": 16, "max_nodes": 32,
-        "max_endpoint_bytes": 256, "max_payload_bytes": 4096
-    });
-    st["apply"] = serde_json::json!({
-        "max_anchors": 16, "max_receipt_bytes": 262144,
-        "scan_records": 512, "scan_bytes": record.max(8 * 1024 * 1024)
-    });
-    st["snapshot"] = serde_json::json!({
-        "max_manifest_bytes": 131072, "max_records": 2048,
-        "max_stream_bytes": 64u64 * 1024 * 1024,
-        "max_key_bytes": 16384, "max_value_bytes": value
-    });
-    st["artifact"] = serde_json::json!({
-        "stage_records": 64, "stage_bytes": mutation.max(16usize * 1024 * 1024),
-        "artifact_files": 64, "artifact_bytes": 256u64 * 1024 * 1024,
-        "max_inactive_records": 2048, "max_inactive_bytes": 128u64 * 1024 * 1024,
-        "gc_records": 64, "gc_bytes": mutation.max(16usize * 1024 * 1024),
-        "uniqueness_records": 2048, "uniqueness_bytes": 128u64 * 1024 * 1024
-    });
-}
 
 fn root_config_node(
     dir: &Path,
@@ -288,30 +160,13 @@ fn root_config_node(
     j["host"]["max_buffered_payload_bytes"] = serde_json::json!(8u64 * 1024 * 1024 * 1024);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
-    storage_limits(&mut j["groups"][0]["storage"]);
+    storage_limits(&mut j["groups"][0]["storage"], FEATURES);
     j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
     j["groups"][0]["raft"]["heartbeat_ms"] = serde_json::json!(50);
     j["groups"][0]["raft"]["heartbeat_min_ms"] = serde_json::json!(10);
     OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
-}
-
-async fn channel(root: &Path, address: SocketAddr, cert_name: &str) -> Channel {
-    let tls = ClientTlsConfig::new()
-        .domain_name("127.0.0.1")
-        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
-        .identity(Identity::from_pem(
-            fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
-            fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
-        ));
-    Endpoint::from_shared(format!("https://{address}"))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 struct StoredObject {
@@ -824,37 +679,11 @@ async fn wait_root_leader(
     }
 }
 
-fn run_qualification<F, Fut>(name: &'static str, run: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + 'static,
-{
-    std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
-                .thread_stack_size(64 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 type RecoveryControl = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>;
 type CoordClient = wire::coordinator_membership_service_client::CoordinatorMembershipServiceClient<Channel>;
 type WorkerClient = wire::worker_registry_service_client::WorkerRegistryServiceClient<Channel>;
 type TaskWindowClient = wire::task_window_service_client::TaskWindowServiceClient<Channel>;
 type ExecutionClient = wire::execution_owner_service_client::ExecutionOwnerServiceClient<Channel>;
-
-fn wire_deadline(clock: &AdvancingClock, seconds: i64) -> wire::AnchorInstant {
-    wire_time(shift(clock.now().unwrap(), seconds))
-}
 
 async fn mutate_root(
     client: &mut RecoveryControl,
@@ -2365,7 +2194,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     // actual current leader rather than the pre-listener election sample.
     let current_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     provider.set_root_addr(user_addrs[current_leader]);
-    let mut admin = RecoveryControl::new(channel(dir, user_addrs[current_leader], "admin").await);
+    let mut admin = RecoveryControl::new(mtls_channel(dir, user_addrs[current_leader], "admin").await);
     let (root_route, admin_rev) = find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
     enroll_actor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev, provider_leaf, 5,
         "backup-provider", "provider-inc", None, vec![ROOT_DIRECTORY_SCOPE.to_vec()], b"enroll-provider").await;
@@ -2382,7 +2211,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     let first_leader = recover_on_current_leader(
         &groups, &servings, &user_addrs, &provider, admin_leaf, clock.clone(), "initial-root",
     ).await;
-    let admin_channel = channel(dir, user_addrs[first_leader], "admin").await;
+    let admin_channel = mtls_channel(dir, user_addrs[first_leader], "admin").await;
     let mut admin = RecoveryControl::new(admin_channel.clone());
     assert!(provider.put_calls.load(Ordering::Acquire) >= 2, "root backup provider PUT protocol was not exercised");
     assert!(provider.reverse_reads.load(Ordering::Acquire) > 0, "root backup reverse authority was not exercised");
@@ -2741,18 +2570,18 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     enroll_actor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev, worker_c_leaf, 2,
         "worker-c", &w_c.incarnation_id, Some(domain.clone()), vec![WORKER_REGISTRY_SCOPE.to_vec()], b"enroll-worker-c").await;
 
-    let coord_a_channel = channel(dir, user_addrs[first_leader], "coord-a").await;
+    let coord_a_channel = mtls_channel(dir, user_addrs[first_leader], "coord-a").await;
     let mut coord_a = CoordClient::new(coord_a_channel.clone());
-    let mut coord_b = CoordClient::new(channel(dir, user_addrs[first_leader], "coord-b").await);
+    let mut coord_b = CoordClient::new(mtls_channel(dir, user_addrs[first_leader], "coord-b").await);
     let mut exec_client = ExecutionClient::new(coord_a_channel.clone());
     let mut task_client = TaskWindowClient::new(coord_a_channel.clone());
-    let mut worker_a = WorkerClient::new(channel(dir, user_addrs[first_leader], "worker-a").await);
-    let mut worker_b = WorkerClient::new(channel(dir, user_addrs[first_leader], "worker-b").await);
-    let mut worker_c = WorkerClient::new(channel(dir, user_addrs[first_leader], "worker-c").await);
+    let mut worker_a = WorkerClient::new(mtls_channel(dir, user_addrs[first_leader], "worker-a").await);
+    let mut worker_b = WorkerClient::new(mtls_channel(dir, user_addrs[first_leader], "worker-b").await);
+    let mut worker_c = WorkerClient::new(mtls_channel(dir, user_addrs[first_leader], "worker-c").await);
     let d30 = || shift(clock.now().unwrap(), 30);
 
     // Unenrolled certificate authorization denial on a live user listener.
-    let mut unlisted_client = CoordClient::new(channel(dir, user_addrs[first_leader], "unlisted").await);
+    let mut unlisted_client = CoordClient::new(mtls_channel(dir, user_addrs[first_leader], "unlisted").await);
     let denied_enrollment = unlisted_client.read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
         route: Some(wire_route(&coord_route)),
         absolute_deadline: Some(wire_time(d30())),
@@ -3044,7 +2873,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     }).collect();
     let mut concurrent_clients = Vec::new();
     for _ in 0..4 {
-        concurrent_clients.push(TaskWindowClient::new(channel(dir, user_addrs[first_leader], "coord-a").await));
+        concurrent_clients.push(TaskWindowClient::new(mtls_channel(dir, user_addrs[first_leader], "coord-a").await));
     }
     let mut reserve_tasks = tokio::task::JoinSet::new();
     for (client, intent) in concurrent_clients.into_iter().zip(reserve_intents.iter()) {
@@ -3296,7 +3125,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     let new_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     assert_ne!(new_leader, old_leader, "stopped root leader was not replaced under quorum");
     provider.set_root_addr(user_addrs[new_leader]);
-    let failover_channel = channel(dir, user_addrs[new_leader], "coord-a").await;
+    let failover_channel = mtls_channel(dir, user_addrs[new_leader], "coord-a").await;
     let mut task_fail = TaskWindowClient::new(failover_channel.clone());
     let mut exec_fail = ExecutionClient::new(failover_channel.clone());
     let mut coord_fail = CoordClient::new(failover_channel.clone());
@@ -3395,7 +3224,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     let leader_after_rejoin = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     provider.clear_authority_channels();
     provider.set_root_addr(user_addrs[leader_after_rejoin]);
-    let rejoin_channel = channel(dir, user_addrs[leader_after_rejoin], "coord-a").await;
+    let rejoin_channel = mtls_channel(dir, user_addrs[leader_after_rejoin], "coord-a").await;
     let mut task_restart = TaskWindowClient::new(rejoin_channel.clone());
     let mut exec_restart = ExecutionClient::new(rejoin_channel.clone());
     let mut coord_restart = CoordClient::new(rejoin_channel.clone());
@@ -3510,7 +3339,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     let restarted_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     provider.clear_authority_channels();
     provider.set_root_addr(user_addrs[restarted_leader]);
-    let restart_channel = channel(dir, user_addrs[restarted_leader], "coord-a").await;
+    let restart_channel = mtls_channel(dir, user_addrs[restarted_leader], "coord-a").await;
     let mut task_after = TaskWindowClient::new(restart_channel.clone());
     let mut exec_after = ExecutionClient::new(restart_channel.clone());
     let mut coord_after = CoordClient::new(restart_channel.clone());
@@ -3541,7 +3370,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     // Persisted scope quotas remain exhausted after restart (no reset of
     // Coordinator member, Worker member/retired or ExecutionOwner anchor
     // occupancy).
-    let mut coord_b_after = CoordClient::new(channel(dir, user_addrs[restarted_leader], "coord-b").await);
+    let mut coord_b_after = CoordClient::new(mtls_channel(dir, user_addrs[restarted_leader], "coord-b").await);
     let (action, wire_action) = coord_register(CoordinatorRegistration {
         identity: CoordinatorIdentity { coordinator_id: "coordinator-b".into(), incarnation: "inc-two".into() },
         host: "coordinator.example".into(), http_port: 8080, capabilities: None,
@@ -3549,7 +3378,7 @@ async fn actual_three_voter_scope_budgets_and_runtime_admissions_inner() {
     let over_coord_after = coord_mutate(&mut coord_b_after, &coord_route, coord_b_leaf, coord_b_rev,
         b"coord-register-b-after-restart", d30(), action, wire_action).await;
     assert_eq!(coord_rejected(over_coord_after), wire::coordinator_membership_outcome::Rejection::Capacity as i32);
-    let mut worker_c_after = WorkerClient::new(channel(dir, user_addrs[restarted_leader], "worker-c").await);
+    let mut worker_c_after = WorkerClient::new(mtls_channel(dir, user_addrs[restarted_leader], "worker-c").await);
     let over_worker_after = worker_mutate(&mut worker_c_after, true, &worker_route, b"worker-c-register-after-restart", &w_c,
         WorkerAction::Register {
             mode: RegisterMode::Initial, expected: None, registration: worker_registration(&w_c), lease_millis: 60_000,

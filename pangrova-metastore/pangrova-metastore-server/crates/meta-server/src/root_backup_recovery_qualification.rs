@@ -29,15 +29,14 @@ use meta_raft::{
     node::RunningGroup,
     state_machine::{RootBackupRecoveryStatus, TrustedReadClock, read_deadline::ReadDeadline},
 };
-use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    net::{SocketAddr, TcpListener as StdListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -50,159 +49,18 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../../testing/pki.rs"]
-mod pki;
+use crate::qualification::{
+    hex, mtls_channel, pem_leaf, private, reserve_addrs, run_qualification, shift, storage_limits,
+    wire::{from_wire_time, wire_deadline, wire_log, wire_route, wire_time},
+    AdvancingClock, Fixture,
+};
+use crate::pki;
 mod provider_budget;
 mod status_reads;
 
 const CLUSTER: &[u8] = b"root-backup-recovery-qualification";
 const ROOT_GROUP: &[u8] = b"root";
 const FEATURES: u64 = 201;
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private(path: &Path) {
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(path).unwrap();
-}
-
-fn pem_leaf(path: &Path) -> [u8; 32] {
-    let raw = fs::read(path).unwrap();
-    let leaf = CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();
-    Sha256::digest(leaf.as_ref()).into()
-}
-
-fn hex(values: &[u8]) -> String {
-    values.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn shift(t: InstantValue, seconds: i64) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second + seconds,
-        nano: t.nano,
-    }
-}
-
-fn wire_time(t: InstantValue) -> wire::AnchorInstant {
-    wire::AnchorInstant {
-        epoch_second: Some(t.epoch_second),
-        nano: Some(t.nano),
-    }
-}
-
-fn from_wire_time(t: &wire::AnchorInstant) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second.unwrap(),
-        nano: t.nano.unwrap(),
-    }
-}
-
-fn wire_log(id: PersistedLogId) -> wire::RaftLogId {
-    wire::RaftLogId {
-        term: Some(id.term),
-        node_id: Some(id.node_id),
-        index: Some(id.index),
-    }
-}
-
-fn wire_route(r: &MetaScopeRoute) -> wire::ReadRoute {
-    wire::ReadRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: Some(r.owner_epoch),
-        directory_revision: Some(r.directory_revision),
-        authority_epoch: Some(r.authority_epoch),
-    }
-}
-
-fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
-    let sockets: Vec<StdListener> = (0..count)
-        .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-    drop(sockets);
-    addrs
-}
-
-struct AdvancingClock {
-    base: InstantValue,
-    offset: AtomicI64,
-}
-impl AdvancingClock {
-    fn new(base: InstantValue) -> Self {
-        Self {
-            base,
-            offset: AtomicI64::new(0),
-        }
-    }
-    fn current(&self) -> InstantValue {
-        InstantValue {
-            epoch_second: self.base.epoch_second + self.offset.load(Ordering::Acquire),
-            nano: self.base.nano,
-        }
-    }
-}
-impl TrustedReadClock for AdvancingClock {
-    fn now(&self) -> std::io::Result<InstantValue> {
-        Ok(self.current())
-    }
-}
-
-fn storage_limits(st: &mut serde_json::Value) {
-    let value = meta_protocol::receipt::archive::root_backup::max_encoded_bytes()
-        .unwrap()
-        .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
-        .max(meta_protocol::state_model::max_state_value_bytes().unwrap())
-        .max(5 * 1024 * 1024);
-    let key = meta_protocol::state_model::max_state_key_bytes();
-    let record = key.checked_add(value).unwrap();
-    let mutation = key.checked_mul(2).unwrap().checked_add(value).unwrap();
-    st["supported_features"] = serde_json::json!(FEATURES);
-    st["batch_entries"] = serde_json::json!(4096);
-    st["batch_key_bytes"] = serde_json::json!(32768);
-    st["batch_value_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["batch_total_bytes"] = serde_json::json!(512u64 * 1024 * 1024);
-    st["log_entries"] = serde_json::json!(512);
-    st["log_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
-    st["log_page_entries"] = serde_json::json!(4);
-    st["log_page_bytes"] = serde_json::json!(16u64 * 1024 * 1024);
-    st["recovery_ms"] = serde_json::json!(60000);
-    st["max_live_index"] = serde_json::json!(8192);
-    st["max_live_term"] = serde_json::json!(1024);
-    st["max_entry_payload_bytes"] = serde_json::json!(4_750_000u64);
-    st["max_command_bytes"] = serde_json::json!(4_700_000u64);
-    st["membership"] = serde_json::json!({
-        "max_configs": 4, "max_voters_per_config": 16, "max_nodes": 32,
-        "max_endpoint_bytes": 256, "max_payload_bytes": 4096
-    });
-    st["apply"] = serde_json::json!({
-        "max_anchors": 16, "max_receipt_bytes": 262144,
-        "scan_records": 512, "scan_bytes": record.max(8 * 1024 * 1024)
-    });
-    st["snapshot"] = serde_json::json!({
-        "max_manifest_bytes": 131072, "max_records": 2048,
-        "max_stream_bytes": 64u64 * 1024 * 1024,
-        "max_key_bytes": 16384, "max_value_bytes": value
-    });
-    st["artifact"] = serde_json::json!({
-        "stage_records": 64, "stage_bytes": mutation.max(16usize * 1024 * 1024),
-        "artifact_files": 64, "artifact_bytes": 256u64 * 1024 * 1024,
-        "max_inactive_records": 2048, "max_inactive_bytes": 128u64 * 1024 * 1024,
-        "gc_records": 64, "gc_bytes": mutation.max(16usize * 1024 * 1024),
-        "uniqueness_records": 2048, "uniqueness_bytes": 128u64 * 1024 * 1024
-    });
-}
 
 fn root_config_node(
     dir: &Path,
@@ -268,7 +126,7 @@ fn root_config_node(
     j["host"]["max_buffered_payload_bytes"] = serde_json::json!(8u64 * 1024 * 1024 * 1024);
     j["host"]["recovery_operation_ms"] = serde_json::json!(140000);
     j["host"]["ack_persistence_ms"] = serde_json::json!(5000);
-    storage_limits(&mut j["groups"][0]["storage"]);
+    storage_limits(&mut j["groups"][0]["storage"], FEATURES);
     j["groups"][0]["raft"]["max_payload_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["max_append_entries"] = serde_json::json!(1);
     j["groups"][0]["raft"]["api_batch_capacity"] = serde_json::json!(1);
@@ -285,23 +143,6 @@ fn root_config(
     provider_leaf: [u8; 32],
 ) -> OperatorConfig {
     root_config_node(dir, 0, "node-root", peer, user, provider, provider_leaf)
-}
-
-async fn admin_channel(root: &Path, address: SocketAddr, cert_name: &str) -> Channel {
-    let tls = ClientTlsConfig::new()
-        .domain_name("127.0.0.1")
-        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
-        .identity(Identity::from_pem(
-            fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
-            fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
-        ));
-    Endpoint::from_shared(format!("https://{address}"))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 struct StoredObject {
@@ -774,33 +615,7 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
     }
 }
 
-fn run_qualification<F, Fut>(name: &'static str, run: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + 'static,
-{
-    std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
-                .thread_stack_size(64 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 type RecoveryControl = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>;
-
-fn wire_deadline(clock: &AdvancingClock, seconds: i64) -> wire::AnchorInstant {
-    wire_time(shift(clock.now().unwrap(), seconds))
-}
 
 async fn mutate_root(
     client: &mut RecoveryControl,
@@ -1484,7 +1299,7 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     )
     .await;
 
-    let admin_channel = admin_channel(dir, root_user, "admin").await;
+    let admin_channel = mtls_channel(dir, root_user, "admin").await;
     let mut admin =
         wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_channel.clone());
     let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));
@@ -1898,7 +1713,7 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     )
     .await;
 
-    let mut admin = RecoveryControl::new(admin_channel(dir, root_user, "admin").await);
+    let mut admin = RecoveryControl::new(mtls_channel(dir, root_user, "admin").await);
     let (root_route, admin_rev) =
         find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
     enroll_provider(
@@ -2446,7 +2261,7 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     .await;
 
     let mut admin =
-        RecoveryControl::new(admin_channel(dir, user_addrs[first_leader], "admin").await);
+        RecoveryControl::new(mtls_channel(dir, user_addrs[first_leader], "admin").await);
     let (root_route, admin_rev) =
         find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
     enroll_provider(
@@ -2541,7 +2356,7 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let new_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     assert_ne!(new_leader, old_leader, "stopped leader was not replaced");
     provider.set_root_addr(user_addrs[new_leader]);
-    let failed_actor = RecoveryControl::new(admin_channel(dir, user_addrs[new_leader], "admin").await)
+    let failed_actor = RecoveryControl::new(mtls_channel(dir, user_addrs[new_leader], "admin").await)
         .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
             route: Some(wire_route(&root_route)),
             absolute_deadline: Some(wire_deadline(&advancing, 10)),
@@ -2744,7 +2559,7 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
         "root backup status was served without an actual root quorum"
     );
     let mut lone_admin =
-        RecoveryControl::new(admin_channel(dir, user_addrs[keep], "admin").await);
+        RecoveryControl::new(mtls_channel(dir, user_addrs[keep], "admin").await);
     let actor_reply = lone_admin
         .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
             route: Some(wire_route(&root_route)),
@@ -3051,7 +2866,7 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         counters.clone(),
     )
     .await;
-    let mut admin = RecoveryControl::new(admin_channel(dir, user_addrs[first_leader], "admin").await);
+    let mut admin = RecoveryControl::new(mtls_channel(dir, user_addrs[first_leader], "admin").await);
     let (root_route, admin_rev) = find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
     enroll_provider(&mut admin, &advancing, &root_route, admin_leaf, admin_rev, provider_leaf).await;
     let anchor = acquire_root_anchor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev).await;

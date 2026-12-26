@@ -7,25 +7,17 @@ use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstra
  receipt::archive::transfer::ArchiveNamespace,root_directory_model::{DirectoryBudget,GroupDescriptor,ReplicaNode,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  root_genesis::{RootGenesisBody,RootGenesisCommand},state_model::{GroupPlacementIdentity,ReceiptBudget},storage_model::PersistedLogId};
 use meta_raft::state_machine::{TrustedReadClock,RootBackupRecoveryStatus,read_deadline::ReadDeadline};
-use rustls::pki_types::{CertificateDer,pem::PemObject};
 use sha2::{Digest,Sha256};
-use std::{fs,net::{TcpListener,SocketAddr},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
-#[path = "../../testing/pki.rs"] mod pki;
-struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-fn private(path:&Path){let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
-fn private_file(path:&Path,bytes:&[u8]){use std::io::Write;let mut options=fs::OpenOptions::new();options.write(true).create_new(true);
- #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}options.open(path).unwrap().write_all(bytes).unwrap();}
-fn pem_leaf(path:&Path)->[u8;32]{let raw=fs::read(path).unwrap();let leaf=CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();Sha256::digest(leaf.as_ref()).into()}
-fn cert(root:&Path,name:&str)->[u8;32]{pki::issue_cert(root,name)}
+use std::{fs,net::{TcpListener,SocketAddr},path::Path,sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
+use crate::qualification::{hex, mtls_channel, pem_leaf, private, private_file, shift, Fixture};
+use crate::pki;
 // Explicit directed host-clock fixture, never production. It delegates
 // to actual UTC and advances once, monotonically, after every owner stopped.
 #[derive(Default)]struct AdvancingClock{base:SystemReadClock,offset:AtomicI64}
 impl TrustedReadClock for AdvancingClock{
  fn now(&self)->std::io::Result<InstantValue>{let t=self.base.now()?;Ok(InstantValue{epoch_second:t.epoch_second.checked_add(self.offset.load(Ordering::Acquire)).ok_or_else(||std::io::Error::other("qualification clock overflow"))?,nano:t.nano})}
 }
-fn shift(t:InstantValue,seconds:i64)->InstantValue{InstantValue{epoch_second:t.epoch_second+seconds,nano:t.nano}}
 fn port()->TcpListener{TcpListener::bind("127.0.0.1:0").unwrap()}
-fn hex(v:&[u8])->String{v.iter().map(|b|format!("{b:02x}")).collect()}
 fn config(root:&Path,node:u64,peer:SocketAddr,user:SocketAddr,provider:SocketAddr,provider_cert:[u8;32])->OperatorConfig{
  let mut j=super::config_model::tests::fixture();
  let work=root.join(format!("node-{node}"));j["storage_root"]=serde_json::json!(work);
@@ -77,9 +69,9 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let root=Fixture(fs::canonicalize(path).unwrap());let dir=&root.0;
  pki::write_ca(dir);
  let sockets=(0..7).map(|_|port()).collect::<Vec<_>>();let addrs=sockets.iter().map(|s|s.local_addr().unwrap()).collect::<Vec<_>>();
- let admin_cert=cert(dir,"admin");let recovery_admin=cert(dir,"recovery-admin");let provider_cert=cert(dir,"provider");let mut nodes=Vec::new();
+ let admin_cert=pki::issue_cert(dir,"admin");let recovery_admin=pki::issue_cert(dir,"recovery-admin");let provider_cert=pki::issue_cert(dir,"provider");let mut nodes=Vec::new();
  for n in 0..3u64{
-  private(&dir.join(format!("node-{n}")));let leaf=cert(dir,&format!("peer-{n}"));cert(dir,&format!("user-{n}"));
+  private(&dir.join(format!("node-{n}")));let leaf=pki::issue_cert(dir,&format!("peer-{n}"));pki::issue_cert(dir,&format!("user-{n}"));
   nodes.push(ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:b"actual-signed-root".to_vec(),group_id:b"root".to_vec(),node_id:n,storage_generation:1},
    voter:true,failure_domain:format!("zone-{n}"),peer_endpoint:format!("https://{}",addrs[n as usize]),peer_certificate_sha256:leaf,process_incarnation:format!("process-{n}").into_bytes()});
  }
@@ -233,17 +225,11 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let final_owners=hosts.iter().map(|h|Arc::downgrade(&h.group(b"root").unwrap())).collect::<Vec<_>>();
  let host=hosts.swap_remove(idx);let mut cfg=config(dir,node,addrs[node as usize],addrs[3+node as usize],provider,provider_cert).validate().unwrap();
  let serving=host.start_user_listener(b"root",cfg.take_user_listener().unwrap(),clock.clone(),crypto.clone()).await.unwrap();
- async fn client(dir:&Path,leaf:&str,address:SocketAddr)->wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<tonic::transport::Channel>{
-  let tls=tonic::transport::ClientTlsConfig::new().domain_name("127.0.0.1")
-   .ca_certificate(tonic::transport::Certificate::from_pem(fs::read(dir.join("ca.pem")).unwrap()))
-   .identity(tonic::transport::Identity::from_pem(fs::read(dir.join(format!("{leaf}.pem"))).unwrap(),fs::read(dir.join(format!("{leaf}.key"))).unwrap()));
-  let channel=tonic::transport::Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap().connect().await.unwrap();
-  wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(channel)
- }
- let address=addrs[3+node as usize];let mut wrong=client(dir,"admin",address).await;
+ use wire::root_recovery_control_service_client::RootRecoveryControlServiceClient;
+ let address=addrs[3+node as usize];let mut wrong=RootRecoveryControlServiceClient::new(mtls_channel(dir,address,"admin").await);
  use wire::root_emergency_recovery_response::Result as Response;
  assert!(matches!(wrong.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
- let mut fresh=client(dir,"recovery-admin",address).await;let mut tampered=original.clone();tampered.detached_signature[0]^=1;
+ let mut fresh=RootRecoveryControlServiceClient::new(mtls_channel(dir,address,"recovery-admin").await);let mut tampered=original.clone();tampered.detached_signature[0]^=1;
  assert!(matches!(fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(tampered)}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
  let first_result=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result;
  let Some(Response::Receipt(first))=first_result else{panic!("actual original signed emergency did not commit: {first_result:?}")};
@@ -283,10 +269,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // oversized ordinary requests fail pre-decode and unauthorized roles fail closed
  // with typed unavailable (never UNIMPLEMENTED).
  {
-  let tls=tonic::transport::ClientTlsConfig::new().domain_name("127.0.0.1")
-   .ca_certificate(tonic::transport::Certificate::from_pem(fs::read(dir.join("ca.pem")).unwrap()))
-   .identity(tonic::transport::Identity::from_pem(fs::read(dir.join("recovery-admin.pem")).unwrap(),fs::read(dir.join("recovery-admin.key")).unwrap()));
-  let channel=tonic::transport::Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap().connect().await.unwrap();
+  let channel=mtls_channel(dir,address,"recovery-admin").await;
   let mut journal=wire::query_journal_service_client::QueryJournalServiceClient::new(channel).max_encoding_message_size(64*1024);
   let oversized=wire::ReadCurrentJournalProviderActorRequest{execution_route:Some(wire::ReadRoute{scope_id:vec![1;16*1024+1],..Default::default()}),..Default::default()};
   let status=journal.read_current_journal_provider_actor(oversized).await.unwrap_err();

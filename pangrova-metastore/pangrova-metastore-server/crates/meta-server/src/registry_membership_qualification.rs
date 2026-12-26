@@ -60,17 +60,20 @@ use meta_protocol::{
 use meta_raft::state_machine::{
     read_deadline::ReadDeadline, TrustedReadClock,
 };
-#[path = "../../testing/pki.rs"]
-mod pki;
-use pki::{issue_cert as cert, sign_ed25519, signer_key};
+use crate::qualification::{
+    hex, mtls_channel, private, reserve_addrs, shift,
+    wire::{from_wire_log, from_wire_route, from_wire_time, wire_log, wire_route, wire_time},
+    AdvancingClock, Fixture,
+};
+use crate::pki::{self, issue_cert as cert, sign_ed25519, signer_key};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    net::{SocketAddr, TcpListener as StdListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::Ordering,
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -87,119 +90,6 @@ const CLUSTER: &[u8] = b"registry-membership-qualification";
 const GROUP: &[u8] = b"root";
 const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048;
 const DOMAIN: &str = "00000000-0000-0000-0000-000000000001";
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private(path: &Path) {
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(path).unwrap();
-}
-
-fn hex(values: &[u8]) -> String {
-    values.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-struct AdvancingClock {
-    base: InstantValue,
-    offset: AtomicI64,
-}
-impl AdvancingClock {
-    fn new(base: InstantValue) -> Self {
-        Self {
-            base,
-            offset: AtomicI64::new(0),
-        }
-    }
-    fn current(&self) -> InstantValue {
-        InstantValue {
-            epoch_second: self.base.epoch_second + self.offset.load(Ordering::Acquire),
-            nano: self.base.nano,
-        }
-    }
-}
-impl TrustedReadClock for AdvancingClock {
-    fn now(&self) -> std::io::Result<InstantValue> {
-        Ok(self.current())
-    }
-}
-
-fn shift(t: InstantValue, seconds: i64) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second + seconds,
-        nano: t.nano,
-    }
-}
-
-fn wire_time(t: InstantValue) -> wire::AnchorInstant {
-    wire::AnchorInstant {
-        epoch_second: Some(t.epoch_second),
-        nano: Some(t.nano),
-    }
-}
-
-fn from_wire_time(t: &wire::AnchorInstant) -> InstantValue {
-    InstantValue {
-        epoch_second: t.epoch_second.unwrap(),
-        nano: t.nano.unwrap(),
-    }
-}
-
-fn wire_log(id: PersistedLogId) -> wire::RaftLogId {
-    wire::RaftLogId {
-        term: Some(id.term),
-        node_id: Some(id.node_id),
-        index: Some(id.index),
-    }
-}
-
-fn from_wire_log(id: &wire::RaftLogId) -> PersistedLogId {
-    PersistedLogId {
-        term: id.term.unwrap(),
-        node_id: id.node_id.unwrap(),
-        index: id.index.unwrap(),
-    }
-}
-
-fn wire_route(r: &meta_protocol::command_model::MetaScopeRoute) -> wire::ReadRoute {
-    wire::ReadRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: Some(r.owner_epoch),
-        directory_revision: Some(r.directory_revision),
-        authority_epoch: Some(r.authority_epoch),
-    }
-}
-
-fn from_wire_route(r: &wire::ReadRoute) -> meta_protocol::command_model::MetaScopeRoute {
-    meta_protocol::command_model::MetaScopeRoute {
-        cluster_incarnation: r.cluster_incarnation.clone(),
-        group_id: r.group_id.clone(),
-        scope_id: r.scope_id.clone(),
-        owner_epoch: r.owner_epoch.unwrap(),
-        directory_revision: r.directory_revision.unwrap(),
-        authority_epoch: r.authority_epoch.unwrap(),
-    }
-}
-
-fn reserve_addrs(count: usize) -> Vec<SocketAddr> {
-    let sockets: Vec<StdListener> = (0..count)
-        .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-    drop(sockets);
-    addrs
-}
 
 fn config(
     root: &Path,
@@ -302,27 +192,6 @@ fn config(
     st["artifact"]["uniqueness_records"] = serde_json::json!(2048);
     st["artifact"]["uniqueness_bytes"] = serde_json::json!(128u64 * 1024 * 1024);
     OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
-}
-
-async fn channel(
-    root: &Path,
-    address: SocketAddr,
-    cert_name: &str,
-) -> Channel {
-    let tls = ClientTlsConfig::new()
-        .domain_name("127.0.0.1")
-        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
-        .identity(Identity::from_pem(
-            fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
-            fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
-        ));
-    Endpoint::from_shared(format!("https://{address}"))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 fn wire_fence(f: &CoordinatorFence) -> wire::CoordinatorProcessFence {
@@ -1169,7 +1038,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         })
     };
 
-    let admin_channel = channel(dir, user_addr, "admin").await;
+    let admin_channel = mtls_channel(dir, user_addr, "admin").await;
     let admin_target = admin_channel.clone();
     let mut admin =
         wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_target);
@@ -1982,14 +1851,14 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         }
     }
 
-    let worker_a1_channel = channel(dir, user_addr, "worker-a1").await;
-    let worker_a2_channel = channel(dir, user_addr, "worker-a2").await;
-    let worker_a3_channel = channel(dir, user_addr, "worker-a3").await;
-    let worker_foreign_channel = channel(dir, user_addr, "worker-foreign").await;
-    let worker_b_channel = channel(dir, user_addr, "worker-b").await;
-    let worker_c_channel = channel(dir, user_addr, "worker-c").await;
-    let coord1_channel = channel(dir, user_addr, "coord-1").await;
-    let coord2_channel = channel(dir, user_addr, "coord-2").await;
+    let worker_a1_channel = mtls_channel(dir, user_addr, "worker-a1").await;
+    let worker_a2_channel = mtls_channel(dir, user_addr, "worker-a2").await;
+    let worker_a3_channel = mtls_channel(dir, user_addr, "worker-a3").await;
+    let worker_foreign_channel = mtls_channel(dir, user_addr, "worker-foreign").await;
+    let worker_b_channel = mtls_channel(dir, user_addr, "worker-b").await;
+    let worker_c_channel = mtls_channel(dir, user_addr, "worker-c").await;
+    let coord1_channel = mtls_channel(dir, user_addr, "coord-1").await;
+    let coord2_channel = mtls_channel(dir, user_addr, "coord-2").await;
     let mut worker_a1_client = WorkerClient::new(worker_a1_channel.clone());
     let mut worker_a2_client = WorkerClient::new(worker_a2_channel.clone());
     let mut worker_a3_client = WorkerClient::new(worker_a3_channel.clone());
@@ -3496,7 +3365,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     assert_eq!(retained.sample, Some(sample_c));
     assert_eq!(retained.lease.unwrap().committed_expires_at, Some(renewed_expiry));
     assert_eq!(retained.cut.unwrap().expires_at, Some(original_expiry));
-    advancing.offset.store(2, Ordering::Release);
+    advancing.set_offset(2);
     assert_absent(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await, "worker-c");
     let fresh = wire_soft_sample(2, 1024);
     let accepted = worker_report_soft(
@@ -3507,7 +3376,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     assert_eq!(observed.sample, Some(fresh));
     assert_eq!(observed.cut.unwrap().expires_at, Some(renewed_expiry));
     // At 5s the renewed lease has also expired while the root floor is live.
-    advancing.offset.store(5, Ordering::Release);
+    advancing.set_offset(5);
     let stale_lease = worker_mutate(
         &mut worker_c_client,
         false,
@@ -3832,7 +3701,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     // Coordinator change with unchanged execution scope fence. Enroll and
     // qualify a second coordinator, yield the old anchor, then replace it.
     let coord3_leaf = cert(dir, "coord-3");
-    let coord3_channel = channel(dir, user_addr, "coord-3").await;
+    let coord3_channel = mtls_channel(dir, user_addr, "coord-3").await;
     let mut coord3_client = CoordClient::new(coord3_channel.clone());
     match mutate_root(
         &mut admin,
@@ -3903,7 +3772,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         ).await,
     );
     assert_eq!(ready3.lifecycle, 2);
-    advancing.offset.store(6, Ordering::Release);
+    advancing.set_offset(6);
     let yield_deadline = tw_deadline();
     let yield_intent = ExecutionOwnerIntent {
         operation_id: b"live-anchor-yield".to_vec(),
@@ -4097,7 +3966,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .start_user_listener(GROUP, restarted_user, clock.clone(), crypto.clone())
         .await
         .expect("restart production user listener");
-    let restarted_channel = channel(dir, user_addr, "coord-3").await;
+    let restarted_channel = mtls_channel(dir, user_addr, "coord-3").await;
     metadata_reads::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
     let mut task_client_restarted = TaskWindowClient::new(restarted_channel.clone());
     let after_restart = live_window_read(&mut task_client_restarted, &execution_route_live, &after_change)
@@ -4128,10 +3997,10 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     // selected member lease alone must shorten, then end, read authority.
     let lease_end = from_wire_time(ready3.expires_at.as_ref().unwrap());
     let expires_in = lease_end.epoch_second - base_now.epoch_second;
-    assert!(expires_in > advancing.offset.load(Ordering::Acquire) + 2);
-    advancing.offset.store(expires_in - 2, Ordering::Release);
+    assert!(expires_in > advancing.offset() + 2);
+    advancing.set_offset(expires_in - 2);
     metadata_reads::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
-    advancing.offset.store(expires_in + 1, Ordering::Release);
+    advancing.set_offset(expires_in + 1);
     metadata_reads::denied(&restarted_channel, &source_route, w_deadline()).await;
     drop(restarted_channel);
     let _ = provider_stop.send(());

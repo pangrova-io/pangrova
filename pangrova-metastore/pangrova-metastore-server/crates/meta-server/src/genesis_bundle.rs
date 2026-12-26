@@ -277,13 +277,10 @@ pub fn run(args: &[String]) -> io::Result<[u8; 32]> {
 }
 
 #[cfg(test)]
-#[path = "../../testing/pki.rs"]
-mod pki;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bootstrap_input::VerifiedBootstrapInput;
+    use crate::pki;
     use sha2::{Digest, Sha256};
 
     fn spec() -> serde_json::Value {

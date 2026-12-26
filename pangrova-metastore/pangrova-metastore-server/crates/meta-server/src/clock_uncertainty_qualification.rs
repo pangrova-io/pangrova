@@ -30,50 +30,22 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     net::{SocketAddr, TcpListener},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-#[path = "../../testing/pki.rs"]
-mod pki;
+use crate::qualification::{hex, private, wire::wire_time, Fixture};
+use crate::pki;
 
 const CLUSTER: &[u8] = b"actual-clock-uncertainty-root";
 const GROUP: &[u8] = b"root";
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private(path: &Path) {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path).unwrap();
-}
-
-fn hex(v: &[u8]) -> String {
-    v.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn shift(t: InstantValue, seconds: i64) -> InstantValue {
     InstantValue {
         epoch_second: t.epoch_second.checked_add(seconds).unwrap(),
         nano: t.nano,
-    }
-}
-
-fn wire_time(t: InstantValue) -> wire::AnchorInstant {
-    wire::AnchorInstant {
-        epoch_second: Some(t.epoch_second),
-        nano: Some(t.nano),
     }
 }
 
