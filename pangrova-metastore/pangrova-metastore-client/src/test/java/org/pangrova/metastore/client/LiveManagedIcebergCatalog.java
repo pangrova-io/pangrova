@@ -75,7 +75,8 @@ final class LiveManagedIcebergCatalog {
     record Publication(ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline,
             SourceAuthorityMutationReceipt receipt) {}
 
-    static Publication verify(MetaClient coordinator, MetaClient worker, MetaRoute route) {
+    static List<Publication> verify(MetaClient coordinator, MetaClient worker, MetaRoute route, MetaClientConfig tls)
+            throws Exception {
         var client = coordinator.managedIcebergCatalogAuthority(route);
         requireNamespaces(client, List.of());
         var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
@@ -110,7 +111,12 @@ final class LiveManagedIcebergCatalog {
         requireContents(coordinator, route);
         requireDenied(client, "ungranted");
         requireDenied(worker.managedIcebergCatalogAuthority(route), PRINCIPAL);
-        return new Publication(intent, operation, deadline, receipt);
+        var next = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+                new ManagedIcebergCatalogIntentCodec.CreateNamespace("recovered", PROPERTIES));
+        var lost = LostPublicationReply.verify(tls, route, next);
+        var publications = List.of(new Publication(intent, operation, deadline, receipt), lost);
+        requirePersisted(coordinator, route, publications);
+        return publications;
     }
 
     private static void requireStatusDenied(SourcePublicationAuthorityClient authority,
@@ -130,10 +136,13 @@ final class LiveManagedIcebergCatalog {
         return assertInstanceOf(SourcePublicationAuthorityClient.Known.class, result, result::toString).receipt();
     }
 
-    static void requirePersisted(MetaClient coordinator, MetaRoute route, Publication original) {
-        assertEquals(original.receipt(), resolve(coordinator, route, original.intent(),
-                original.operation(), original.deadline()));
-        requireContents(coordinator, route);
+    static void requirePersisted(MetaClient coordinator, MetaRoute route, List<Publication> originals) {
+        for (var original : originals) {
+            assertEquals(original.receipt(), resolve(coordinator, route, original.intent(),
+                    original.operation(), original.deadline()));
+        }
+        requireNamespaces(coordinator.managedIcebergCatalogAuthority(route),
+                List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
     }
 
     private static void requireContents(MetaClient coordinator, MetaRoute route) {

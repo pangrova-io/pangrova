@@ -530,9 +530,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
+            var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
             LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
-                    new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
-                            coordAId.certificateChain(), coordAId.privateKey(), userLeafHex));
+                    coordinatorTls);
             Duration hardLease = Duration.ofSeconds(180);
             var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
                     inventory, true);
@@ -543,7 +544,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
             assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
             verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
-            var publication = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute);
+            var publications = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute, coordinatorTls);
 
             // 8. Fixed-cut paged List + Watch cursor/events, multiple clients, bounded ack, denials and restart.
             ListWorkersRequest freshList = freshList(workerRoute, deadline(15), 1);
@@ -732,7 +733,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
-            LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publication);
+            LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publications);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
                     watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
                 WatchWorkersResponse response = staleSeal.nextPage();
