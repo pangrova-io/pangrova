@@ -245,6 +245,97 @@ final class CoordinatorMembershipClientTlsTest {
     }
 
     @Test
+    void periodicEmptyObservationPreservesReadyUntilTheJournalCannotBeVerified() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            var observed = session.pollCatalogInvalidation(65536, deadline());
+            assertTrue(observed.records().isEmpty());
+            assertTrue(session.readyLeaseLive());
+            assertEquals(2, fixture.service.mutations);
+            fixture.service.badInterval = true;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> session.pollCatalogInvalidation(65536, deadline())).getStatus().getCode());
+            assertFalse(session.readyLeaseLive());
+            assertTrue(session.registeredLeaseLive());
+            assertThrows(IllegalStateException.class, () -> session.commitInvalidation(observed, deadline()));
+            session.renew(deadline());
+            assertFalse(session.readyLeaseLive());
+            fixture.service.badInterval = false;
+            assertThrows(IllegalStateException.class, () -> session.pollCatalogInvalidation(65536, deadline()));
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            assertTrue(session.readyLeaseLive());
+        }
+    }
+
+    @Test
+    void verifiedChangeClosesAdmissionBeforeWaitingForTheMutationMonitor() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.service.nonemptyInterval = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            fixture.service.intervalSelected = new java.util.concurrent.CountDownLatch(1);
+            fixture.service.releaseInterval = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var poll = executor.submit(() -> session.pollCatalogInvalidation(65536, deadline()));
+                assertTrue(fixture.service.intervalSelected.await(5, TimeUnit.SECONDS));
+                // Retain the actual renewal monitor from response delivery through
+                // renewal. The local admission check must not wait for that lock.
+                synchronized (session) {
+                    assertTrue(session.readyLeaseLive());
+                    fixture.service.releaseInterval.countDown();
+                    var start = System.nanoTime();
+                    while (session.readyLeaseLive() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                    }
+                    assertFalse(session.readyLeaseLive());
+                    assertTrue(session.registeredLeaseLive());
+                    session.renew(deadline());
+                    assertFalse(session.readyLeaseLive());
+                }
+                var changed = poll.get(5, TimeUnit.SECONDS);
+                assertEquals(1, changed.records().size());
+                session.commitInvalidation(changed, deadline());
+                assertTrue(session.readyLeaseLive());
+            } finally {
+                fixture.service.releaseInterval.countDown();
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void changedJournalFencesThroughInstallationAndUnknownCommitResolvesOnlyTheOriginal() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.service.nonemptyInterval = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            var changed = session.pollCatalogInvalidation(65536, deadline());
+            assertEquals(1, changed.records().size());
+            assertEquals(CatalogCellVerifierTest.golden(), changed.affectedCatalogs().get(0));
+            assertFalse(session.readyLeaseLive());
+            session.renew(deadline());
+            assertFalse(session.readyLeaseLive());
+            fixture.service.lostAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.commitInvalidation(changed, deadline())).getStatus().getCode());
+            assertFalse(session.readyLeaseLive());
+            assertTrue(session.hasUnresolvedOperation());
+            assertTrue(session.maintainLease().isPresent());
+            assertTrue(session.readyLeaseLive());
+            assertEquals(4, fixture.service.mutations);
+        }
+    }
+
+    @Test
     void actualTlsOldPendingInstallCannotReopenNewLocalReadEpoch() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
@@ -390,6 +481,48 @@ final class CoordinatorMembershipClientTlsTest {
     }
 
     @Test
+    void policyReadChecksActualConcurrentRenewalAndRejectsACompletedDrain() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            var baseline = session.readCatalogBaseline(limits, deadline());
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+            fixture.service.blockPolicy = new java.util.concurrent.CountDownLatch(1);
+            fixture.service.policyEntered = new java.util.concurrent.CountDownLatch(1);
+            fixture.service.blockRenew = new java.util.concurrent.CountDownLatch(1);
+            fixture.service.renewEntered = new java.util.concurrent.CountDownLatch(1);
+            try {
+                var policy = executor.submit(() -> session.readCatalogConfigPolicy(baseline));
+                assertTrue(fixture.service.policyEntered.await(5, TimeUnit.SECONDS));
+                var renewal = executor.submit(() -> session.renew(deadline()));
+                assertTrue(fixture.service.renewEntered.await(5, TimeUnit.SECONDS));
+                fixture.service.blockPolicy.countDown();
+                assertThrows(java.util.concurrent.TimeoutException.class,
+                        () -> policy.get(100, TimeUnit.MILLISECONDS));
+                fixture.service.blockRenew.countDown();
+                renewal.get(5, TimeUnit.SECONDS);
+                policy.get(5, TimeUnit.SECONDS).requireLive();
+
+                fixture.service.blockPolicy = new java.util.concurrent.CountDownLatch(1);
+                fixture.service.policyEntered = new java.util.concurrent.CountDownLatch(1);
+                var stale = executor.submit(() -> session.readCatalogConfigPolicy(baseline));
+                assertTrue(fixture.service.policyEntered.await(5, TimeUnit.SECONDS));
+                session.beginDrain(deadline());
+                fixture.service.blockPolicy.countDown();
+                var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> stale.get(5, TimeUnit.SECONDS));
+                assertTrue(failure.getCause() instanceof IllegalStateException);
+            } finally {
+                fixture.service.blockPolicy.countDown();
+                fixture.service.blockRenew.countDown();
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
     void actualTlsCatalogConfigPolicyUsesSameLiveWorkflowAndActivation() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
@@ -447,6 +580,10 @@ final class CoordinatorMembershipClientTlsTest {
         boolean badAffected;
         int policyMode;
         int policyCalls;
+        volatile java.util.concurrent.CountDownLatch blockPolicy;
+        volatile java.util.concurrent.CountDownLatch policyEntered;
+        volatile java.util.concurrent.CountDownLatch intervalSelected;
+        volatile java.util.concurrent.CountDownLatch releaseInterval;
         volatile java.util.concurrent.CountDownLatch blockRenew;
         volatile java.util.concurrent.CountDownLatch renewEntered;
         volatile java.util.concurrent.CountDownLatch blockMarkReady;
@@ -574,6 +711,15 @@ final class CoordinatorMembershipClientTlsTest {
             requireLeaf();
             assertEquals(current.getFence(), request.getExpected());
             policyCalls++;
+            if (blockPolicy != null) {
+                policyEntered.countDown();
+                try {
+                    if (!blockPolicy.await(5, TimeUnit.SECONDS)) throw Status.UNAVAILABLE.asRuntimeException();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw Status.UNAVAILABLE.asRuntimeException();
+                }
+            }
             var response = org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyResponse.newBuilder();
             if (policyMode == 2) {
                 response.setUnavailable(org.pangrova.protocol.meta.v1.WorkerUnavailable.newBuilder()
@@ -640,6 +786,15 @@ final class CoordinatorMembershipClientTlsTest {
                         .setEventsSha256(ByteString.copyFrom(digest.digest()));
                 page.addEvents(event);
                 if (!badAffected) page.addAffectedCatalogs(CatalogCellVerifierTest.golden());
+            }
+            if (releaseInterval != null) {
+                intervalSelected.countDown();
+                try {
+                    if (!releaseInterval.await(5, TimeUnit.SECONDS)) throw Status.UNAVAILABLE.asRuntimeException();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw Status.UNAVAILABLE.asRuntimeException();
+                }
             }
             out.onNext(ReadCoordinatorCatalogInvalidationResponse.newBuilder().setPage(
                     page.setProgress(progress)).build());

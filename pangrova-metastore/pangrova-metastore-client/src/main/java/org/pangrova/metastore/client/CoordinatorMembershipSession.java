@@ -130,11 +130,18 @@ public final class CoordinatorMembershipSession {
             member = current;
         }
         var result = client.readCatalogConfigPolicy(member, cut, workflow);
-        requireCurrentInstall(epoch, workflow::requireLive);
-        if (!registeredLeaseLive()) {
-            throw new IllegalStateException("Current Coordinator hard admission unavailable for catalog config");
+        synchronized (this) {
+            // A concurrent renewal suspends admission across its RPC. Check its actual
+            // outcome and the original workflow after it leaves the mutation monitor.
+            requireLive();
+            requireCurrentInstall(epoch, workflow::requireLive);
+            if (!registeredLeaseLive()
+                    || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED
+                    && current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
+                throw new IllegalStateException("Current Coordinator hard admission unavailable for catalog config");
+            }
+            return result;
         }
-        return result;
     }
 
     /** Only the host's actual cache owner calls this after complete verified local installation. */
@@ -160,6 +167,20 @@ public final class CoordinatorMembershipSession {
 
     /** Read only the journal interval selected by the same durable member's installed watermark. */
     public VerifiedCoordinatorCatalogInvalidation readCatalogInvalidation(int maximumBytes, Instant deadline) {
+        return readCatalogInvalidation(maximumBytes, deadline, false);
+    }
+
+    /**
+     * Periodic observation of the installed journal position. A verified empty interval leaves
+     * that position and its existing admission unchanged. A change or failed verification fences
+     * that local installation before returning to the host. A poll never restores readiness.
+     */
+    public VerifiedCoordinatorCatalogInvalidation pollCatalogInvalidation(int maximumBytes, Instant deadline) {
+        return readCatalogInvalidation(maximumBytes, deadline, true);
+    }
+
+    private VerifiedCoordinatorCatalogInvalidation readCatalogInvalidation(int maximumBytes, Instant deadline,
+            boolean poll) {
         CoordinatorMembershipReceipt member;
         Optional<WorkerWatchPosition> previous;
         WorkerReadCut previousCut;
@@ -170,12 +191,41 @@ public final class CoordinatorMembershipSession {
             if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
                 throw new IllegalStateException("Exact complete local catalog baseline required");
             }
-            epoch = invalidateLocalCatalog();
+            epoch = poll ? readEpoch() : invalidateLocalCatalog();
             member = current;
             previous = catalogPosition;
             previousCut = catalogCut;
         }
-        var result = client.readCatalogInvalidation(member, previous, maximumBytes, deadline);
+        try {
+            var result = client.readCatalogInvalidation(member, previous, maximumBytes, deadline);
+            requireContinuousInterval(previousCut, result);
+            if (!poll) return result.boundToReadEpoch(epoch);
+            // A renewal can hold the mutation monitor while it waits for an RPC.
+            // Fence a changed interval first so that renewal cannot republish
+            // the old catalog. Never hold admissionMonitor while acquiring this.
+            boolean changed = !result.records().isEmpty();
+            long selectedEpoch = changed ? fenceChangedCatalog(epoch) : epoch;
+            synchronized (this) {
+                requireAvailable();
+                requireLive();
+                result.requireLive();
+                synchronized (admissionMonitor) {
+                    if (catalogCut != previousCut || selectedEpoch != localReadEpoch || (!changed && !catalogReady)) {
+                        throw new IllegalStateException("Superseded local catalog poll");
+                    }
+                    return result.boundToReadEpoch(selectedEpoch);
+                }
+            }
+        } catch (RuntimeException failure) {
+            synchronized (admissionMonitor) {
+                if (poll && epoch == localReadEpoch) invalidateLocalCatalog();
+            }
+            throw failure;
+        }
+    }
+
+    private static void requireContinuousInterval(WorkerReadCut previousCut,
+            VerifiedCoordinatorCatalogInvalidation result) {
         var next = result.cut();
         if (!previousCut.getRoute().equals(next.getRoute()) || previousCut.getGeneration() != next.getGeneration()
                 || previousCut.getActivationVersion() != next.getActivationVersion()
@@ -189,7 +239,6 @@ public final class CoordinatorMembershipSession {
                 throw new IllegalStateException("Catalog event was already inside the installed previous cut");
             }
         }
-        return result.boundToReadEpoch(epoch);
     }
 
     /** Only the original cache owner invokes this after exact local interval installation. */
@@ -221,6 +270,15 @@ public final class CoordinatorMembershipSession {
 
     /** Close local catalog readiness immediately; never wait on the request serialization monitor. */
     public void invalidateCatalogReadiness() { invalidateLocalCatalog(); }
+
+    private long fenceChangedCatalog(long epoch) {
+        synchronized (admissionMonitor) {
+            if (!catalogReady || epoch != localReadEpoch) {
+                throw new IllegalStateException("Superseded local catalog poll");
+            }
+            return invalidateLocalCatalog();
+        }
+    }
 
     private long invalidateLocalCatalog() {
         synchronized (admissionMonitor) {

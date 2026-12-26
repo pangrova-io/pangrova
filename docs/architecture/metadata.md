@@ -163,6 +163,14 @@ retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
 A failed response after dispatch cannot establish that a mutation did not commit.
 
+A Java Coordinator membership session can poll the catalog journal without
+suspending query admission on a verified empty interval. A changed interval
+closes local admission before waiting for any concurrent renewal. Renewal
+alone cannot restore it. A failed poll also closes admission for the same
+installation. After applying changes, the caller commits the verified
+interval or installs a complete baseline. A lost acknowledgement is resolved
+with the original request.
+
 Meta clients compare applied positions within one Raft group. Term, node
 ID and index must all be present. At an equal index the full log ID must
 match. At a higher index the term and node pair may not move backwards.
