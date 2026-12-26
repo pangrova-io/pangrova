@@ -2,7 +2,7 @@
 use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute},worker_model::*,worker_telemetry_model::{self as telemetry,WorkerMemoryPressure,WorkerSoftTelemetrySample,WorkerTenantUsage},watch_model::{WatchCursor,WatchPosition}};
 use meta_raft::state_machine::WorkerReadRevision;
 use tonic::Status;
-use super::codec::{log,sha,wire_log,required,invalid,route,time,wire_route,wire_time};
+use super::codec::{log,require_sha256_bytes,wire_log,required,invalid,route,time,wire_route,wire_time};
 mod registration;
 use registration::{decode_registration,encode_registration};
 
@@ -24,12 +24,12 @@ pub(super) fn mutation(w:wire::WorkerMutationRequest)->Result<(MetaScopeRoute,Wo
  A::Refresh(a)=>WorkerAction::Register{mode:RegisterMode::Refresh,expected:Some(fence(required(a.expected,"expected fence")?)?),registration:decode_registration(required(a.registration,"registration")?)?,lease_millis:required(a.lease_millis,"lease")?},
  A::Replace(a)=>WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(fence(required(a.expected_predecessor,"predecessor fence")?)?),registration:decode_registration(required(a.registration,"registration")?)?,lease_millis:required(a.lease_millis,"lease")?},
  A::Renew(a)=>WorkerAction::Renew{expected:fence(required(a.expected,"expected fence")?)?,lease_millis:required(a.lease_millis,"lease")?},
- A::MarkReady(a)=>WorkerAction::MarkReady{expected:fence(required(a.expected,"expected fence")?)?,registration_revision:required(a.registration_revision,"registration revision")?,registration_record_sha256:sha(a.registration_record_sha256)?},
+ A::MarkReady(a)=>WorkerAction::MarkReady{expected:fence(required(a.expected,"expected fence")?)?,registration_revision:required(a.registration_revision,"registration revision")?,registration_record_sha256:require_sha256_bytes(a.registration_record_sha256)?},
  A::BeginDrain(a)=>WorkerAction::BeginDrain{expected:fence(required(a.expected,"expected fence")?)?},
  A::Unregister(a)=>WorkerAction::Unregister{expected:fence(required(a.expected,"expected fence")?)?}};
  let identity=match &action{WorkerAction::Register{registration,..}=>registration.identity.clone(),WorkerAction::Renew{expected,..}|WorkerAction::MarkReady{expected,..}|WorkerAction::BeginDrain{expected}|WorkerAction::Unregister{expected}=>expected.identity.clone()};
  let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:w.operation_id,identity,action,absolute_deadline};
- let digest=sha(w.intent_sha256)?;if intent.digest().map_err(|_|invalid("invalid canonical worker intent"))?!=digest{return Err(invalid("worker intent digest mismatch"))}Ok((route,intent,digest))
+ let digest=require_sha256_bytes(w.intent_sha256)?;if intent.digest().map_err(|_|invalid("invalid canonical worker intent"))?!=digest{return Err(invalid("worker intent digest mismatch"))}Ok((route,intent,digest))
 }
 pub(super) fn lease(v:WorkerLeaseRecord)->wire::WorkerLease{wire::WorkerLease{fence:Some(wire_fence(v.fence)),revision:Some(v.revision),registration_revision:Some(v.registration_revision),registration_record_sha256:v.registration_record_sha256.to_vec(),lifecycle:match v.lifecycle{WorkerLifecycle::Registered=>1,WorkerLifecycle::Ready=>2,WorkerLifecycle::Draining=>3,WorkerLifecycle::Retired=>4},committed_expires_at:Some(wire_time(v.expires_at))}}
 pub(super) fn receipt(v:WorkerReceipt)->wire::WorkerMutationReceipt{

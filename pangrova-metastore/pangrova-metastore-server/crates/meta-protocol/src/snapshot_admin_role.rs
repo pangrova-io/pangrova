@@ -6,6 +6,7 @@
 use crate::{command_model::{MetaScopeRoute,InstantValue,opaque,framed,read_frame},receipt_archive_model::transfer::ArchiveActor,root_directory_model::{RootActorEnrollment,RootActorRole,ScopeRoute,RouteState,GroupDescriptor,ROOT_DIRECTORY_SCOPE},state_model::{generation_prefix,AnchorState,GroupPlacementIdentity},snapshot_install_grant::{SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT},storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
 use serde::{Serialize,Deserialize};
 use crate::scope_recovery_slots::{RecoveryAttemptIdentity,ScopedArchiveAuthority};
+use meta_common::digest::sha256 as digest;
 use sha2::{Digest,Sha256};
 const MAX_PAYLOAD:usize=16*1024;
 pub fn max_encoded_bytes()->Result<usize,CodecError>{storage_model::max_encoded_envelope_bytes(MAX_PAYLOAD)}
@@ -13,7 +14,7 @@ pub const INSTALL:u8=1;
 pub const RETENTION:u8=2;
 fn hash(r:&mut Cursor<'_>)->Result<[u8;32],CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn flag(r:&mut Cursor<'_>)->Result<bool,CodecError>{match r.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
-fn digest(p:&[u8])->[u8;32]{Sha256::digest(p).into()}
+
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SnapshotArchiveAdminRole{
  pub route:MetaScopeRoute,pub credential_sha256:[u8;32],pub actor:ArchiveActor,

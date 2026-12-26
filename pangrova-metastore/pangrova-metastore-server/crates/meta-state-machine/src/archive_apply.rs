@@ -11,10 +11,10 @@ use meta_protocol::{
  storage_model::PersistedLogId,
  state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt,operation_receipt_storage_bytes},
 };
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+
 fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return Err(err("archive current persisted value exceeds selected applied boundary"))}Ok(())}
 
 /// Private typed command body preparation, not a public authenticated command.

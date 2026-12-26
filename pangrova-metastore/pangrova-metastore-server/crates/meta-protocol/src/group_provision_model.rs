@@ -4,7 +4,7 @@
 //! owns its initial membership and bootstrap apply. No ordinary scope route,
 //! authority or log purge is conferred by this data alone.
 use crate::{command_model::{InstantValue,MetaScopeRoute,framed,read_frame},root_directory_model::{GroupDescriptor,ROOT_DIRECTORY_SCOPE,FEATURE_ROOT_DIRECTORY},storage_model::{self,Kind,CodecError,Cursor,PersistedLogId,PersistedMembership,PersistedStoredMembership,MembershipLimits},state_model::GroupPlacementIdentity};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 pub const FEATURE_GROUP_PROVISION:u64=FEATURE_ROOT_DIRECTORY;
 pub const MAX_GROUP_BOOTSTRAP_MANIFEST:usize=512*1024;
 const MAX_WITNESS:usize=MAX_GROUP_BOOTSTRAP_MANIFEST+4096;
@@ -12,7 +12,7 @@ const MAX_BODY:usize=1024;
 const MAX_ACK_PROOF:usize=16*1024;
 fn bad()->CodecError{CodecError::Inconsistent}
 fn nz(h:[u8;32])->Result<(),CodecError>{if h==[0;32]{Err(bad())}else{Ok(())}}
-fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+
 fn hash(c:&mut Cursor<'_>)->Result<[u8;32],CodecError>{c.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn opaque(v:&[u8])->Result<(),CodecError>{if v.is_empty()||v.len()>128{Err(CodecError::Bounds)}else{Ok(())}}
 fn frame32(p:&mut Vec<u8>,v:&[u8],max:usize)->Result<(),CodecError>{if v.is_empty()||v.len()>max{return Err(CodecError::Bounds)}p.extend(u32::try_from(v.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(v);Ok(())}

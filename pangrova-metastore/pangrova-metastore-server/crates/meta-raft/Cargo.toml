@@ -7,6 +7,7 @@ publish.workspace = true
 
 
 [dependencies]
+meta-common = { path = "../meta-common" }
 openraft.workspace = true
 openraft-rt-tokio.workspace = true
 futures-util.workspace = true

@@ -2,10 +2,10 @@
 //! scope activation. No caller-derived authority. The current selected state
 //! independently supplies every exact route, role and original voter grant.
 use crate::{command_model::{MetaScopeRoute,InstantValue,framed},root_directory_model::{ScopeRoute,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_scope_model::ScopeRecoveryPending,state_model::GroupPlacementIdentity,storage_model::{CodecError,Cursor,PersistedLogId}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as hash;
 pub const MAX_RECOVERY_SCOPES:usize=64;
 pub const MAX_RECOVERY_VOTERS:usize=32;
-fn hash(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
+
 fn bad()->CodecError{CodecError::Inconsistent}
 /// Stable recovery identity excludes precisely Provisioning→Active state;
 /// all other route, parent, coverage, epochs and home group are encoded.

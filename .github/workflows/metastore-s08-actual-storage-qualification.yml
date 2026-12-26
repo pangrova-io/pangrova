@@ -136,7 +136,7 @@ jobs:
           test ! -e "$CARGO_TARGET_DIR"
           # One product workspace and an isolated fresh target; no alternate local test crate.
           cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
-          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-protocol meta-raft meta-storage meta-state-machine meta-service meta-server
+          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-common meta-protocol meta-raft meta-storage meta-state-machine meta-service meta-server
           # Preserve actual directed/ApplicationSuite results even when the
           # unmodified official Storage Suite fails. Neither outcome can
           # turn a failed Cargo test invocation green. --no-fail-fast

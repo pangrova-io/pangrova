@@ -3,10 +3,10 @@
 //! namespace ownership, exact original SDK qualification and receipt must
 //! still be proved before a native effect. No bucket/path fallback.
 use crate::{authenticated_index::Hash,command_model::{MetaScopeRoute,framed,read_frame},managed_format_model::{self,NativeProofNamespace,ManagedFormatIdentity},managed_format_slots::NativeSlotActor,immutable_root_ref::ImmutableObjectRef,root_directory_model::{RootActorEnrollment,RootActorProcess,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},source_scope_policy::SourceScopePolicy,storage_model::{self,Kind,CodecError,Cursor}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 pub const MAX_NATIVE_SIGNED_POLICY_WIRE_BYTES:u64=8192;
 pub const MAX_NATIVE_PROOF_POLICY_BYTES:usize=16*1024;
-fn sha(raw:&[u8])->Hash{Sha256::digest(raw).into()}
+
 fn h(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn nz(v:&Hash)->Result<(),CodecError>{if *v==[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
 fn sig(r:&mut Cursor<'_>)->Result<[u8;64],CodecError>{r.take(64)?.try_into().map_err(|_|CodecError::Truncated)}

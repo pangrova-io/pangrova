@@ -6,7 +6,7 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
         immutable_root_ref::ObjectProvider,
         root_directory_model::{RootActorEnrollment, RootActorRole},
         source_input_frame::FrameProviderPolicy,
-        source_stage_model::{CurrentStageWorker, SignedSourceQualification, StageWorker},
+        source::stage::{CurrentStageWorker, SignedSourceQualification, StageWorker},
         source_task_model::{
             CurrentSourceTask, CurrentTaskRegistration, OriginalSourceTask, OriginalSourceTaskPlan,
             SourceTaskAction, SourceTaskIntent, TaskFrameRole,

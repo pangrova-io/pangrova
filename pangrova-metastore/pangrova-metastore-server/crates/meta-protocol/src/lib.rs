@@ -65,10 +65,8 @@ pub mod source_transport_model;
 
 pub mod source_sql_session_model;
 
-pub mod source_stage_model;
+pub mod source;
 pub mod source_file_model;
-
-pub mod source_stage_state;
 
 pub mod source_subject_model;
 

@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/meta-protocol", "crates/meta-storage", "crates/meta-raft", "crates/meta-state-machine", "crates/meta-service", "crates/meta-server"]
+members = [
+    "crates/meta-common",
+    "crates/meta-protocol",
+    "crates/meta-storage",
+    "crates/meta-state-machine",
+    "crates/meta-raft",
+    "crates/meta-service",
+    "crates/meta-server",
+]
 resolver = "2"
 
 [workspace.package]

@@ -23,7 +23,7 @@ pub(crate) fn require_current_read(raw:&[u8],prior:PersistedLogId,route:&MetaSco
 /// external work survive this gate. Their respective original selected
 /// transition must still validate original START/starter and exact response.
 pub fn source_custody_completion(intent:&meta_protocol::source_publication_model::SourceIntent)->bool{
- use meta_protocol::{source_publication_model::SourceIntent,source_stage_state::SourceStageAction,source_task_model::{TaskFrameAction,SourceTaskAction},source_catalog_model::CatalogMutation};
+ use meta_protocol::{source_publication_model::SourceIntent,source::stage::state::SourceStageAction,source_task_model::{TaskFrameAction,SourceTaskAction},source_catalog_model::CatalogMutation};
  match intent{
   SourceIntent::Stage(i)=>matches!(&i.action,SourceStageAction::Ack{..}|SourceStageAction::FrameAck{..}),
   SourceIntent::TaskFrame(i)=>matches!(&i.action,TaskFrameAction::Ack{..}),

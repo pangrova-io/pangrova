@@ -46,7 +46,7 @@ impl ArchiveNamespace{
  fn owned_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,tail:&str)->Result<String,CodecError>{
   if sequence==0{return Err(CodecError::Bounds)}opaque(cluster)?;opaque(scope)?;let mut p=Vec::new();framed(&mut p,cluster)?;framed(&mut p,scope)?;
   let mut h=Sha256::new();h.update(NAMESPACE_DOMAIN);h.update(p);let digest:Hash=h.finalize().into();
-  let hex=digest.iter().map(|b|format!("{b:02x}")).collect::<String>();
+  let hex=meta_common::hex::encode_lower(&digest);
   let key=format!("{}/{}/{}/{}",self.key_prefix,hex,sequence,tail);require_object_key(&key)?;Ok(key)
  }
  /// Exact original committed namespace, never inferred from an object URL.

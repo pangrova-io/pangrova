@@ -8,6 +8,7 @@ use crate::{
     storage_model::{self,CodecError,Cursor,Kind},
     immutable_root_ref::{ImmutableObjectRef,ImmutableRootRef,RootOwner,RootType,RootLimits,MAX_ROOT_REF_BYTES},
 };
+use meta_common::digest::sha256 as sha;
 use sha2::{Digest,Sha256};
 
 const DOMAIN:IndexDomain=IndexDomain::ReceiptArchive;
@@ -17,7 +18,7 @@ const ARCHIVE_SOURCE_DOMAIN:&[u8]=b"PANGROVA-META-ARCHIVED-RECEIPT-SOURCE-V1\0";
 fn root_limits(limits:ArchiveLimits)->RootLimits{RootLimits{max_object_bytes:limits.max_object_bytes,max_member_count:i64::MAX as u64,activated_features:retention::FEATURE_ARCHIVE}}
 const MAX_OP_ID:usize=128;
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
-fn sha(bytes:&[u8])->Hash{Sha256::digest(bytes).into()}
+
 #[cfg(test)]
 use crate::immutable_root_ref::ObjectProvider;
 

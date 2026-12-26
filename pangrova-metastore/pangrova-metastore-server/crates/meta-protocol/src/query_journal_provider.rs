@@ -1,5 +1,6 @@
 //! One dedicated independently qualified original journal I provider.
 //! Its selected role never grants source/frame/catalog/backup access.
+use meta_common::hex::encode_lower;
 use crate::{authenticated_index::Hash,command_model::{framed,read_frame},
  immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget,ObjectProvider},
  query_journal_acceptance::FEATURE_QUERY_JOURNAL,root_directory_model::EXECUTION_OWNER_SCOPE,
@@ -14,7 +15,6 @@ pub const MAX_JOURNAL_PROVIDER_POLICY_BYTES:usize=8192;
 pub const MAX_JOURNAL_EVENT_BYTES:u64=i32::MAX as u64;
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn nz(v:&Hash)->Result<(),CodecError>{if *v==[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
-fn hex(v:&[u8])->String{v.iter().map(|b|format!("{b:02x}")).collect()}
 fn prefix(v:&str)->Result<(),CodecError>{
  if v.is_empty()||v.len()>800||v.split('/').any(|p|p.is_empty()||p=="."||p=="..")||
  !v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'-'|b'_'|b'.'|b'=')){return Err(CodecError::NonCanonical)}
@@ -53,7 +53,7 @@ impl QueryJournalProviderPolicy{
   self.append(&mut Vec::new())?;nz(&content)?;
   if event_id==[0;16]||crate::state_model::execution_owner_scope(query)?!=EXECUTION_OWNER_SCOPE{return Err(CodecError::Inconsistent)}
   let query_sha:Hash=Sha256::digest(query.as_bytes()).into();
-  let key=format!("{}/{}/{}/{}.json",self.key_prefix,hex(&query_sha),hex(&event_id),hex(&content));
+  let key=format!("{}/{}/{}/{}.json",self.key_prefix,encode_lower(&query_sha),encode_lower(&event_id),encode_lower(&content));
   crate::immutable_root_ref::require_object_key(&key)?;Ok(key)
  }
  pub fn require_target(&self,query:&str,event_id:[u8;16],target:&ImmutableObjectTarget)->Result<(),CodecError>{

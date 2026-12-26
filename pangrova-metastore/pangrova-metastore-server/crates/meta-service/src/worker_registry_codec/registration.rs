@@ -5,7 +5,7 @@ use meta_protocol::{
     worker_model::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle},
 };
 use tonic::Status;
-use super::{identity, ident, invalid, required, sha};
+use super::{identity, ident, invalid, required, require_sha256_bytes};
 
 fn port(v: Option<u32>) -> Result<u16, Status> {
     u16::try_from(required(v, "port or version presence")?)
@@ -33,7 +33,7 @@ pub(super) fn decode_registration(w: wire::WorkerRegistration) -> Result<WorkerR
                 Some(M::GovernedContent) => StageMode::GovernedContent,
                 _ => return Err(invalid("worker stage mode")),
             },
-            backend_scope: sha(s.backend_scope_sha256)?,
+            backend_scope: require_sha256_bytes(s.backend_scope_sha256)?,
             max_source_bytes: required(s.max_source_bytes, "stage max source")?,
             allowed_mime_types: s.allowed_mime_types,
         }),

@@ -3,9 +3,9 @@
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute,TypedResponse},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisBody},snapshot_admin_role::{SnapshotArchiveAdminRole,RootAdminFacts},snapshot_install_grant,snapshot_model::SnapshotLimits,storage_model::PersistedLogId,state_model::{self,AnchorState},receipt_archive_model::{control::{ArchiveControlRejection,ArchiveControlOutcome},retention::ArchiveRetentionPolicy,transfer::{ArchiveAuthority,ArchiveTransferState},root_backup::{RootBackupAction,RootBackupTransfer,BackupCapture,BackupPurpose,root_backup_key}}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
+
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("original root backup control state absent"))}
 fn prior(rev:u64,applied:PersistedLogId)->io::Result<()>{if rev>applied.index{return Err(err("root backup original control revision exceeds applied"))}Ok(())}
 pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,applied:PersistedLogId,route:&MetaScopeRoute,clock:InstantValue,floor:InstantValue,

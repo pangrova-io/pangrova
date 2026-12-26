@@ -10,11 +10,12 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             CurrentSourcePrepare, OriginalPublicationAllocation, SourcePrepareAction,
             SourcePrepareIntent,
         },
-        source_stage_model::{
+        source::stage::{
             CurrentStageWorker, OriginalStageIssue, SignedSourceQualification, StageWorker,
             original_worker_transaction,
+            state::{SourceStageAction, SourceStageIntent},
+            transition::CurrentSourceFrame,
         },
-        source_stage_state::{CurrentSourceFrame, SourceStageAction, SourceStageIntent},
         source_task_model::{
             CurrentSourceTask, CurrentTaskCommand, CurrentTaskFrame, OriginalSourceTask,
             OriginalSourceTaskPlan, OriginalTaskFrame, OriginalTaskPartition, OriginalTaskTerminal,

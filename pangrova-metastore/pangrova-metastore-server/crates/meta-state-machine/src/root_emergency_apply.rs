@@ -2,11 +2,12 @@
 //! transaction. No old actor, role, grant or UNKNOWN transfer is silently
 //! cleared. Post-release recovery invalidates but retains the old floor.
 use std::io;
+use meta_common::digest::sha256 as digest;
 use sha2::{Digest,Sha256};
 use meta_protocol::{command_model::TypedResponse,root_emergency::{RootEmergencyCommand,RootEmergencyReceipt,PostReleaseEmergencyAuthorityCut},root_directory_model::{self,RootActorEnrollment,RootActorProcess,ScopeRoute,GroupDescriptor,DirectoryBudget,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_actor_command::RootActorRejection as Reject,root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,execution_owner_model::{self,ExecutionTokenHighwater},receipt_archive_model::{ReceiptKind,retention::{AdmissionDecision,ArchiveRetentionPolicy},transfer::ArchiveTransferState,root_backup::{RootBackupTransfer,root_backup_key}},snapshot_admin_role,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt}};
 use meta_storage::{ReadView,AtomicBatch,Family,StateFamily,ScanStart};
 use super::root_admin_apply::{err,need,prior};
-fn digest(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
+
 fn size(k:&[u8],v:&[u8])->io::Result<u64>{u64::try_from(k.len().checked_add(v.len()).ok_or_else(||err("emergency actor occupancy overflow"))?).map_err(err)}
 /// Exact signed post-release custody cut. The original provider transfer
 /// rows remain byte-for-byte selected, including any unknown START/admission.

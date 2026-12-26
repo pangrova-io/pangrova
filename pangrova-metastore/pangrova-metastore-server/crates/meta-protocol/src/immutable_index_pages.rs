@@ -4,7 +4,7 @@
 use crate::authenticated_index::{self as index, DEPTH, Hash, IndexDomain, IndexKey, LeafHash, Proof, MAX_IDENTITY_BYTES, MAX_LEAF_BYTES};
 use crate::immutable_root_ref::ImmutableObjectRef;
 use crate::storage_model::{CodecError, Cursor};
-use sha2::{Digest, Sha256};
+use meta_common::digest::sha256 as sha;
 
 const MAGIC: &[u8] = b"PANGROVA-META-IMMUTABLE-INDEX-PAGE-V1\0";
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
@@ -37,7 +37,7 @@ pub struct NodeRef {
 fn empty(domain: IndexDomain, height: usize) -> Result<Hash, CodecError> {
     index::empty_at(domain, height).map_err(|_| CodecError::Bounds)
 }
-fn sha(bytes: &[u8]) -> Hash { Sha256::digest(bytes).into() }
+
 fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
     r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
 }

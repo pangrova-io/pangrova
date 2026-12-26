@@ -25,12 +25,27 @@ responsibilities.
 
 | Component | Responsibilities |
 | --- | --- |
+| `meta-common` | Fixed-width SHA-256 values, hashing the supplied bytes and lowercase hexadecimal encoding |
 | `meta-protocol` | Generated v1 messages, canonical encodings, typed intents and model invariants |
 | `meta-storage` | RocksDB durability, snapshots, bounded atomic batches and physical read views |
 | `meta-state-machine` | Deterministic application of committed operations and domain state validation |
 | `meta-raft` | Replication, leadership, ReadIndex barriers, pinned views and trusted read deadlines |
 | `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
 | `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
+
+Protocol, storage, state-machine and Raft code share the private
+`meta-common` library. Each caller chooses the bytes and enforces its own
+limits. Version tags, domain prefixes, field ordering, streaming and the
+names of immutable files remain with their existing owners. The gRPC
+decoder checks that a supplied SHA-256 value has exactly 32 bytes and
+preserves it verbatim.
+
+The Source stage protocol owns the bounded object inventory, transfer slots,
+worker qualifications, independent observations and persisted state. Its
+transition checks and the task frame codec use the `capability-ingress`
+feature. The state machine enables that feature for admission. A protocol
+build without ingress can still read stage records without compiling the
+generated task request types.
 
 The protocol codec stores signed epoch seconds and nanoseconds exactly.
 Operations requiring microsecond alignment reject finer values without

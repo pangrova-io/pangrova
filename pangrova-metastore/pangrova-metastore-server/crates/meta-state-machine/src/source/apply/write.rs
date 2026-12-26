@@ -241,7 +241,7 @@ impl Transition<'_> {
     pub(super) fn stage(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &meta_protocol::source_stage_state::SourceStageIntent,
+        i: &meta_protocol::source::stage::state::SourceStageIntent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let route = &self.cmd.route;

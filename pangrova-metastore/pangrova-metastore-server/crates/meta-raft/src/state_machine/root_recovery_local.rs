@@ -8,10 +8,10 @@ use super::{RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,a
 use crate::{codec::log_from_library,peer::{VerifiedPeer,PeerRole}};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},state_model::{self,AnchorState,GroupPlacementIdentity,RelativeValue},storage_model::{PersistedLogId,MembershipLimits,CodecError},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget,GroupDescriptor},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisRecoveryAck},snapshot_admin_role,scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},snapshot_model::{SnapshotLimits,SnapshotManifest,SnapshotFamily,read_snapshot},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor,retention::ArchiveRetentionPolicy,backup_proof::VerifiedBackupCoverage,index_pages::coverage::OriginalCoverageReader,snapshot_proof::{self,SnapshotArchiveBudget}},immutable_root_ref::ImmutableObjectRef};
 use meta_storage::{Family,ReadView};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 use std::{io::{self,Read,Seek,SeekFrom},sync::Arc};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
+
 fn require_clock(clock:&dyn TrustedReadClock,deadline:ReadDeadline,prior:Option<InstantValue>)->io::Result<InstantValue>{let now=clock.now()?;if now.nano%1000!=0{return Err(err("unqualified root recovery clock"))}deadline.check(now,prior).map_err(|_|err("root recovery absolute deadline or clock regression"))?;Ok(now)}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("original root recovery state absent"))}
 fn prior(revision:u64,applied:PersistedLogId)->io::Result<()>{if revision==0||revision>applied.index{return Err(err("root recovery record beyond applied boundary"))}Ok(())}

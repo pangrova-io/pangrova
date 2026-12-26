@@ -15,7 +15,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 NATIVE = HERE.parent / "actual-store"
-CRATES = ("meta-protocol", "meta-raft", "meta-storage", "meta-state-machine", "meta-service", "meta-server")
+CRATES = ("meta-common", "meta-protocol", "meta-raft", "meta-storage", "meta-state-machine", "meta-service", "meta-server")
 DESIGN = "2aefac4aa51aa1301a719cee5dbb971211892e39de1fa05f073004a797582828"
 HEX = re.compile(r"[0-9a-f]{64}")
 

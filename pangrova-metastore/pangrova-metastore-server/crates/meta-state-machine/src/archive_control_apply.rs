@@ -4,6 +4,7 @@
 use std::io;
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
 use meta_protocol::{storage_model::PersistedLogId,command_model::TypedResponse,receipt_archive_model::{ArchiveRoot,control::{ArchiveControlCommand,ArchiveAction,ArchiveControlOutcome,ArchiveControlRejection},retention::{ArchiveRetentionPolicy,advance_verified_watermark,advance_terminal_watermark,MAX_TERMINAL_HOT_RECEIPTS,MAX_TERMINAL_HOT_BYTES},transfer::ArchiveTransferState,safety::{ArchiveSafetyBarrier,VerifiedRetentionBarrier,ArchiveRecoveryBarrierIdentity}},state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt},snapshot_model::SnapshotLimits};
+use meta_common::digest::sha256 as sha;
 use sha2::{Digest,Sha256};
 use super::archive_apply::{VerifiedRetirement,StagedRetirement,RetirementRejection,stage_terminal_retirement};
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -151,7 +152,7 @@ pub fn select_coverage_extension_after_admit(view:&ReadView<'_>,g:u64,previous:P
  let Some(selected)=select_coverage_extension(view,g,previous,route,activation,actor,provider,kind,expected,now,deadline,CoverageExtensionPurpose::ReconcileAdmitted,limits)?else{return Ok(None)};
  if selected.admitted!=Some(expected_admitted)||selected.claim!=original_claim||selected.original_actor!=*actor||selected.original_provider!=*provider||now>=selected.original_deadline||selected.expires_at>selected.original_deadline{return Ok(None)}Ok(Some(selected))
 }
-fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+
 fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return Err(err("archive control current value exceeds original applied boundary"))}Ok(())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(ioerr)?.ok_or_else(||err("provisioned archive scope missing exact control state"))}
 fn response(revision:u64,sequence:u64,outcome:ArchiveControlOutcome)->TypedResponse{TypedResponse::ArchiveControl{applied_revision:revision,sequence,outcome}}

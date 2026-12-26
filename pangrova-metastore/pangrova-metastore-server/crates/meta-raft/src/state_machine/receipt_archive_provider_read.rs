@@ -12,11 +12,11 @@ use meta_protocol::{
  transfer::{ArchiveTransferState,ArchiveAuthority,ProviderIdentity,ProviderDispatch,SlotPhase,SlotKind,TransferSlot}},
  snapshot_admin_role::RETENTION,snapshot_model::SnapshotLimits,
 };
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 use super::{TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},read::with_verified_view,read_deadline::ReadDeadline,root_control_read::load_root_actor,
  root_backup_read::{AuthorizedBackupOperation,BackupAuthorityObservation,BackupAuthorityClaim,BackupSlotClaim,BackupStartedClaim}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("actual archive provider selected state absent"))}
 fn prior(revision:u64,applied:PersistedLogId)->io::Result<()>{if revision>applied.index{return Err(err("archive provider selected revision beyond current cut"))}Ok(())}
 fn active_slot<'a>(transfer:&'a ArchiveTransferState,claim:&BackupSlotClaim,kind:SlotKind)->io::Result<&'a TransferSlot>{

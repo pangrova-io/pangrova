@@ -10,8 +10,8 @@ use crate::{
  root_directory_model::FEATURE_ROOT_DIRECTORY,
  snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
 };
-use sha2::{Digest,Sha256};
-fn hash(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+use meta_common::digest::sha256 as hash;
+
 fn bad()->CodecError{CodecError::Inconsistent}
 fn strict(a:PersistedLogId,b:PersistedLogId)->bool{a.at_or_before(b)&&a.index<b.index}
 #[derive(Clone,Debug,Eq,PartialEq)]

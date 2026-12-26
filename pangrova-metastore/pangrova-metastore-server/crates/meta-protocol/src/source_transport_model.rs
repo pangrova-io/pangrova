@@ -4,7 +4,7 @@
 //! root/registry/source routing before effects or disclosure.
 use crate::{command_model::MetaScopeRoute,root_directory_model::{RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},storage_model::{CodecError,Cursor,PersistedLogId}};
 use sha2::{Digest,Sha256};
-pub type Hash=[u8;32];
+pub use meta_common::digest::Sha256Digest as Hash;
 fn bad()->CodecError{CodecError::Inconsistent}
 fn hash(c:&mut Cursor<'_>)->Result<Hash,CodecError>{c.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 pub fn registry_scope(role:&RootActorRole)->Result<&'static [u8],CodecError>{match role{

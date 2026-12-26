@@ -5,8 +5,7 @@ use crate::{
     source_acl_model::TableIdentity,
     source_prepare_model::{SourcePrepareAction,SourcePrepareIntent},
     source_publication_model::{SourceAcceptIntent,SourceAuthorityCommand,SourceIdentity,SourceIntent,test_transport_actor},
-    source_stage_model::{OriginalStageIssue,StageWorker},
-    source_stage_state::{SourceStageAction,SourceStageIntent},
+    source::stage::{OriginalStageIssue,StageWorker,state::{SourceStageAction,SourceStageIntent}},
     worker_model::{WorkerFence,WorkerIdentity},
 };
 use sha2::{Digest,Sha256};

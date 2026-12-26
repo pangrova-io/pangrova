@@ -2,10 +2,10 @@
 //! original role/grant cell. No additional key, permission, or historical
 //! authority. Promotion is a pure plan consumed by the actual Stage16 batch.
 use crate::{command_model::{MetaScopeRoute,framed,opaque,read_frame},snapshot_admin_role::{SnapshotArchiveAdminRole,INSTALL},snapshot_install_grant::{SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT},scope_recovery_release::ScopeRecoveryQualified,storage_model::{self,CodecError,Cursor,Kind,PersistedLogId}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as hash;
 const MAX_CELL_PAYLOAD:usize=54*1024;
 fn bad()->CodecError{CodecError::Inconsistent}
-fn hash(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
+
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct RecoveryAttemptIdentity{pub pending_scope_id:Vec<u8>,pub created:PersistedLogId}
 impl RecoveryAttemptIdentity{

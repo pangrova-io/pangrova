@@ -4,10 +4,10 @@
 use std::{io,collections::BTreeMap};
 use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
 use meta_protocol::{command_model::{MetaScopeRoute,TypedResponse,InstantValue},root_directory_model::{self,ROOT_DIRECTORY_SCOPE},snapshot_install_grant,snapshot_admin_role::{self,RootAdminFacts,SnapshotArchiveAdminRole,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,RoleAction,AdminOutcome,Change},state_model::{self,AnchorState},storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},receipt_archive_model::transfer::ArchiveActor};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 use meta_protocol::scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse,ScopedArchiveAuthority};
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
-fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
+
 fn deny(revision:u64)->TypedResponse{TypedResponse::SnapshotAdmin{applied_revision:revision,outcome:AdminOutcome::Denied}}
 fn result(revision:u64,record_revision:u64,record_sha256:[u8;32],replay:bool)->TypedResponse{TypedResponse::SnapshotAdmin{applied_revision:revision,outcome:if replay{AdminOutcome::Replay{record_revision,record_sha256}}else{AdminOutcome::Updated{record_revision,record_sha256}}}}
 /// Exact original typed local authority comparisons only. Private map,

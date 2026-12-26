@@ -44,7 +44,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  async fn mutate_worker(&self,request:Request<wire::WorkerMutationRequest>)->Result<Response<wire::WorkerMutationResponse>,Status>{self.mutate_exact(request,false).await}
  async fn mutate_worker_registration(&self,request:Request<wire::WorkerMutationRequest>)->Result<Response<wire::WorkerMutationResponse>,Status>{self.mutate_exact(request,true).await}
  async fn resolve_worker_operation(&self,request:Request<wire::ResolveWorkerOperationRequest>)->Result<Response<wire::ResolveWorkerOperationResponse>,Status>{
-  use wire::resolve_worker_operation_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let digest=crate::codec::sha(w.intent_sha256)?;
+  use wire::resolve_worker_operation_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let digest=crate::codec::require_sha256_bytes(w.intent_sha256)?;
   let op=w.operation_id;let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;if !Arc::ptr_eq(&target,&self.root){return Err(ReadFailure::StaleRoute)}
    match target.resolve_worker_operation(r,op.clone(),digest,cert,d,self.clock.clone()).await?{WorkerOperationStatus::Receipt(receipt)=>Ok(R::Receipt(c::receipt(receipt))),WorkerOperationStatus::KnownMissing{revision}=>Ok(R::Absent(wire::WorkerReceiptAbsent{cut:Some(c::cut(revision)),operation_id:op,intent_sha256:digest.to_vec()})),WorkerOperationStatus::Unavailable=>Err(ReadFailure::Unavailable)}
   }.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));Ok(Response::new(wire::ResolveWorkerOperationResponse{result:Some(result)}))
@@ -112,14 +112,14 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  }
  async fn verify_worker_telemetry_peer(&self,request:Request<wire::VerifyWorkerTelemetryPeerRequest>)->Result<Response<wire::VerifyWorkerTelemetryPeerResponse>,Status>{
   use wire::verify_worker_telemetry_peer_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
-  let original_leaf_sha256=crate::codec::sha(w.original_leaf_sha256)?;let expected=c::identity(required(w.expected,"expected original worker")?);
+  let original_leaf_sha256=crate::codec::require_sha256_bytes(w.original_leaf_sha256)?;let expected=c::identity(required(w.expected,"expected original worker")?);
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;let v=target.verify_worker_telemetry(&self.root,&coordinator,WorkerTelemetryRequest{route:r,original_leaf_sha256,expected,absolute_deadline:absolute},cert,d,self.clock.clone()).await?;let cut=c::peer_identity_cut(&v);Ok(R::Grant(wire::WorkerTelemetryPeerGrant{cut:Some(cut),lease:Some(c::lease(v.lease)),original_leaf_sha256:v.original_leaf_sha256.to_vec(),root_authority_epoch:Some(v.root_authority_epoch),root_applied:Some(crate::codec::wire_log(v.root_applied)),root_enrollment_revision:Some(v.root_enrollment_revision)}))}.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));Ok(Response::new(wire::VerifyWorkerTelemetryPeerResponse{result:Some(result)}))
  }
  async fn verify_worker_private_peer(&self,request:Request<wire::VerifyWorkerPrivatePeerRequest>)->Result<Response<wire::VerifyWorkerPrivatePeerResponse>,Status>{
   use wire::verify_worker_private_peer_response::Result as R;
   let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();
   let r=route(required(w.route,"private Worker registry route")?)?;let absolute=time(required(w.absolute_deadline,"private peer deadline")?)?;
-  let original_leaf_sha256=crate::codec::sha(w.original_leaf_sha256)?;let expected=w.expected.map(c::identity);
+  let original_leaf_sha256=crate::codec::require_sha256_bytes(w.original_leaf_sha256)?;let expected=w.expected.map(c::identity);
   if !matches!(w.purpose,1|2){return Err(invalid("explicit private existing operation purpose"))}
   let purpose=w.purpose;
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;

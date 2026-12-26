@@ -7,7 +7,7 @@ use crate::{authenticated_index::Hash,command_model::{framed,read_frame,MetaScop
  source_publication_model::{SourceIdentity,SourceHead},source_scope_policy::SourceScopePolicy,
  storage_model::{CodecError,Cursor}};
 #[cfg(feature="bootstrap-signature")]
-use crate::source_stage_model::SignedSourceQualification;
+use crate::source::stage::SignedSourceQualification;
 const MAX_ROLE_BODY:usize=4096;
 const ORIGINAL_SIGNATURE_DOMAIN:&str="pangrova-independent-role-acceptance-v1";
 const NATIVE_ROLE:&str="LANCE_BLOB_EXTENT_PACK";

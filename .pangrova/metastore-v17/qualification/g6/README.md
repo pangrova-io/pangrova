@@ -7,11 +7,11 @@ copied from the approved V17 architecture design (SHA-256 recorded in the
 map). Native tests are deliberately mapped as supporting evidence only.
 
 The existing S08 workflow still runs the original locked, freshly built
-six-crate workspace, mandatory original cases, unmodified upstream Storage
+seven-crate workspace including meta-common, mandatory original cases, unmodified upstream Storage
 Suite, explicit 47 original methods and actual CLI. The collector is run
 inside that same job, before binary cleanup, and independently verifies
 the exact checkout commit/tree, original Cargo JSON build source paths,
-all six actual executable hashes and roster, aggregate log, original
+all seven actual executable hashes and roster, aggregate log, original
 mandatory gate and toolchain identity. Artifact hashes are included in
 g6-native-support.json. Original exit status is unchanged, including any
 abort; isolated diagnostic success cannot make the aggregate green.

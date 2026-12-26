@@ -4,7 +4,7 @@
 use sha2::{Digest,Sha256};
 use std::{fmt,sync::OnceLock};
 
-pub type Hash=[u8;32];
+pub use meta_common::digest::Sha256Digest as Hash;
 pub const DEPTH:usize=256;
 pub const PROOF_BYTES:usize=DEPTH*32;
 pub const MAX_IDENTITY_BYTES:usize=4096;

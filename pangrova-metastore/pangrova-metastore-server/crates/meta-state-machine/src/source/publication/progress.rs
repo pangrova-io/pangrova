@@ -19,18 +19,18 @@ fn cell_proof(domain: &[u8], cells: &[SourceCell], revision: u64) -> Result<Sha2
 
 pub(in crate::source) fn plan_stage(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_stage_state::CurrentSourceStage<'_>,
+    current: &meta_protocol::source::stage::transition::CurrentSourceStage<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<
     (
-        meta_protocol::source_stage_state::SourceStagePlan,
+        meta_protocol::source::stage::transition::SourceStagePlan,
         SourceAuthorityReceipt,
     ),
     CodecError,
 > {
-    use meta_protocol::source_stage_state::SourceStagePlan;
+    use meta_protocol::source::stage::transition::SourceStagePlan;
     exact_current(
         cmd,
         current.original.route,
@@ -100,18 +100,18 @@ pub(in crate::source) fn plan_stage(
 
 pub(in crate::source) fn plan_frame(
     cmd: &SourceAuthorityCommand,
-    current: &meta_protocol::source_stage_state::CurrentSourceFrame<'_>,
+    current: &meta_protocol::source::stage::transition::CurrentSourceFrame<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
     activation: u64,
 ) -> Result<
     (
-        meta_protocol::source_stage_state::SourceStagePlan,
+        meta_protocol::source::stage::transition::SourceStagePlan,
         SourceAuthorityReceipt,
     ),
     CodecError,
 > {
-    use meta_protocol::source_stage_state::SourceStagePlan;
+    use meta_protocol::source::stage::transition::SourceStagePlan;
     exact_current(
         cmd,
         current.original.route,

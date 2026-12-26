@@ -246,7 +246,7 @@ def verify_test_log(text):
     if len(dispatch)!=1 or not (0<int(dispatch[0])<=16384):
         problems.append("missing/oversize actual explicit fixture dispatcher")
     summaries=[line for line in lines if line.startswith("test result:")]
-    if len(summaries)!=6:
+    if len(summaries)!=7:
         problems.append("missing/duplicate actual Cargo test crate summaries")
     for line in summaries:
         if not re.fullmatch(r"test result: ok\. \d+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in .+",line):
@@ -275,8 +275,13 @@ class QualificationInputs(unittest.TestCase):
         good+="\n"+"\n".join(f"direct generic storage original case {name}: ok" for name in DIRECT_GENERIC_CASES)
         good+="\nexplicit fixture dispatcher future: 1272 bytes"
         good+="\n"+"\n".join(f"explicit fixture begin {name}\nexplicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
-        summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"*6
+        one=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
+        summary=one*7
         verify_test_log(good+summary)
+        # Every library in the locked workspace must run exactly once.
+        for count in (6, 8):
+            with self.assertRaisesRegex(ValueError, "missing/duplicate actual Cargo test crate summaries"):
+                verify_test_log(good + one * count)
         for bad in (good.replace(MANDATORY[0], "unrelated"),
                     good.replace("... ok","... ignored",1),
                     good+"\n"+good.splitlines()[0],

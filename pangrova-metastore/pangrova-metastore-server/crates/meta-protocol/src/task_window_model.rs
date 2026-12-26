@@ -21,7 +21,7 @@ use crate::{
     storage_model::{self, CodecError, Cursor, Kind},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use meta_common::digest::sha256 as sha;
 
 pub const FEATURE_TASK_WINDOW: u64 = 512;
 pub const TASK_WINDOW_FEATURES: u64 = FEATURE_TASK_WINDOW | FEATURE_RENEW_OWNED;
@@ -68,9 +68,6 @@ fn event_id(r: &mut Cursor<'_>) -> Result<[u8; 16], CodecError> {
 }
 fn nonzero16(id: [u8; 16]) -> Result<(), CodecError> {
     if id == [0; 16] { Err(CodecError::Bounds) } else { Ok(()) }
-}
-fn sha(value: &[u8]) -> [u8; 32] {
-    Sha256::digest(value).into()
 }
 
 pub fn manifest_ref_canonical_bytes(value: &ImmutableObjectRef) -> Result<Vec<u8>, CodecError> {

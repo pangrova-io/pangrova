@@ -400,16 +400,16 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
        }
        let prefix=&slots[..usize::from(initial.count)];
        let members=prefix.iter().map(|s|s.member.clone()).collect::<Vec<_>>();
-       if meta_protocol::source_stage_model::original_inventory_digest(&members,false).map_err(err)?!=initial.inventory_sha256{
+       if meta_protocol::source::stage::inventory::original_inventory_digest(&members,false).map_err(err)?!=initial.inventory_sha256{
         return Err(err("original stage inventory differs from selected transient roster"))
        }
        if let Some(terminal)=&stage.terminal{
-        if meta_protocol::source_stage_model::verified_prefix_digest(&a,initial,prefix).map_err(err)?!=terminal.verified_prefix_sha256{return Err(err("original finalized prefix receipt digest mismatch"))}
+        if meta_protocol::source::stage::inventory::verified_prefix_digest(&a,initial,prefix).map_err(err)?!=terminal.verified_prefix_sha256{return Err(err("original finalized prefix receipt digest mismatch"))}
         let mut complete=members;complete.push(slots.last().ok_or_else(||err("missing original pack slot"))?.member.clone());
-        if meta_protocol::source_stage_model::original_inventory_digest(&complete,true).map_err(err)?!=terminal.terminal_inventory_sha256{
+        if meta_protocol::source::stage::inventory::original_inventory_digest(&complete,true).map_err(err)?!=terminal.terminal_inventory_sha256{
          return Err(err("original terminal inventory differs from exact selected roster"))
         }
-        if stage.phase()>=4{meta_protocol::source_stage_model::stage_verified_objects(&a,initial,terminal,&slots).map_err(err)?;}
+        if stage.phase()>=4{meta_protocol::source::stage::observation::stage_verified_objects(&a,initial,terminal,&slots).map_err(err)?;}
        }
       }
      },
@@ -430,7 +430,7 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
      return Err(err("transient slot outside original stage roster"))
     }
     if slot.ordinal==initial.count&&stage.terminal.as_ref().is_none_or(|t|t.pack!=slot.member){return Err(err("transient pack slot differs from original terminal member"))}
-    if stage.phase()>=4&&!matches!(slot.state,meta_protocol::source_stage_model::SlotState::Verified{..}){return Err(err("retired stage has unverified original slot"))}
+    if stage.phase()>=4&&!matches!(slot.state,meta_protocol::source::stage::inventory::SlotState::Verified{..}){return Err(err("retired stage has unverified original slot"))}
    },
    SourceRelativeValue::Source(SourceCell::ObservedStage(s))=>{
     let SourceCell::Stage(stage)=self.source(source::original_stage_key(self.generation,&s.fingerprint).map_err(err)?)?else{return Err(err("observed seal lacks complete original stage"))};

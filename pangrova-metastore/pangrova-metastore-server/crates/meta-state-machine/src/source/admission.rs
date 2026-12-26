@@ -521,7 +521,7 @@ pub fn prepare_original_task_selection(
     use meta_protocol::source_publication_model::SourceIdentity;
     use meta_protocol::source_task_model::{
         CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
-        TaskFrameRole,
+        TaskFrameRole, frames,
     };
     use meta_protocol::worker_model::{
         WorkerIdentity, WorkerLeaseRecord, WorkerRegistrationRecord,
@@ -536,7 +536,7 @@ pub fn prepare_original_task_selection(
         no!()
     }
     let Some((raw_request, raw_seal, raw_write)) =
-        meta_protocol::source_task_model::decode_canonical_original_task_frames(
+        frames::decode_canonical_original_task_frames(
             request.raw_request.as_slice(),
             request.raw_seal.as_slice(),
             request.raw_write_binding.as_slice(),
@@ -867,7 +867,7 @@ pub fn prepare_original_task_selection(
         no!()
     }
     let logical_allocation_sha256: [u8; 32] = sha2::Sha256::digest(
-        meta_protocol::source_task_model::encode_original_arrow_input_allocation(allocation),
+        frames::encode_original_arrow_input_allocation(allocation),
     )
     .into();
     let plan = OriginalSourceTaskPlan {

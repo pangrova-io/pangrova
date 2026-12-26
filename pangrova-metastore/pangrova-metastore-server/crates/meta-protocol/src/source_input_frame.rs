@@ -1,8 +1,8 @@
 //! The elected cohort precedes the grant-dependent native request. Persist
 //! only the exact immutable request reference after verified original IO.
 use crate::{authenticated_index::Hash, immutable_root_ref::ImmutableObjectRef,
- source_prepare_model::OriginalPublicationAllocation,source_stage_model::{OriginalStageIssue,StageWorker},
- source_stage_state::{worker,read_worker,issue,read_issue},storage_model::{CodecError,Cursor}};
+ source_prepare_model::OriginalPublicationAllocation,source::stage::{OriginalStageIssue,StageWorker},
+ storage_model::{CodecError,Cursor}};
 use sha2::{Digest,Sha256};
 pub const MAX_INPUT_FRAME_BYTES:u64=16*1024*1024;
 fn nz(h:&Hash)->Result<(),CodecError>{if h==&[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
@@ -46,12 +46,12 @@ pub struct OriginalStageInputFrame{
 impl OriginalStageInputFrame{
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   for h in [&self.fingerprint,&self.allocation_sha256,&self.cohort_sha256]{nz(h)?;p.extend(h);}
-  self.exact_frame.append(p,MAX_INPUT_FRAME_BYTES)?;worker(&self.producer,p)?;
+  self.exact_frame.append(p,MAX_INPUT_FRAME_BYTES)?;self.producer.append(p)?;
   if self.transaction_uuid==[0;16]||self.timestamp_nanos==0||self.stage_bytes==0||self.stage_bytes>256*1024*1024||!(64*1024..=8*1024*1024).contains(&self.metadata_bytes)||!(1..=4096).contains(&self.rows){return Err(CodecError::Bounds)}
   p.extend(self.transaction_uuid);for v in [self.timestamp_nanos,self.stage_bytes,self.metadata_bytes,self.rows]{p.extend(v.to_be_bytes());}Ok(())
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-  let v=Self{fingerprint:hash(r)?,allocation_sha256:hash(r)?,cohort_sha256:hash(r)?,exact_frame:ImmutableObjectRef::read(r,MAX_INPUT_FRAME_BYTES)?,producer:read_worker(r)?,
+  let v=Self{fingerprint:hash(r)?,allocation_sha256:hash(r)?,cohort_sha256:hash(r)?,exact_frame:ImmutableObjectRef::read(r,MAX_INPUT_FRAME_BYTES)?,producer:StageWorker::read(r)?,
    transaction_uuid:r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,timestamp_nanos:r.u64()?,stage_bytes:r.u64()?,metadata_bytes:r.u64()?,rows:r.u64()?};
   v.append(&mut Vec::new())?;Ok(v)
  }
@@ -86,7 +86,7 @@ pub fn verify_original_frame(
   v.publication_intent_sha256!=a.fingerprint||v.transaction_uuid!=issue.transaction_uuid||v.timestamp_nanos!=issue.timestamp_nanos||
   v.stage_bytes!=issue.stage_bytes||v.metadata_bytes!=issue.metadata_bytes||v.rows!=a.elected_rows||v.closure_profile!=2||v.create_reservation.is_some()||
   cohort!=a.elected_cohort_sha256{return Err(CodecError::Inconsistent)}
- crate::source_stage_model::require_original_append_base(a,head,catalog,v.append_base.as_ref().ok_or(CodecError::Inconsistent)?)?;
+ crate::source::stage::observation::require_original_append_base(a,head,catalog,v.append_base.as_ref().ok_or(CodecError::Inconsistent)?)?;
  let alloc=v.allocation.as_ref().ok_or(CodecError::Inconsistent)?;
  let matches=|c:Option<&Checksum>,h:&Hash|c.is_some_and(|c|c.algorithm==1&&c.digest==h.as_slice());
  let alloc_digest:Hash=Sha256::digest(alloc.encode_to_vec()).into();
@@ -218,13 +218,13 @@ impl OriginalFrameTransfer{
  pub fn phase_number(&self)->u8{self.phase.number()}
  pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   for h in [&self.fingerprint,&self.allocation_sha256,&self.cohort_sha256]{nz(h)?;p.extend(h);}
-  self.target.append(p,MAX_INPUT_FRAME_BYTES)?;issue(&self.stage_issue,p)?;nz(&self.provider_authority_sha256)?;p.extend(self.provider_authority_sha256);
+  self.target.append(p,MAX_INPUT_FRAME_BYTES)?;self.stage_issue.append(p)?;nz(&self.provider_authority_sha256)?;p.extend(self.provider_authority_sha256);
   if self.stage_issue.allocation_sha256!=self.allocation_sha256||self.stage_issue.request_sha256!=self.target.content_sha256{return Err(CodecError::Inconsistent)}
   self.phase.append(p,&self.target,MAX_INPUT_FRAME_BYTES)
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let fingerprint=hash(r)?;let allocation_sha256=hash(r)?;let cohort_sha256=hash(r)?;
-  let target=crate::immutable_root_ref::ImmutableObjectTarget::read(r,MAX_INPUT_FRAME_BYTES)?;let stage_issue=read_issue(r)?;let provider_authority_sha256=hash(r)?;
+  let target=crate::immutable_root_ref::ImmutableObjectTarget::read(r,MAX_INPUT_FRAME_BYTES)?;let stage_issue=OriginalStageIssue::read(r)?;let provider_authority_sha256=hash(r)?;
   let phase=FrameTransferPhase::read(r,MAX_INPUT_FRAME_BYTES)?;
   let v=Self{fingerprint,allocation_sha256,cohort_sha256,target,stage_issue,provider_authority_sha256,phase};v.append(&mut Vec::new())?;Ok(v)
  }

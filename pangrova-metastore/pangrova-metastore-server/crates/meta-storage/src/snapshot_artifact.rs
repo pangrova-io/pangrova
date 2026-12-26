@@ -8,16 +8,11 @@ use std::{
     path::{Path,PathBuf},
     sync::{Arc,Mutex,Weak,atomic::{AtomicU64,Ordering}},
 };
+use meta_common::hex::encode_lower;
 use sha2::{Digest,Sha256};
 
 static NEXT_STAGING:AtomicU64=AtomicU64::new(1);
 fn invalid(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
-fn hex(digest:&[u8])->String{
-    const DIGITS:&[u8;16]=b"0123456789abcdef";
-    let mut out=String::with_capacity(digest.len()*2);
-    for byte in digest{out.push(DIGITS[usize::from(byte>>4)] as char);out.push(DIGITS[usize::from(byte&15)] as char)}
-    out
-}
 fn artifact_kinds(name:&str)->(bool,bool){
     let immutable=name.strip_prefix("snapshot-").and_then(|v|v.strip_suffix(".bin"))
         .is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
@@ -40,7 +35,7 @@ impl Root {
         Ok(())
     }
     fn artifact_path(&self,manifest:&[u8])->PathBuf{
-        self.path.join(format!("snapshot-{}.bin",hex(&Sha256::digest(manifest))))
+        self.path.join(format!("snapshot-{}.bin",encode_lower(&Sha256::digest(manifest))))
     }
     fn sync(&self)->io::Result<()>{File::open(&self.path)?.sync_all()}
 }

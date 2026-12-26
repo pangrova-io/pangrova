@@ -1,7 +1,7 @@
 //! Strict original typed ExecutionOwner wire mapping. No authenticated role
 //! or new fence can be supplied by a request; the persisted intent is exact.
 use crate::{
-    codec::{invalid, required, route, sha, time, wire_time},
+    codec::{invalid, require_sha256_bytes, required, route, time, wire_time},
     coordinator_membership_service::{fence, wf},
 };
 use meta_protocol::{
@@ -59,7 +59,7 @@ pub(super) fn mutation(
         absolute_deadline: time(required(v.absolute_deadline, "original deadline")?)?,
         action,
     };
-    let digest = sha(v.intent_sha256)?;
+    let digest = require_sha256_bytes(v.intent_sha256)?;
     if intent
         .digest()
         .map_err(|_| invalid("invalid exact execution intent"))?

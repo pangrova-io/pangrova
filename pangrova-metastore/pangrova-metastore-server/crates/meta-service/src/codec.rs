@@ -56,7 +56,9 @@ pub(crate) fn wire_time(t: InstantValue) -> wire::AnchorInstant {
     }
 }
 
-pub(crate) fn sha(value: Vec<u8>) -> Result<[u8; 32], Status> {
+/// Decode a wire digest at its exact width. Callers decide whether the
+/// all-zero value is valid for the particular field.
+pub(crate) fn require_sha256_bytes(value: Vec<u8>) -> Result<[u8; 32], Status> {
     value
         .try_into()
         .map_err(|_| invalid("exact SHA-256 required"))
@@ -141,7 +143,18 @@ mod tests {
         assert_eq!(log(encoded.clone()).unwrap(), id);
         encoded.node_id = None;
         assert_eq!(log(encoded).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(sha(vec![1; 32]).unwrap(), [1; 32]);
-        assert_eq!(sha(vec![1; 31]).unwrap_err().code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn sha256_bytes_preserve_the_exact_digest_and_report_wrong_widths() {
+        let digest: [u8; 32] = std::array::from_fn(|n| n as u8);
+        assert_eq!(require_sha256_bytes(digest.to_vec()).unwrap(), digest);
+        assert_eq!(require_sha256_bytes(vec![0; 32]).unwrap(), [0; 32]);
+        assert_eq!(require_sha256_bytes(vec![1; 32]).unwrap(), [1; 32]);
+        for length in [31, 33] {
+            let error = require_sha256_bytes(vec![1; length]).unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert_eq!(error.message(), "exact SHA-256 required");
+        }
     }
 }

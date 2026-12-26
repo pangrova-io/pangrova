@@ -803,7 +803,7 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
             TaskRequest, WorkerExecutionIdentity, WriteOutputBinding, WriteTaskOptions,
             write_output_binding::Binding,
         },
-        source_task_model::OriginalTaskSelectionRequest,
+        source_task_model::{OriginalTaskSelectionRequest, frames},
         source_transport_model::SourceTransportActor,
     };
     use sha2::{Digest, Sha256};
@@ -940,9 +940,9 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
         let write = WriteOutputBinding {
             binding: Some(Binding::Lance(original)),
         };
-        let raw_request = meta_protocol::source_task_model::encode_original_task_request(&request);
-        let raw_seal = meta_protocol::source_task_model::encode_task_admission_seal(&seal);
-        let raw_write = meta_protocol::source_task_model::encode_write_output_binding(&write);
+        let raw_request = frames::encode_original_task_request(&request);
+        let raw_seal = frames::encode_task_admission_seal(&seal);
+        let raw_write = frames::encode_write_output_binding(&write);
         let frame = |content: &[u8], role: u8| -> ImmutableObjectRef {
             let h: [u8; 32] = Sha256::digest(content).into();
             ImmutableObjectRef {

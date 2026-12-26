@@ -11,7 +11,7 @@ use crate::{
  storage_model::{CodecError,Cursor,Kind,encode,decode},
 };
 use serde::{Serialize,Deserialize};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 const MAX_WINDOW_PAYLOAD:usize=16+2+512+12;
 const MAX_PROTECTION_PAYLOAD:usize=2+512+8+8+1+12;
 pub const EXECUTION_OWNER_FEATURE:u64=FEATURE_RENEW_OWNED;
@@ -21,7 +21,7 @@ pub const MIN_EXECUTION_OWNER_RECEIPT_PAYLOAD:usize=2+128+32+12+2+512+2+256+16+1
 pub const fn max_window_key_bytes()->usize{9+2+2+EXECUTION_OWNER_SCOPE.len()+2+512+2+16}
 pub fn max_window_value_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(MAX_WINDOW_PAYLOAD+32)}
 fn bad()->CodecError{CodecError::Inconsistent}
-fn sha(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
+
 pub fn require_scope(scope:&[u8])->Result<(),CodecError>{if scope!=EXECUTION_OWNER_SCOPE{return Err(bad())}Ok(())}
 fn id(v:&str)->Result<(),CodecError>{state_model::authoritative_anchor_key(1,v)?;if v==ROOT_RECOVERY_EXECUTION_ID{return Err(bad())}Ok(())}
 fn read_id(c:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(c,512)?).map_err(|_|CodecError::Utf8)?;id(&s)?;Ok(s)}
@@ -105,7 +105,6 @@ impl ExecutionOwnerBudget{
   if records>self.max_journal_records||bytes.checked_add(reserved).is_none_or(|n|n>self.max_journal_bytes){return Ok(None)}
   let next=Self{journal_records:records,journal_bytes:bytes,journal_reserved_bytes:reserved,..self};next.validate()?;Ok(Some(next))
  }
-
 
 }
 pub fn budget_key(g:u64)->Result<Vec<u8>,CodecError>{key(g,46,EXECUTION_OWNER_SCOPE,&[])}
@@ -386,7 +385,6 @@ pub fn validate_relative_record(auxiliary:bool,relative:&[u8],value:&[u8])->Resu
 pub(crate) fn fixture_bulk_capacity(op:Vec<u8>,digest:[u8;32],revision:u64,deadline:InstantValue)->state_model::OperationReceipt{
  state_model::OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:op,intent_sha256:digest,applied_revision:revision,absolute_deadline:deadline,owner:CoordinatorFence{identity:coordinator_model::CoordinatorIdentity{coordinator_id:"owner".into(),incarnation:"inc".into()},generation:1,token:1},outcome:ExecutionOwnerOutcome::OwnedLeaseCapacity})
 }
-
 
 #[cfg(test)]
 mod global_snapshot_tokens{

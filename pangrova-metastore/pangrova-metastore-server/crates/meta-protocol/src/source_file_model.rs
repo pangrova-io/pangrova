@@ -3,6 +3,7 @@
 //! namespace IDs, names, bindings, profile definitions and revisions. File
 //! bytes, provider versions, directory pages and per-object facts remain in
 //! object storage and the existing derived projections.
+use meta_common::hex::encode_lower;
 use crate::{
     command_model::{framed, read_frame, InstantValue},
     root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -29,12 +30,8 @@ pub const MAX_FILE_REGISTRY_READ_BYTES: usize = 4 * 1024 * 1024;
 const FILE_SPACE_ID_DOMAIN: &[u8] = b"PANGROVA-META-FILE-SPACE-ID-V17\0";
 const PROFILE_INCARNATION_DOMAIN: &[u8] = b"PANGROVA-META-STORAGE-PROFILE-INCARNATION-V17\0";
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn id_text(id: &[u8; 16]) -> String {
-    let h = hex(id);
+    let h = encode_lower(id);
     format!(
         "{}-{}-{}-{}-{}",
         &h[0..8],
@@ -1510,7 +1507,7 @@ mod tests {
             },
         };
         assert_eq!(
-            hex(&file.encode_body().unwrap()),
+            encode_lower(&file.encode_body().unwrap()),
             "111111111111111111111111111111111111111111111111111111111111111100000000000000030005636f6f72640003696e63010200046c616b65000372617700066576656e747300000000000100056669727374000677726974657200"
         );
         let profile = StorageProfileIntent {
@@ -1532,7 +1529,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            hex(&profile.encode_body().unwrap()),
+            encode_lower(&profile.encode_body().unwrap()),
             "111111111111111111111111111111111111111111111111111111111111111100000000000000030005636f6f72640003696e630100056d656469610200066275636b65740006707265666978001268747470733a2f2f73332e6578616d706c65000975732d656173742d310002001565787065637465642d6275636b65742d6f776e6572000c3132333435363738393031320011706174682d7374796c652d616363657373000566616c7365"
         );
     }

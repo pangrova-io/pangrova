@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+meta-common = { path = "../meta-common" }
 meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature", "capability-ingress"] }
 meta-storage = { path = "../meta-storage" }
 

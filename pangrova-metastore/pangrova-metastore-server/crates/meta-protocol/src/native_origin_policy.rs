@@ -5,10 +5,10 @@
 //! root/source admin, provider original-version proof and complete original
 //! baseline verification MUST produce the first admitted source cell.
 use crate::{authenticated_index::Hash,command_model::{framed,read_frame},immutable_index_pages::{DomainLeaf,MAX_PAGE_BYTES},immutable_root_ref::{ImmutableObjectRef,ImmutableRootRef,RootLimits,RootType,RootOwner},managed_format_model::{self as format,NativeProofNamespace},managed_format_policy::SignedNativeProofPolicy,native_global_name_custody::NativeNameDomain,root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,storage_model::{CodecError,Cursor}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as sha;
 pub const MAX_NATIVE_ORIGIN_WIRE_BYTES:u64=64*1024;
 const MAX_ORIGINAL_OWNER_ROSTER_BYTES:u64=128*1024*1024;
-fn sha(raw:&[u8])->Hash{Sha256::digest(raw).into()}
+
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn nz(h:&Hash)->Result<(),CodecError>{if *h==[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
 fn sig(r:&mut Cursor<'_>)->Result<[u8;64],CodecError>{r.take(64)?.try_into().map_err(|_|CodecError::Truncated)}

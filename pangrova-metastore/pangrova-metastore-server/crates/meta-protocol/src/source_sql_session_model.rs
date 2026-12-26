@@ -2,11 +2,12 @@
 //! co-located security-source scope. Exact same original tenant/principal,
 //! selected immutable revision and properties; later SET or close does not
 //! alter a positively frozen query. No stateless fallback or raw credentials.
+use meta_common::hex::encode_lower;
 use crate::{authenticated_index::Hash,command_model::{InstantValue,MetaScopeRoute,framed,read_frame,text,opaque},
     root_directory_model::{SECURITY_SOURCE_PUBLICATION_SCOPE,ROOT_DIRECTORY_SCOPE,RootActorEnrollment,RootActorRole},
     source_acl_model::FEATURE_SOURCE_PUBLICATION,source_subject_model::OriginalSqlAdmissionEvidence,
     storage_model::{self,CodecError,Cursor,Kind}};
-use sha2::{Digest,Sha256};
+use meta_common::digest::sha256 as digest;
 
 const MAX_RECORD:usize=8192;
 const MAX_REVISION:u64=4096;
@@ -15,11 +16,10 @@ fn str_field(p:&mut Vec<u8>,s:&str)->Result<(),CodecError>{text(s)?;if s.contain
 fn read_string(r:&mut Cursor<'_>)->Result<String,CodecError>{let v=String::from_utf8(read_frame(r,2048)?).map_err(|_|CodecError::Utf8)?;str_field(&mut Vec::new(),&v)?;Ok(v)}
 fn hash(r:&mut Cursor<'_>)->Result<Hash,CodecError>{r.take(32)?.try_into().map_err(|_|CodecError::Truncated)}
 fn id(r:&mut Cursor<'_>)->Result<[u8;16],CodecError>{let v=r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?;if v==[0;16]{return Err(CodecError::Bounds);}Ok(v)}
-fn digest(v:&[u8])->Hash{Sha256::digest(v).into()}
+
 fn require_hash(h:&Hash)->Result<(),CodecError>{if h==&[0;32]{Err(CodecError::Inconsistent)}else{Ok(())}}
-fn hex(h:&Hash)->String{h.iter().map(|b|format!("{b:02x}")).collect()}
 fn uuid_text(id:[u8;16])->String{
-    let h:String=id.iter().map(|b|format!("{b:02x}")).collect();
+    let h = encode_lower(&id);
     format!("{}-{}-{}-{}-{}",&h[..8],&h[8..12],&h[12..16],&h[16..20],&h[20..])
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -329,7 +329,6 @@ pub fn max_sql_session_head_bytes()->Result<usize,CodecError>{
 }
 pub fn max_sql_session_cell_bytes()->Result<usize,CodecError>{storage_model::max_encoded_envelope_bytes(MAX_RECORD)}
 
-
 /// Original freeze immutable query acceptance identity. The exact selected
 /// current session revision is checked once; later SET/close does not mutate
 /// this positively admitted query, and a new query cannot reuse this record.
@@ -341,7 +340,7 @@ pub struct OriginalQueryAdmission{
 }
 impl OriginalQueryAdmission{
     pub fn scoped_fingerprint(owner:&SqlOwner,session:[u8;16],revision:u64,raw:Hash)->Hash{
-        digest(format!("pangrova-sql-session-v1\0{}\0{}\0{}\0{}",owner.tenant,uuid_text(session),revision,hex(&raw)).as_bytes())
+        digest(format!("pangrova-sql-session-v1\0{}\0{}\0{}\0{}",owner.tenant,uuid_text(session),revision,encode_lower(&raw)).as_bytes())
     }
     fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         self.owner.append(p)?;opaque(&self.query_operation_id)?;self.admitted_at.validate()?;self.expires_at.validate()?;

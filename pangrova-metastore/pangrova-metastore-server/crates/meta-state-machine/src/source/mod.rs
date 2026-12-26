@@ -43,8 +43,11 @@ use meta_protocol::{
         self as sql, CurrentSessionIssuer, OriginalQueryAdmission, SqlSessionCell,
         SqlSessionMutation,
     },
-    source_stage_model::{CurrentStageWorker, SignedSourceQualification, StageWorker},
-    source_stage_state::{CurrentSourceFrame, CurrentSourceStage, SourceStageAction},
+    source::stage::{
+        state::SourceStageAction,
+        transition::{CurrentSourceFrame, CurrentSourceStage},
+        CurrentStageWorker, SignedSourceQualification, StageWorker,
+    },
     source_subject_model::{self, CurrentSubjectIssuer, SourceSubjectAttestation},
     state_model::{self, AnchorState, OperationReceipt, ReceiptBudget},
     worker_model::{
