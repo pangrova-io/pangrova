@@ -67,6 +67,21 @@ impl ReadPublication {
         self.checked_at(clock).map(|_| ())
     }
 
+    /// The original intent, caller and validated authority must all still
+    /// cover a proposal when it leaves the queue. Narrow only the local
+    /// wait and submission bound, never the replicated intent or status read.
+    pub(crate) fn proposal_deadline(
+        self,
+        original: InstantValue,
+    ) -> Result<ReadDeadline, ReadFailure> {
+        self.deadline
+            .shorten_recovery_to(self.reauthorized_at, self.expires_at.min(original))
+            .map_err(|failure| match failure {
+                DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
+                DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,
+            })
+    }
+
     /// A result may have an additional, domain-specific lifetime. Compare
     /// both limits against a single trusted sample, in authorization order.
     pub(in crate::state_machine) fn checked_at(

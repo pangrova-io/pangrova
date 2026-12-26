@@ -220,6 +220,13 @@ same clock sample checks the request deadline, the Coordinator lease and
 the anchor expiry, in that order. Worker telemetry uses the same final
 authorization check for observations, missing members and missing samples.
 
+Execution owner and task window proposals share the same queueing rule.
+The earlier of the caller's deadline, the signed operation deadline and
+the current authorization expiry bounds the wait for the proposal gate.
+Before handing the proposal to Raft, the server checks the deadline and
+rejects a clock rollback. It keeps the original command and receipt identity.
+Once dispatched, a missing reply still requires resolution.
+
 Task windows use the execution owner's validated root and trusted clock.
 They have an independent admission limit. Before publishing an observation,
 receipt or missing result, the service rechecks the original wall and

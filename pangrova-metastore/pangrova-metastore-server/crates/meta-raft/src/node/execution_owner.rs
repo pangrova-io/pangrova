@@ -45,7 +45,7 @@ impl RunningGroup {
             clock.clone(),
         )
         .await?;
-        let (mut deadline, mut clock) = (deadline, clock);
+        let mut clock = clock;
         let evidence = if evidence.is_none() {
             use meta_protocol::{
                 receipt::admission::ReceiptAdmissionIntent,
@@ -64,7 +64,6 @@ impl RunningGroup {
                 .await?;
             let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
             publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
-            deadline = bounded;
             clock = accumulated;
             if let AdmissionDecision::ExactReplay(OperationReceipt::ExecutionOwner(r)) =
                 result.decision
@@ -84,6 +83,7 @@ impl RunningGroup {
         } else {
             evidence
         };
+        let deadline = publication.proposal_deadline(intent.absolute_deadline)?;
         let command = ExecutionOwnerCommand::from_intent(
             &intent,
             route,

@@ -385,6 +385,8 @@ async fn coordinator_read_case() {
     })
     .await;
 
+    Box::pin(qualify_execution_queue(&ingress, &f, original, intent, live.authority_expires_at())).await;
+
     // The catalog descriptor, physical route and Coordinator registration
     // remain intact. Only the selected source recovery proof is missing.
     let key = scope_recovery_qualified_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();
@@ -396,4 +398,112 @@ async fn coordinator_read_case() {
     assert!(matches!(policy(shift(now().unwrap(), 5)).await, Err(ReadFailure::Unavailable)));
     assert!(db.check_healthy().is_err());
     ingress.shutdown().await.unwrap();
+}
+
+struct QueueClock(Mutex<InstantValue>);
+
+impl TrustedReadClock for QueueClock {
+    fn now(&self) -> io::Result<InstantValue> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+// Hold this voter's real proposal gate until the production command has
+// finished preparation and reached the lock. Neither sleep nor resubmission
+// is needed to cross a particular boundary while queued.
+async fn release_queued<T>(
+    ingress: &FixtureIngress,
+    pending: impl Future<Output = Result<T, ReadFailure>>,
+    clock: &QueueClock,
+    resume: InstantValue,
+    expected: ReadFailure,
+) {
+    let before = ingress.qualification_capacity().await.unwrap();
+    let gate = ingress.qualification_hold_proposal_gate().await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let pending = crate::node::PROPOSAL_GATE_WAIT.scope(reached.clone(), pending);
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = reached.notified() => {}
+        result = &mut pending => panic!("did not queue a proposal: {:?}", result.err()),
+    }
+    *clock.0.lock().unwrap() = resume;
+    drop(gate);
+    assert_eq!(pending.await.err(), Some(expected));
+    assert_eq!(ingress.qualification_capacity().await.unwrap(), before, "no append while queuing");
+}
+
+async fn qualify_execution_queue(
+    ingress: &FixtureIngress,
+    f: &domain::QualifiedExecutionFixture,
+    mut owner: ExecutionOwnerIntent,
+    mut window: TaskWindowIntent,
+    expires: InstantValue,
+) {
+    let group = ingress.qualification_group();
+    let original = shift(expires, 1);
+    let authorized = shift(expires, -2);
+    let deadline = || ReadDeadline::start(shift(expires, -4), original).unwrap();
+    for (name, signed, resume, expected) in [
+        ("lease", original, expires, ReadFailure::DeadlineExceeded),
+        ("intent", shift(expires, -1), shift(expires, -1), ReadFailure::DeadlineExceeded),
+        ("rollback", original, shift(expires, -3), ReadFailure::Unavailable),
+    ] {
+        // All three samples still satisfy the original outer wait.
+        assert_eq!(deadline().check(resume, None), Ok(()));
+        owner.absolute_deadline = signed;
+        owner.operation_id = format!("queued-owner-{name}").into_bytes();
+        let clock = Arc::new(QueueClock(Mutex::new(authorized)));
+        let pending = Box::pin(group.mutate_execution_owner(
+            f.route.clone(), owner.clone(), owner.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+        ));
+        Box::pin(release_queued(ingress, pending, &clock, resume, expected)).await;
+        window.absolute_deadline = signed;
+        window.operation_id = format!("queued-window-{name}").into_bytes();
+        let clock = Arc::new(QueueClock(Mutex::new(authorized)));
+        let pending = Box::pin(group.mutate_task_window(
+            f.route.clone(), window.clone(), window.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+        ));
+        Box::pin(release_queued(ingress, pending, &clock, resume, expected)).await;
+    }
+
+    // Measure a successful proposal. Move only its final, post-commit
+    // clock sample across the limit on a different real acquisition.
+    let start = shift(expires, -6);
+    let limit = shift(expires, -2);
+    let clock = |expire_on| Arc::new(PublicationClock {
+        start, expiry: limit, samples: AtomicUsize::new(0), expire_on,
+    });
+    let issue = |id: &str, timing| {
+        let intent = ExecutionOwnerIntent {
+            operation_id: id.as_bytes().to_vec(), execution_id: id.to_owned(),
+            absolute_deadline: limit, ..owner.clone()
+        };
+        let proposal = Box::pin(group.mutate_execution_owner(
+            f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate,
+            ReadDeadline::start(start, limit).unwrap(), timing,
+        ));
+        (intent, proposal)
+    };
+    let live = clock(usize::MAX);
+    let (_, proposal) = issue("owner-on-time", live.clone());
+    let (result, publication, source) = proposal.await.unwrap();
+    let last = live.samples.load(Ordering::SeqCst);
+    assert!(last > 1);
+    assert_eq!(publication.check(source.as_ref()), Ok(()));
+    let TypedResponse::ExecutionOwner(first) = result else { panic!("expected admitted acquisition") };
+    let late = clock(last);
+    let (intent, proposal) = issue("owner-too-late", late.clone());
+    assert_eq!(proposal.await.err(), Some(ReadFailure::Unavailable));
+    assert_eq!(late.samples.load(Ordering::SeqCst), last);
+    let (resolved, publication, source) = Box::pin(group.resolve_execution_owner(
+        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate,
+        ReadDeadline::start(limit, expires).unwrap(), late,
+    )).await.unwrap();
+    assert_eq!(publication.check(source.as_ref()), Ok(()));
+    let execution_owner_read::ExecutionOperationStatus::Receipt(saved) = resolved else {
+        panic!("a late response cannot prove absence");
+    };
+    saved.require_replay(&intent).unwrap();
+    assert!(saved.applied_revision > first.applied_revision);
 }

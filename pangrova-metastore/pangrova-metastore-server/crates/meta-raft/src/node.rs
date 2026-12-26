@@ -353,6 +353,10 @@ impl RootReadyProposer{
         self.group.submit_root_command(meta_protocol::command_model::TypedCommand::RootGenesisReady(command)).await
     }
 }
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PROPOSAL_GATE_WAIT: Arc<tokio::sync::Notify>;
+}
 impl RunningGroup{
     /// Actual single root leader proposal owner. No caller can select a
     /// reserved admission flag: only exact internal typed bootstrap
@@ -380,19 +384,34 @@ impl RunningGroup{
         deadline:Option<(crate::state_machine::read_deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)
         ->io::Result<(meta_protocol::storage_model::PersistedLogId,meta_protocol::command_model::TypedResponse)>{
         use meta_protocol::{command_model::TypedCommand,root_actor_command::RootActorChange,root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
-        fn require_deadline(timing:&Option<(crate::state_machine::read_deadline::ReadDeadline,Arc<dyn crate::state_machine::TrustedReadClock>)>)->io::Result<()>{
+        // Execution commands carry the latest authenticated sample into
+        // deterministic Apply. Once queued, a newer sample cannot be undone.
+        let mut latest = match &command {
+            TypedCommand::ExecutionOwner(c) => Some(c.observed_at),
+            TypedCommand::TaskWindow(c) => Some(c.observed_at),
+            _ => None,
+        };
+        fn require_deadline(
+            timing: &Option<(crate::state_machine::read_deadline::ReadDeadline, Arc<dyn crate::state_machine::TrustedReadClock>)>,
+            latest: &mut Option<InstantValue>,
+        ) -> io::Result<()> {
             if let Some((deadline,clock))=timing{
                 let now=clock.now()?;if now.nano%1000!=0{return Err(err("trusted root control time is not canonical"))}
-                deadline.check(now,None).map_err(|failure|match failure{
+                deadline.check(now,*latest).map_err(|failure|match failure{
                     crate::state_machine::read_deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root control deadline before submission"),
                     crate::state_machine::read_deadline::DeadlineFailure::ClockRegressed=>err("trusted root control clock regressed"),
                 })?;
+                if latest.is_some() {
+                    *latest = Some(now);
+                }
             }Ok(())
         }
-        require_deadline(&deadline)?;
+        require_deadline(&deadline, &mut latest)?;
         let lock=self.proposal_gate.clone().lock_owned();
+        #[cfg(test)]
+        let _ = PROPOSAL_GATE_WAIT.try_with(|ready| ready.notify_one());
         let gate=match &deadline{Some((d,_))=>tokio::time::timeout_at(d.end,lock).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"root proposal gate deadline"))?,None=>lock.await};
-        require_deadline(&deadline)?;
+        require_deadline(&deadline, &mut latest)?;
         let reserved=match &command{
             TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::RootGroup(meta_protocol::group_provision_model::RootGroupCommand::TargetBootstrap{..})=>true,
             TypedCommand::RootRecoveryAnchor(c)=>c.route.scope_id==ROOT_DIRECTORY_SCOPE,
@@ -425,9 +444,9 @@ impl RunningGroup{
                 receipt_fence=used.receipt_fence();used.require(max,reserved)?;
             }
             if receipt_work&&receipt_fence.is_none(){return Err(io::Error::new(io::ErrorKind::PermissionDenied,"original receipt capacity transition not proven; nothing appended"))}
-            require_deadline(&deadline)?;
+            require_deadline(&deadline, &mut latest)?;
             if ordinary{state.require_current_ordinary_floor(expected).await?;}
-            require_deadline(&deadline)?;
+            require_deadline(&deadline, &mut latest)?;
             let(id,response)=if let Some((vote,tail))=receipt_fence{
                 use futures_util::TryStreamExt;
                 use openraft::{errors::ClientWriteError,raft::WriteOption,impls::leader_id_adv::LeaderId};
@@ -450,7 +469,7 @@ impl RunningGroup{
                 (id,written.response)
             }else{let reply=raft.client_write(command).await.map_err(err)?;(crate::codec::log_from_library(&reply.log_id),reply.data)};
             // After submission, deadline or lost response is UNCERTAIN.
-            require_deadline(&deadline).map_err(|_|err("root control reply outcome unknown after deadline"))?;
+            require_deadline(&deadline, &mut latest).map_err(|_|err("root control reply outcome unknown after deadline"))?;
             Ok((id,response))
         });
         match until{
@@ -797,6 +816,10 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
     pub async fn shutdown(&self)->io::Result<()>{self.group.shutdown().await}
     #[cfg(test)] pub(crate) fn qualification_raft(&self)->ActualRaft{self.group.qualification_raft()}
     #[cfg(test)] pub(crate) fn qualification_group(&self)->Arc<RunningGroup>{self.group.clone()}
+    #[cfg(test)]
+    pub(crate) async fn qualification_hold_proposal_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.group.proposal_gate.clone().lock_owned().await
+    }
     #[cfg(test)] pub(crate) async fn qualification_capacity(&self)->io::Result<(u64,u64,u64,u64)>{self.group.log_read.observed_retention_capacity().await?.ok_or_else(||err("actual signed capacity absent"))}
     #[cfg(test)] pub(crate) async fn qualification_receipt_capacity(&self,command:meta_protocol::command_model::TypedCommand,deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<()>{
         let credit=self.group.state.receipt_capacity_credit(self.group.receiver.db_for_startup(),command.clone(),deadline).await?;

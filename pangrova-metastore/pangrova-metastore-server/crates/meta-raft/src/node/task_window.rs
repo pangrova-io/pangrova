@@ -27,7 +27,7 @@ impl RunningGroup {
             enrollment_revision, mut observed, activation, evidence, mut publication,
         } =
             execution_owner_read::prepare(&self.raft, &route, &intent.owner, certificate, deadline, clock.clone()).await?;
-        let (mut deadline, mut clock) = (deadline, clock);
+        let mut clock = clock;
         let evidence = if evidence.is_none() {
             use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state_model::OperationReceipt};
             let request = crate::state_machine::ReceiptAdmissionRequest {
@@ -38,7 +38,7 @@ impl RunningGroup {
             let result = self.cold_receipt_admission(request, deadline, clock.clone()).await?;
             let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
             publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
-            deadline = bounded; clock = accumulated;
+            clock = accumulated;
             if let AdmissionDecision::ExactReplay(OperationReceipt::TaskWindow(receipt)) = result.decision {
                 return Ok((TypedResponse::TaskWindow(receipt), publication, clock));
             }
@@ -55,6 +55,7 @@ impl RunningGroup {
         } else {
             evidence
         };
+        let deadline = publication.proposal_deadline(intent.absolute_deadline)?;
         let command = TaskWindowCommand::from_intent(
             &intent, route, certificate, enrollment_revision, observed, activation, evidence,
         ).map_err(|_| ReadFailure::PermissionDenied)?;
