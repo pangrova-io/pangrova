@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 
 namespace pangrova::resource::test {
 namespace {

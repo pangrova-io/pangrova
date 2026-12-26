@@ -1,6 +1,6 @@
 // Production physical cache bookkeeping with actual standard allocator failure
 // and logical byte counters. No cloud, protobuf, or Velox dependency.
-#include "engine/resource/ArtifactCacheBookkeeping.h"
+#include "engine/resource/artifact/cache/ArtifactCacheBookkeeping.h"
 
 #include <iostream>
 #include <limits>

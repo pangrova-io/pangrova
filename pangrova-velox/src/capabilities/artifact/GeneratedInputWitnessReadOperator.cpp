@@ -15,7 +15,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
 #include "velox/exec/Operator.h"

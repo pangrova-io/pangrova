@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "capabilities/artifact/GeneratedAnnConsumption.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/MaterializedArtifact.h"
 #include "engine/resource/SelectedVectorBatchRead.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "velox/core/PlanNode.h"

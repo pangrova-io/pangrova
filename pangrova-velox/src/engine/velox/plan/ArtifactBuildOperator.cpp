@@ -22,7 +22,7 @@
 
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"

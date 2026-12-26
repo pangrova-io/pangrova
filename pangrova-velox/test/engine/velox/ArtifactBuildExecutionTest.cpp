@@ -25,7 +25,7 @@
 #include "TestMemoryHelper.h"
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"

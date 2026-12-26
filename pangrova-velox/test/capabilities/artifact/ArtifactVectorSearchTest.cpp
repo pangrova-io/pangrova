@@ -18,9 +18,10 @@
 #include "capabilities/artifact/RowLocatorIndex.h"
 #include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "vector/ann/RawVectorSidecar.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
 

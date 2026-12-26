@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/ann/BinaryIndexIo.h"
 

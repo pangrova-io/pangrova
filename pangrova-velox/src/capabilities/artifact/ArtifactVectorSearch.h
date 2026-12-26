@@ -9,10 +9,13 @@
 #include <vector>
 
 #include "engine/resource/OwnerMemoryResource.h"
-
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/MaterializedArtifact.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "vector/diskann/VamanaGraph.h"
+
+namespace pangrova::resource {
+class TaskObjectReadBudget;
+}
 
 namespace pangrova::artifact {
 

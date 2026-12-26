@@ -8,7 +8,7 @@
 #include <string>
 
 #include "TestTempDirectory.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "engine/memory/ArrowMemoryResource.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "pangrova/protocol/v2/task.pb.h"

@@ -3,7 +3,7 @@
 
 #include "vector/diskann/DiskAnnIndexCache.h"
 
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 
 namespace pangrova::vector::diskann {
 namespace {

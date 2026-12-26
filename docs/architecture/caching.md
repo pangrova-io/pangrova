@@ -20,6 +20,16 @@ verify the checksums written with the pages. The Worker rejects an allocation
 that Velox would round above the requested capacity. The separate artifact
 cache uses its own directory and lock, even when the SSD page tier is off.
 
+The Worker runtime configures two artifact caches in
+`engine/resource/artifact/cache`. The file cache coalesces concurrent
+loads of the same scoped object and keeps each verified file pinned while
+a task holds its `MaterializedArtifact`. A waiting task can cancel without
+cancelling the load for other tasks. The parsed cache charges BM25 and
+vector indexes against a shared memory limit. Removing an entry from
+lookup does not release its charge until the last lease releases the
+payload and destruction finishes. Neither cache shares the Velox page
+cache budget.
+
 For eligible exact S3 Parquet reads the Worker binds each saved record to
 the tenant, original source identity, offset and requested length. A fresh
 task retains its byte reservation and confirms the original S3 version and

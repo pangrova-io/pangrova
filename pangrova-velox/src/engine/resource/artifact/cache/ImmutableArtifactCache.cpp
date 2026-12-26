@@ -1,15 +1,19 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-#include "engine/resource/ImmutableArtifactCache.h"
-#include "engine/resource/ArtifactCacheCompletionWait.h"
-#include "engine/resource/ArtifactCacheBookkeeping.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ArtifactCacheCompletionWait.h"
+#include "engine/resource/artifact/cache/ArtifactCacheBookkeeping.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/OwnerMemoryResource.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/WorkerCacheDirectory.h"
+#include "pangrova/protocol/v2/execution_binding.pb.h"
+#include "velox/common/file/File.h"
+#include "velox/common/file/FileSystems.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,12 +28,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#include "engine/resource/WorkerCacheDirectory.h"
 #include <unistd.h>
-
-#include "velox/common/file/FileSystems.h"
-#include "velox/common/file/File.h"
 
 namespace pangrova::resource {
 namespace {

@@ -3,7 +3,7 @@
 #include <atomic>
 #include <future>
 
-#include "engine/resource/ArtifactCacheCompletionWait.h"
+#include "engine/resource/artifact/cache/ArtifactCacheCompletionWait.h"
 
 namespace pangrova::resource::test {
 

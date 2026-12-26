@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "capabilities/artifact/ArtifactRetrievalPlanner.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
@@ -26,7 +26,7 @@
 #include "indexing/text/bm25/Bm25Segment.h"
 #include "vector/ann/BinaryIndexIo.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"

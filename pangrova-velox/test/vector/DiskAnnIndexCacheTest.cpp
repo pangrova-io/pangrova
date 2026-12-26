@@ -12,7 +12,7 @@
 
 #include "TestTempDirectory.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "indexing/text/bm25/Bm25CorpusStatsCache.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 #include "vector/diskann/VamanaGraph.h"
