@@ -104,6 +104,12 @@ copied binary from another worktree in place of the approved release artifact.
      and `max_receipt_bytes` must fit within `max_group_bytes`. Set
      `max_receipt_count` to at most 65,536 so a snapshot can prove all hot receipts.
      Each voter also checks its local storage, snapshot and recovery limits.
+   - The signed root roster becomes usable for Raft traffic only after the host
+     binds its physical root group and verifies the durable bootstrap marker.
+     A pending marker requires a current signature and the exact enrolled
+     process. After commitment, the same host resolves peers exclusively from
+     its local committed root directory. Reusing an already bound root authority
+     on another startup fails, including after its physical group has stopped.
    - Ordinary `serve` expects an already admitted store and must not create one on
      error. The group ID must match a configured local placement, including on a
      remote-only host. Only a root host accepts `root-recover`, `fresh-root` or

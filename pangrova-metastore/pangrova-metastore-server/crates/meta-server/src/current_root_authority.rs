@@ -2,16 +2,20 @@
 //! transport and trusted local placement startup. There is no configuration
 //! roster or cached route fallback. Root election uses local committed state;
 //! nonroot placement always obtains a fresh root quorum ReadIndex.
+pub(crate) mod transition;
 use crate::runtime::{HostAuthority,LocalPlacementGrant};
 use meta_protocol::{command_model::InstantValue,root_directory_model::{GroupDescriptor,ReplicaNode},state_model::GroupPlacementIdentity,storage_model::PersistedStoredMembership};
 use meta_raft::{node::RunningGroup,peer::{VerifiedPeer,PeerRole},state_machine::{TrustedReadClock,read_deadline::ReadDeadline}};
-use meta_service::{peer_network::{PeerEndpoint,PeerEndpointResolver,descriptor_endpoint},peer_service::{CommittedPeerResolver,PeerAssignment},bootstrap_peer::CommittedRootPeerResolver};
+use meta_service::{peer_network::{PeerEndpoint,PeerEndpointResolver,descriptor_endpoint},peer_service::{CommittedPeerResolver,PeerAssignment}};
 use std::{future::Future,io,sync::{Arc,OnceLock,Weak}};
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current root directory authority denied")}
 fn unavailable()->io::Error{io::Error::other("current root directory authority unavailable")}
 pub struct CurrentRootAuthority{root:OnceLock<Weak<RunningGroup>>,clock:Arc<dyn TrustedReadClock>}
 impl CurrentRootAuthority{
  pub fn new(clock:Arc<dyn TrustedReadClock>)->Self{Self{root:OnceLock::new(),clock}}
+ pub(crate) fn bind_local_root(&self, group: &Arc<RunningGroup>) -> io::Result<()> {
+     self.root.set(Arc::downgrade(group)).map_err(|_| denied())
+ }
  // Once-bound nonowning backreference: RunningHost owns the actual group.
  fn root(&self)->io::Result<Arc<RunningGroup>>{self.root.get().and_then(Weak::upgrade).ok_or_else(unavailable)}
  fn deadline(&self)->io::Result<ReadDeadline>{
@@ -27,9 +31,6 @@ impl CurrentRootAuthority{
  fn exact_node<'a>(d:&'a GroupDescriptor,p:&GroupPlacementIdentity)->io::Result<&'a ReplicaNode>{
   d.replica_nodes.iter().find(|n|n.placement==*p).ok_or_else(denied)
  }
-}
-impl CommittedRootPeerResolver for CurrentRootAuthority{
- fn bind_local_root(&self,group:Arc<RunningGroup>)->io::Result<()>{self.root.set(Arc::downgrade(&group)).map_err(|_|denied())}
 }
 impl CommittedPeerResolver for CurrentRootAuthority{
  fn resolve<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{

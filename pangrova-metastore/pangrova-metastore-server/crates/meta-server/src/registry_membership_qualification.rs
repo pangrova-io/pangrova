@@ -620,25 +620,11 @@ impl ProviderStub {
                 original_peer_certificate_sha256: peer_leaf.to_vec(),
                 operation: Some(operation),
             })
-            .await
-            .map_err(|e| e)?;
-        response.into_inner().checks().map_err(|e| e)
+            .await?;
+        crate::backup_test::require_observation(response.into_inner())
     }
 }
 
-trait ObservationChecks {
-    fn checks(self) -> Result<Self, Status>
-    where
-        Self: Sized;
-}
-impl ObservationChecks for wire::MetaBackupAuthorityObservation {
-    fn checks(self) -> Result<Self, Status> {
-        if self.observed_applied.is_none() || self.expires_at.is_none() {
-            return Err(Status::internal("authority observation missing fields"));
-        }
-        Ok(self)
-    }
-}
 
 #[tonic::async_trait]
 impl wire::meta_backup_provider_service_server::MetaBackupProviderService for ProviderStub {

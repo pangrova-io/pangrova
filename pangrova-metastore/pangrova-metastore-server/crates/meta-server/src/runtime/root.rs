@@ -2,7 +2,10 @@
 use super::{
     end_after, fail, remaining, startup_error, trust, HostAuthority, HostMonitor, RunningHost,
 };
-use crate::config::ValidatedHost;
+use crate::{
+    config::ValidatedHost,
+    current_root_authority::{transition::RootPeerTransition, CurrentRootAuthority},
+};
 use meta_raft::node::{PreparedGroup, RunningGroup};
 use meta_service::{peer_network::PeerNetworkFactory, peer_service::PeerService};
 use rustls::crypto::CryptoProvider;
@@ -25,18 +28,18 @@ pub enum RootStart {
 
 /// The root-only peer host is not exposed to client/admin listeners while the
 /// original signed genesis commitment remains Pending.
-pub struct BootstrappingHost<R: meta_service::bootstrap_peer::CommittedRootPeerResolver> {
+pub struct BootstrappingHost {
     running: RunningHost,
     root: Arc<RunningGroup>,
     verified: Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,
     proposer: Option<meta_raft::node::RootGenesisProposer>,
     ready: Option<meta_raft::node::RootReadyProposer>,
     genesis_command: meta_protocol::root_genesis::RootGenesisCommand,
-    collector: PeerNetworkFactory<Arc<meta_service::bootstrap_peer::RootPeerTransition<R>>>,
+    collector: PeerNetworkFactory<Arc<RootPeerTransition>>,
     operation_timeout: Duration,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
 }
-impl<R: meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHost<R> {
+impl BootstrappingHost {
     pub fn monitor(&self) -> &HostMonitor {
         &self.running.monitor
     }
@@ -269,18 +272,17 @@ impl<R: meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHo
 /// Starts the same actual Raft/physical owner and the same original bounded
 /// peer listener. Only an independently verified signed enrollment and
 /// exact launcher process identity may enter this explicit root path.
-pub async fn start_root<R: meta_service::bootstrap_peer::CommittedRootPeerResolver>(
+pub async fn start_root(
     mut validated: ValidatedHost,
     mode: RootStart,
     verified: Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,
     genesis_command: meta_protocol::root_genesis::RootGenesisCommand,
     actual_process_incarnation: &[u8],
-    current: Arc<R>,
+    current: Arc<CurrentRootAuthority>,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
     provider: Arc<CryptoProvider>,
-) -> io::Result<BootstrappingHost<R>> {
+) -> io::Result<BootstrappingHost> {
     use meta_raft::node::{PreparedRootBootstrap, RunningRootBootstrap};
-    use meta_service::bootstrap_peer::RootPeerTransition;
     let end = end_after(validated.startup)?;
     if validated.groups.len() != 1 {
         return Err(fail(
@@ -411,7 +413,7 @@ pub async fn start_root<R: meta_service::bootstrap_peer::CommittedRootPeerResolv
         .groups
         .insert(group.placement().group_id.clone(), group.clone());
     let startup = async {
-        resolver.bind(group.clone()).await?;
+        resolver.bind(&group).await?;
         running.recovery = Some((
             Arc::new(assembly.bind(group.clone(), Arc::new(collector.clone()))?),
             assembly.admin_certificate(),
@@ -507,13 +509,11 @@ pub async fn start_root<R: meta_service::bootstrap_peer::CommittedRootPeerResolv
 /// durable enrolled process. A root cannot need its own quorum before its
 /// authenticated Raft peer listener starts. This is not an unsigned
 /// bootstrap, not a stale static roster, and never a fallback from failure.
-pub async fn start_existing_root<
-    R: HostAuthority + meta_service::bootstrap_peer::CommittedRootPeerResolver,
->(
+pub async fn start_existing_root(
     mut validated: ValidatedHost,
     root_group_id: &[u8],
     actual_process_incarnation: &[u8],
-    current: Arc<R>,
+    current: Arc<CurrentRootAuthority>,
     provider: Arc<CryptoProvider>,
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
 ) -> io::Result<RunningHost> {
@@ -585,7 +585,7 @@ pub async fn start_existing_root<
         .groups
         .insert(group.placement().group_id.clone(), group.clone());
     let startup = async {
-        current.bind_local_root(group.clone())?;
+        current.bind_local_root(&group)?;
         let factory = collector
             .into_inner()
             .ok_or_else(|| fail("actual root peer factory absent"))?;

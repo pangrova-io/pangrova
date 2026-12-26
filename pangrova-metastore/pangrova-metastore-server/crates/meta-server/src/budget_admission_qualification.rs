@@ -757,7 +757,7 @@ async fn start_bootstrap_root_node(
     command: RootGenesisCommand,
     clock: Arc<dyn TrustedReadClock>,
     crypto: Arc<rustls::crypto::CryptoProvider>,
-) -> std::io::Result<runtime::BootstrappingHost<CurrentRootAuthority>> {
+) -> std::io::Result<runtime::BootstrappingHost> {
     let validated = root_config_node(dir.as_path(), node, storage_name, peer, user, provider, provider_leaf)
         .validate()?;
     runtime::start_root(
