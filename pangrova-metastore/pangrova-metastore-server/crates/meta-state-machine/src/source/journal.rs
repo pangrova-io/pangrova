@@ -298,24 +298,40 @@ pub struct QueryJournalAcceptanceObservation{
  pub valid_through:meta_protocol::command_model::InstantValue,
  pub original_replay_valid_through:Option<meta_protocol::command_model::InstantValue>,
 }
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub enum SelectedQueryJournalAcceptance{
- Accepted(QueryJournalAcceptanceObservation),PendingHeld,Conflict,ReceiptExpired,Unavailable,Absent,
+/// Selection of the current issuer and retained acceptance is bound to
+/// this read view. Only the current provider may receive both frame
+/// references, from the same generation and applied revision.
+pub enum SelectedQueryJournalAcceptance<'view, 'db> {
+    Accepted(PinnedJournalAcceptance<'view, 'db>),
+    PendingHeld,
+    Conflict,
+    ReceiptExpired,
+    Unavailable,
+    Absent,
 }
+
+pub struct PinnedJournalAcceptance<'view, 'db> {
+    observation: QueryJournalAcceptanceObservation,
+    execution: &'view MetaScopeRoute,
+    issuer: &'view meta_protocol::source_transport_model::SourceTransportActor,
+    crypto: &'view rustls::crypto::CryptoProvider,
+    provider_view: Selected<'view, 'db>,
+}
+
 fn selected_for_read<'a,'b>(view:&'a ReadView<'b>,g:u64,applied:PersistedLogId,membership:PersistedStoredMembership,
  limits:super::super::typed_apply::ApplyLimits)->Selected<'a,'b>{
  Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
   max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied}
 }
-fn selected_journal_policy(selected:&mut Selected<'_, '_>,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<QueryJournalProviderAuthority>>{
+fn selected_journal_policy(selected:&mut Selected<'_, '_>,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(QueryJournalProviderAuthority,[u8;32])>>{
  let g=selected.generation;
  let Some(raw)=selected.get(query_journal_provider_key(g).map_err(err)?)?else{return Ok(None)};
  let(revision,authority)=QueryJournalProviderAuthority::decode(&raw).map_err(err)?;prior(revision,selected.previous)?;
- if authority.verify_selected(provider).is_err(){return Ok(None)}
+ let Ok(acceptance_sha256)=authority.verify_selected(provider)else{return Ok(None)};
  let Some(raw)=selected.get(execution_owner_model::budget_key(g).map_err(err)?)?else{return Ok(None)};
  let(revision,budget)=ExecutionOwnerBudget::decode(&raw).map_err(err)?;prior(revision,selected.previous)?;
  if budget.max_journal_event_bytes!=authority.policy.maximum_event_bytes{return Err(err("query journal selected policy budget mismatch"))}
- Ok(Some(authority))
+ Ok(Some((authority,acceptance_sha256)))
 }
 fn selected_record(selected:&mut Selected<'_, '_>,query:&str,max:u64)->io::Result<Option<(u64,QueryJournalRecord)>>{
  let Some(raw)=selected.get(journal::query_acceptance_key(selected.generation,query).map_err(err)?)?else{return Ok(None)};
@@ -343,10 +359,10 @@ fn current_scope_clock(selected:&mut Selected<'_, '_>,scope:&[u8],now:meta_proto
 /// Read on the genuine current AuthenticationIssuer TLS channel only. The
 /// current issuer selects and authenticates the exact request independently;
 /// historical accepted identity does not need or renew the old anchor.
-pub fn read_query_journal_acceptance(view:&ReadView<'_>,g:u64,applied:PersistedLogId,
- intent:&QueryJournalAcceptanceReadIntent,actor:&meta_protocol::source_transport_model::SourceTransportActor,
+pub fn read_query_journal_acceptance<'view,'db>(view:&'view ReadView<'db>,g:u64,applied:PersistedLogId,
+ intent:&'view QueryJournalAcceptanceReadIntent,actor:&'view meta_protocol::source_transport_model::SourceTransportActor,
  now:meta_protocol::command_model::InstantValue,membership:PersistedStoredMembership,
- limits:super::super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<SelectedQueryJournalAcceptance>{
+ limits:super::super::typed_apply::ApplyLimits,provider:&'view rustls::crypto::CryptoProvider)->io::Result<SelectedQueryJournalAcceptance<'view,'db>>{
  use SelectedQueryJournalAcceptance::*;
  if intent.original_idempotency_key_sha256==[0;32]||intent.original_scoped_request_sha256==[0;32]{return Ok(Unavailable)}
  let mut selected=selected_for_read(view,g,applied,membership,limits);
@@ -359,7 +375,7 @@ pub fn read_query_journal_acceptance(view:&ReadView<'_>,g:u64,applied:PersistedL
   ||!active_tenant_member(&mut selected,&intent.owner.tenant,&intent.owner.principal)?
   ||!current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?{return Ok(Unavailable)}
  let Some(floor)=selected_floor_deadline(&mut selected,&execution,now,applied)?else{return Ok(Unavailable)};
- let Some(authority)=selected_journal_policy(&mut selected,provider)?else{return Ok(Unavailable)};
+ let Some((authority,_))=selected_journal_policy(&mut selected,provider)?else{return Ok(Unavailable)};
  let max=authority.policy.maximum_event_bytes;
  let Some((ir,index))=selected_index(&mut selected,&intent.owner.principal,intent.original_idempotency_key_sha256)?else{return Ok(if selected.exhausted{Unavailable}else{Absent})};
  let Some((pr,record))=selected_record(&mut selected,&index.query_id,max)?else{
@@ -377,7 +393,20 @@ pub fn read_query_journal_acceptance(view:&ReadView<'_>,g:u64,applied:PersistedL
  let original_replay_valid_through=acceptance.replay_valid_through().map_err(err)?;
  let valid_through=original_replay_valid_through.map_or(floor,|expiry|expiry.min(floor));
  if now>=valid_through{return Ok(Unavailable)}
- Ok(Accepted(QueryJournalAcceptanceObservation{primary_revision:pr,acceptance:acceptance.clone(),maximum_event_bytes:max,valid_through,original_replay_valid_through}))
+ // The provider selection has always had its own bounded read allowance.
+ // Start it empty on this same pin. Issuer reads cannot consume its budget
+ // or pre-populate its independent provider and policy checks.
+ let provider_view = selected_for_read(view, g, applied, selected.membership, limits);
+ Ok(Accepted(PinnedJournalAcceptance {
+    observation: QueryJournalAcceptanceObservation {
+        primary_revision: pr, acceptance: acceptance.clone(), maximum_event_bytes: max,
+        valid_through, original_replay_valid_through,
+    },
+    execution: &intent.execution_route,
+    issuer: actor,
+    crypto: provider,
+    provider_view,
+ }))
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -405,8 +434,8 @@ pub fn read_query_journal_transfer(view:&ReadView<'_>,g:u64,applied:PersistedLog
  let Some((route,_))=selected.active_route(EXECUTION_OWNER_SCOPE)?else{return Ok(None)};
  if route!=intent.route||!selected.require_transport_subject(&RootActorRole::QueryJournalProvider,actor.certificate_sha256,
   Some(actor.enrollment_revision),actor,&route,applied)?||!current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?{return Ok(None)}
- let Some(authority)=selected_journal_policy(&mut selected,provider)?else{return Ok(None)};
- let acceptance_sha256=authority.verify_selected(provider).map_err(err)?;let max=authority.policy.maximum_event_bytes;
+ let Some((authority,acceptance_sha256))=selected_journal_policy(&mut selected,provider)?else{return Ok(None)};
+ let max=authority.policy.maximum_event_bytes;
  let Some((pr,record))=selected_record(&mut selected,&intent.selector.query_id,max)?else{return Ok(None)};
  let expected_index=QueryJournalIdempotency::for_record(&record,max).map_err(err)?;
  let Some((ir,index))=selected_index(&mut selected,&expected_index.principal,expected_index.idempotency_key_sha256)?else{
@@ -459,12 +488,21 @@ pub struct QueryJournalAcceptedFrameIdentity{
  pub query_id:String,pub primary_revision:u64,pub acceptance_sha256:[u8;32],pub reference_sha256:[u8;32],pub terminal:bool,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct QueryJournalAcceptedFrameObservation{
- pub identity:QueryJournalAcceptedFrameIdentity,pub canonical_reference:Vec<u8>,
- pub issuer:meta_protocol::source_transport_model::SourceTransportActor,
- pub provider_actor:meta_protocol::source_transport_model::SourceTransportActor,
- pub maximum_event_bytes:u64,pub valid_through:meta_protocol::command_model::InstantValue,
- pub policy:meta_protocol::query_journal_provider::QueryJournalProviderPolicy,pub policy_sha256:[u8;32],pub provider_acceptance_sha256:[u8;32],
+pub struct QueryJournalAcceptedFrameObservation {
+    pub identity: QueryJournalAcceptedFrameIdentity,
+    pub canonical_reference: Vec<u8>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedJournalClaim {
+    pub accepted: QueryJournalAcceptanceObservation,
+    pub accepted_frame: QueryJournalAcceptedFrameObservation,
+    pub terminal_frame: Option<QueryJournalAcceptedFrameObservation>,
+    pub issuer: meta_protocol::source_transport_model::SourceTransportActor,
+    pub provider_actor: meta_protocol::source_transport_model::SourceTransportActor,
+    pub policy: meta_protocol::query_journal_provider::QueryJournalProviderPolicy,
+    pub policy_sha256: [u8; 32],
+    pub provider_acceptance_sha256: [u8; 32],
+    pub canonical_body: Vec<u8>,
 }
 /// Select the intended dedicated role8 from genuine current root/process state.
 /// The caller's certificate digest is a selector, not permission. This is
@@ -492,28 +530,78 @@ pub fn read_current_query_journal_provider_actor(view:&ReadView<'_>,g:u64,applie
  if !current_scope_clock(&mut selected,EXECUTION_OWNER_SCOPE,now)?||selected_journal_policy(&mut selected,crypto)?.is_none(){return Ok(None)}
  select_journal_provider_actor(&mut selected,target,tls_certificate)
 }
-/// The exact same pinned current source/exec view selects both principals and
-/// immutable acceptance. Issue only from actual role4 transport; redeem only
-/// when the HMAC caller matches the selected dedicated role8 certificate and
-/// both original actor commitments and current immutable receipt still match.
-pub fn read_query_journal_accepted_frame(view:&ReadView<'_>,g:u64,applied:PersistedLogId,
- intent:&QueryJournalAcceptanceReadIntent,issuer:&meta_protocol::source_transport_model::SourceTransportActor,
- intended_provider_certificate:[u8;32],terminal:bool,expected:Option<(&QueryJournalAcceptedFrameIdentity,&meta_protocol::source_transport_model::SourceTransportActor)>,
- now:meta_protocol::command_model::InstantValue,membership:PersistedStoredMembership,
- limits:super::super::typed_apply::ApplyLimits,crypto:&rustls::crypto::CryptoProvider)->io::Result<Option<QueryJournalAcceptedFrameObservation>>{
- let SelectedQueryJournalAcceptance::Accepted(observation)=read_query_journal_acceptance(view,g,applied,intent,issuer,now,membership.clone(),limits,crypto)?else{return Ok(None)};
- let mut selected=selected_for_read(view,g,applied,membership,limits);
- let Some(provider_actor)=select_journal_provider_actor(&mut selected,&intent.execution_route,intended_provider_certificate)?else{return Ok(None)};
- if terminal&&observation.acceptance.terminal.is_none(){return Ok(None)}
- let Some(authority)=selected_journal_policy(&mut selected,crypto)?else{return Ok(None)};
- let policy_sha256=authority.policy.commitment().map_err(err)?;
- let provider_acceptance_sha256=authority.verify_selected(crypto).map_err(err)?;
- let canonical_reference=observation.acceptance.canonical_event_reference(terminal,observation.maximum_event_bytes).map_err(err)?;
- let identity=QueryJournalAcceptedFrameIdentity{query_id:observation.acceptance.original_owner.execution_id.clone(),
-  primary_revision:observation.primary_revision,acceptance_sha256:Sha256::digest(observation.acceptance.canonical_accepted_bytes(observation.maximum_event_bytes).map_err(err)?).into(),
-  reference_sha256:Sha256::digest(&canonical_reference).into(),terminal};
- if let Some((claim,actor))=expected{if claim!=&identity||actor!=&provider_actor{return Ok(None)}}
- Ok(Some(QueryJournalAcceptedFrameObservation{identity,canonical_reference,issuer:issuer.clone(),provider_actor,
-  maximum_event_bytes:observation.maximum_event_bytes,valid_through:observation.valid_through,
-  policy:authority.policy,policy_sha256,provider_acceptance_sha256}))
+/// A claim can only be assembled from the exact selected issuer, original
+/// acceptance and a separately authorized provider. Both frame identities
+/// bind the same canonical body, policy and provider.
+impl PinnedJournalAcceptance<'_, '_> {
+    pub fn observation(&self) -> &QueryJournalAcceptanceObservation {
+        &self.observation
+    }
+
+    pub fn frames(
+        mut self,
+        intended_provider_certificate: [u8; 32],
+        expected: Option<(
+            &meta_protocol::source_transport_model::SourceTransportActor,
+            &QueryJournalAcceptedFrameIdentity,
+            Option<&QueryJournalAcceptedFrameIdentity>,
+        )>,
+    ) -> io::Result<Option<SelectedJournalClaim>> {
+        let accepted = self.observation;
+        if expected.is_some_and(|(_, _, terminal)| terminal.is_some() != accepted.acceptance.terminal.is_some()) {
+            return Ok(None);
+        }
+        let Some(provider_actor) = select_journal_provider_actor(
+            &mut self.provider_view, self.execution, intended_provider_certificate,
+        )? else {
+            return Ok(None);
+        };
+        let Some((authority, provider_acceptance_sha256)) =
+            selected_journal_policy(&mut self.provider_view, self.crypto)?
+        else {
+            return Ok(None);
+        };
+        let policy_sha256 = authority.policy.commitment().map_err(err)?;
+        let maximum = accepted.maximum_event_bytes;
+        let reference = accepted.acceptance.canonical_event_reference(false, maximum).map_err(err)?;
+        let canonical_body = accepted.acceptance.canonical_accepted_bytes(maximum).map_err(err)?;
+        let acceptance_sha256 = Sha256::digest(&canonical_body).into();
+        let frame = |terminal: bool, canonical_reference: Vec<u8>| {
+            let identity = QueryJournalAcceptedFrameIdentity {
+                query_id: accepted.acceptance.original_owner.execution_id.clone(),
+                primary_revision: accepted.primary_revision,
+                acceptance_sha256,
+                reference_sha256: Sha256::digest(&canonical_reference).into(),
+                terminal,
+            };
+            QueryJournalAcceptedFrameObservation { identity, canonical_reference }
+        };
+        let accepted_frame = frame(false, reference);
+        if expected.is_some_and(|(provider, original, _)| {
+            original != &accepted_frame.identity || provider != &provider_actor
+        }) {
+            return Ok(None);
+        }
+        let terminal_frame = if accepted.acceptance.terminal.is_some() {
+            let reference = accepted.acceptance.canonical_event_reference(true, maximum).map_err(err)?;
+            let terminal = frame(true, reference);
+            if expected.is_some_and(|(_, _, original)| original != Some(&terminal.identity)) {
+                return Ok(None);
+            }
+            Some(terminal)
+        } else {
+            None
+        };
+        Ok(Some(SelectedJournalClaim {
+            accepted,
+            accepted_frame,
+            terminal_frame,
+            issuer: self.issuer.clone(),
+            provider_actor,
+            policy: authority.policy,
+            policy_sha256,
+            provider_acceptance_sha256,
+            canonical_body,
+        }))
+    }
 }

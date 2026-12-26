@@ -188,6 +188,14 @@ retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
 A failed response after dispatch cannot establish that a mutation did not commit.
 
+Query journal frame reads select the accepted record and its optional
+terminal event on one pinned view. The issuer and object provider each
+require their own current authorization. The provider must match that
+same accepted record, including the terminal reference when present.
+Claim redemption uses the original time sample for both the caller deadline
+and the sealed claim lifetime, then checks again after selecting and
+encoding the frames. A later request starts a fresh authorized selection.
+
 A Java Coordinator membership session can poll the catalog journal without
 suspending query admission on a verified empty interval. A changed interval
 closes local admission before waiting for any concurrent renewal. Renewal

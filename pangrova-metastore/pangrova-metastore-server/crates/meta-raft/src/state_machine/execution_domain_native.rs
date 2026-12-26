@@ -538,8 +538,57 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
  let intent=meta_state_machine::QueryJournalAcceptanceReadIntent{source_route:source,execution_route,owner:subject,
   original_idempotency_key_sha256:[28;32],original_scoped_request_sha256:admission.scoped_request_fingerprint};
  let view=db.read_view().unwrap();
- let observed=meta_state_machine::read_query_journal_acceptance(&view,g,applied_log,&intent,&actor,time(&f.root,8),membership,apply_limits,&provider).unwrap();
- assert!(matches!(observed,meta_state_machine::SelectedQueryJournalAcceptance::Accepted(v) if v.acceptance==record.accepted().unwrap().clone()));
+ {
+  // Each redemption selects the original issuer and current dedicated
+  // provider anew. One pinned selection serves both immutable references.
+  let current = || {
+      let observed = meta_state_machine::read_query_journal_acceptance(
+          &view, g, applied_log, &intent, &actor, time(&f.root, 8),
+          membership.clone(), apply_limits, &provider,
+      ).unwrap();
+      let meta_state_machine::SelectedQueryJournalAcceptance::Accepted(value) = observed else {
+          panic!("actual retained issuer acceptance");
+      };
+      value
+  };
+  let actual = current();
+  assert_eq!(&actual.observation().acceptance, record.accepted().unwrap());
+  let claim = actual.frames(journal_cert, None).unwrap().unwrap();
+  assert_eq!(claim.issuer, actor);
+  let provider_actor = transport_for_fixture(
+      &db, &f, RootActorRole::QueryJournalProvider, &intent.execution_route, journal_cert,
+  );
+  assert_eq!(claim.provider_actor, provider_actor);
+  let original = record.accepted().unwrap();
+  let canonical = original.canonical_accepted_bytes(65536).unwrap();
+  assert_eq!(claim.canonical_body, canonical);
+  let terminal = claim.terminal_frame.as_ref().unwrap();
+  for (frame, is_terminal) in [(&claim.accepted_frame, false), (terminal, true)] {
+      let reference = original.canonical_event_reference(is_terminal, 65536).unwrap();
+      assert_eq!(frame.canonical_reference, reference);
+      assert_eq!(frame.identity.terminal, is_terminal);
+      assert_eq!(frame.identity.primary_revision, record_revision);
+      assert_eq!(frame.identity.acceptance_sha256, <[u8; 32]>::from(Sha256::digest(&canonical)));
+      assert_eq!(frame.identity.reference_sha256, <[u8; 32]>::from(Sha256::digest(&reference)));
+  }
+  let accepted = &claim.accepted_frame.identity;
+  let terminal = &terminal.identity;
+  let redeem = |provider, original, last| {
+      current().frames(journal_cert, Some((provider, original, last))).unwrap()
+  };
+  assert_eq!(redeem(&provider_actor, accepted, Some(terminal)).as_ref(), Some(&claim));
+  assert!(current().frames(issuer_cert, None).unwrap().is_none());
+  let mut different = provider_actor.clone();
+  different.permanent_process_sha256[0] ^= 1;
+  assert!(redeem(&different, accepted, Some(terminal)).is_none());
+  assert!(redeem(&provider_actor, accepted, None).is_none());
+  let mut stale = accepted.clone();
+  stale.primary_revision -= 1;
+  assert!(redeem(&provider_actor, &stale, Some(terminal)).is_none());
+  let mut other = terminal.clone();
+  other.reference_sha256[0] ^= 1;
+  assert!(redeem(&provider_actor, accepted, Some(&other)).is_none());
+ }
  // Actual selected snapshot proof accepts the genuine original chronology.
  // A checksum-valid alternative with the same exact original semantic event
  // and index cannot transplant a Reserve before original admission.

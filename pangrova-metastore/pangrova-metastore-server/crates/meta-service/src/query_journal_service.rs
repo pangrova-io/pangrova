@@ -6,8 +6,8 @@ use meta_protocol::{rpc as wire,command_model::{InstantValue,MetaScopeRoute,Type
  query_journal_provider::QueryJournalProviderPolicy,source_transport_model::SourceTransportActor,storage_model::PersistedLogId,
  source_sql_session_model::SqlOwner};
 use meta_raft::state_machine::query_journal_read::{QueryJournalAcceptanceReadIntent,QueryJournalAcceptedFrameIdentity,QueryJournalTransferReadIntent,JournalTransferReadPurpose};
-use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,
- query_journal_read::{JournalAcceptanceRead,JournalClaimIdentity,JournalReadCut,SelectedJournalClaim,QueryJournalOriginal},read_deadline::ReadDeadline}};
+use meta_raft::{node::RunningGroup,state_machine::{check_publication,ReadFailure,TrustedReadClock,
+ query_journal_read::{JournalAcceptanceRead,JournalClaimIdentity,JournalReadCut,SelectedJournalClaim,QueryJournalOriginal},read_deadline::{DeadlineFailure,ReadDeadline}}};
 use prost::Message;
 use tonic::{Request,Response,Status};
 use tokio::sync::Semaphore;
@@ -48,17 +48,16 @@ fn receipt(r:QueryJournalReceipt)->wire::QueryJournalMutationReceipt{
  QueryJournalOutcome::Progress{action,query_id,event_id,primary_sha256}=>Outcome::Progress(wire::QueryJournalProgressOutcome{action:action.into(),query_id,event_id:event_id.to_vec(),primary_sha256:primary_sha256.to_vec()})};
  wire::QueryJournalMutationReceipt{operation_id:r.operation_id,intent_sha256:r.intent_sha256.to_vec(),original_deadline:Some(wire_time(r.absolute_deadline)),applied_revision:Some(r.applied_revision),outcome:Some(outcome)}
 }
-fn frames(v:&SelectedJournalClaim)->Result<(wire::QueryJournalAcceptedEvent,Option<wire::QueryJournalTerminalEvent>,Vec<u8>),ReadFailure>{
+fn frames(v:&SelectedJournalClaim)->Result<(wire::QueryJournalAcceptedEvent,Option<wire::QueryJournalTerminalEvent>),ReadFailure>{
  let a=&v.accepted.acceptance;let accepted=wire::QueryJournalAcceptedEvent{event_id:a.accepted.event_id.to_vec(),timestamp_ms:Some(a.accepted.timestamp_ms),canonical_immutable_ref:v.accepted_frame.canonical_reference.clone(),original_event_acceptance_sha256:a.accepted.acceptance_sha256.to_vec()};
  let terminal=match (&a.terminal,&v.terminal_frame){(Some(t),Some(v))=>Some(wire::QueryJournalTerminalEvent{state:t.state as i32,event_id:t.event_id.to_vec(),timestamp_ms:Some(t.timestamp_ms),canonical_immutable_ref:v.canonical_reference.clone()}),(None,None)=>None,_=>return Err(ReadFailure::Unavailable)};
- let body=a.canonical_accepted_bytes(v.accepted.maximum_event_bytes).map_err(|_|ReadFailure::Unavailable)?;
- Ok((accepted,terminal,body))
+ Ok((accepted,terminal))
 }
 fn make_claim(intent:&QueryJournalAcceptanceReadIntent,cut:&JournalReadCut<SelectedJournalClaim>)->wire::QueryJournalAcceptedFrameClaim{
- let v=&cut.value;let a=&v.accepted_frame;let identity=&a.identity;
+ let v=&cut.value;let identity=&v.accepted_frame.identity;
  wire::QueryJournalAcceptedFrameClaim{source_route:Some(wire_route(intent.source_route.clone())),execution_route:Some(wire_route(intent.execution_route.clone())),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),expires_at:Some(wire_time(cut.expires)),
  tenant:intent.owner.tenant.clone(),principal:intent.owner.principal.clone(),query_id:identity.query_id.clone(),original_idempotency_key_sha256:intent.original_idempotency_key_sha256.to_vec(),original_scoped_request_sha256:intent.original_scoped_request_sha256.to_vec(),primary_revision:Some(identity.primary_revision),
- original_issuer:Some(wire_actor(intent.source_route.clone(),a.issuer.clone(),4,cut.applied,cut.observed,cut.expires)),intended_provider:Some(wire_actor(intent.execution_route.clone(),a.provider_actor.clone(),8,cut.applied,cut.observed,cut.expires)),
+ original_issuer:Some(wire_actor(intent.source_route.clone(),v.issuer.clone(),4,cut.applied,cut.observed,cut.expires)),intended_provider:Some(wire_actor(intent.execution_route.clone(),v.provider_actor.clone(),8,cut.applied,cut.observed,cut.expires)),
  canonical_accepted_body_sha256:identity.acceptance_sha256.to_vec(),accepted_ref_sha256:identity.reference_sha256.to_vec(),terminal_ref_sha256:v.terminal_frame.as_ref().map(|f|f.identity.reference_sha256.to_vec()),original_replay_valid_through:v.accepted.original_replay_valid_through.map(wire_time),sealed_token:Vec::new()}
 }
 fn decode_claim(w:wire::QueryJournalAcceptedFrameClaim)->Result<JournalClaimIdentity,Status>{
@@ -74,6 +73,65 @@ fn decode_claim(w:wire::QueryJournalAcceptedFrameClaim)->Result<JournalClaimIden
  if terminal_frame.is_some()!=original_replay_valid_through.is_some(){return Err(invalid("claim terminal retention shape"))}
  Ok(JournalClaimIdentity{intent:QueryJournalAcceptanceReadIntent{source_route,execution_route,owner:SqlOwner{tenant:w.tenant,principal:w.principal},original_idempotency_key_sha256:hash(w.original_idempotency_key_sha256)?,original_scoped_request_sha256:hash(w.original_scoped_request_sha256)?},issuer,provider,original_applied,original_observed,expires,accepted_frame,terminal_frame,original_replay_valid_through})
 }
+/// Untrusted claim bytes are checked against the TLS peer at admission,
+/// after the current ReadIndex and again once both frames are encoded.
+struct FrameProof<'a> {
+    seal: &'a ReadCursorSeal,
+    certificate: [u8; 32],
+    canonical: &'a [u8],
+    token: &'a [u8],
+}
+
+impl FrameProof<'_> {
+    fn require(&self, now: InstantValue) -> Result<(), ReadFailure> {
+        if !self.seal.verify_bytes(DOMAIN, self.canonical, &self.certificate, self.token, now) {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        now.validate_micros().map_err(|_| ReadFailure::Unavailable)
+    }
+
+    fn start(
+        &self,
+        clock: &dyn TrustedReadClock,
+        intended_provider: [u8; 32],
+        absolute: InstantValue,
+        expires: InstantValue,
+    ) -> Result<ReadDeadline, ReadFailure> {
+        let now = clock.now().map_err(|_| ReadFailure::Unavailable)?;
+        // Use one wall sample. A second, later start would make shortening
+        // with the original seal sample look like a clock rollback.
+        let deadline = ReadDeadline::start(now, absolute);
+        if self.certificate != intended_provider {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        self.require(now)?;
+        deadline.and_then(|d| d.shorten_to(now, expires)).map_err(deadline_failure)
+    }
+
+    fn check(
+        &self,
+        clock: &dyn TrustedReadClock,
+        deadline: ReadDeadline,
+        observed: InstantValue,
+        expires: InstantValue,
+    ) -> Result<InstantValue, ReadFailure> {
+        let now = clock.now().map_err(|_| ReadFailure::Unavailable)?;
+        self.require(now)?;
+        deadline.check(now, Some(observed)).map_err(deadline_failure)?;
+        if now >= expires {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        Ok(now)
+    }
+}
+
+fn deadline_failure(failure: DeadlineFailure) -> ReadFailure {
+    match failure {
+        DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
+        DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,
+    }
+}
+
 pub struct QueryJournalService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,seal:Arc<ReadCursorSeal>,admission:Arc<Semaphore>}
 impl QueryJournalService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,seal:Arc<ReadCursorSeal>,admission:Arc<Semaphore>)->Self{Self{root,clock,seal,admission}}
@@ -105,8 +163,10 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let cut=match self.root.read_query_journal_acceptance(intent.clone(),cert,provider,d,self.clock.clone()).await?{JournalAcceptanceRead::Selected(v)=>v,JournalAcceptanceRead::PendingHeld=>return Ok(R::Condition(1)),JournalAcceptanceRead::Conflict=>return Ok(R::Condition(2)),JournalAcceptanceRead::ReceiptExpired=>return Ok(R::Condition(3)),JournalAcceptanceRead::Absent=>return Ok(R::Condition(4))};
    let mut claim=make_claim(&intent,&cut);let now=self.now()?;let sealed_deadline=d.shorten_to(now,cut.expires).map_err(|_|ReadFailure::DeadlineExceeded)?;
    claim.sealed_token=self.seal.issue_bytes(DOMAIN,&claim.encode_to_vec(),&provider,cut.observed,cut.expires,now,sealed_deadline).map_err(|_|ReadFailure::Unavailable)?;
-   let(a,t,body)=frames(&cut.value)?;let v=&cut.value.accepted;let original=&v.acceptance;
-   Ok(R::Observation(wire::QueryJournalAcceptanceObservation{source_route:Some(wire_route(intent.source_route)),execution_route:Some(wire_route(intent.execution_route)),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),observation_expires_at:Some(wire_time(cut.expires)),primary_revision:Some(v.primary_revision),tenant:original.subject.tenant.clone(),principal:original.subject.principal.clone(),query_id:original.original_owner.execution_id.clone(),original_idempotency_key_sha256:original.idempotency_key_sha256.to_vec(),original_scoped_request_sha256:original.request_fingerprint.to_vec(),maximum_event_bytes:Some(v.maximum_event_bytes),original_retention_ms:Some(original.retention_ms),explicit_key:Some(original.explicit_key),canonical_original_accepted_body:body,accepted:Some(a),terminal:t,original_replay_valid_through:v.original_replay_valid_through.map(wire_time),frame_claim:Some(claim)}))
+   let(a,t)=frames(&cut.value)?;let v=&cut.value.accepted;let original=&v.acceptance;
+   let result=R::Observation(wire::QueryJournalAcceptanceObservation{source_route:Some(wire_route(intent.source_route)),execution_route:Some(wire_route(intent.execution_route)),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),observation_expires_at:Some(wire_time(cut.expires)),primary_revision:Some(v.primary_revision),tenant:original.subject.tenant.clone(),principal:original.subject.principal.clone(),query_id:original.original_owner.execution_id.clone(),original_idempotency_key_sha256:original.idempotency_key_sha256.to_vec(),original_scoped_request_sha256:original.request_fingerprint.to_vec(),maximum_event_bytes:Some(v.maximum_event_bytes),original_retention_ms:Some(original.retention_ms),explicit_key:Some(original.explicit_key),canonical_original_accepted_body:cut.value.canonical_body,accepted:Some(a),terminal:t,original_replay_valid_through:v.original_replay_valid_through.map(wire_time),frame_claim:Some(claim)});
+   check_publication(sealed_deadline, self.clock.as_ref(), now, cut.expires)?;
+   Ok(result)
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadQueryJournalAcceptanceResponse{result:Some(result)}))
  }
  async fn read_query_journal_accepted_frame(&self,request:Request<wire::ReadQueryJournalAcceptedFrameRequest>)->Result<Response<wire::ReadQueryJournalAcceptedFrameResponse>,Status>{
@@ -114,13 +174,15 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("journal admission"))?;
   let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"frame read deadline")?)?;let mut claim=required(w.original_claim,"exact original claim")?;let token=std::mem::take(&mut claim.sealed_token);let canonical=claim.encode_to_vec();let identity=decode_claim(claim)?;
   let result=async{
-   let now=self.now()?;if identity.provider.certificate_sha256!=cert||!self.seal.verify_bytes(DOMAIN,&canonical,&cert,&token,now){return Err(ReadFailure::PermissionDenied)}
-   let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?.shorten_to(now,identity.expires).map_err(|_|ReadFailure::DeadlineExceeded)?;
+   let proof = FrameProof { seal: &self.seal, certificate: cert, canonical: &canonical, token: &token };
+   let d = proof.start(self.clock.as_ref(), identity.provider.certificate_sha256, absolute, identity.expires)?;
    let source=identity.intent.source_route.clone();let exec=identity.intent.execution_route.clone();
    let cut=self.root.redeem_query_journal_claim(identity,cert,d,self.clock.clone()).await?;
-   if !self.seal.verify_bytes(DOMAIN,&canonical,&cert,&token,self.now()?){return Err(ReadFailure::PermissionDenied)}
-   let(a,t,body)=frames(&cut.value)?;let f=&cut.value.accepted_frame;
-   Ok(R::Observation(wire::QueryJournalAcceptedFrameObservation{source_route:Some(wire_route(source)),execution_route:Some(wire_route(exec)),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),observation_expires_at:Some(wire_time(cut.expires)),primary_revision:Some(cut.value.accepted.primary_revision),accepted:Some(a),terminal:t,provider_policy:Some(policy(f.policy.clone(),f.policy_sha256,f.provider_acceptance_sha256)),canonical_original_accepted_body:body,original_replay_valid_through:cut.value.accepted.original_replay_valid_through.map(wire_time)}))
+   let verified = proof.check(self.clock.as_ref(), d, cut.observed, cut.expires)?;
+   let(a,t)=frames(&cut.value)?;
+   let result=R::Observation(wire::QueryJournalAcceptedFrameObservation{source_route:Some(wire_route(source)),execution_route:Some(wire_route(exec)),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),observation_expires_at:Some(wire_time(cut.expires)),primary_revision:Some(cut.value.accepted.primary_revision),accepted:Some(a),terminal:t,provider_policy:Some(policy(cut.value.policy,cut.value.policy_sha256,cut.value.provider_acceptance_sha256)),canonical_original_accepted_body:cut.value.canonical_body,original_replay_valid_through:cut.value.accepted.original_replay_valid_through.map(wire_time)});
+   proof.check(self.clock.as_ref(), d, verified, cut.expires)?;
+   Ok(result)
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadQueryJournalAcceptedFrameResponse{result:Some(result)}))
  }
  async fn read_query_journal_transfer(&self,request:Request<wire::ReadQueryJournalTransferRequest>)->Result<Response<wire::ReadQueryJournalTransferResponse>,Status>{
@@ -211,5 +273,44 @@ impl<T:JournalRpc,B> Service<http::Request<B>> for QueryJournalTransport<T> wher
   assert!(!seal.verify_bytes(DOMAIN,b"other original cut",&caller,&token,now));
   assert!(!seal.verify_bytes(DOMAIN,original,&caller,&token,expiry));
   assert!(!ReadCursorSeal::new(provider).unwrap().verify_bytes(DOMAIN,original,&caller,&token,now));
+ }
+ #[test]
+ fn journal_redemption_uses_one_start_and_preserves_both_deadlines() {
+     use std::sync::atomic::{AtomicU32, Ordering};
+     struct Clock(AtomicU32);
+     impl TrustedReadClock for Clock {
+         fn now(&self) -> std::io::Result<InstantValue> {
+             Ok(at(self.0.fetch_add(1, Ordering::Relaxed)))
+         }
+     }
+     fn at(micros: u32) -> InstantValue {
+         InstantValue { epoch_second: 100, nano: micros * 1_000 }
+     }
+     let clock = Clock(AtomicU32::new(1));
+     let start = at(0);
+     let expiry = InstantValue { epoch_second: 102, nano: 0 };
+     let requested = InstantValue { epoch_second: 104, nano: 0 };
+     let seal = ReadCursorSeal::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).unwrap();
+     let certificate = [3; 32];
+     let canonical = b"original retained issuer acceptance and terminal claim";
+     let token = seal.issue_bytes(DOMAIN, canonical, &certificate, start, expiry, start,
+        ReadDeadline::start(start, expiry).unwrap()).unwrap();
+     let proof = FrameProof { seal: &seal, certificate, canonical, token: &token };
+     let deadline = proof.start(&clock, certificate, requested, expiry).unwrap();
+     assert_eq!(clock.0.load(Ordering::Relaxed), 2);
+     assert_eq!(deadline.absolute_deadline(), expiry);
+     let latest = proof.check(&clock, deadline, at(1), expiry).unwrap();
+     assert_eq!(latest, at(2));
+     assert_eq!(proof.check(&clock, deadline, latest, expiry), Ok(at(3)));
+     // Still inside the original token lifetime, but before the verified cut.
+     clock.0.store(1, Ordering::Relaxed);
+     assert_eq!(proof.check(&clock, deadline, latest, expiry), Err(ReadFailure::Unavailable));
+     clock.0.store(5, Ordering::Relaxed);
+     assert_eq!(proof.check(&clock, deadline, latest, at(5)), Err(ReadFailure::PermissionDenied));
+     let shorter = InstantValue { epoch_second: 101, nano: 0 };
+     let limited = proof.start(&clock, certificate, shorter, expiry).unwrap();
+     assert_eq!(limited.absolute_deadline(), shorter);
+     assert_eq!(proof.start(&clock, certificate, start, expiry).unwrap_err(), ReadFailure::DeadlineExceeded);
+     assert_eq!(proof.start(&clock, [4; 32], start, expiry).unwrap_err(), ReadFailure::PermissionDenied);
  }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::RootActorRole,
  source_transport_model::SourceTransportActor,storage_model::PersistedLogId};
 pub use meta_state_machine::JournalTransferReadPurpose;
-pub use meta_state_machine::{QueryJournalAcceptanceReadIntent,QueryJournalAcceptanceObservation,SelectedQueryJournalAcceptance,
+pub use meta_state_machine::{QueryJournalAcceptanceReadIntent,QueryJournalAcceptanceObservation,SelectedQueryJournalAcceptance,SelectedJournalClaim,
  QueryJournalAcceptedFrameIdentity,QueryJournalAcceptedFrameObservation,QueryJournalTransferReadIntent,QueryJournalTransferObservation};
 use super::{source_authority_read::{select_actor,CurrentSourceActorObservation},
  read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
@@ -16,11 +16,6 @@ fn expiry(deadline:ReadDeadline,observed:InstantValue,horizon:Option<InstantValu
  let end=deadline.absolute_deadline().min(meta_protocol::state_model::plus_millis(deadline.start_wall,5000).map_err(|_|ReadFailure::Unavailable)?);
  let end=horizon.map_or(end,|h|h.min(end));
  if observed>=end{return Err(ReadFailure::DeadlineExceeded)}Ok(end)
-}
-#[derive(Clone,Debug)]
-pub struct SelectedJournalClaim{
- pub accepted:QueryJournalAcceptanceObservation,pub accepted_frame:QueryJournalAcceptedFrameObservation,
- pub terminal_frame:Option<QueryJournalAcceptedFrameObservation>,
 }
 #[derive(Clone,Debug)]
 pub enum JournalAcceptanceRead{Selected(JournalReadCut<SelectedJournalClaim>),PendingHeld,Conflict,ReceiptExpired,Absent}
@@ -36,7 +31,7 @@ pub(crate) async fn read_acceptance(root:&ActualRaft,intent:QueryJournalAcceptan
   let(_,_,issuer)=match select_actor(inner,view,selected,cluster,group,applied,observed,&intent.source_route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let membership=crate::codec::stored_from_library(&selected.applied.1);let g=selected.generation;
   let crypto=inner.crypto_provider()?;
-  let accepted=match meta_state_machine::read_query_journal_acceptance(view,g,applied,&intent,&issuer,observed,membership.clone(),inner.apply_limits,crypto)?{
+  let accepted=match meta_state_machine::read_query_journal_acceptance(view,g,applied,&intent,&issuer,observed,membership,inner.apply_limits,crypto)?{
    SelectedQueryJournalAcceptance::Accepted(v)=>v,
    SelectedQueryJournalAcceptance::PendingHeld=>return Ok(Ok(JournalAcceptanceRead::PendingHeld)),
    SelectedQueryJournalAcceptance::Conflict=>return Ok(Ok(JournalAcceptanceRead::Conflict)),
@@ -44,12 +39,11 @@ pub(crate) async fn read_acceptance(root:&ActualRaft,intent:QueryJournalAcceptan
    SelectedQueryJournalAcceptance::Absent=>return Ok(Ok(JournalAcceptanceRead::Absent)),
    SelectedQueryJournalAcceptance::Unavailable=>return Ok(Err(ReadFailure::PermissionDenied)),
   };
-  let Some(accepted_frame)=meta_state_machine::read_query_journal_accepted_frame(view,g,applied,&intent,&issuer,provider_cert,false,None,observed,membership.clone(),inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let terminal_frame=if accepted.acceptance.terminal.is_some(){
-   let Some(v)=meta_state_machine::read_query_journal_accepted_frame(view,g,applied,&intent,&issuer,provider_cert,true,None,observed,membership,inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};Some(v)
-  }else{None};
-  let expires=match expiry(deadline,observed,Some(accepted.valid_through)){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  Ok(Ok(JournalAcceptanceRead::Selected(JournalReadCut{applied,observed,expires,value:SelectedJournalClaim{accepted,accepted_frame,terminal_frame}})))
+  let Some(value) = accepted.frames(provider_cert, None)? else {
+      return Ok(Err(ReadFailure::PermissionDenied));
+  };
+  let expires=match expiry(deadline,observed,Some(value.accepted.valid_through)){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  Ok(Ok(JournalAcceptanceRead::Selected(JournalReadCut{applied,observed,expires,value})))
  }).await?;Ok(cut.value)
 }
 pub(crate) async fn redeem(root:&ActualRaft,claim:JournalClaimIdentity,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<JournalReadCut<SelectedJournalClaim>,ReadFailure>{
@@ -59,14 +53,16 @@ pub(crate) async fn redeem(root:&ActualRaft,claim:JournalClaimIdentity,certifica
   let(_,_,issuer)=match select_actor(inner,view,selected,cluster,group,applied,observed,&claim.intent.source_route,&RootActorRole::AuthenticationIssuer,claim.issuer.certificate_sha256,Some(claim.issuer.enrollment_revision))?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if issuer!=claim.issuer{return Ok(Err(ReadFailure::PermissionDenied))}
   let membership=crate::codec::stored_from_library(&selected.applied.1);let g=selected.generation;let crypto=inner.crypto_provider()?;
-  let SelectedQueryJournalAcceptance::Accepted(accepted)=meta_state_machine::read_query_journal_acceptance(view,g,applied,&claim.intent,&issuer,observed,membership.clone(),inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  if accepted.original_replay_valid_through!=claim.original_replay_valid_through||accepted.acceptance.terminal.is_some()!=claim.terminal_frame.is_some(){return Ok(Err(ReadFailure::PermissionDenied))}
-  let Some(accepted_frame)=meta_state_machine::read_query_journal_accepted_frame(view,g,applied,&claim.intent,&issuer,certificate,false,Some((&claim.accepted_frame,&claim.provider)),observed,membership.clone(),inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let terminal_frame=if let Some(expected)=&claim.terminal_frame{
-   let Some(v)=meta_state_machine::read_query_journal_accepted_frame(view,g,applied,&claim.intent,&issuer,certificate,true,Some((expected,&claim.provider)),observed,membership,inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};Some(v)
-  }else{None};
-  let expires=match expiry(deadline,observed,Some(accepted.valid_through.min(claim.expires))){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
-  Ok(Ok(JournalReadCut{applied,observed,expires,value:SelectedJournalClaim{accepted,accepted_frame,terminal_frame}}))
+  let SelectedQueryJournalAcceptance::Accepted(accepted)=meta_state_machine::read_query_journal_acceptance(view,g,applied,&claim.intent,&issuer,observed,membership,inner.apply_limits,crypto)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  if accepted.observation().original_replay_valid_through != claim.original_replay_valid_through {
+      return Ok(Err(ReadFailure::PermissionDenied));
+  }
+  let expected = (&claim.provider, &claim.accepted_frame, claim.terminal_frame.as_ref());
+  let Some(value) = accepted.frames(certificate, Some(expected))? else {
+      return Ok(Err(ReadFailure::PermissionDenied));
+  };
+  let expires=match expiry(deadline,observed,Some(value.accepted.valid_through.min(claim.expires))){Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  Ok(Ok(JournalReadCut{applied,observed,expires,value}))
  }).await?;Ok(cut.value)
 }
 pub(crate) async fn read_transfer(root:&ActualRaft,intent:QueryJournalTransferReadIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<JournalReadCut<QueryJournalTransferObservation>,ReadFailure>{
