@@ -11,6 +11,7 @@ use sha2::{Digest,Sha256};
 use std::{fs,net::{TcpListener,SocketAddr},path::Path,sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
 use crate::qualification::{hex, mtls_channel, pem_leaf, private, private_file, shift, Fixture};
 use crate::pki;
+mod peer_rpc;
 // Explicit directed host-clock fixture, never production. It delegates
 // to actual UTC and advances once, monotonically, after every owner stopped.
 #[derive(Default)]struct AdvancingClock{base:SystemReadClock,offset:AtomicI64}
@@ -193,8 +194,10 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // Actual Ready committed, signed bootstrap now expired, every process stopped, same original local
  // cert/process enrollment reopened WITHOUT signed input. No genesis replay.
  let mut reopened=tokio::task::JoinSet::new();
+ let mut authorities=Vec::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let clock=clock.clone();let crypto=crypto.clone();
-  reopened.spawn(async move{runtime::start_existing_root(c,b"root",format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),crypto,clock).await});
+  let authority=Arc::new(CurrentRootAuthority::new(clock.clone()));authorities.push(authority.clone());
+  reopened.spawn(async move{runtime::start_existing_root(c,b"root",format!("process-{n}").as_bytes(),authority,crypto,clock).await});
  }
  let mut hosts=Vec::new();while let Some(r)=reopened.join_next().await{hosts.push(r.unwrap().unwrap());}
  assert_eq!(hosts.len(),3);let leader=current_leader(&hosts,clock.clone(),admin_cert).await;
@@ -202,6 +205,10 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  assert!(matches!(leader.root_backup_recovery_status(admin_cert,clock.clone(),deadline).await.unwrap(),RootBackupRecoveryStatus::Idle));
  assert_eq!(leader.local_root_peer_descriptor().await.unwrap(),descriptor);
  assert!(!leader.hydrate_current_recovery_floor(deadline).await.unwrap());
+ let sender=leader.placement().node_id as usize;
+ let peer_settings=config(dir,sender as u64,addrs[sender],addrs[3+sender],provider,provider_cert).validate().unwrap();
+ peer_rpc::verify(dir,&hosts,&leader,authorities[sender].clone(),peer_settings,genesis).await;
+ drop(authorities);
  // Real dedicated mTLS emergency ingress on the same peer quorum after
  // the original signed bootstrap expired. The newly presented leaf has
  // no ordinary root role until the actual signed durable transition.

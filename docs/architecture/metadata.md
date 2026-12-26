@@ -51,6 +51,15 @@ server handshake and the same whole-second WebPKI timestamp. Every new
 certificate presentation requires verification, even for the same leaf.
 These checks issue no additional directory requests.
 
+The receiving voter checks the sender's certificate against the claimed
+member and the current membership revision before dispatch. A mismatched
+identity or stale route returns `PermissionDenied`. An authenticated
+candidate with an older term receives a negative vote and the voter's
+current vote and last log ID. Pre-voting leaves the durable vote unchanged.
+A heartbeat with the exact committed predecessor acknowledges that log
+position. A second header in a snapshot stream aborts the transfer with
+`InvalidArgument` and leaves the selected snapshot unchanged.
+
 For `GetWorker`, the Root directory selects the authenticated certificate's
 role and enrollment on the same committed view. A Worker can read only
 its own ID and cannot supply an expected fence or a minimum applied log
