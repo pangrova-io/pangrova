@@ -4,7 +4,8 @@ Tracked working ledger for V17 FINAL delivery. Status is evidence-based and is
 updated as each batch lands. It is not a claim of production qualification.
 
 - Last updated: 2026-12-26
-- Reference commit: `edf413bd8e` (S21 feature evidence; integration HEAD and remote branch tip `f22d5d3681` on `feat/v17-distributed-metastore`)
+- Reference commit: `5ea5813c7a` (CI gate repairs; latest feature evidence
+  `edf413bd8e`; branch `feat/v17-distributed-metastore`)
 - Design baselines: V17 FINAL top revision (2026-12-25 12:21 CST), V14 S01-S43
   review, Remaining Work ledger (snapshot at `e98401d6dd`), V1 MetaServer
   architecture/acceptance.
@@ -114,9 +115,9 @@ required before Coordinator membership can reach Ready.
 ## Session handoff - 2026-12-26
 
 ### Integrated state
-- Integration HEAD and `origin/feat/v17-distributed-metastore`: `f22d5d3681`
-  (clean working tree; PR #209 open/mergeable; latest feature code baseline
-  `edf413bd8e`; latest docs ledger commit `f22d5d3681`).
+- Integration code commit: `5ea5813c7a` on `feat/v17-distributed-metastore`
+  (on top of handoff docs commit `faf5abee45`; latest feature code baseline
+  `edf413bd8e`; PR #209 open/mergeable).
 - Completed/pushed batches: S10 (`3d2ff680ae`), S29 phase 2 (`afd1ba3c5a`,
   tag collision fix `4cb5bf37ac`), S21 (`edf413bd8e`, ledger `f22d5d3681`).
 - Stability re-check at `f22d5d3681`:
@@ -124,31 +125,42 @@ required before Coordinator membership can reach Ready.
   passed (174 writes, 886 reads, 4 restarts, 11.78 s, RSS warmup 49680 KiB
   / max 55936 KiB, final disk 2248989 B). The earlier failure in an old
   worktree log did not reproduce.
-- CI snapshot at `f22d5d3681`: 16 pass, 12 pending, 12 skipped, 2 failed.
-  The two failures are real current-tree failures and block claiming CI green:
-  | Failed check | Root cause |
-  |---|---|
-  | Java static analysis | SpotBugs `SE_BAD_FIELD` (5 bugs) on generated protobuf fields: `SourceCatalogAclCatalog.allowedTenants_`, `SourceCatalogAclObservation.allowedCatalogs_`/`allowedSchemas_`/`directRoles_`, `WorkerSoftTelemetry.cachedFilePaths_`. Needs a real SpotBugs/filter or generated-wire fix without weakening the gate. |
-  | Repository tooling checks | (1) SPI annotation gate: new public `CatalogMetadataAuthority` in `pangrova-metadata-api` lacks `@Stable`/`@Experimental`/`@Internal`; (2) `check-doc-class-refs.sh`: 9 unresolved names in `docs/architecture/metadata.md` (`Abandon`, `BaseMetastoreCatalog`, `BaseMetastoreTableOperations`, `ExternalProvider`, `InternalMetaManaged`, `ReadFileRegistry`, `SourceAuthorityService`, `SupportsNamespaces`) and `docs/architecture/file-storage.md` (`StageImportJob`). |
+- CI gate repairs verified locally in `5ea5813c7a`:
+  - SpotBugs `SE_BAD_FIELD` false positives on generated repeated-string fields
+    (`SourceCatalogAclCatalog.allowedTenants_`,
+    `SourceCatalogAclObservation.allowedCatalogs_`/`allowedSchemas_`/`directRoles_`,
+    `WorkerSoftTelemetry.cachedFilePaths_`) are covered by explicit filter
+    entries justified by `MetaGeneratedSerializationTest`; module SpotBugs check
+    reports `BugInstance size is 0` and `BUILD SUCCESS`.
+  - `MetaGeneratedSerializationTest` 5/5 passed (including Java serialization
+    round-trips without `LazyStringArrayList`).
+  - `CatalogMetadataAuthority` marked `@Experimental`; SPI annotation gate passed
+    (367 annotated, 0 baseline).
+  - Documentation class-reference gate passed: 407/407 references resolved after
+    qualifying proto/Rust/enum/Iceberg names and removing the nonexistent
+    `StageImportJob` class backtick.
+  - Remaining CI run on `5ea5813c7a` has not been observed as green yet; do not
+    claim CI green until the pushed run completes.
 - Formal qualification unchanged: five independent bare-metal gates 0/5 qualified
   for a final release SHA; strict full-product acceptance 0/43; PostgreSQL
   retirement not complete.
+- Goal state: paused at user request after committing all code. Resume with
+  `/goal resume`; no background agents or build processes are running.
 
-### In-flight worktrees (frozen, uncommitted; NOT integrated or verified)
-All background agents were stopped cleanly; no cargo/Maven/Java processes remain.
-Every worktree is based on `f22d5d3681` and has no new commit. Preserve and resume
-these worktrees; do not count their code as landed.
+### Committed in-flight worktrees (local WIP commits; NOT integrated or verified)
+All background agents were stopped cleanly. Each worktree is clean, based on
+`f22d5d3681`, and has a local WIP commit; none is pushed or landed on main.
+Resume one at a time; do not count their code as integrated.
 
-| Package | Worktree / branch | Uncommitted content | Reserved canonical tags | Resume gaps |
+| Package | Worktree / branch / WIP commit | Content | Reserved canonical tags | Resume gaps |
 |---|---|---|---|---|
-| S33 Shuffle/retention/GC | `.qoder/worktrees/agent-s33` / `worktree-agent-s33` | 30 path entries (25 tracked + 5 untracked): new `shuffle_control.rs`, `shuffle_control_apply.rs`, `ShuffleControlAuthorityClient.java`, `ShuffleControlIntentCodec.java`, `MetaShuffleStore.java`; additive proto +88 lines and descriptor updates; shared source-authority/service/raft/test edits | SourceIntent `43`, outcome `27` | Must obtain explicit approval for `.pangrova/modules.yaml` change adding `pangrova-metastore-client`/`pangrova-metastore-api` to `pangrova-shuffle-service.allowedImports` (and regenerated `module-baseline.yaml`); finish Java/Worker connector path, Rust/Java tests, real shuffle exchange and GC qualification, docs, proto/website gates |
-| S22 Paimon native catalog | `.qoder/worktrees/agent-s22` / `worktree-agent-s22` | 16 path entries (13 tracked + 3 untracked): new `managed_paimon_catalog.rs`, `managed_paimon_catalog_apply.rs`, `managed_paimon_catalog_qualification.rs`; additive proto +73 lines; shared state-machine/raft/service/probe edits | SourceIntent `44`, outcome `28` | Finish Java Paimon connector/Coordinator Meta-mode wiring and regression removal; run Rust/Java/Paimon SDK qualification; update docs and proto/website gates |
-| S23 Lance native namespace | `.qoder/worktrees/agent-s23-lance` / `worktree-agent-s23-lance` | 30 path entries (24 tracked + 6 untracked): new `managed_lance_catalog.rs`, `managed_lance_catalog_apply.rs`, `ManagedLanceCatalogAuthorityClient.java`, `ManagedLanceCatalogIntentCodec.java`, `CoordinatorMetaLanceCatalogAuthority.java`, `ManagedLanceCatalogAuthority.java`; additive proto +102 lines; connector/Coordinator edits | SourceIntent `45`, outcome `29` (feature `8192`) | Finish real pinned Lance SDK/namespace/commit/history/index qualification, Rust/Java tests, product wiring checks, docs and gates |
-| S36 zero-PG deployment | `.qoder/worktrees/agent-s36-zero-pg` / `feat/s36-zero-pg-bare-metal` | 28 path entries (15 tracked modified; new bare-metal/deploy/release/docs/scripts untracked): `deploy/bare-metal/pangrova-meta/*`, `deploy/release/meta_release.py`, `package-meta-release.py`, `verify-meta-release.py`, `deploy/docker/Dockerfile.meta`, `docs/deployment/meta-server-kubernetes.md`, `docs/deployment/meta-server-release.md`, `.pangrova/metastore-v17/qualification/s36/{README.md,run-s36-qualification.py}`, Helm `pangrova-meta`, website publication/sidebar, meta-server config/main/readiness/probe tests | none | Run Helm/render/release/package/deploy tests and release/host qualification; fix any failures; run website gates; do not claim signed artifact or 5-gate evidence until executed |
+| S33 Shuffle/retention/GC | `.qoder/worktrees/agent-s33` / `worktree-agent-s33` / `05296df249` | New `shuffle_control.rs`, `shuffle_control_apply.rs`, `ShuffleControlAuthorityClient.java`, `ShuffleControlIntentCodec.java`, `MetaShuffleStore.java`; additive proto +88 lines and descriptor updates; shared source-authority/service/raft/test edits | SourceIntent `43`, outcome `27` | Must obtain explicit approval for `.pangrova/modules.yaml` change adding `pangrova-metastore-client`/`pangrova-metastore-api` to `pangrova-shuffle-service.allowedImports` (and regenerated `module-baseline.yaml`); finish Java/Worker connector path, Rust/Java tests, real shuffle exchange and GC qualification, docs, proto/website gates |
+| S22 Paimon native catalog | `.qoder/worktrees/agent-s22` / `worktree-agent-s22` / `1929bb4ac6` | New `managed_paimon_catalog.rs`, `managed_paimon_catalog_apply.rs`, `managed_paimon_catalog_qualification.rs`; additive proto +73 lines; shared state-machine/raft/service/probe edits | SourceIntent `44`, outcome `28` | Finish Java Paimon connector/Coordinator Meta-mode wiring and regression removal; run Rust/Java/Paimon SDK qualification; update docs and proto/website gates |
+| S23 Lance native namespace | `.qoder/worktrees/agent-s23-lance` / `worktree-agent-s23-lance` / `5073b4a739` | New `managed_lance_catalog.rs`, `managed_lance_catalog_apply.rs`, `ManagedLanceCatalogAuthorityClient.java`, `ManagedLanceCatalogIntentCodec.java`, `CoordinatorMetaLanceCatalogAuthority.java`, `ManagedLanceCatalogAuthority.java`; additive proto +102 lines; connector/Coordinator edits | SourceIntent `45`, outcome `29` (feature `8192`) | Finish real pinned Lance SDK/namespace/commit/history/index qualification, Rust/Java tests, product wiring checks, docs and gates |
+| S36 zero-PG deployment | `.qoder/worktrees/agent-s36-zero-pg` / `feat/s36-zero-pg-bare-metal` / `8ee055afb6` | `deploy/bare-metal/pangrova-meta/*`, `deploy/release/{meta_release.py,package-meta-release.py,verify-meta-release.py}`, `deploy/docker/Dockerfile.meta`, `docs/deployment/meta-server-kubernetes.md`, `docs/deployment/meta-server-release.md`, `docs/operations/meta-server-runbook.md`, `.pangrova/metastore-v17/qualification/s36/{README.md,run-s36-qualification.py}`, `.pangrova/scripts/tests/test_meta_{deployment,release}.py`, Helm `pangrova-meta`, website publication/sidebar, meta-server config/main/readiness/probe tests, `pangrova-metastore-server/{README.md,config/*}` | none | Run Helm/render/release/package/deploy tests and release/host qualification; fix any failures; run website gates; do not claim signed artifact or 5-gate evidence until executed |
 
 ### Integration hazards and immediate next actions
-1. Fix the two CI failures at `f22d5d3681` with real source/config fixes and rerun the affected gates (SpotBugs 5 `SE_BAD_FIELD`, `CatalogMetadataAuthority` SPI annotation, 9 doc class-reference names). Do not weaken SpotBugs or doc gates.
-2. Resume the in-flight worktrees one at a time and finish tests before committing. S33 must not merge its `.pangrova/modules.yaml` change until user approval.
+1. Verify the new CI run on `5ea5813c7a`; if anything remains red, fix root cause without weakening SpotBugs/SPI/doc gates.
+2. Resume the committed WIP worktrees one at a time and finish tests/qualification before integrating. S33 must not merge its `.pangrova/modules.yaml` change until user approval.
 3. All of S33/S22/S23 touch overlapping shared files (`meta_service.proto`, `command_model.rs`, `source_publication_model.rs`, `source_authority_apply.rs`, `source_authority_read.rs`, `node/source_authority.rs`, `source_authority_service.rs`, `bare_metal_process_qualification.rs`); S36 also touches `bare_metal_process_qualification.rs` and meta-server startup/config. Integrate serially on main, preserve distinct tags `40..=45` and outcomes `19`, `27..=29`, update `SourceIntent::read_body`/`TypedCommand::decode_payload` ranges, and regenerate proto descriptors with pinned `PROTOC` (`bash .pangrova/scripts/proto-descriptor-diff.sh --update`) after each merge.
-4. Untracked files in the worktrees are not in `git diff`; when resuming, use `git status` and stage explicit paths (never broad `git add -A`). Keep generated build artifacts out of commits.
-5. Next unstarted work remains S16-S18, S24, S30-S35, S37-S43 and PG retirement; keep the V17 dependency order (C-core evidence before V17-P4 tiered storage/recovery refactor).
+4. Next unstarted work remains S16-S18, S24, S30-S35, S37-S43 and PG retirement; keep the V17 dependency order (C-core evidence before V17-P4 tiered storage/recovery refactor).
