@@ -1,7 +1,6 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
@@ -45,16 +44,11 @@ import org.pangrova.protocol.meta.v1.RootSnapshotRoleChange;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Function;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
@@ -69,16 +63,13 @@ public final class RootRecoveryAuthorityClient {
     private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
     private static final int MAX_ID_BYTES = 128;
     private static final long MAX_ANCHOR_LEASE_MILLIS = 300_000L;
-    private static final int PROVISION_SCOPE_FIELD = 12;
-    private static final int ADMIN_ENROLLMENT_REVISION_FIELD = 11;
     private static final MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> MUTATE =
-            canonicalRequest(MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
-                    RootRecoveryMutationResponse.parser(), MAX_FRAME), RootRecoveryAuthorityClient::prostOrderedMutation);
+            MetaWireCodec.orderedRequest(MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
+                    RootRecoveryMutationResponse.parser(), MAX_FRAME));
     private static final MethodDescriptor<ResolveRootRecoveryOperationRequest, ResolveRootRecoveryOperationResponse>
-            RESOLVE = canonicalRequest(MetaWireCodec.strict(
+            RESOLVE = MetaWireCodec.orderedRequest(MetaWireCodec.strict(
                     RootRecoveryControlServiceGrpc.getResolveRootRecoveryOperationMethod(),
-                    ResolveRootRecoveryOperationResponse.parser(), MAX_FRAME),
-                    RootRecoveryAuthorityClient::prostOrderedResolution);
+                    ResolveRootRecoveryOperationResponse.parser(), MAX_FRAME));
     private static final MethodDescriptor<ReadRootRecoveryActorRequest, ReadRootRecoveryActorResponse> READ_ACTOR =
             MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootRecoveryActorMethod(),
                     ReadRootRecoveryActorResponse.parser(), MAX_FRAME);
@@ -754,71 +745,6 @@ public final class RootRecoveryAuthorityClient {
             if (b != 0) return false;
         }
         return true;
-    }
-
-    /**
-     * Prost orders a oneof field at its lowest variant tag. With provision_scope
-     * tag 12 and administrator fields 10/11, the server's canonical decoder
-     * therefore expects the action before the administrator fields; generated
-     * Java protobuf writes fields strictly by tag number. Preserve the exact
-     * generated messages and only serialize this request in the server's
-     * canonical field order.
-     */
-    private static <Q extends Message, S extends Message> MethodDescriptor<Q, S> canonicalRequest(
-            MethodDescriptor<Q, S> method, Function<Q, byte[]> encoder) {
-        return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
-            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(encoder.apply(value)); }
-
-            @Override public Q parse(InputStream stream) {
-                return method.getRequestMarshaller().parse(stream);
-            }
-        }, method.getResponseMarshaller()).build();
-    }
-
-    private static byte[] prostOrderedResolution(ResolveRootRecoveryOperationRequest request) {
-        try {
-            var bytes = new ByteArrayOutputStream(request.getSerializedSize());
-            var out = CodedOutputStream.newInstance(bytes);
-            out.writeByteArray(ResolveRootRecoveryOperationRequest.ORIGINAL_FIELD_NUMBER,
-                    prostOrderedMutation(request.getOriginal()));
-            out.writeMessage(ResolveRootRecoveryOperationRequest.STATUS_DEADLINE_FIELD_NUMBER,
-                    request.getStatusDeadline());
-            out.flush();
-            return bytes.toByteArray();
-        } catch (IOException failure) {
-            throw new IllegalStateException("Root recovery resolution serialization failed", failure);
-        }
-    }
-
-    private static byte[] prostOrderedMutation(RootRecoveryMutationRequest request) {
-        try {
-            var bytes = new ByteArrayOutputStream(request.getSerializedSize());
-            var out = CodedOutputStream.newInstance(bytes);
-            if (request.hasRoute()) out.writeMessage(1, request.getRoute());
-            if (request.hasOperationId()) out.writeBytes(2, request.getOperationId());
-            if (request.hasAbsoluteDeadline()) out.writeMessage(3, request.getAbsoluteDeadline());
-            switch (request.getActionCase()) {
-                case ENROLL -> out.writeMessage(4, request.getEnroll());
-                case REVOKE -> out.writeMessage(5, request.getRevoke());
-                case ACQUIRE -> out.writeMessage(6, request.getAcquire());
-                case RENEW -> out.writeMessage(7, request.getRenew());
-                case ROLE -> out.writeMessage(8, request.getRole());
-                case GRANT -> out.writeMessage(9, request.getGrant());
-                case PROVISION_SCOPE -> out.writeMessage(PROVISION_SCOPE_FIELD, request.getProvisionScope());
-                case ACTION_NOT_SET -> { }
-                default -> throw new IllegalStateException("Unknown root recovery mutation action");
-            }
-            if (request.hasOriginalAdminCertificateSha256()) {
-                out.writeBytes(10, request.getOriginalAdminCertificateSha256());
-            }
-            if (request.hasOriginalAdminEnrollmentRevision()) {
-                out.writeUInt64(ADMIN_ENROLLMENT_REVISION_FIELD, request.getOriginalAdminEnrollmentRevision());
-            }
-            out.flush();
-            return bytes.toByteArray();
-        } catch (IOException failure) {
-            throw new IllegalStateException("Root recovery mutation serialization failed", failure);
-        }
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,

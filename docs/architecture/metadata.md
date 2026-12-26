@@ -32,6 +32,14 @@ responsibilities.
 | `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
 | `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
 
+Meta v1 checks the exact frame before handing it to a caller. In the
+recovery mutation, snapshot role, grant and slot version, and coverage
+observation, an active oneof member occupies its group's lowest tag
+position. It retains its own field number. For example, a read-only coverage
+observer (7) precedes the provider identity (5, 6). The same rule applies
+inside an original request carried by a receipt lookup. A second ordering,
+a duplicate member or an unknown field fails validation.
+
 For example, an execution request enters `meta-service::execution`. The shared
 codec validates required fields, route epochs and timestamps. Transport identity
 comes from the verified TLS connection. The service selects an owned group and

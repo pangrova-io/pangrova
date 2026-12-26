@@ -69,7 +69,7 @@ public final class MetaWireCodec {
         try {
             T value = parser.parseFrom(wire);
             requireKnown(value);
-            if (!Arrays.equals(wire, value.toByteArray())) {
+            if (!Arrays.equals(wire, MetaWireOrder.encode(value))) {
                 throw new IllegalArgumentException("Noncanonical Meta response");
             }
             return value;
@@ -96,7 +96,7 @@ public final class MetaWireCodec {
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strictIncoming(
             MethodDescriptor<Q, S> generated, Parser<Q> parser, int maxRequestBytes) {
         return generated.toBuilder(new MethodDescriptor.Marshaller<Q>() {
-            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(value.toByteArray()); }
+            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(MetaWireOrder.encode(value)); }
             @Override public Q parse(InputStream stream) {
                 try {
                     return parseCanonical(stream.readNBytes(maxRequestBytes + 1), parser, maxRequestBytes);
@@ -108,11 +108,24 @@ public final class MetaWireCodec {
         }, generated.getResponseMarshaller()).build();
     }
 
+    static <Q extends Message, S extends Message> MethodDescriptor<Q, S> orderedRequest(
+            MethodDescriptor<Q, S> method) {
+        return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
+            @Override public InputStream stream(Q value) {
+                return new ByteArrayInputStream(MetaWireOrder.encode(value));
+            }
+
+            @Override public Q parse(InputStream stream) {
+                return method.getRequestMarshaller().parse(stream);
+            }
+        }, method.getResponseMarshaller()).build();
+    }
+
     static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strict(
             MethodDescriptor<Q, S> generated, Parser<S> parser, int maxResponseBytes) {
         return generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<S>() {
             @Override
-            public InputStream stream(S value) { return new ByteArrayInputStream(value.toByteArray()); }
+            public InputStream stream(S value) { return new ByteArrayInputStream(MetaWireOrder.encode(value)); }
             @Override
             public S parse(InputStream stream) {
                 try {
