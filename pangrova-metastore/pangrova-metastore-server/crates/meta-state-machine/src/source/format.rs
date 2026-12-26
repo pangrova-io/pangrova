@@ -10,7 +10,7 @@ pub(super) fn select(selected:&mut Selected<'_, '_>,intent:&ManagedFormatIntent,
  // journal/head; never enable publication/abort from invented state. This
  // sole explicit gate is replaced by actual selected original proof, not
  // a separate path, when the genuine producer/recovery is wired.
- if !super::policy::require_installed(selected)?{return Ok(None)}
+ if !super::proof_policy::require_installed(selected)?{return Ok(None)}
  // New typed slot effects remain closed until same selected signed
  // original provider/global name/receipt reserve authorization is wired.
  if matches!(&intent.action,ManagedFormatAction::SlotEffect(_)){return Ok(None)}

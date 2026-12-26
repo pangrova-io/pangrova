@@ -50,7 +50,7 @@ use meta_protocol::{
     },
     worker::{RegisterMode, WorkerAction, WorkerIdentity, WORKER_REGISTRY_SCOPE},
 };
-use meta_raft::state_machine::{read::deadline::ReadDeadline, TrustedReadClock};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,

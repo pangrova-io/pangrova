@@ -70,6 +70,7 @@ public final class CoordinatorMembershipSession {
             this.exchange = exchange;
         }
 
+        /** Prepares a compare-and-set that runs only when the catalog snapshot is published. */
         public static <T> CatalogPublication replace(AtomicReference<T> target, T expected, T replacement) {
             Objects.requireNonNull(target, "target");
             Objects.requireNonNull(expected, "expected");

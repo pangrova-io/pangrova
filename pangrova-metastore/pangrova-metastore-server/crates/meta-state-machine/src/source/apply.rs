@@ -4,9 +4,9 @@
 use super::*;
 use meta_protocol::{snapshot::SnapshotLimits, storage::PersistedLogId};
 
-mod configuration;
+mod catalog_mutation;
 mod managed;
-mod namespace;
+mod file_registry;
 mod session;
 mod task;
 mod write;
@@ -103,7 +103,7 @@ impl Transition<'_> {
             SourceIntent::ManagedFormat(i) => self.managed_format(selected, i),
             SourceIntent::QualifyCatalogConfig(_) => Err(PlanError::Denied),
             SourceIntent::QualifyNativeProofPolicy(i) => {
-                let _signature_only = policy::verify_signature_cut(
+                let _signature_only = proof_policy::verify_signature_cut(
                     selected,
                     i,
                     &self.cmd.route,

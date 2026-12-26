@@ -2,8 +2,8 @@
 //! can submit arbitrary Raft commands, select reserved capacity, set trusted
 //! observed time, or choose the current administrator identity.
 use crate::node::RunningGroup;
-use crate::state_machine::root::control::SnapshotTarget;
-use crate::state_machine::{
+use crate::replica::root::control::SnapshotTarget;
+use crate::replica::{
     read::deadline::ReadDeadline,
     root::control::{
         prepare_root_admin, resolve_root_operation, CurrentRootActor, RootControlOperationStatus,
@@ -138,14 +138,14 @@ impl RunningGroup {
         &self,
         root_route: MetaScopeRoute,
         target: MetaScopeRoute,
-        slot: crate::state_machine::RootSnapshotSlot,
-        attempt: Option<crate::state_machine::RootSnapshotPendingAttempt>,
+        slot: crate::replica::RootSnapshotSlot,
+        attempt: Option<crate::replica::RootSnapshotPendingAttempt>,
         include_archive_selection: bool,
         presented_leaf: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<crate::state_machine::RootSnapshotSlotObservation, ReadFailure> {
-        crate::state_machine::root::snapshot_slot::read_slot(
+    ) -> Result<crate::replica::RootSnapshotSlotObservation, ReadFailure> {
+        crate::replica::root::snapshot_slot::read_slot(
             &self.raft,
             root_route,
             target,
@@ -165,8 +165,8 @@ impl RunningGroup {
         presented_leaf: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<crate::state_machine::RootScopeStatus, ReadFailure> {
-        crate::state_machine::root::scope::read_scope(
+    ) -> Result<crate::replica::RootScopeStatus, ReadFailure> {
+        crate::replica::root::scope::read_scope(
             &self.raft,
             root_route,
             scope_id,
@@ -189,7 +189,7 @@ impl RunningGroup {
         {
             return Err(ReadFailure::StaleRoute);
         }
-        let actor = crate::state_machine::root::control::read_current_root_actor(
+        let actor = crate::replica::root::control::read_current_root_actor(
             &self.raft,
             route,
             presented_leaf,

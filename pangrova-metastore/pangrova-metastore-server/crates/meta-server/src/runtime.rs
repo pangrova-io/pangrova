@@ -23,16 +23,12 @@ use meta_protocol::{command::InstantValue, state::GroupPlacementIdentity};
 use meta_raft::{
     node::{PeerTransportLimits, RunningGroup},
     peer::PeerFrameGuard,
-    state_machine::read::deadline::ReadDeadline,
+    replica::ReadDeadline,
 };
 use meta_service::{
-    peer::{
-        authority::{CommittedPeerResolver, PeerEndpointResolver},
-        network::PeerNetworkFactory,
-        service::PeerService,
-    },
-    backup::supervisor::RootBackupRunResult,
-    transport::tls::ClientIdentity,
+    backup::RootBackupRunResult,
+    peer::{CommittedPeerResolver, PeerEndpointResolver, PeerNetworkFactory, PeerService},
+    transport::ClientIdentity,
 };
 use monitor::HostState;
 use rustls::{
@@ -201,10 +197,10 @@ pub struct RunningHost {
     peer_task: Option<JoinHandle<io::Result<()>>>,
     shutdown: Duration,
     recovery: Option<(
-        Arc<meta_service::backup::supervisor::RootBackupSupervisor>,
+        Arc<meta_service::backup::RootBackupSupervisor>,
         [u8; 32],
     )>,
-    witness_spool: Option<Arc<meta_service::backup::spool::WitnessSpoolPool>>,
+    witness_spool: Option<Arc<meta_service::backup::WitnessSpoolPool>>,
     recovery_operation: Duration,
     #[cfg(test)]
     provider_budget: Option<Arc<Semaphore>>,

@@ -417,7 +417,7 @@ pub(super) fn require_authority(
     route: &meta_protocol::command::MetaScopeRoute,
     clock: InstantValue,
     intent: &SourceIntent,
-) -> io::Result<bool> {
+) -> io::Result<Option<InstantValue>> {
     let (certificate, revision, coordinator_id, incarnation) = match intent {
         SourceIntent::FileSpace(i) => (
             i.coordinator_certificate_sha256,
@@ -433,12 +433,13 @@ pub(super) fn require_authority(
         ),
         _ => return Err(err("non file-registry intent entered file registry authority")),
     };
-    selected.coordinator_owner(
+    selected.coordinator_owner_purpose(
         certificate,
         revision,
         coordinator_id,
         incarnation,
         route,
         clock,
+        meta_protocol::coordinator::CoordinatorPurpose::NewQuery,
     )
 }

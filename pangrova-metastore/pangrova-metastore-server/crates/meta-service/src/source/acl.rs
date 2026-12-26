@@ -4,8 +4,8 @@ use super::transport::MAX_CATALOG_ACL_RESPONSE_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::ReadFailure;
 use tonic::{Response, Status};
 
 fn catalog_type_name(v: meta_protocol::source::catalog::CatalogType) -> &'static str {
@@ -34,18 +34,18 @@ fn deployment_use_name(v: meta_protocol::source::catalog::DeploymentUse) -> &'st
 }
 pub(super) fn file_acl_check(
     value: &wire::SourceFileAclCheck,
-) -> Result<meta_raft::state_machine::FileAclCheck, Status> {
+) -> Result<meta_raft::replica::FileAclCheck, Status> {
     let privilege = value.privilege.clone();
     if privilege.is_empty() || privilege.len() > 1024 || privilege.contains('\0') {
         return Err(invalid("exact file ACL privilege"));
     }
     let object = match value.object {
-        1 => meta_raft::state_machine::FileAclObject::Volume,
-        2 => meta_raft::state_machine::FileAclObject::Stage,
-        3 => meta_raft::state_machine::FileAclObject::StorageProfile,
+        1 => meta_raft::replica::FileAclObject::Volume,
+        2 => meta_raft::replica::FileAclObject::Stage,
+        3 => meta_raft::replica::FileAclObject::StorageProfile,
         _ => return Err(invalid("exact file ACL object kind")),
     };
-    let check = meta_raft::state_machine::FileAclCheck {
+    let check = meta_raft::replica::FileAclCheck {
         privilege,
         object,
         catalog: value.catalog.clone(),
@@ -133,7 +133,7 @@ pub(super) async fn read(
             if !shape_ok {
                 return Err(invalid("catalog ACL target shape"));
             }
-            Some(meta_raft::state_machine::CatalogAclCheck {
+            Some(meta_raft::replica::CatalogAclCheck {
                 privilege: privilege.into(),
                 catalog: w.catalog.clone(),
                 schema: (!w.schema.is_empty()).then(|| w.schema.clone()),

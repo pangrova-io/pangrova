@@ -96,7 +96,7 @@ pub fn stage(
 ) -> io::Result<TypedResponse> {
     limits.validate()?;
     match command {
-        TypedCommand::FloorAdvance(c) => crate::recovery::floor::advance::stage(
+        TypedCommand::FloorAdvance(c) => crate::recovery::floor::stage(
             view,
             generation,
             previous_id,
@@ -133,7 +133,7 @@ pub fn stage(
                 provider,
             )
         }
-        TypedCommand::ExecutionOwner(c) => crate::execution::owner::apply::stage(
+        TypedCommand::ExecutionOwner(c) => crate::execution::owner::stage(
             view,
             generation,
             previous_id,
@@ -153,7 +153,7 @@ pub fn stage(
             limits,
             snapshot_limits,
         ),
-        TypedCommand::RootRecoveryAnchor(c) => crate::root::recovery::anchor::stage(
+        TypedCommand::RootRecoveryAnchor(c) => crate::root::recovery_anchor::stage(
             view,
             generation,
             previous_id,
@@ -162,7 +162,7 @@ pub fn stage(
             batch,
             snapshot_limits.membership,
         ),
-        TypedCommand::CoordinatorMembership(c) => crate::coordinator::membership::apply::stage(
+        TypedCommand::CoordinatorMembership(c) => crate::coordinator::membership::stage(
             view,
             generation,
             previous_id,
@@ -172,7 +172,7 @@ pub fn stage(
             snapshot_limits.membership,
             limits.scan_bytes,
         ),
-        TypedCommand::RootScope(c) => crate::root::scope::apply::stage(
+        TypedCommand::RootScope(c) => crate::root::scope::stage(
             view,
             generation,
             previous_id,
@@ -183,7 +183,7 @@ pub fn stage(
             snapshot_limits,
             entry_limits,
         ),
-        TypedCommand::RootActor(c) => crate::root::actor::apply::stage(
+        TypedCommand::RootActor(c) => crate::root::actor::stage(
             view,
             generation,
             previous_id,
@@ -192,7 +192,7 @@ pub fn stage(
             batch,
             snapshot_limits.membership,
         ),
-        TypedCommand::SnapshotInstallGrant(c) => crate::snapshot::admin::apply::stage_grant(
+        TypedCommand::SnapshotInstallGrant(c) => crate::snapshot::admin::stage_grant(
             view,
             generation,
             previous_id,
@@ -201,7 +201,7 @@ pub fn stage(
             batch,
             snapshot_limits.membership,
         ),
-        TypedCommand::SnapshotArchiveAdminRole(c) => crate::snapshot::admin::apply::stage_role(
+        TypedCommand::SnapshotArchiveAdminRole(c) => crate::snapshot::admin::stage_role(
             view,
             generation,
             previous_id,
@@ -258,7 +258,7 @@ pub fn stage(
             snapshot_limits,
             provider,
         ),
-        TypedCommand::RootEmergency(c) => crate::root::emergency::apply::stage(
+        TypedCommand::RootEmergency(c) => crate::root::emergency::stage(
             view,
             generation,
             previous_id,
@@ -268,7 +268,7 @@ pub fn stage(
             snapshot_limits.membership,
             provider,
         ),
-        TypedCommand::RootGroup(RootGroupCommand::Root(c)) => crate::root::group::apply::stage(
+        TypedCommand::RootGroup(RootGroupCommand::Root(c)) => crate::root::group::stage(
             view,
             generation,
             previous_id,
@@ -288,7 +288,7 @@ pub fn stage(
                 snapshot_limits.membership,
             )
             .map_err(ioerr)?;
-            crate::scope::recovery::apply::stage(
+            crate::scope::recovery::stage(
                 view,
                 generation,
                 c,

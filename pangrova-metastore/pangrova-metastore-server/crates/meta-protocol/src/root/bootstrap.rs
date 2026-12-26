@@ -1,8 +1,6 @@
 //! Canonical one-time signed root enrollment. This is a local operator
 //! bootstrap input, not a committed directory record, general peer grant,
 //! or runtime fallback. A durable group is never recreated from this file.
-#[cfg(all(test, feature="bootstrap-signature"))]
-mod signature;
 
 use crate::{command::{InstantValue,framed,read_frame},
     root::directory::{GroupDescriptor,ReplicaNode,ROOT_DIRECTORY_SCOPE},
@@ -126,6 +124,8 @@ pub fn verify_operator_signature(provider:&rustls::crypto::CryptoProvider,operat
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "bootstrap-signature")]
+    mod signature;
     use super::*;
 pub(crate) fn instant(t:i64)->InstantValue{InstantValue{epoch_second:t,nano:0}}
 pub(crate) fn fixture()->RootBootstrapManifest{

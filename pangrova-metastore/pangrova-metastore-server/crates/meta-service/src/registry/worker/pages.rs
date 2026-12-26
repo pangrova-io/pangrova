@@ -2,9 +2,9 @@
 use super::{SavedList, WIRE_MAX, WIRE_OVERHEAD, WorkerRegistryService, c, watch};
 use crate::codec::{invalid, required, route, time};
 use meta_protocol::{rpc as wire, watch::WatchChange};
-use meta_raft::state_machine::{
+use meta_raft::replica::{
     ReadFailure, WorkerListLimits, WorkerListRequest, WorkerWatchRequest,
-    read::deadline::ReadDeadline,
+    ReadDeadline,
 };
 use prost::Message;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ impl WorkerRegistryService {
             list_workers_request::Start as S, list_workers_response::Result as R,
             worker_list_page::Continuation as C,
         };
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -214,7 +214,7 @@ impl WorkerRegistryService {
         Status,
     > {
         use wire::watch_workers_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;

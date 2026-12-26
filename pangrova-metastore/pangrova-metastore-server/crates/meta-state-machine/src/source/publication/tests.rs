@@ -541,7 +541,7 @@ fn non_microsecond_accepted_source_clock_is_never_encoded() {
     assert!(c.validate().is_err());
     assert!(c.encode_payload(MAX_SOURCE_COMMAND_BYTES).is_err());
 }
-mod registration;
+mod task_registration;
 mod stage;
 fn revoke_command() -> SourceAuthorityCommand {
     command(

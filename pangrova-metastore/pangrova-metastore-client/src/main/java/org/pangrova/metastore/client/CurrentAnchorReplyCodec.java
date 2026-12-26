@@ -67,7 +67,8 @@ final class CurrentAnchorReplyCodec {
                 AnchorIdentity.requireProcess(live.getOwnerId(), live.getOwnerIncarnation());
                 ExecutionAnchor anchor = new ExecutionAnchor(live.getExecutionId(), live.getOwnerId(),
                         live.getOwnerIncarnation(), live.getFencingToken(),
-                        MetaWireCodec.decodeInstant(live.getAcquiredAt()), MetaWireCodec.decodeInstant(live.getExpiresAt()));
+                        MetaWireCodec.decodeInstant(live.getAcquiredAt()),
+                        MetaWireCodec.decodeInstant(live.getExpiresAt()));
                 if (anchor.acquiredAt().isAfter(observedAt) || !anchor.expiresAt().isAfter(observedAt)) {
                     throw new IllegalStateException("Meta observation cannot contain a non-live anchor");
                 }

@@ -281,7 +281,7 @@ fn file_acl_check_requires_exact_original_target_shapes() {
     })
     .unwrap();
     assert_eq!(stage.privilege, "READ_STAGE");
-    assert_eq!(stage.object, meta_raft::state_machine::FileAclObject::Stage);
+    assert_eq!(stage.object, meta_raft::replica::FileAclObject::Stage);
     let create = file_acl_check(&wire::SourceFileAclCheck {
         privilege: "CREATE_STAGE".into(),
         object: 2,
@@ -301,7 +301,7 @@ fn file_acl_check_requires_exact_original_target_shapes() {
     .unwrap();
     assert_eq!(
         profile.object,
-        meta_raft::state_machine::FileAclObject::StorageProfile
+        meta_raft::replica::FileAclObject::StorageProfile
     );
     for bad in [
         wire::SourceFileAclCheck {

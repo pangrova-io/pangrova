@@ -118,7 +118,8 @@ public final class ExecutionOwnerClient {
         require(!action.hasRoute() && !action.hasOwner() && !action.hasAbsoluteDeadline()
                 && action.getIntentSha256().isEmpty(), "Expected a new unbound execution action, not an old intent");
         var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route)).setOwner(owner)
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline.truncatedTo(ChronoUnit.MICROS))).clearIntentSha256().build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline.truncatedTo(ChronoUnit.MICROS)))
+                .clearIntentSha256().build();
         var original = draft.toBuilder().setIntentSha256(ExecutionOwnerIntentCodec.digest(draft)).build();
         requireOriginal(original);
         return new ExecutionOwnerOperation(this, original);

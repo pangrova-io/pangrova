@@ -1,6 +1,6 @@
 //! Bounded, secret-free structured JSON lifecycle events on stderr.
 use meta_raft::node::RunningGroup;
-use meta_service::transport::listener::ListenerMetrics;
+use meta_service::transport::ListenerMetrics;
 use openraft::{async_runtime::WatchReceiver, metrics::SerdeInstant};
 use serde_json::{json, Value};
 use std::{
@@ -112,10 +112,10 @@ pub fn start_diagnostics() -> io::Result<()> {
     DIAGNOSTICS
         .set(Diagnostics::start(io::stderr())?)
         .map_err(|_| io::Error::other("diagnostics already installed"))?;
-    meta_raft::state_machine::install_read_diagnostics(read_failure)
+    meta_raft::replica::install_read_diagnostics(read_failure)
 }
 
-fn read_failure(report: meta_raft::state_machine::ReadDiagnostic) {
+fn read_failure(report: meta_raft::replica::ReadDiagnostic) {
     diagnostic(
         json!({
             "component": "meta-server",

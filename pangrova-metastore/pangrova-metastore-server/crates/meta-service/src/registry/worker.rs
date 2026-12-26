@@ -7,10 +7,10 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
+    replica::{
         ReadFailure, TrustedReadClock, WorkerListSession, WorkerOperationStatus, WorkerPoint,
         WorkerPointRequest, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
-        read::deadline::ReadDeadline,
+        ReadDeadline,
     },
 };
 use std::{
@@ -27,15 +27,14 @@ mod samples;
 mod telemetry;
 mod transport;
 
-pub use transport::WorkerRegistryTransport;
+use transport::WorkerRegistryTransport;
 use self::{codec as c, samples::WorkerSoftTelemetryStore};
 use super::watch;
 use crate::{
     codec::{invalid, required, route, time},
-    transport::cursor::ReadCursorSeal,
+    transport::{ReadCursorSeal, LARGE_WIRE_BYTES as WIRE_MAX},
 };
 pub(crate) use codec::wire_fence as wire_worker_fence;
-const WIRE_MAX: usize = transport::LARGE_BYTES;
 const WIRE_OVERHEAD: usize = 16 * 1024;
 struct SavedList {
     session: WorkerListSession,
@@ -57,6 +56,10 @@ pub struct WorkerRegistryService {
     seal: Arc<ReadCursorSeal>,
 }
 impl WorkerRegistryService {
+    pub fn into_server(self) -> WorkerRegistryTransport<Self> {
+        WorkerRegistryTransport::new(self)
+    }
+
     pub fn new(
         root: Arc<RunningGroup>,
         groups: Vec<Arc<RunningGroup>>,
@@ -153,7 +156,7 @@ impl WorkerRegistryService {
     fn seal_cursor(
         &self,
         mut cursor: wire::WorkerWatchCursor,
-        actor: &meta_raft::state_machine::WorkerReadActorIdentity,
+        actor: &meta_raft::replica::WorkerReadActorIdentity,
         observed: InstantValue,
         expiry: InstantValue,
         deadline: ReadDeadline,
@@ -184,7 +187,7 @@ impl WorkerRegistryService {
         registration: bool,
     ) -> Result<Response<wire::WorkerMutationResponse>, Status> {
         use wire::worker_mutation_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let (r, intent, digest) = c::mutation(request.into_inner())?;
         if matches!(
             &intent.action,
@@ -238,7 +241,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
         request: Request<wire::ResolveWorkerOperationRequest>,
     ) -> Result<Response<wire::ResolveWorkerOperationResponse>, Status> {
         use wire::resolve_worker_operation_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -280,7 +283,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
         request: Request<wire::GetWorkerRequest>,
     ) -> Result<Response<wire::GetWorkerResponse>, Status> {
         use wire::{get_worker_response::Result as R, worker_point_observation::Value as V};
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -350,7 +353,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
         request: Request<wire::VerifyWorkerTelemetryPeerRequest>,
     ) -> Result<Response<wire::VerifyWorkerTelemetryPeerResponse>, Status> {
         use wire::verify_worker_telemetry_peer_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -400,7 +403,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
         request: Request<wire::VerifyWorkerPrivatePeerRequest>,
     ) -> Result<Response<wire::VerifyWorkerPrivatePeerResponse>, Status> {
         use wire::verify_worker_private_peer_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "private Worker registry route")?)?;
         let absolute = time(required(w.absolute_deadline, "private peer deadline")?)?;

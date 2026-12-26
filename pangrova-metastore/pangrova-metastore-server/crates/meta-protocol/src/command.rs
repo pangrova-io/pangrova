@@ -1,14 +1,10 @@
-//! Isolated exact original RenewOwned command candidate. No apply/authority.
-//! Durable intent encoding is explicit and domain separated, never protobuf serialization.
+//! Scope routing, canonical command dispatch and typed results shared by Meta domains.
+//! Stable intent bytes are encoded independently of the RPC representation.
 use crate::storage::{CodecError, Cursor};
-#[cfg(test)]
-use sha2::{Digest,Sha256};
 use serde::{Serialize,Deserialize};
 use std::fmt;
 
-pub const FEATURE_RENEW_OWNED:u64=1; // Candidate feature identifier; actual activation gate not installed.
-#[cfg(test)]
-const INTENT_DOMAIN:&[u8]=b"PANGROVA-META-INTENT-V1\0RENEW_OWNED\0";
+pub const FEATURE_RENEW_OWNED:u64=1;
 pub(crate) const MAX_ID_BYTES:usize=128;
 pub(crate) const MAX_TEXT_BYTES:usize=4096;
 
@@ -22,9 +18,7 @@ pub(crate) fn framed(p:&mut Vec<u8>,b:&[u8]) -> Result<(),CodecError>{p.extend(u
 pub(crate) fn read_frame(r:&mut Cursor<'_>,max:usize)->Result<Vec<u8>,CodecError>{let len=usize::from(r.u16()?);if len>max{return Err(CodecError::Bounds)}Ok(r.take(len)?.to_vec())}
 pub(crate) fn read_text(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(r,MAX_TEXT_BYTES)?).map_err(|_|CodecError::Utf8)?;text(&s)?;Ok(s)}
 
-/// Same route fields as the isolated typed read contract. This persisted model
-/// is not an independent product protobuf; it is the candidate internal state
-/// value that a future authenticated protocol adapter constructs.
+/// Cluster, physical group and scope identity with their committed routing fences.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct MetaScopeRoute {
     pub cluster_incarnation:Vec<u8>, pub group_id:Vec<u8>, pub scope_id:Vec<u8>,
@@ -35,43 +29,6 @@ impl MetaScopeRoute {
     pub fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.cluster_incarnation)?;framed(p,&self.group_id)?;framed(p,&self.scope_id)?;p.extend(self.owner_epoch.to_be_bytes());p.extend(self.directory_revision.to_be_bytes());p.extend(self.authority_epoch.to_be_bytes());Ok(())}
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{cluster_incarnation:read_frame(r,MAX_ID_BYTES)?,group_id:read_frame(r,MAX_ID_BYTES)?,scope_id:read_frame(r,MAX_ID_BYTES)?,owner_epoch:r.u64()?,directory_revision:r.u64()?,authority_epoch:r.u64()?};v.validate()?;Ok(v)}
-}
-
-/// Original `ExecutionAnchorStore.renewOwned(ownerId,ownerIncarnation,Duration)`
-/// uses a backend-normalized positive whole-millisecond duration. Exact current
-/// owner IDs are untrimmed nonblank strings. The original adapter must convert
-/// Duration.toMillis() with its existing overflow/minimum behavior.
-/// Stable operation identity and immutable intent survive a verified route
-/// move; no re-routing, term change or new accepted time changes this digest.
-#[cfg(test)]
-#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub struct RenewOwnedIntent {
-    pub scope_id:Vec<u8>, pub operation_id:Vec<u8>, pub owner_id:String, pub owner_incarnation:String,
-    pub lease_millis:i64, pub absolute_deadline:InstantValue,
-}
-#[cfg(test)]
-impl RenewOwnedIntent {
-    pub(crate) fn validate(&self)->Result<(),CodecError>{opaque(&self.scope_id)?;opaque(&self.operation_id)?;text(&self.owner_id)?;text(&self.owner_incarnation)?;self.absolute_deadline.validate()?;if self.lease_millis<=0{return Err(CodecError::Bounds)}Ok(())}
-    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.scope_id)?;framed(p,&self.operation_id)?;framed(p,self.owner_id.as_bytes())?;framed(p,self.owner_incarnation.as_bytes())?;p.extend(self.lease_millis.to_be_bytes());self.absolute_deadline.append(p);Ok(())}
-    pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();p.extend(INTENT_DOMAIN);self.append(&mut p)?;Ok(p)}
-    pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
-}
-
-/// Accepted proposal binds actual route and explicit effective leader/backend
-/// time, separately from stable intent digest. Future authenticated service
-/// verifies that the owner is the actual current Coordinator process and that
-/// this scope contains the entire original atomic renewal domain. Apply must
-/// recheck exact committed ownership and expiry; codec validity grants nothing.
-#[cfg(test)]
-#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub struct RenewOwnedCommand {
-    pub archive_evidence:Option<crate::receipt::archive::retention::ArchiveAdmissionEvidence>,
-    pub route:MetaScopeRoute, pub intent:RenewOwnedIntent, pub intent_sha256:[u8;32],
-    pub observed_at:InstantValue, pub activation_version:u64,
-}
-#[cfg(test)]
-impl RenewOwnedCommand {
-    pub fn validate(&self)->Result<(),CodecError>{self.route.validate()?;self.intent.validate()?;self.observed_at.validate()?;if self.route.scope_id!=self.intent.scope_id||self.intent.digest()?!=self.intent_sha256||self.activation_version==0||self.observed_at>=self.intent.absolute_deadline{return Err(CodecError::Inconsistent)}Ok(())}
 }
 
 #[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
@@ -85,24 +42,20 @@ impl TypedCommand {
     pub fn decode_payload(p:&[u8],features:u64,activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(p);let v=match r.u16()?{36=>{if features!=crate::journal::command::QueryJournalCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::QueryJournal(crate::journal::command::QueryJournalCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},35=>{if features!=crate::group::floor::advance::FloorAdvanceCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::FloorAdvance(crate::group::floor::advance::FloorAdvanceCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},16=>{if features!=(crate::root::directory::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE|crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT){return Err(CodecError::Feature)}let len=r.rest.len();Self::ScopeRecoveryRelease(crate::scope::recovery::release::ScopeRecoveryReleaseCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},18=>{if features!=(crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootEmergency(crate::root::emergency::RootEmergencyCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},tag @ (22..=31|37|40|41|42)=>{if features!=crate::source::publication::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();let v=crate::source::publication::SourceAuthorityCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?;if v.discriminator()!=tag{return Err(CodecError::Kind)}Self::SourceAuthority(v)},32=>{if features!=(crate::source::bootstrap::command::SourceBootstrapCommand::REQUIRED_FEATURES){return Err(CodecError::Feature)}let len=r.rest.len();Self::SourceBootstrap(crate::source::bootstrap::command::SourceBootstrapCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},33=>{if features!=(crate::group::provision::RootGroupCommand::REQUIRED_FEATURES){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootGroup(crate::group::provision::RootGroupCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},2=>{if features!=(crate::worker::FEATURE_WORKER_REGISTRY|crate::receipt::archive::retention::FEATURE_ARCHIVE|crate::watch::FEATURE_WATCH_JOURNAL|crate::root::directory::FEATURE_ROOT_DIRECTORY){return Err(CodecError::Feature)}let len=r.rest.len();Self::Worker(crate::worker::WorkerCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},3=>{if features!=(crate::receipt::archive::retention::FEATURE_ARCHIVE|crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT|crate::root::directory::FEATURE_ROOT_DIRECTORY){return Err(CodecError::Feature)}let len=r.rest.len();Self::ArchiveControl(crate::receipt::archive::control::ArchiveControlCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},10=>{if features!=(crate::root::directory::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootActor(crate::root::actor::RootActorCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},11=>{if features!=(crate::root::directory::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootGenesis(crate::root::genesis::RootGenesisCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},14=>{if features!=(crate::root::directory::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE|crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT|FEATURE_RENEW_OWNED){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootGenesisRetention(crate::root::genesis::RootGenesisRetentionCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},13=>{if features!=(crate::root::directory::FEATURE_ROOT_DIRECTORY|crate::receipt::archive::retention::FEATURE_ARCHIVE){return Err(CodecError::Feature)}let len=r.rest.len();Self::RootGenesisReady(crate::root::genesis::RootGenesisReadyCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},20=>{if features!=(crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT|crate::root::directory::FEATURE_ROOT_DIRECTORY){return Err(CodecError::Feature)}let len=r.rest.len();Self::SnapshotInstallGrant(crate::snapshot::role::GrantSnapshotInstallCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},21=>{if features!=(crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT|crate::root::directory::FEATURE_ROOT_DIRECTORY){return Err(CodecError::Feature)}let len=r.rest.len();Self::SnapshotArchiveAdminRole(crate::snapshot::role::ScopedAdminRoleCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},19=>{if features!=crate::execution::owner::ExecutionOwnerCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::ExecutionOwner(crate::execution::owner::ExecutionOwnerCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},17=>{if features!=crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::RootRecoveryAnchor(crate::root::anchor::RootRecoveryAnchorCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},15=>{if features!=crate::coordinator::CoordinatorMembershipCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::CoordinatorMembership(crate::coordinator::CoordinatorMembershipCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},12=>{let len=r.rest.len();Self::RootScope(crate::root::scope::RootScopeCommand::decode_payload(r.take(len)?,activation_version,features,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},38=>{if features!=crate::task::window::TaskWindowCommand::REQUIRED_FEATURES{return Err(CodecError::Feature)}let len=r.rest.len();Self::TaskWindow(crate::task::window::TaskWindowCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},_=>return Err(CodecError::Kind)};r.finish()?;Ok(v)}
 }
 
-/// Original immutable receipt facts, not a new lease. The eventual state
-/// machine persists the exact response with the command's original operation
-/// identity and digest; replay must never extend a lease again. Current use
-/// requires the original fence/liveness recheck. No state machine here.
+/// Immutable anchor facts returned by an operation. Replaying this receipt must
+/// preserve the original expiry. Current use still requires a live owner fence.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct AnchorReceipt { pub execution_id:String,pub owner_id:String,pub owner_incarnation:String,pub fencing_token:i64,pub acquired_at:InstantValue,pub expires_at:InstantValue }
-#[cfg(test)]
-#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum RenewalRejection { StaleRoute, WrongOwner, ExpiredIntent, Capacity, Conflict }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum TypedResponse { QueryJournal(crate::journal::command::QueryJournalReceipt),QueryJournalEntered{receipt:crate::journal::command::QueryJournalReceipt},SourceAuthority(crate::source::publication::SourceAuthorityReceipt),SourceAuthorityRejected{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64,reason:crate::source::publication::SourceAuthorityRejection},SourceStageEntered{receipt:crate::source::publication::SourceAuthorityReceipt},CatalogConfigEntered{receipt:crate::source::publication::SourceAuthorityReceipt},SourceTaskEntered{receipt:crate::source::publication::SourceAuthorityReceipt},RootEmergency(crate::root::emergency::RootEmergencyReceipt),RootGroup(crate::group::provision::RootGroupReceipt), ExecutionOwner(crate::execution::owner::ExecutionOwnerReceipt),ExecutionOwnerRejected{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64,reason:crate::execution::owner::ExecutionOwnerRejection}, RootRetentionRejected{applied_revision:u64,reason:crate::root::genesis::RootRetentionRejection}, RootRecoveryAnchor(crate::root::anchor::RootRecoveryAnchorReceipt), CoordinatorMembership(crate::coordinator::CoordinatorMembershipReceipt), CoordinatorMembershipRejected{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64,reason:crate::coordinator::CoordinatorMembershipRejection}, RootScope(crate::root::scope::RootScopeReceipt), SnapshotAdmin{applied_revision:u64,outcome:crate::snapshot::role::AdminOutcome}, RootActor(crate::root::actor::RootActorReceipt), RootActorRejected{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64,reason:crate::root::actor::RootActorRejection}, ArchiveUnavailable{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64}, ArchiveControl{applied_revision:u64,sequence:u64,outcome:crate::receipt::archive::control::ArchiveControlOutcome}, Worker(crate::worker::WorkerReceipt), ControlApplied { applied_revision:u64 }, TaskWindow(crate::task::window::TaskWindowReceipt), TaskWindowRejected{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64,reason:crate::task::window::TaskWindowRejection}, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, #[cfg(test)] RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, #[cfg(test)] Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
 
 #[cfg(test)]
-pub(crate) fn fixture()->RenewOwnedCommand{
-    let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
-    let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op-a".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
-    RenewOwnedCommand{archive_evidence:None,intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
-}
+mod renewal_fixture;
+#[cfg(test)]
+pub(crate) use renewal_fixture::fixture;
+#[cfg(test)]
+pub use renewal_fixture::{RenewOwnedCommand, RenewOwnedIntent, RenewalRejection};
+
 #[cfg(test)]
 mod tests {
  use super::*;

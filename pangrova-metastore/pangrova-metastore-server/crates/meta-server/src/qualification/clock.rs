@@ -25,7 +25,7 @@ use meta_protocol::{
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::replica::TrustedReadClock;
 use sha2::{Digest, Sha256};
 use std::{
     fs,

@@ -3,8 +3,7 @@
 use super::{HostMonitor, RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority};
 use crate::runtime::monitor::HostState;
 use meta_service::peer::{
-    authority::{CommittedPeerResolver, PeerEndpointResolver},
-    directory::{RemoteDirectoryClient, RootDirectorySeed},
+    CommittedPeerResolver, PeerEndpointResolver, RemoteDirectoryClient, RootDirectorySeed,
 };
 use std::{
     io,

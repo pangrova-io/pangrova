@@ -1,7 +1,7 @@
 //! Sole generic original execution owner proposals, on the same actual root
 //! group and original proposal capacity gate as every co-located domain.
 use crate::node::RunningGroup;
-use crate::state_machine::{
+use crate::replica::{
     execution::owner::{self, ExecutionOperationStatus, ExecutionOwnership},
     read::deadline::ReadDeadline,
     ReadFailure, ReadPublication, TrustedReadClock,
@@ -51,7 +51,7 @@ impl RunningGroup {
                 receipt::admission::ReceiptAdmissionIntent,
                 receipt::archive::retention::AdmissionDecision, state::OperationReceipt,
             };
-            let request = crate::state_machine::ReceiptAdmissionRequest {
+            let request = crate::replica::ReceiptAdmissionRequest {
                 route: route.clone(),
                 user_certificate: certificate,
                 intent: Arc::new(ReceiptAdmissionIntent::Execution {
@@ -129,7 +129,7 @@ impl RunningGroup {
         if !matches!(result, ExecutionOperationStatus::Unavailable) {
             return Ok((result, publication, clock));
         }
-        let request = crate::state_machine::ReceiptAdmissionRequest {
+        let request = crate::replica::ReceiptAdmissionRequest {
             route,
             user_certificate: certificate,
             intent: Arc::new(ReceiptAdmissionIntent::Execution {

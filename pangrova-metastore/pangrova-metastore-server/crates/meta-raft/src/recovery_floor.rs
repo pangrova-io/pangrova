@@ -12,10 +12,10 @@ fn required(v:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{read(v
 #[derive(Clone)]
 pub struct GroupRecoveryRuntime{
  pub placement:GroupPlacementIdentity,
- pub clock:Arc<dyn crate::state_machine::TrustedReadClock>,
+ pub clock:Arc<dyn crate::replica::TrustedReadClock>,
  pub crypto:Arc<rustls::crypto::CryptoProvider>,
- pub authority:Arc<dyn crate::state_machine::GroupArchiveAuthority>,
- pub local:crate::state_machine::LocalRootRecoveryIdentity,
+ pub authority:Arc<dyn crate::replica::GroupArchiveAuthority>,
+ pub local:crate::replica::LocalRootRecoveryIdentity,
  pub recovery_timeout:std::time::Duration,
 }
 pub(crate) enum Gate{

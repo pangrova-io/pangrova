@@ -5,7 +5,7 @@ mod channel;
 #[cfg(test)]
 use super::transport_fixture;
 use super::Client;
-use crate::{codec::wire_time, transport::tls::ClientIdentity};
+use crate::{codec::wire_time, transport::ClientIdentity};
 use channel::Seed;
 use meta_protocol::{
     command::InstantValue,
@@ -14,7 +14,7 @@ use meta_protocol::{
     state::GroupPlacementIdentity,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::{read::deadline::ReadDeadline, TrustedReadClock};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, UnixTime},

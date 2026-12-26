@@ -250,7 +250,7 @@ pub fn stage_query_journal(view:&ReadView<'_>,g:u64,previous:Option<PersistedLog
 pub fn stage_pending_qualification(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,
  cmd:&QueryJournalCommand,batch:&mut AtomicBatch,snapshot:SnapshotLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<TypedResponse>{
  use meta_protocol::{root::scope::scope_recovery_pending_key,root::genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY}};
- use crate::root::admin::authority as admin;
+ use crate::root::admin;
  cmd.validate().map_err(err)?;
  let QueryJournalIntent::QualifyProvider{scope_policy_sha256,created,administrator_certificate,administrator_revision,evidence}=&cmd.intent else{return Err(err("wrong query journal root qualification action"))};
  let unavailable=||TypedResponse::ArchiveUnavailable{operation_id:cmd.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:applied.index};

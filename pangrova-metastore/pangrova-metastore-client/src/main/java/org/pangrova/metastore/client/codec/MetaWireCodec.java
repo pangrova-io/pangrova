@@ -26,6 +26,7 @@ public final class MetaWireCodec {
 
     private MetaWireCodec() {}
 
+    /** Copies the selected cluster, group, scope and authority versions into a read route. */
     public static ReadRoute encodeRoute(MetaRoute route) {
         return ReadRoute.newBuilder()
                 .setClusterIncarnation(ByteString.copyFrom(route.clusterIncarnation()))
@@ -41,6 +42,7 @@ public final class MetaWireCodec {
         return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
     }
 
+    /** Rejects missing time components and nanoseconds outside the current second. */
     public static Instant decodeInstant(AnchorInstant value) {
         if (!value.hasEpochSecond() || !value.hasNano()
                 || Integer.compareUnsigned(value.getNano(), NANOS_PER_SECOND) >= 0) {
@@ -74,6 +76,7 @@ public final class MetaWireCodec {
         return epoch > 0 || epoch == 0 && Long.compareUnsigned(node, priorNode) >= 0;
     }
 
+    /** Parses a bounded frame and verifies its exact canonical encoding before returning the message. */
     public static <T extends Message> T parseCanonical(byte[] wire, Parser<T> parser, int maxBytes) {
         if (wire.length > maxBytes) throw new IllegalArgumentException("Meta response exceeds method bound");
         try {
@@ -88,6 +91,7 @@ public final class MetaWireCodec {
         }
     }
 
+    /** Rejects unknown fields at any depth, including repeated messages. */
     public static void requireKnown(Message message) {
         if (!message.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Unknown Meta message fields");
@@ -118,6 +122,7 @@ public final class MetaWireCodec {
         }, generated.getResponseMarshaller()).build();
     }
 
+    /** Writes requests in canonical Meta field order while preserving the response marshaller. */
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> orderedRequest(
             MethodDescriptor<Q, S> method) {
         return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
@@ -131,6 +136,7 @@ public final class MetaWireCodec {
         }, method.getResponseMarshaller()).build();
     }
 
+    /** Decodes bounded canonical responses and reports malformed frames as DATA_LOSS. */
     public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strict(
             MethodDescriptor<Q, S> generated, Parser<S> parser, int maxResponseBytes) {
         return generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<S>() {

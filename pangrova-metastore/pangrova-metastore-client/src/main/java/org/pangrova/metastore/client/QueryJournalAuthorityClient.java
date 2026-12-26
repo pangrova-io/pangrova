@@ -103,7 +103,8 @@ public final class QueryJournalAuthorityClient {
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = MetaClient.unary(channel, SELF, ReadCurrentJournalProviderActorRequest.newBuilder().setExecutionRoute(route)
+        var response = MetaClient.unary(channel, SELF, ReadCurrentJournalProviderActorRequest.newBuilder()
+                .setExecutionRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (!response.hasObservation()) throw Status.PERMISSION_DENIED.asRuntimeException();
         return SourceAuthorityActorClient.verifyCurrentObservation(channel, route, ROLE, response.getObservation(),
@@ -221,7 +222,8 @@ public final class QueryJournalAuthorityClient {
     /** Separate current status deadline never changes the original immutable mutation. No automatic retry. */
     public ResolutionResult resolve(EncodedJournalIntent original, Instant statusDeadline, MetaCallDeadline workflow) {
         workflow.limit(statusDeadline);
-        var response = MetaClient.unary(channel, RESOLVE, ResolveQueryJournalRequest.newBuilder().setOriginal(request(original))
+        var response = MetaClient.unary(channel, RESOLVE, ResolveQueryJournalRequest.newBuilder()
+                .setOriginal(request(original))
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(receipt(original, response.getReceipt()));
@@ -306,10 +308,12 @@ public final class QueryJournalAuthorityClient {
         }
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = MetaClient.unary(channel, TRANSFER, ReadQueryJournalTransferRequest.newBuilder().setExecutionRoute(route)
+        var response = MetaClient.unary(channel, TRANSFER, ReadQueryJournalTransferRequest.newBuilder()
+                .setExecutionRoute(route)
                 .setQueryId(selector.queryId()).setEventId(event(selector.eventId()))
                 .setOriginalDraftSha256(digest(selector.draftSha256()))
-                .setTerminal(terminal).setPurpose(purpose).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
+                .setTerminal(terminal).setPurpose(purpose)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid();
         var value = response.getObservation();
@@ -554,7 +558,8 @@ public final class QueryJournalAuthorityClient {
         currentProvider.requireSameActor(claim.getIntendedProvider());
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = MetaClient.unary(channel, FRAME, ReadQueryJournalAcceptedFrameRequest.newBuilder().setOriginalClaim(claim)
+        var response = MetaClient.unary(channel, FRAME, ReadQueryJournalAcceptedFrameRequest.newBuilder()
+                .setOriginalClaim(claim)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid();
@@ -632,7 +637,8 @@ public final class QueryJournalAuthorityClient {
     private QueryJournalMutationRequest request(EncodedJournalIntent original) {
         var body = original.canonicalOriginalBody();
         var request = QueryJournalMutationRequest.newBuilder().setRoute(route).setOperationId(original.operationId())
-                .setIntentSha256(original.intentSha256()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));
+                .setIntentSha256(original.intentSha256())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));
         return switch (original.action()) {
             case 2 -> request.setReserve(JournalReserveIntent.newBuilder().setCanonicalOriginalBody(body)).build();
             case 3 -> request.setStart(JournalStartIntent.newBuilder().setCanonicalOriginalBody(body)).build();
@@ -655,7 +661,8 @@ public final class QueryJournalAuthorityClient {
 
     private static QueryJournalMutationReceipt receipt(EncodedJournalIntent original, QueryJournalMutationReceipt r) {
         if (!r.getOperationId().equals(original.operationId()) || !r.getIntentSha256().equals(original.intentSha256())
-                || !r.hasOriginalDeadline() || !r.getOriginalDeadline().equals(MetaWireCodec.encodeInstant(original.originalDeadline()))
+                || !r.hasOriginalDeadline()
+                || !r.getOriginalDeadline().equals(MetaWireCodec.encodeInstant(original.originalDeadline()))
                 || !r.hasAppliedRevision() || r.getAppliedRevision() == 0 || !r.hasProgress()
                 || r.getProgress().getActionValue() != original.action()
                 || !r.getProgress().getQueryId().equals(original.selector().queryId())

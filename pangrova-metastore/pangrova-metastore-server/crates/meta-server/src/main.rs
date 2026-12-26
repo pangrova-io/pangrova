@@ -4,7 +4,7 @@ mod shutdown;
 use std::{io::{self,Write},path::Path,sync::Arc,time::Duration};
 use meta_server::{config::OperatorConfig,bootstrap::VerifiedBootstrapInput,authority::current::CurrentRootAuthority,
  runtime::{self,RootStart,TargetStart},clock::SystemReadClock};
-use meta_raft::state_machine::{TrustedReadClock,read::deadline::ReadDeadline};
+use meta_raft::replica::{TrustedReadClock,ReadDeadline};
 use meta_protocol::{command::InstantValue,storage::PersistedLogId};
 use tokio::time::Instant;
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
@@ -249,7 +249,7 @@ async fn serve()->io::Result<()>{
    // Never interrupt a valid original ACK with a second outer timeout.
    // A late completion cannot establish readiness for ongoing maintenance.
    limit.check(clock.now()?,None).map_err(|reason|match reason{
-    meta_raft::state_machine::read::deadline::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root recovery deadline exceeded"),
+    meta_raft::replica::DeadlineFailure::Exceeded=>io::Error::new(io::ErrorKind::TimedOut,"root recovery deadline exceeded"),
     _=>io::Error::other("root recovery clock regressed"),
    })?;
    // Preserve the Java operator notice without panicking on a closed pipe.

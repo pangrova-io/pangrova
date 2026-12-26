@@ -243,7 +243,8 @@ public final class SourceBootstrapAuthorityClient {
         }
 
         static Expected bootstrap(SourceBootstrapMutationRequest request, byte[] operation) {
-            return new Expected(ByteString.copyFrom(operation), request.getIntentSha256(), request.getAbsoluteDeadline(),
+            return new Expected(ByteString.copyFrom(operation), request.getIntentSha256(),
+                    request.getAbsoluteDeadline(),
                     request.getTargetRoute().getDirectoryRevision(),
                     request.hasImportPage() ? SourceBootstrapMutationReceipt.OutcomeCase.PAGE
                             : SourceBootstrapMutationReceipt.OutcomeCase.COMPLETE, ByteString.EMPTY);

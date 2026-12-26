@@ -521,6 +521,4 @@ impl CurrentAcl<'_>{
 }
 
 #[cfg(test)]
-mod file;
-#[cfg(test)]
-mod revocation;
+mod tests;

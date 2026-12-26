@@ -54,7 +54,8 @@ public final class TaskWindowRecovery {
     private final ReadRoute route;
     private final CoordinatorProcessFence owner;
 
-    TaskWindowRecovery(ExecutionOwnerClient authority, Channel channel, ReadRoute route, CoordinatorProcessFence owner) {
+    TaskWindowRecovery(ExecutionOwnerClient authority, Channel channel, ReadRoute route,
+            CoordinatorProcessFence owner) {
         this.authority = authority;
         this.channel = channel;
         this.route = route;
@@ -62,8 +63,11 @@ public final class TaskWindowRecovery {
     }
 
     public sealed interface Selection permits Replacement, Absent, Changed, Unavailable {}
+
     public record Absent() implements Selection {}
+
     public record Changed() implements Selection {}
+
     public record Unavailable(TaskWindowUnavailable.Reason reason) implements Selection {}
 
     /** One fresh read. An absent, unavailable, expired or changed slot produces no submission handle. */
@@ -71,11 +75,13 @@ public final class TaskWindowRecovery {
             long credits, Instant deadline) {
         var workflow = MetaCallDeadline.start(deadline, CAP);
         var fence = TaskWindowOwnerFence.newBuilder().setExecutionId(expected.executionId())
-                .setOwnerId(owner.getIdentity().getCoordinatorId()).setOwnerIncarnation(owner.getIdentity().getIncarnation())
+                .setOwnerId(owner.getIdentity().getCoordinatorId())
+                .setOwnerIncarnation(owner.getIdentity().getIncarnation())
                 .setFencingToken(expected.fencingToken());
         var action = TaskWindowReplaceAction.newBuilder().setOwnerFence(fence).setSlotIndex(expected.slotIndex())
                 .setSupersededAttemptNumber(expected.attemptNumber()).setSupersededAttemptId(expected.attemptId())
-                .setNewAttemptNumber(expected.attemptNumber() + 1).setNewAttemptId(nextAttemptId).setCreditCost(credits);
+                .setNewAttemptNumber(expected.attemptNumber() + 1)
+                .setNewAttemptId(nextAttemptId).setCreditCost(credits);
         var draft = TaskWindowMutationRequest.newBuilder().setOperationId(operationId).setOwner(owner).setRoute(route)
                 .setExecutionId(expected.executionId()).setWindowId(expected.windowId())
                 .setWindowAttemptNumber(expected.windowAttemptNumber()).setReplace(action)
@@ -168,7 +174,8 @@ public final class TaskWindowRecovery {
     private Selection select(ExternalWriteReservation expected, TaskWindowMutationRequest original,
             TaskWindowObservation current, MetaCallDeadline workflow) throws IOException {
         authority.requireApplied(current.getApplied());
-        Instant observed = ExecutionOwnerClient.requireObserved(current.getObservedAt(), original.getAbsoluteDeadline());
+        Instant observed = ExecutionOwnerClient.requireObserved(
+                current.getObservedAt(), original.getAbsoluteDeadline());
         var roster = ImmutableRootRefCodec.decodeObject(current.getCanonicalRosterManifestRef().toByteArray(),
                 16L * 1024 * 1024);
         Instant expiry = MetaWireCodec.decodeInstant(current.getExpiresAt());
@@ -181,7 +188,8 @@ public final class TaskWindowRecovery {
     }
 
     private static TaskWindowUnavailable.Reason reason(TaskWindowUnavailable unavailable) {
-        require(unavailable.getReasonValue() > 0 && unavailable.getReason() != TaskWindowUnavailable.Reason.UNRECOGNIZED,
+        require(unavailable.getReasonValue() > 0
+                && unavailable.getReason() != TaskWindowUnavailable.Reason.UNRECOGNIZED,
                 "Unknown task window rejection");
         return unavailable.getReason();
     }
@@ -206,7 +214,7 @@ public final class TaskWindowRecovery {
                 && action.getSlotIndex() < 64 && action.getSupersededAttemptNumber() > 0
                 && action.getSupersededAttemptNumber() < 4
                 && action.getNewAttemptNumber() == action.getSupersededAttemptNumber() + 1
-                && action.getCreditCost() > 0 && action.getCreditCost() <= 1_000_000
+                && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
                 && TaskWindowChecks.validAttemptId(action.getSupersededAttemptId())
                 && TaskWindowChecks.validAttemptId(action.getNewAttemptId())
                 && !action.getNewAttemptId().equals(action.getSupersededAttemptId()), "Invalid replacement identity");

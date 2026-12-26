@@ -16,9 +16,9 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, PreparedGroup, RunningGroup},
-    state_machine::{read::deadline::ReadDeadline, LocalRootRecoveryIdentity},
+    replica::{ReadDeadline, LocalRootRecoveryIdentity},
 };
-use meta_service::peer::{directory::RemoteDirectoryClient, service::PeerService};
+use meta_service::peer::{PeerService, RemoteDirectoryClient};
 use rustls::crypto::CryptoProvider;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
@@ -33,52 +33,52 @@ struct RemoteNoArchiveAuthority {
 fn remote_no_archive() -> io::Error {
     fail("remote-only host has no configured original snapshot archive authority")
 }
-impl meta_raft::state_machine::ProviderIoBudget for RemoteNoArchiveAuthority {
+impl meta_raft::replica::ProviderIoBudget for RemoteNoArchiveAuthority {
     fn provider_io_permits(&self) -> Arc<Semaphore> {
         self.permits.clone()
     }
 }
-impl meta_raft::state_machine::ReceiptAdmissionAuthority for RemoteNoArchiveAuthority {
+impl meta_raft::replica::ReceiptAdmissionAuthority for RemoteNoArchiveAuthority {
     fn open_receipt_admission(
         &self,
         _: &GroupPlacementIdentity,
-        _: meta_raft::state_machine::ReceiptAdmissionSelection,
+        _: meta_raft::replica::ReceiptAdmissionSelection,
         _: ReadDeadline,
-        _: Arc<meta_raft::state_machine::OperationClock>,
+        _: Arc<meta_raft::replica::OperationClock>,
     ) -> io::Result<
         Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader + Send>,
     > {
         Err(remote_no_archive())
     }
 }
-impl meta_raft::state_machine::SnapshotInstallAuthority for RemoteNoArchiveAuthority {
+impl meta_raft::replica::SnapshotInstallAuthority for RemoteNoArchiveAuthority {
     fn open_snapshot_install(
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::peer::VerifiedPeer,
         _: &meta_protocol::snapshot::SnapshotManifest,
         _: ReadDeadline,
-    ) -> io::Result<Box<dyn meta_raft::state_machine::SnapshotArchiveSession>> {
+    ) -> io::Result<Box<dyn meta_raft::replica::SnapshotArchiveSession>> {
         Err(remote_no_archive())
     }
 }
-impl meta_raft::state_machine::RootRecoveryAuthority for RemoteNoArchiveAuthority {
+impl meta_raft::replica::RootRecoveryAuthority for RemoteNoArchiveAuthority {
     fn open_root_recovery(
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::peer::VerifiedPeer,
         _: &meta_protocol::snapshot::SnapshotManifest,
         _: ReadDeadline,
-    ) -> io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>> {
+    ) -> io::Result<Box<dyn meta_raft::replica::RootRecoveryArchiveSession>> {
         Err(remote_no_archive())
     }
     fn open_floor_recovery(
         &self,
         _: &GroupPlacementIdentity,
-        _: &meta_raft::state_machine::LocalRootRecoveryIdentity,
+        _: &meta_raft::replica::LocalRootRecoveryIdentity,
         _: &meta_protocol::group::floor::GroupRecoveryFloor,
         _: ReadDeadline,
-    ) -> io::Result<Box<dyn meta_raft::state_machine::RootRecoveryArchiveSession>> {
+    ) -> io::Result<Box<dyn meta_raft::replica::RootRecoveryArchiveSession>> {
         Err(remote_no_archive())
     }
 }
@@ -86,7 +86,7 @@ fn remote_directory_client(
     remote: &crate::config::ValidatedRemoteAuthority,
     tls: &Tls,
     process: &[u8],
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     crypto: Arc<CryptoProvider>,
     connect: Duration,
     seed_timeout: Duration,
@@ -110,9 +110,9 @@ fn remote_recovery(
     placement: &GroupPlacementIdentity,
     process: &[u8],
     leaf: [u8; 32],
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     crypto: Arc<CryptoProvider>,
-    authority: Arc<dyn meta_raft::state_machine::GroupArchiveAuthority>,
+    authority: Arc<dyn meta_raft::replica::GroupArchiveAuthority>,
     timeout: Duration,
 ) -> GroupRecoveryRuntime {
     GroupRecoveryRuntime {
@@ -157,7 +157,7 @@ impl RemoteRunningHost {
 pub async fn start_remote_host(
     mut validated: ValidatedHost,
     actual_process_incarnation: &[u8],
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     provider: Arc<CryptoProvider>,
 ) -> io::Result<RemoteRunningHost> {
     let end = end_after(validated.startup)?;
@@ -340,7 +340,7 @@ pub struct PendingTargetHost {
     placement: GroupPlacementIdentity,
     leaf: [u8; 32],
     process: Vec<u8>,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
 }
 fn activation_timeout() -> io::Error {
     io::Error::new(
@@ -375,7 +375,7 @@ impl PendingTargetHost {
     pub async fn await_activated(
         &self,
         timeout: Duration,
-    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::VerifiedActivePlacement> {
         let now = self.clock.now()?;
         let deadline = ReadDeadline::start_recovery(now, absolute_after(now, timeout)?, timeout)
             .map_err(|_| activation_timeout())?;
@@ -384,7 +384,7 @@ impl PendingTargetHost {
     pub(crate) async fn await_activated_until(
         &self,
         deadline: ReadDeadline,
-    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::VerifiedActivePlacement> {
         let end = deadline.monotonic_end();
         let placement = timeout_at(end, self.observe_activation(deadline))
             .await
@@ -398,7 +398,7 @@ impl PendingTargetHost {
     async fn observe_activation(
         &self,
         deadline: ReadDeadline,
-    ) -> io::Result<meta_service::peer::directory::VerifiedActivePlacement> {
+    ) -> io::Result<meta_service::peer::VerifiedActivePlacement> {
         loop {
             if !self.running.peer_running() {
                 return Err(fail(
@@ -480,7 +480,7 @@ pub async fn start_pending_target(
     manifest_path: &std::path::Path,
     root_created: PersistedLogId,
     mode: TargetStart,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     provider: Arc<CryptoProvider>,
 ) -> io::Result<PendingTargetHost> {
     let end = end_after(validated.startup)?;
@@ -632,7 +632,7 @@ pub async fn start_pending_target(
             certificate_sha256: tls.leaf,
         };
         let bootstrap_authority: Option<
-            Arc<dyn meta_service::peer::bootstrap::PendingGroupBootstrapAuthority>,
+            Arc<dyn meta_service::peer::PendingGroupBootstrapAuthority>,
         > = Some(authority.clone());
         let (service, _) = PeerService::new(
             vec![group.clone()],

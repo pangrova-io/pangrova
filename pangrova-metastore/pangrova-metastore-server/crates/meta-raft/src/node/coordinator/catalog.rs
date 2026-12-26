@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use meta_protocol::{command::MetaScopeRoute,coordinator::CoordinatorFence,coordinator::cache::{CoordinatorCacheBaseline,CoordinatorInvalidationProgress}};
-use crate::state_machine::{ReadPublication,ReadFailure,TrustedReadClock,CatalogCacheActor,CatalogBaselineCapture,CatalogInvalidationCapture,CatalogConfigPolicyObservation,read::deadline::ReadDeadline,coordinator::catalog};
+use crate::replica::{ReadPublication,ReadFailure,TrustedReadClock,CatalogCacheActor,CatalogBaselineCapture,CatalogInvalidationCapture,CatalogConfigPolicyObservation,read::deadline::ReadDeadline,coordinator::catalog};
 use crate::node::RunningGroup;
 impl RunningGroup{
  pub async fn read_catalog_config_policy(&self,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CatalogConfigPolicyObservation, ReadPublication), ReadFailure>{catalog::read_config_policy(&self.raft,registry,expected,certificate,deadline,clock).await}

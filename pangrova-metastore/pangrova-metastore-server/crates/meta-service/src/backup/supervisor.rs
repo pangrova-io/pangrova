@@ -10,10 +10,10 @@ use meta_protocol::{rpc as wire,command::InstantValue,storage::PersistedLogId,
  receipt::archive::{backup::proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
  backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission},safety::FixedRetentionEvidence,transfer::ArchiveAuthority},
  root::genesis::RootGenesisRetentionProof,scope::recovery::release::ScopeRecoveryReleaseProof,group::floor::advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
-use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryAuthority,
- TrustedReadClock,RootBackupRecoveryStatus,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
+use meta_raft::{node::{RunningGroup,BackupSlotClaim},replica::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryAuthority,
+ TrustedReadClock,RootBackupRecoveryStatus,ReadDeadline,RecoveryMaintenanceWindow}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
-use crate::{peer::network::RootRecoveryPeerClient,codec::{wire_time,time,wire_log,wire_route}};
+use crate::{peer::RootRecoveryPeerClient,codec::{wire_time,time,wire_log,wire_route}};
 use super::{provider::{BackupProviderClient,SealedBackupSource},codec::{reference,admission,wire_admission,wire_ref,wire_slot,wire_owner}};
 const CHUNK:usize=1024*1024;
 struct CancelWitness(Arc<AtomicBool>);

@@ -78,7 +78,7 @@ use meta_protocol::{
         RegisterMode, WorkerAction, WorkerFence, WorkerIdentity, WORKER_REGISTRY_SCOPE,
     },
 };
-use meta_raft::state_machine::{read::deadline::ReadDeadline, TrustedReadClock};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -282,7 +282,7 @@ async fn worker_publication_boundaries(
     coordinator: [u8; 32],
     start: InstantValue,
 ) {
-    use meta_raft::state_machine::{
+    use meta_raft::replica::{
         ReadFailure, WorkerListLimits, WorkerListRequest, WorkerPointAuthorization,
         WorkerPointRequest, ReadPublication, WorkerReadRevision, WorkerWatchRequest,
     };

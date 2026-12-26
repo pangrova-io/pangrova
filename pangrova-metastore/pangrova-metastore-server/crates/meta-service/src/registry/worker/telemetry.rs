@@ -5,9 +5,9 @@ use meta_protocol::{
     rpc as wire, worker::WORKER_REGISTRY_SCOPE,
     worker::telemetry::WorkerSoftTelemetryStamp,
 };
-use meta_raft::state_machine::{
+use meta_raft::replica::{
     ReadFailure, TrustedReadClock, WorkerTelemetryReadAuthorization, check_publication,
-    read::deadline::ReadDeadline,
+    ReadDeadline,
 };
 use std::sync::Mutex;
 use tonic::{Request, Response, Status};
@@ -17,7 +17,7 @@ impl WorkerRegistryService {
         request: Request<wire::ReportWorkerSoftTelemetryRequest>,
     ) -> Result<Response<wire::ReportWorkerSoftTelemetryResponse>, Status> {
         use wire::report_worker_soft_telemetry_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -71,7 +71,7 @@ impl WorkerRegistryService {
         request: Request<wire::ReadWorkerSoftTelemetryRequest>,
     ) -> Result<Response<wire::ReadWorkerSoftTelemetryResponse>, Status> {
         use wire::read_worker_soft_telemetry_response::Result as R;
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "route")?)?;
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
@@ -179,7 +179,7 @@ mod tests {
         command::{InstantValue, MetaScopeRoute},
         storage::PersistedLogId,
     };
-    use meta_raft::state_machine::WorkerReadRevision;
+    use meta_raft::replica::WorkerReadRevision;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn at(epoch_second: i64) -> InstantValue {

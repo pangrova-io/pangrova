@@ -1,7 +1,7 @@
 //! One actual current selected cold original receipt admission owner.
 use std::sync::Arc;
 use meta_protocol::receipt::archive::{index::{WitnessProofSource,WitnessedArchiveReader,WitnessProofBuilder,OriginalReadUse,traversal::{read_admission_evidence,read_historical_admission_evidence}},retention::AdmissionDecision};
-use crate::state_machine::{self,ReadFailure,TrustedReadClock,ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,OperationClock,read::deadline::ReadDeadline,root::backup::BackupAuthorityObservation};
+use crate::replica::{self,ReadFailure,TrustedReadClock,ReceiptAdmissionRequest,ReceiptAdmissionSelection,ReceiptAdmissionResult,ReceiptAdmissionRangeClaim,ReceiptAdmissionPreflight,OperationClock,read::deadline::ReadDeadline,root::backup::BackupAuthorityObservation};
 use crate::node::RunningGroup;
 struct ColdReader(Box<dyn WitnessedArchiveReader+Send>);
 impl WitnessedArchiveReader for ColdReader{
@@ -11,7 +11,7 @@ impl WitnessedArchiveReader for ColdReader{
 impl RunningGroup{
  pub async fn receipt_admission_selection(&self,request:ReceiptAdmissionRequest,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptAdmissionSelection,ReadFailure>{
   if request.route.group_id!=self.placement.group_id||request.route.cluster_incarnation!=self.placement.cluster_incarnation{return Err(ReadFailure::StaleRoute)}
-  state_machine::archive::admission::select_receipt_admission(&self.raft,request,deadline,clock,None).await
+  replica::archive::admission::select_receipt_admission(&self.raft,request,deadline,clock,None).await
  }
  pub(crate) async fn cold_receipt_admission(&self,request:ReceiptAdmissionRequest,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptAdmissionResult,ReadFailure>{
   let initial=clock.now().map_err(|_|ReadFailure::Unavailable)?;
@@ -43,7 +43,7 @@ impl RunningGroup{
   if matches!(decision,AdmissionDecision::NotAdmittedUnavailable){return Err(ReadFailure::Unavailable)}
   Ok(ReceiptAdmissionResult{selected:after,evidence:Some(evidence),decision,clock})
  }
- pub async fn preflight_receipt_admission_range(&self,claim:ReceiptAdmissionRangeClaim,provider:[u8;32],peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptAdmissionPreflight,ReadFailure>{state_machine::archive::admission::preflight_receipt_admission(&self.raft,claim,provider,peer,deadline,clock).await}
+ pub async fn preflight_receipt_admission_range(&self,claim:ReceiptAdmissionRangeClaim,provider:[u8;32],peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptAdmissionPreflight,ReadFailure>{replica::archive::admission::preflight_receipt_admission(&self.raft,claim,provider,peer,deadline,clock).await}
  #[allow(clippy::too_many_arguments)]
- pub async fn verify_receipt_admission_range(&self,claim:ReceiptAdmissionRangeClaim,intent:Arc<dyn WitnessProofSource>,witness:Arc<dyn WitnessProofSource>,provider:[u8;32],peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{state_machine::archive::admission::verify_receipt_admission_range(&self.raft,claim,intent,witness,provider,peer,deadline,clock).await}
+ pub async fn verify_receipt_admission_range(&self,claim:ReceiptAdmissionRangeClaim,intent:Arc<dyn WitnessProofSource>,witness:Arc<dyn WitnessProofSource>,provider:[u8;32],peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{replica::archive::admission::verify_receipt_admission_range(&self.raft,claim,intent,witness,provider,peer,deadline,clock).await}
 }

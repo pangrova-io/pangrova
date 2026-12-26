@@ -47,7 +47,8 @@ final class CoordinatorCatalogInvalidationClient {
         var deadline = MetaCallDeadline.start(absoluteDeadline, CoordinatorCatalogBaselineClient.WORKFLOW_CAP);
         var request = ReadCoordinatorCatalogInvalidationRequest.newBuilder()
                 .setRegistryRoute(MetaWireCodec.encodeRoute(route)).setExpected(member.getFence())
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline)).setMaxResponseBytes(maximumBytes).build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline))
+                .setMaxResponseBytes(maximumBytes).build();
         var response = ClientCalls.blockingUnaryCall(channel, READ, CallOptions.DEFAULT.withDeadlineAfter(
                 Math.min(deadline.remainingNanos(), TimeUnit.SECONDS.toNanos(5)), TimeUnit.NANOSECONDS), request);
         deadline.requireLive();

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use meta_protocol::{command::{MetaScopeRoute,TypedCommand,TypedResponse},group::provision::{RootGroupAccepted,RootGroupAction,RootGroupCommand,RootGroupIntent}};
-use crate::state_machine::{root::group,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline};
+use crate::replica::{root::group,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline};
 use crate::node::RunningGroup;
 impl RunningGroup{
  pub async fn mutate_root_group(&self,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
@@ -21,7 +21,7 @@ impl RunningGroup{
  pub async fn resolve_root_group(&self,route:MetaScopeRoute,intent:RootGroupIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<group::RootGroupStatus,ReadFailure>{
   if matches!(intent.action,RootGroupAction::Activate{..}){return Err(ReadFailure::PermissionDenied)}group::resolve(&self.raft,route,intent,certificate,deadline,clock).await
  }
- pub async fn pending_group_activations(&self,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Vec<crate::state_machine::PendingRootGroupActivation>,ReadFailure>{
+ pub async fn pending_group_activations(&self,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Vec<crate::replica::PendingRootGroupActivation>,ReadFailure>{
   group::pending_activations(&self.raft,deadline,clock).await
  }
  pub async fn read_root_group_status(&self,route:MetaScopeRoute,group:Vec<u8>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<group::RootGroupObservation,ReadFailure>{

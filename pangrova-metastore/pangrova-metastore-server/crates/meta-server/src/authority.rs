@@ -8,7 +8,7 @@ use meta_protocol::{
     state::GroupPlacementIdentity,
     storage::{PersistedMembership, PersistedStoredMembership},
 };
-use meta_service::peer::directory::VerifiedActivePlacement;
+use meta_service::peer::VerifiedActivePlacement;
 use std::{future::Future, io};
 
 /// Only authorities for active groups can authorize a local durable open.

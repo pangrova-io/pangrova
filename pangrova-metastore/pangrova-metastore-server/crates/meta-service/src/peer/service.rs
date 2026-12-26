@@ -16,15 +16,12 @@ use meta_raft::{
     codec::{decode_stored_membership, MetaConfig},
     node::{PeerIngress, PeerTransportLimits, RunningGroup},
     peer::{PeerAuthorizer, VerifiedPeer},
-    state_machine::PeerArchiveAuthority,
+    replica::PeerArchiveAuthority,
 };
 
 use crate::{
     codec::{invalid, required},
-    transport::{
-        listener::{bounded_incoming, payload_charge, ListenerMetrics},
-        tls::certificate,
-    },
+    transport::{bounded_incoming, certificate, payload_charge, ListenerMetrics},
 };
 use openraft::{raft::SnapshotResponse, type_config::alias::SnapshotMetaOf};
 use std::{
@@ -143,8 +140,8 @@ struct GroupPeer<R> {
 pub struct PeerService<R> {
     readiness: Option<readiness::LocalReadiness>,
     bootstrap_authority: Option<Arc<dyn PendingGroupBootstrapAuthority>>,
-    local_recovery: meta_raft::state_machine::LocalRootRecoveryIdentity,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    local_recovery: meta_raft::replica::LocalRootRecoveryIdentity,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     groups: Arc<RwLock<BTreeMap<Vec<u8>, Arc<GroupPeer<R>>>>>,
     wire_max: usize,
     timeout: Duration,
@@ -218,8 +215,8 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         timeout: Duration,
         admission: Arc<Semaphore>,
         max_per_connection: usize,
-        local_recovery: meta_raft::state_machine::LocalRootRecoveryIdentity,
-        clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+        local_recovery: meta_raft::replica::LocalRootRecoveryIdentity,
+        clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
         recovery_timeout: Duration,
         recovery_admission: Arc<Semaphore>,
         role_admission: Arc<Semaphore>,

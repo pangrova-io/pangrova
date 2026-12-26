@@ -4,8 +4,8 @@ use super::SourceAuthorityService;
 use crate::codec::{required, time, wire_time};
 use meta_protocol::command::TypedResponse;
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_raft::state_machine::{ReadFailure, SourceAuthorityStatus};
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::{ReadFailure, SourceAuthorityStatus};
 use tonic::{Response, Status};
 
 pub(super) async fn mutate(
@@ -17,11 +17,11 @@ pub(super) async fn mutate(
     let original = decode(request)?;
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), original.absolute_deadline)?;
-        match service
+        let (outcome, publication, clock) = service
             .root
             .mutate_source_authority(original, certificate, d, service.clock.clone())
-            .await?
-        {
+            .await?;
+        let reply = match outcome {
             TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
             TypedResponse::SourceStageEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
@@ -47,7 +47,11 @@ pub(super) async fn mutate(
             TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(unavailable(4))),
             TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(unavailable(9))),
             _ => Err(ReadFailure::Unavailable),
-        }
+        }?;
+        // A late response may follow a committed append. Never report
+        // a definite denial that would let the caller issue a second write.
+        publication.check(clock.as_ref()).map_err(|_| ReadFailure::Unavailable)?;
+        Ok(reply)
     }
     .await
     .unwrap_or_else(|e| R::Unavailable(failure(e)));
@@ -73,11 +77,11 @@ pub(super) async fn resolve(
     let intent_sha256 = original.intent_sha256.to_vec();
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
-        match service
+        let (outcome, publication, clock) = service
             .root
             .resolve_source_authority(original, certificate, d, service.clock.clone())
-            .await?
-        {
+            .await?;
+        let reply = match outcome {
             SourceAuthorityStatus::Receipt(r) => Ok(R::Receipt(receipt(r)?)),
             SourceAuthorityStatus::KnownMissing { applied, observed } => {
                 Ok(R::Missing(wire::SourceAuthorityMissing {
@@ -88,7 +92,9 @@ pub(super) async fn resolve(
                 }))
             }
             SourceAuthorityStatus::Unavailable => Ok(R::Unavailable(unavailable(9))),
-        }
+        }?;
+        publication.check(clock.as_ref())?;
+        Ok(reply)
     }
     .await
     .unwrap_or_else(|e| R::Unavailable(failure(e)));

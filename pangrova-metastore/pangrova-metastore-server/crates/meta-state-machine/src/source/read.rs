@@ -716,7 +716,7 @@ fn read_effective_acl(
             .or_else(|| file_check.and_then(|c| c.catalog.as_deref()));
         catalogs.extend(checked_acl_catalog(&mut selected, name)?.filter(visible));
     } else {
-        crate::catalog::baseline::scan::scan_current_catalogs(
+        crate::catalog::baseline::scan_current_catalogs(
             view,
             g,
             applied,

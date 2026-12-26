@@ -1,12 +1,24 @@
 //! Private peer protocol, root placement discovery and authenticated Raft transport.
-pub mod authority;
-pub mod bootstrap;
+mod authority;
+mod bootstrap;
 mod codec;
-pub mod directory;
-pub mod network;
-pub mod service;
-#[cfg(test)]
-use directory::{RemoteDirectoryClient, RootDirectorySeed};
+mod directory;
+mod network;
+mod service;
+
+pub use authority::{
+    descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
+};
+pub use bootstrap::{
+    GroupBootstrapClient, GroupBootstrapCollectorClaim, PendingGroupBootstrapAuthority,
+};
+pub use directory::{
+    max_directory_response_bytes, RemoteDirectoryClient, RootDirectorySeed,
+    VerifiedActivePlacement, VerifiedPendingPlacement,
+};
+pub use network::{PeerConnection, PeerNetworkFactory, RootRecoveryPeerClient};
+pub use service::PeerService;
+
 #[cfg(test)]
 #[path = "../../testing/peer_transport.rs"]
 mod transport_fixture;

@@ -5,7 +5,7 @@ use crate::{
     codec::{time, wire_time},
     peer::directory::RemoteDirectoryClient,
 };
-use meta_raft::state_machine::read::deadline::ReadDeadline;
+use meta_raft::replica::ReadDeadline;
 
 pub(super) struct LocalReadiness {
     directory: Arc<RemoteDirectoryClient>,

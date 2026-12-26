@@ -10,9 +10,9 @@ use meta_protocol::{
     root::emergency::{MAX_EMERGENCY_BODY_BYTES, RootEmergencyIntent, RootEmergencyReceipt},
     rpc as wire,
 };
-use meta_raft::state_machine::{
+use meta_raft::replica::{
     TrustedReadClock,
-    read::deadline::{DeadlineFailure, ReadDeadline},
+    DeadlineFailure, ReadDeadline,
 };
 use std::{io, path::Path, time::Duration};
 pub const USAGE: &str = "meta-server <submit-root-emergency|resolve-root-emergency> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <new-admin.pem> <new-admin.key> <canonical-intent.bin> <raw-operator-public-key> <detached-signature> <timeout-ms>";

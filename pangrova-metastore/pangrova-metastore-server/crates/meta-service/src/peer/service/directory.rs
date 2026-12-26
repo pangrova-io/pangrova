@@ -9,7 +9,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         raw: &wire::PeerDirectoryPlacementRequest,
         leaf: [u8; 32],
         pending: Option<(meta_protocol::storage::PersistedLogId, [u8; 32])>,
-    ) -> Result<meta_raft::state_machine::DirectoryPlacementObservation, Status> {
+    ) -> Result<meta_raft::replica::DirectoryPlacementObservation, Status> {
         let root = GroupPlacementIdentity {
             cluster_incarnation: raw.cluster_incarnation.clone(),
             group_id: raw.root_group_id.clone(),
@@ -54,7 +54,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             raw.absolute_deadline.clone(),
             "root directory deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(
+        let deadline = meta_raft::replica::ReadDeadline::start(
             self.clock.now().map_err(peer_error)?,
             absolute,
         )
@@ -88,10 +88,10 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             }
         }
         .map_err(|e| match e {
-            meta_raft::state_machine::ReadFailure::PermissionDenied => {
+            meta_raft::replica::ReadFailure::PermissionDenied => {
                 Status::permission_denied("current exact nonroot enrollment denied")
             }
-            meta_raft::state_machine::ReadFailure::DeadlineExceeded => {
+            meta_raft::replica::ReadFailure::DeadlineExceeded => {
                 Status::deadline_exceeded("root placement deadline")
             }
             _ => Status::unavailable("fresh current root placement unavailable"),
@@ -191,7 +191,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             raw.absolute_deadline.clone(),
             "bootstrap witness absolute deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(
+        let deadline = meta_raft::replica::ReadDeadline::start(
             self.clock.now().map_err(peer_error)?,
             absolute,
         )

@@ -5,7 +5,7 @@ use meta_protocol::{
     rpc as wire,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadFailure;
 use tonic::Status;
 
 // The proposal already committed. Losing authorization while encoding

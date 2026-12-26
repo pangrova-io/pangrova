@@ -10,9 +10,9 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, RunningGroup},
-    state_machine::read::deadline::ReadDeadline,
+    replica::ReadDeadline,
 };
-use meta_service::peer::bootstrap::GroupBootstrapClient;
+use meta_service::peer::GroupBootstrapClient;
 use rustls::{crypto::CryptoProvider, RootCertStore};
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
@@ -23,13 +23,13 @@ pub(super) struct GroupActivationConfig {
     identity: Identity,
     roots: Arc<RootCertStore>,
     crypto: Arc<CryptoProvider>,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     connect: Duration,
     operation: Duration,
     leaf: [u8; 32],
     process: Vec<u8>,
 }
-fn read_failure(error: meta_raft::state_machine::ReadFailure) -> io::Error {
+fn read_failure(error: meta_raft::replica::ReadFailure) -> io::Error {
     io::Error::other(format!("root group authority unavailable: {error:?}"))
 }
 impl RunningHost {

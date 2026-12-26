@@ -6,7 +6,7 @@ use crate::{config::OperatorConfig,authority::current::CurrentRootAuthority,runt
 use meta_protocol::{root::bootstrap::{RootBootstrapManifest,VerifiedRootBootstrap},command::InstantValue,object::ObjectProvider,
  receipt::archive::transfer::ArchiveNamespace,root::directory::{DirectoryBudget,GroupDescriptor,ReplicaNode,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  root::genesis::{RootGenesisBody,RootGenesisCommand},state::{GroupPlacementIdentity,ReceiptBudget},storage::PersistedLogId};
-use meta_raft::state_machine::{TrustedReadClock,RootBackupRecoveryStatus,read::deadline::ReadDeadline};
+use meta_raft::replica::{TrustedReadClock,RootBackupRecoveryStatus,ReadDeadline};
 use sha2::{Digest,Sha256};
 use std::{fs,net::{TcpListener,SocketAddr},path::Path,sync::{Arc,atomic::{AtomicI64,Ordering}},time::Duration};
 use super::{hex, mtls_channel, pem_leaf, private, private_file, shift, Fixture};
@@ -122,7 +122,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // owner and durable marker have been bound to this exact transition,
  // even if the supplied resolver is already bound by a different one.
  for authority in [Arc::new(CurrentRootAuthority::new(clock.clone())), first_authority.clone()] {
-  use meta_service::peer::authority::{CommittedPeerResolver, PeerEndpointResolver};
+  use meta_service::peer::{CommittedPeerResolver, PeerEndpointResolver};
   let local = &descriptor.replica_nodes[0];
   let peer = &descriptor.replica_nodes[1];
   let unbound = crate::authority::current::transition::RootPeerTransition::new(

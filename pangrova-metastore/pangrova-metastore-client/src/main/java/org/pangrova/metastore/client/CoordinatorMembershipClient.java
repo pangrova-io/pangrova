@@ -73,7 +73,8 @@ public final class CoordinatorMembershipClient {
     /** Reopen the current exact self-enrollment on this selected TLS channel. */
     public ReadCoordinatorEnrollmentResponse readEnrollment(Instant deadline) {
         var request = ReadCoordinatorEnrollmentRequest.newBuilder()
-                .setRoute(MetaWireCodec.encodeRoute(route)).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+                .setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         return unary(READ, request, deadline, response -> {
             switch (response.getResultCase()) {
                 case ENROLLMENT -> requireEnrollment(response.getEnrollment(), deadline);
@@ -92,7 +93,8 @@ public final class CoordinatorMembershipClient {
                 && !action.hasRoute() && !action.hasAbsoluteDeadline(),
                 "cannot replace an original Coordinator intent");
         var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route))
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline)).setOriginalCertificateSha256(localTlsLeafSha256)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline))
+                .setOriginalCertificateSha256(localTlsLeafSha256)
                 .setOriginalEnrollmentRevision(enrollment.getEnrollmentRevision()).build();
         var frozen = draft.toBuilder().setIntentSha256(CoordinatorMembershipIntentCodec.intentSha256(draft)).build();
         requireOriginal(frozen);

@@ -11,8 +11,8 @@ use meta_protocol::rpc::{
     read_root_snapshot_slot_response::Result as Reply,
     root_snapshot_slot_observation::Slot as Output,
 };
-use meta_raft::state_machine::{
-    read::deadline::ReadDeadline, ReadFailure, RootSnapshotPendingAttempt as Attempt,
+use meta_raft::replica::{
+    ReadDeadline, ReadFailure, RootSnapshotPendingAttempt as Attempt,
     RootSnapshotSlot, RootSnapshotSlotObservation,
 };
 use tonic::{Request, Response, Status};

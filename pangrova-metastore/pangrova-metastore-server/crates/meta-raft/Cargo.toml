@@ -1,5 +1,6 @@
 [package]
 name = "meta-raft"
+description = "OpenRaft group lifecycle, log durability, replicated application and read barriers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

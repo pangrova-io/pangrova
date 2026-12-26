@@ -5,8 +5,8 @@ use std::{future::Future,io,sync::Arc};
 use meta_protocol::{state::GroupPlacementIdentity,root::directory::{GroupDescriptor,ReplicaNode}};
 use meta_raft::peer::{VerifiedPeer,PeerRole};
 use meta_service::peer::{
-    authority::{descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver},
-    directory::{RemoteDirectoryClient, VerifiedActivePlacement},
+    descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
+    RemoteDirectoryClient, VerifiedActivePlacement,
 };
 use super::LocalPlacementAuthorizer;
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current original remote placement denied")}
@@ -20,7 +20,7 @@ impl RemoteRootAuthority{
  pub async fn current_qualified(&self,local:&GroupPlacementIdentity)->io::Result<VerifiedActivePlacement>{
   self.current_qualified_until(local,self.client.deadline()?).await
  }
- pub(crate) async fn current_qualified_until(&self,local:&GroupPlacementIdentity,deadline:meta_raft::state_machine::read::deadline::ReadDeadline)->io::Result<VerifiedActivePlacement>{
+ pub(crate) async fn current_qualified_until(&self,local:&GroupPlacementIdentity,deadline:meta_raft::replica::ReadDeadline)->io::Result<VerifiedActivePlacement>{
   if !self.local.contains(local){return Err(denied())}
   self.client.current(local,deadline).await
  }
@@ -77,8 +77,8 @@ impl RemotePendingRootAuthority{
   Ok(Self{client,local,operator_pin,membership_limits,root_created,manifest_sha256})
  }
  pub fn placement(&self)->&GroupPlacementIdentity{&self.local}
- pub async fn current_pending(&self,deadline:meta_raft::state_machine::read::deadline::ReadDeadline)
-     ->io::Result<meta_service::peer::directory::VerifiedPendingPlacement>{
+ pub async fn current_pending(&self,deadline:meta_raft::replica::ReadDeadline)
+     ->io::Result<meta_service::peer::VerifiedPendingPlacement>{
   self.client.pending(&self.local,self.root_created,self.manifest_sha256,self.operator_pin,self.membership_limits,deadline).await
  }
  async fn descriptor(&self,placement:&GroupPlacementIdentity)->io::Result<GroupDescriptor>{
@@ -99,8 +99,8 @@ impl CommittedPeerResolver for RemotePendingRootAuthority{
   }
  }
 }
-impl meta_service::peer::bootstrap::PendingGroupBootstrapAuthority for RemotePendingRootAuthority{
- fn authorize<'a>(&'a self,claim:&'a meta_service::peer::bootstrap::GroupBootstrapCollectorClaim,deadline:meta_raft::state_machine::read::deadline::ReadDeadline)
+impl meta_service::peer::PendingGroupBootstrapAuthority for RemotePendingRootAuthority{
+ fn authorize<'a>(&'a self,claim:&'a meta_service::peer::GroupBootstrapCollectorClaim,deadline:meta_raft::replica::ReadDeadline)
    ->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::group::provision::VerifiedPendingGroupBootstrap>>+Send+'a>>{
   Box::pin(async move{
    if claim.target!=self.local||claim.root_created!=self.root_created||claim.manifest_sha256!=self.manifest_sha256{return Err(denied())}
@@ -148,11 +148,11 @@ impl CommittedPeerResolver for RemoteHostAuthority {
         Ok(result)
     }
 }
-impl meta_service::peer::bootstrap::PendingGroupBootstrapAuthority for RemoteHostAuthority {
+impl meta_service::peer::PendingGroupBootstrapAuthority for RemoteHostAuthority {
     fn authorize<'a>(
         &'a self,
-        claim: &'a meta_service::peer::bootstrap::GroupBootstrapCollectorClaim,
-        deadline: meta_raft::state_machine::read::deadline::ReadDeadline,
+        claim: &'a meta_service::peer::GroupBootstrapCollectorClaim,
+        deadline: meta_raft::replica::ReadDeadline,
     ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<meta_protocol::group::provision::VerifiedPendingGroupBootstrap>> + Send + 'a>> {
         Box::pin(async move {
             if self.monitor.target_activated()? { return Err(denied()); }

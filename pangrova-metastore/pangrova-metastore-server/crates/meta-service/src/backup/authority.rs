@@ -5,14 +5,14 @@ use super::codec::{hash, invalid, read_claim, started, wire_admission};
 use super::spool::{WitnessSpoolPool, CAPTURED_CONTROL};
 use crate::{
     codec::{required, wire_log, wire_time},
-    transport::tls::certificate,
+    transport::certificate,
 };
 use meta_protocol::{
     command::InstantValue, receipt::archive::transfer::ProviderIdentity, rpc as wire,
 };
 use meta_raft::{
     node::{BackupAuthorityClaim, BackupAuthorityObservation, BackupRangeSelection, RunningGroup},
-    state_machine::{read::deadline::ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock},
+    replica::{ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
@@ -63,10 +63,10 @@ impl BackupAuthorityService {
     fn operation(
         &self,
         absolute: InstantValue,
-    ) -> Result<(ReadDeadline, Arc<meta_raft::state_machine::OperationClock>), Status> {
+    ) -> Result<(ReadDeadline, Arc<meta_raft::replica::OperationClock>), Status> {
         let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute).map_err(status)?;
         let clock =
-            meta_raft::state_machine::OperationClock::tracking(self.clock.clone(), deadline);
+            meta_raft::replica::OperationClock::tracking(self.clock.clone(), deadline);
         Ok((deadline, clock))
     }
 }

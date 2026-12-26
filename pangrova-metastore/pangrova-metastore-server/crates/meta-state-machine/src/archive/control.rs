@@ -231,7 +231,7 @@ fn stage_checked(view:&ReadView<'_>,generation:u64,previous_id:Option<PersistedL
   Some((role,facts))
  }else{None};
  if let ArchiveAction::RootBackup(action)=&action{
-  return crate::root::backup::apply::stage(view,generation,previous_id,applied,&route,clock,stored_clock,&policy,&transfer,&actor,anchor.as_ref(),admin.as_ref(),&mut admin_preimages,action,
+  return crate::root::backup::stage(view,generation,previous_id,applied,&route,clock,stored_clock,&policy,&transfer,&actor,anchor.as_ref(),admin.as_ref(),&mut admin_preimages,action,
     &[(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)],
     &transfer_key,&clock_key,anchor_raw.as_ref().map(|r|(&anchor_key,r)),batch,snapshot_limits,limits.max_object_bytes);
  }

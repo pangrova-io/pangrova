@@ -1,6 +1,6 @@
 //! Root-to-target bootstrap proof request and signed pending authorization.
 use super::{remaining, required, Client};
-use crate::transport::tls::PinnedPeerVerifier;
+use crate::transport::PinnedPeerVerifier;
 use meta_protocol::{
     rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
 };
@@ -27,7 +27,7 @@ pub trait PendingGroupBootstrapAuthority: Send + Sync {
     fn authorize<'a>(
         &'a self,
         claim: &'a GroupBootstrapCollectorClaim,
-        deadline: meta_raft::state_machine::read::deadline::ReadDeadline,
+        deadline: meta_raft::replica::ReadDeadline,
     ) -> std::pin::Pin<
         Box<
             dyn Future<
@@ -49,7 +49,7 @@ pub struct GroupBootstrapClient {
     roots: Arc<RootCertStore>,
     crypto: Arc<CryptoProvider>,
     connect_timeout: Duration,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
 }
 impl GroupBootstrapClient {
     fn err(msg: &str) -> io::Error {
@@ -60,7 +60,7 @@ impl GroupBootstrapClient {
         roots: Arc<RootCertStore>,
         crypto: Arc<CryptoProvider>,
         connect_timeout: Duration,
-        clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+        clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     ) -> io::Result<Self> {
         if roots.is_empty() || connect_timeout.is_zero() {
             return Err(Self::err("invalid group bootstrap collector TLS admission"));
@@ -80,7 +80,7 @@ impl GroupBootstrapClient {
         root_membership: PersistedLogId,
         pending: &meta_protocol::group::provision::PendingGroupProvision,
         target: &meta_protocol::root::directory::ReplicaNode,
-        deadline: meta_raft::state_machine::read::deadline::ReadDeadline,
+        deadline: meta_raft::replica::ReadDeadline,
     ) -> io::Result<meta_protocol::group::provision::GroupBootstrapAck> {
         use meta_protocol::group::provision::GroupBootstrapAck;
         let manifest = &pending.original.manifest;

@@ -2,7 +2,7 @@
 //! owner. No ordinary user endpoints or generic command bytes.
 use crate::{
     codec::{invalid, required, route, time, wire_time},
-    transport::tls::certificate,
+    transport::certificate,
 };
 use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
@@ -18,8 +18,8 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
-        read::deadline::ReadDeadline, CatalogConfigQualificationOriginal, ReadFailure,
+    replica::{
+        ReadDeadline, CatalogConfigQualificationOriginal, ReadFailure,
         SourceBootstrapStatus, TrustedReadClock,
     },
 };

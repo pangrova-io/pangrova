@@ -5,7 +5,7 @@ use meta_protocol::{
     rpc as wire,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::replica::TrustedReadClock;
 use tonic::transport::Channel;
 
 pub(super) type ExecutionClient =

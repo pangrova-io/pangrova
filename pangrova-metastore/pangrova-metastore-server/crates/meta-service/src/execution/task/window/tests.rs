@@ -23,7 +23,7 @@ use meta_protocol::{
         TaskWindowReceiptOutcome, TaskWindowRejection, TaskWindowState,
     },
 };
-use meta_raft::state_machine::{ReadFailure, TrustedReadClock};
+use meta_raft::replica::{ReadFailure, TrustedReadClock};
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io, sync::Arc};
@@ -334,7 +334,7 @@ fn receipt_publication_uses_the_requested_deadline_without_rewriting_the_origina
     saved.require_replay(&intent).unwrap();
     let publish = |value, deadline, sample, authorized_at, expires_at| {
         receipt(value, || {
-            meta_raft::state_machine::check_publication(
+            meta_raft::replica::check_publication(
                 deadline,
                 &Clock(at(sample)),
                 at(authorized_at),

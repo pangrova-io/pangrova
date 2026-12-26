@@ -6,7 +6,7 @@ use meta_protocol::source::publication::{
     SourceAuthorityReceipt, SourceAuthorityRejection, SourceIntent, SourceOutcome,
 };
 use meta_protocol::source::session::SqlProperty;
-use meta_raft::state_machine::{ReadFailure, SourceAuthorityOriginal};
+use meta_raft::replica::{ReadFailure, SourceAuthorityOriginal};
 use tonic::Status;
 
 pub(super) fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {

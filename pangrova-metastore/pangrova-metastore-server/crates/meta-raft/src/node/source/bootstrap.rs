@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use meta_protocol::{command::{MetaScopeRoute,TypedCommand,TypedResponse},receipt::archive::retention::ArchiveAdmissionEvidence,source::bootstrap::command::{SourceBootstrapCommand,SourceBootstrapIntent},source::publication::{SourceIntent,SourceIntentPreimage}};
-use crate::state_machine::{source::bootstrap,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline};
+use crate::replica::{source::bootstrap,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline};
 use crate::node::RunningGroup;
-use crate::state_machine::source::bootstrap::CatalogConfigQualificationOriginal;
+use crate::replica::source::bootstrap::CatalogConfigQualificationOriginal;
 impl RunningGroup{
  async fn cold_source_qualification(&self,original:&CatalogConfigQualificationOriginal,resolve:bool,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(ReadDeadline,Arc<dyn TrustedReadClock>,Option<ArchiveAdmissionEvidence>),ReadFailure>{
   let preimage=SourceIntentPreimage{scope_id:original.route.scope_id.clone(),operation_id:original.operation_id.clone(),absolute_deadline:original.absolute_deadline,intent:SourceIntent::QualifyCatalogConfig(original.qualification.clone())};

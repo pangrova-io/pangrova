@@ -2,7 +2,7 @@
 //! own budget.
 use super::lease::WorkerRetiredIdentity;
 use super::member::{MemberEncoding, WorkerMember};
-use super::registry::{actual_record_bytes, lease_key, registration_key, retired_identity_key};
+use super::keys::{actual_record_bytes, lease_key, registration_key, retired_identity_key};
 use super::{FEATURE_WORKER_REGISTRY, MAX_WORKER_STATIC_PAYLOAD};
 use crate::codec::{CodecError, Cursor};
 use crate::storage::{decode, encode, Kind};

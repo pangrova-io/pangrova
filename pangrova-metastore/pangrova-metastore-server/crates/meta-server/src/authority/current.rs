@@ -4,11 +4,11 @@
 //! nonroot placement always obtains a fresh root quorum ReadIndex.
 pub(crate) mod transition;
 use super::LocalPlacementAuthorizer;
-use meta_service::peer::directory::VerifiedActivePlacement;
 use meta_protocol::{command::InstantValue,root::directory::{GroupDescriptor,ReplicaNode},state::GroupPlacementIdentity,group::provision::GroupProvisionWitness};
-use meta_raft::{node::RunningGroup,peer::{VerifiedPeer,PeerRole},state_machine::{TrustedReadClock,read::deadline::ReadDeadline}};
-use meta_service::peer::authority::{
+use meta_raft::{node::RunningGroup,peer::{VerifiedPeer,PeerRole},replica::{TrustedReadClock,ReadDeadline}};
+use meta_service::peer::{
     descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
+    VerifiedActivePlacement,
 };
 use std::{future::Future,io,sync::{Arc,OnceLock,Weak}};
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current root directory authority denied")}

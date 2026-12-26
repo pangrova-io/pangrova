@@ -2,7 +2,7 @@
 //! selected committed scope floor is still checked by actual typed reads and
 //! deterministic apply; this is not a new authority or persisted clock.
 use meta_protocol::command::InstantValue;
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::replica::TrustedReadClock;
 use std::{
     io,
     sync::Mutex,

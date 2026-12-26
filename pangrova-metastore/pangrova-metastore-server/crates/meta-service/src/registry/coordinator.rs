@@ -7,17 +7,18 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
-        CoordinatorOperationStatus, ReadFailure, TrustedReadClock, read::deadline::ReadDeadline,
+    replica::{
+        CoordinatorOperationStatus, ReadFailure, TrustedReadClock, ReadDeadline,
     },
 };
+use wire::coordinator_membership_service_server::CoordinatorMembershipServiceServer;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 mod baseline;
 use crate::{
     codec::{invalid, require_sha256_bytes, required, route, time, wire_route, wire_time},
-    transport::cursor::ReadCursorSeal,
+    transport::{ReadCursorSeal, LARGE_WIRE_BYTES, ORDINARY_WIRE_BYTES},
 };
 use baseline::CatalogBaselineService;
 fn identity(v: wire::CoordinatorProcessIdentity) -> CoordinatorIdentity {
@@ -171,6 +172,12 @@ pub struct CoordinatorMembershipService {
     catalog: CatalogBaselineService,
 }
 impl CoordinatorMembershipService {
+    pub fn into_server(self) -> CoordinatorMembershipServiceServer<Self> {
+        CoordinatorMembershipServiceServer::new(self)
+            .max_decoding_message_size(ORDINARY_WIRE_BYTES)
+            .max_encoding_message_size(LARGE_WIRE_BYTES)
+    }
+
     pub fn new(
         root: Arc<RunningGroup>,
         clock: Arc<dyn TrustedReadClock>,
@@ -222,7 +229,7 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         request: Request<wire::ReadCoordinatorCatalogConfigPolicyRequest>,
     ) -> Result<Response<wire::ReadCoordinatorCatalogConfigPolicyResponse>, Status> {
         use wire::read_coordinator_catalog_config_policy_response::Result as R;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let registry = route(required(w.registry_route, "coordinator registry route")?)?;
         let expected = fence(required(w.expected, "current coordinator fence")?)?;
@@ -273,7 +280,7 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         request: Request<wire::ReadCoordinatorEnrollmentRequest>,
     ) -> Result<Response<wire::ReadCoordinatorEnrollmentResponse>, Status> {
         use wire::read_coordinator_enrollment_response::Result as R;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let route = route(required(w.route, "coordinator route")?)?;
         let absolute = time(required(w.absolute_deadline, "coordinator deadline")?)?;
@@ -307,7 +314,7 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         request: Request<wire::CoordinatorMembershipMutationRequest>,
     ) -> Result<Response<wire::CoordinatorMembershipMutationResponse>, Status> {
         use wire::coordinator_membership_mutation_response::Result as R;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let (route, intent, digest, completed_seal) = mutation(request.into_inner())?;
         let result = async {
             let _permit = self
@@ -363,7 +370,7 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         request: Request<wire::ResolveCoordinatorMembershipRequest>,
     ) -> Result<Response<wire::ResolveCoordinatorMembershipResponse>, Status> {
         use wire::resolve_coordinator_membership_response::Result as R;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let absolute = time(required(w.status_deadline, "status deadline")?)?;
         let (route, intent, digest, _original_seal) =

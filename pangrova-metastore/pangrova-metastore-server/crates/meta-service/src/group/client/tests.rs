@@ -9,7 +9,7 @@ use meta_protocol::{
     root::directory::ROOT_DIRECTORY_SCOPE,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::read::deadline::DeadlineFailure;
+use meta_raft::replica::DeadlineFailure;
 use std::{io::ErrorKind, time::Duration};
 
 fn time(epoch_second: i64) -> InstantValue {

@@ -60,7 +60,7 @@ pub(in crate::backup) fn receipt_admission_claim(
     intent_body_sha256: [u8; 32],
     witness_length: u64,
     witness_sha256: [u8; 32],
-) -> Result<meta_raft::state_machine::ReceiptAdmissionRangeClaim, Status> {
+) -> Result<meta_raft::replica::ReceiptAdmissionRangeClaim, Status> {
     use wire::meta_backup_read_claim::CapturedArchiveMember as M;
 
     let Some(M::ReceiptAdmissionWitness(w)) = &v.captured_archive_member else {
@@ -77,7 +77,7 @@ pub(in crate::backup) fn receipt_admission_claim(
         return Err(invalid());
     }
     let kind = purpose.kind();
-    Ok(meta_raft::state_machine::ReceiptAdmissionRangeClaim {
+    Ok(meta_raft::replica::ReceiptAdmissionRangeClaim {
         root_route: route(required(v.route.clone(), "root route")?)?,
         scope_route: route(required(
             w.scope_route.clone(),

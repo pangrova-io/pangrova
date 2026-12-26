@@ -1,6 +1,6 @@
 use super::*;
 use meta_protocol::storage::MembershipLimits;
-use meta_raft::state_machine::{GroupArchiveAuthority, PeerArchiveAuthority};
+use meta_raft::replica::{GroupArchiveAuthority, PeerArchiveAuthority};
 use tokio::time::{timeout, Duration};
 
 struct NoClock;

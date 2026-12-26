@@ -1,5 +1,5 @@
 use crate::node::{execution::owner::ExecutionResult, RunningGroup};
-use crate::state_machine::{
+use crate::replica::{
     query::journal::{
         self, JournalAcceptanceRead, JournalClaimIdentity, JournalReadCut, QueryJournalOriginal,
         QueryJournalPrepared, SelectedJournalClaim,
@@ -8,7 +8,7 @@ use crate::state_machine::{
     source::authority::CurrentSourceActorObservation,
     ReadFailure, TrustedReadClock,
 };
-use crate::state_machine::{ReadPublication, ReceiptAdmissionRequest};
+use crate::replica::{ReadPublication, ReceiptAdmissionRequest};
 use meta_protocol::{
     command::{MetaScopeRoute, TypedCommand, TypedResponse},
     journal::command::QueryJournalReceipt,

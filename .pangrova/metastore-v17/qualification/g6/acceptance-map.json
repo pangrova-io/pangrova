@@ -8,7 +8,7 @@
       "minimum_acceptance": "真实不同进程、重启、无多数派拒绝、learner追平/正式成员切换",
       "phase": "R0/R3",
       "native_partial_tests": [
-        "state_machine::read::tests::actual_three_replica_readindex_same_state_and_partition",
+        "replica::read::tests::actual_three_replica_readindex_same_state_and_partition",
         "qualification::cluster::actual_signed_three_root_voters_ready_restart_before_release"
       ]
     },
@@ -21,9 +21,9 @@
       "native_partial_tests": [
         "group::tests::sync_atomic_cas_snapshot_and_failed_prefix",
         "group::tests::corrupt_or_missing_initial_wal_rejects_reopen_after_process_crash",
-        "store_adapter::tests::suite::concrete::actual_unmodified_official_openraft_storage_suite",
-        "store_adapter::tests::suite::fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
-        "store_adapter::tests::suite::generic_contract::actual_direct_generic_openraft_storage_contract_27"
+        "log_store::tests::suite::concrete::actual_unmodified_official_openraft_storage_suite",
+        "log_store::tests::suite::fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
+        "log_store::tests::suite::generic_contract::actual_direct_generic_openraft_storage_contract_27"
       ]
     },
     {
@@ -33,8 +33,8 @@
       "minimum_acceptance": "compare+mutate多键原子，冲突/超时/重复请求，PG原语义oracle",
       "phase": "R1/R3/R4",
       "native_partial_tests": [
-        "state_machine::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal",
-        "state_machine::snapshot::tests::unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend"
+        "replica::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal",
+        "replica::snapshot::tests::unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend"
       ]
     },
     {
@@ -44,8 +44,8 @@
       "minimum_acceptance": "原合法/反例权限、rev/fence/授权窗口，独立管理面、TLS；不迁移业务历史",
       "phase": "R1/R4",
       "native_partial_tests": [
-        "state_machine::archive::scope_tests::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority",
-        "state_machine::worker::tests::watch::actual_root_revocation_fences_worker_transport_without_retiring_lease"
+        "replica::archive::tests::scope::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority",
+        "replica::worker::tests::watch::actual_root_revocation_fences_worker_transport_without_retiring_lease"
       ]
     },
     {
@@ -65,7 +65,7 @@
       "minimum_acceptance": "2+Coord可见相同Worker，正常注册重启/脱离/重复/角色限制",
       "phase": "R4/R5",
       "native_partial_tests": [
-        "state_machine::worker::tests::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen"
+        "replica::worker::tests::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen"
       ]
     },
     {
@@ -75,7 +75,7 @@
       "minimum_acceptance": "true持久续租、指标不增log历史，批量/慢watch/峰值演练，过期≠drain",
       "phase": "R4/R5/R11",
       "native_partial_tests": [
-        "state_machine::worker::tests::actual_worker_shared_receipt_full_preserves_current_lease_across_reopen"
+        "replica::worker::tests::actual_worker_shared_receipt_full_preserves_current_lease_across_reopen"
       ]
     },
     {
@@ -85,8 +85,8 @@
       "minimum_acceptance": "同revision分页、断续和压缩后重建，无漏拓扑/原授权仍以权威查验",
       "phase": "R4",
       "native_partial_tests": [
-        "state_machine::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync",
-        "state_machine::worker::tests::watch::actual_watch_replay_and_receipt_full_only_advance_applied_progress"
+        "replica::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync",
+        "replica::worker::tests::watch::actual_watch_replay_and_receipt_full_only_advance_applied_progress"
       ]
     },
     {
@@ -104,7 +104,7 @@
       "minimum_acceptance": "原执行scope有且只有一个有效fence；原可恢复阶段接续，不可恢复明确失败",
       "phase": "R5",
       "native_partial_tests": [
-        "state_machine::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal"
+        "replica::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal"
       ]
     },
     {
@@ -162,8 +162,8 @@
       "minimum_acceptance": "PREPARE/原commit/回执/再查，真实ACK失踪不盲重试，不伪造跨store ACID",
       "phase": "R6/R7",
       "native_partial_tests": [
-        "state_machine::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack",
-        "state_machine::root::recovery::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage"
+        "replica::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack",
+        "replica::root::recovery::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage"
       ]
     },
     {
@@ -173,7 +173,7 @@
       "minimum_acceptance": "只更新稳定当前root，跨源准确version+hash+权限；历史读取验证，固定资产多发布不膨胀",
       "phase": "R7",
       "native_partial_tests": [
-        "state_machine::root::recovery::tests::actual_root_backup_three_physical_voters_and_exact_log_prefix"
+        "replica::root::recovery::tests::actual_root_backup_three_physical_voters_and_exact_log_prefix"
       ]
     },
     {
@@ -207,8 +207,8 @@
       "minimum_acceptance": "当前hold/unknown不删除，真实取消退出；过期/历史快照不同语义，alias fail-closed",
       "phase": "R7",
       "native_partial_tests": [
-        "state_machine::root::recovery::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge",
-        "store_adapter::retention::qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen"
+        "replica::root::recovery::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge",
+        "log_store::retention::qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen"
       ]
     },
     {
@@ -218,8 +218,8 @@
       "minimum_acceptance": "idem回放与政策保留明确，真实归档失败会背压，长期历史不再膨胀",
       "phase": "R2/R7",
       "native_partial_tests": [
-        "state_machine::archive::tests::actual_archive_control_root_cas_and_hot_miss_fail_closed",
-        "state_machine::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack"
+        "replica::archive::tests::actual_archive_control_root_cas_and_hot_miss_fail_closed",
+        "replica::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack"
       ]
     },
     {
@@ -275,7 +275,7 @@
       "minimum_acceptance": "log/metrics不强制入Meta；查询/owner/route/raft/retention关键指标完整，配额与告警",
       "phase": "R8/R11",
       "native_partial_tests": [
-        "state_machine::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync"
+        "replica::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync"
       ]
     },
     {
@@ -293,8 +293,8 @@
       "minimum_acceptance": "备份恢复完整、rollback策略有边界、新epoch、角色证书、实际恢复RPO/RTO；旧reader受控",
       "phase": "R10/R11",
       "native_partial_tests": [
-        "state_machine::root::recovery::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon",
-        "store_adapter::tests::suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection"
+        "replica::root::recovery::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon",
+        "log_store::tests::suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection"
       ]
     },
     {
@@ -304,7 +304,7 @@
       "minimum_acceptance": "固定资产扩至亿样本/十万版本、多个Worker压力、multi-AZ/故障与真实存储组合；不减覆盖",
       "phase": "R11",
       "native_partial_tests": [
-        "store_adapter::retention::tests::exact_hard_cap_and_reserved_half",
+        "log_store::retention::tests::exact_hard_cap_and_reserved_half",
         "transport::listener::tests::actual_socket_capacity_before_tls_decode"
       ]
     }

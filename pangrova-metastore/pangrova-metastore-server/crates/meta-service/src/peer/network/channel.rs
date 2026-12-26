@@ -2,7 +2,7 @@
 //! Only the channel owns the presented server chain. A rejected generation
 //! cannot be revived by another handshake or a later successful route lookup.
 use super::{unavailable, wire, ClientIdentity, CryptoProvider, PeerEndpoint, RootCertStore};
-use crate::transport::tls::{PeerGeneration, PinnedPeerVerifier};
+use crate::transport::{PeerGeneration, PinnedPeerVerifier};
 use rustls::pki_types::UnixTime;
 use std::{
     io,

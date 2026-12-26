@@ -71,7 +71,8 @@ public final class RootRecoveryAuthorityClient {
     private static final int MAX_ID_BYTES = 128;
     private static final long MAX_ANCHOR_LEASE_MILLIS = 300_000L;
     private static final MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> MUTATE =
-            MetaWireCodec.orderedRequest(MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
+            MetaWireCodec.orderedRequest(MetaWireCodec.strict(
+                    RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
                     RootRecoveryMutationResponse.parser(), MAX_FRAME));
     private static final MethodDescriptor<ResolveRootRecoveryOperationRequest, ResolveRootRecoveryOperationResponse>
             RESOLVE = MetaWireCodec.orderedRequest(MetaWireCodec.strict(
@@ -187,7 +188,8 @@ public final class RootRecoveryAuthorityClient {
         public byte[] intentSha256() { return intentSha256.clone(); }
     }
 
-    public record Unavailable(RootRecoveryUnavailableReason reason) implements MutationResult, ReadResult, Resolution, SlotResult {}
+    public record Unavailable(RootRecoveryUnavailableReason reason)
+            implements MutationResult, ReadResult, Resolution, SlotResult {}
 
     public record Administrator(byte[] certificateSha256, long enrollmentRevision, String logicalId,
             String processIncarnation, long appliedIndex, Instant observedAt) implements ReadResult {
@@ -380,7 +382,8 @@ public final class RootRecoveryAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         Instant expiry = requireFuture(expiresAt, chosen, "grant expiry");
         var change = grantChange(targetRoute, expectedRoleSha256, expectedGrantSha256, anchor, target,
-                RootSnapshotGrantIssue.newBuilder().setMaximumTarget(maximumTarget).setExpiresAt(MetaWireCodec.encodeInstant(expiry)).build());
+                RootSnapshotGrantIssue.newBuilder().setMaximumTarget(maximumTarget)
+                        .setExpiresAt(MetaWireCodec.encodeInstant(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
         return mutate(request, workflow);
     }
@@ -808,7 +811,8 @@ public final class RootRecoveryAuthorityClient {
                 || !provisioned.getGroupId().equals(request.getRoute().getGroupId())
                 || !provisioned.getScopeId().equals(expectedScope)
                 || !provisioned.hasOwnerEpoch() || provisioned.getOwnerEpoch() != 1
-                || !provisioned.hasDirectoryRevision() || provisioned.getDirectoryRevision() != receipt.getAppliedRevision()
+                || !provisioned.hasDirectoryRevision()
+                || provisioned.getDirectoryRevision() != receipt.getAppliedRevision()
                 || !provisioned.hasAuthorityEpoch() || provisioned.getAuthorityEpoch() != 1) {
             throw invalid("Changed provisioned root scope route");
         }

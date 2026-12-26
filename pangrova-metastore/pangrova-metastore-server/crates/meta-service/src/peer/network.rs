@@ -11,7 +11,7 @@ use super::{
     codec::{encode_id, encode_vote, id, optional_id, reverse_route, vote, wire_route},
     remaining, required, unavailable,
 };
-use crate::transport::tls::ClientIdentity;
+use crate::transport::ClientIdentity;
 use channel::{Client, Transport};
 use meta_protocol::{
     receipt::archive::{backup::proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
@@ -22,12 +22,12 @@ use meta_protocol::{
 use meta_protocol::{
     rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
 };
-use meta_raft::state_machine::read::deadline::ReadDeadline;
+use meta_raft::replica::ReadDeadline;
 use meta_raft::{
     codec::{encode_entry, stored_from_library, MetaConfig},
     node::PeerTransportLimits,
     peer::{PeerFrameGuard, PeerRole},
-    state_machine::SnapshotData,
+    replica::SnapshotData,
 };
 use openraft::{
     entry::RaftEntry,

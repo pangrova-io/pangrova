@@ -1,5 +1,5 @@
 use crate::config::input::{TLS_FILE_MAX, hex, invalid, read_local};
-use meta_service::transport::tls::PinnedPeerVerifier;
+use meta_service::transport::PinnedPeerVerifier;
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},

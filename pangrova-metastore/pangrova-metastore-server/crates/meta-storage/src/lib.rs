@@ -1,9 +1,10 @@
-//! Candidate local durable group storage primitives (no network or domain authority).
+//! Durable group storage, bounded reads and physical snapshot artifacts.
 //! The typed Meta model supplies canonical identity and commands. This crate
 //! never creates a group on ordinary open or interprets an opaque identity.
 mod batch;
 mod group;
 mod identity;
+mod snapshot;
 
 pub use batch::{AtomicBatch, BatchError, BatchLimits, Family};
 pub use group::{
@@ -12,7 +13,4 @@ pub use group::{
 };
 pub use identity::{GroupDirectory, IdentityError, StorageIdentity};
 
-mod snapshot {
-    pub(super) mod artifact;
-}
-pub use snapshot::artifact::{ArtifactStore, SnapshotData, SnapshotTransferSource, StagingFile};
+pub use snapshot::{ArtifactStore, SnapshotData, SnapshotTransferSource, StagingFile};

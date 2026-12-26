@@ -1,14 +1,14 @@
 //! Actual reverse provider read and exclusive one-use admission entry points.
 //! Only this typed node wrapper can construct the durable root backup command.
 use crate::node::RunningGroup;
-pub use crate::state_machine::archive::provider::retirement::ReceiptRetirementWork;
+pub use crate::replica::archive::provider::retirement::ReceiptRetirementWork;
 use meta_protocol::{object::ImmutableObjectRef,receipt::archive::safety::FixedRetentionEvidence};
 use std::sync::Arc;
 use meta_protocol::{command::TypedCommand,receipt::archive::{control::ArchiveControlOutcome,transfer::ProviderAdmission}};
-use crate::state_machine::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,root::backup::{BackupAuthorityClaim,BackupAuthorityObservation,BackupStartedClaim,read_current_backup_authority}};
+use crate::replica::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,root::backup::{BackupAuthorityClaim,BackupAuthorityObservation,BackupStartedClaim,read_current_backup_authority}};
 #[derive(Clone,Debug)]
 pub struct BackupPutAdmission{
- pub publication:crate::state_machine::ReadPublication,
+ pub publication:crate::replica::ReadPublication,
  pub admission:ProviderAdmission,pub expires_at:meta_protocol::command::InstantValue,
  pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
@@ -17,7 +17,7 @@ impl RunningGroup{
  /// user operation or Raft command can be supplied by the supervisor.
  pub async fn receipt_retirement_work(&self,credential:[u8;32],provider:[u8;32],deadline:ReadDeadline,
      clock:Arc<dyn TrustedReadClock>)->Result<Option<ReceiptRetirementWork>,ReadFailure>{
-  crate::state_machine::archive::provider::retirement::select(&self.raft,credential,provider,deadline,clock).await
+  crate::replica::archive::provider::retirement::select(&self.raft,credential,provider,deadline,clock).await
  }
  /// Bytes are released only on the first committed START for this step.
  pub async fn advance_receipt_retirement(&self,work:&mut ReceiptRetirementWork,
@@ -46,16 +46,16 @@ impl RunningGroup{
   }
  }
  pub async fn read_receipt_index_witness_preflight(&self,claim:crate::node::ReceiptIndexPathClaim,provider:[u8;32],caller:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::node::CapturedWitnessPreflight,ReadFailure>{
-  crate::state_machine::archive::provider::receipt_index_witness_preflight(&self.raft,claim,provider,caller,self.limits.snapshot,deadline,clock).await
+  crate::replica::archive::provider::receipt_index_witness_preflight(&self.raft,claim,provider,caller,self.limits.snapshot,deadline,clock).await
  }
  pub async fn read_receipt_index_witness(&self,claim:crate::node::ReceiptIndexPathClaim,proof:Arc<dyn meta_protocol::receipt::archive::index::WitnessProofSource>,provider:[u8;32],caller:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
-  crate::state_machine::archive::provider::receipt_index_witness(&self.raft,claim,proof,provider,caller,self.limits.snapshot,deadline,clock).await
+  crate::replica::archive::provider::receipt_index_witness(&self.raft,claim,proof,provider,caller,self.limits.snapshot,deadline,clock).await
  }
 
  /// Header admission only, never a provider range authorization. The full
  /// sealed witness must later enter the original actual selected read.
  pub async fn read_captured_witness_preflight(&self,claim:crate::node::BackupRangeClaim,provider_certificate:[u8;32],original_peer_certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::node::CapturedWitnessPreflight,ReadFailure>{
-  crate::state_machine::root::backup::read_captured_witness_preflight(&self.raft,self.placement.clone(),claim,provider_certificate,original_peer_certificate,self.limits.snapshot,deadline,clock).await
+  crate::replica::root::backup::read_captured_witness_preflight(&self.raft,self.placement.clone(),claim,provider_certificate,original_peer_certificate,self.limits.snapshot,deadline,clock).await
  }
  pub async fn read_backup_authority(&self,claim:BackupAuthorityClaim,provider_certificate:[u8;32],original_peer_certificate:[u8;32],
   deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
@@ -80,7 +80,7 @@ impl RunningGroup{
   let completed=clock.now().map_err(|_|ReadFailure::Unavailable)?;
   completed.validate_micros().map_err(|_|ReadFailure::Unavailable)?;
   narrowed.check(completed,None).map_err(|_|ReadFailure::Unavailable)?;
-  let publication=crate::state_machine::ReadPublication::new(narrowed,completed,preview.expires_at);
+  let publication=crate::replica::ReadPublication::new(narrowed,completed,preview.expires_at);
   Ok(BackupPutAdmission{publication,admission:ProviderAdmission{start_log:started.started_at,admitted_log:id,provider:preview.provider,claim_id},
     expires_at:preview.expires_at,provider_logical_id:preview.provider_logical_id,
     provider_process_incarnation:preview.provider_process_incarnation})

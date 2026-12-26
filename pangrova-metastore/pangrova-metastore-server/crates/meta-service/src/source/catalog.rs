@@ -4,8 +4,8 @@ use super::transport::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::ReadFailure;
 use tonic::{Response, Status};
 
 pub(super) async fn read_config_transfer(

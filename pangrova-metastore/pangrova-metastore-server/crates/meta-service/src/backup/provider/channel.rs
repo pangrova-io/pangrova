@@ -2,8 +2,8 @@
 //! A checkout is exclusive. Failure, cancellation or uncertain submission
 //! drops that socket and its TLS state without affecting a later generation.
 use super::{check, invalid, Client, ProviderIdentity, TrustedReadClock, WIRE};
-use crate::transport::tls::{ClientIdentity, PinnedPeerVerifier};
-use meta_raft::state_machine::read::deadline::ReadDeadline;
+use crate::transport::{ClientIdentity, PinnedPeerVerifier};
+use meta_raft::replica::ReadDeadline;
 use rustls::{crypto::CryptoProvider, pki_types::UnixTime, RootCertStore};
 use std::{
     io,

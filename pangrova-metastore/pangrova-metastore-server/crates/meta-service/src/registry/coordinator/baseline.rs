@@ -3,7 +3,7 @@
 use super::{super::watch, fence};
 use crate::{
     codec::{invalid, required, route, time, wire_route},
-    transport::cursor::ReadCursorSeal,
+    transport::{ReadCursorSeal, LARGE_WIRE_BYTES as WIRE_MAX},
 };
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
@@ -14,10 +14,10 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
+    replica::{
         CatalogBaselineCapture, CatalogCacheActor, ReadFailure, TrustedReadClock,
         WorkerReadRevision,
-        read::deadline::{DeadlineFailure, ReadDeadline},
+        DeadlineFailure, ReadDeadline,
     },
 };
 use prost::Message;
@@ -30,7 +30,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
 const BASELINE_DOMAIN: &[u8] = b"PANGROVA-META-CATALOG-BASELINE-SEAL-V1\0";
 const PROGRESS_DOMAIN: &[u8] = b"PANGROVA-META-CATALOG-PROGRESS-SEAL-V1\0";
-const WIRE_MAX: usize = 8 * 1024 * 1024;
 struct Saved {
     capture: CatalogBaselineCapture,
     offset: usize,
@@ -324,7 +323,7 @@ impl CatalogBaselineService {
             read_coordinator_catalog_baseline_request::Start as S,
             read_coordinator_catalog_baseline_response::Result as R,
         };
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let registry = route(required(w.registry_route, "registry route")?)?;
         let expected = fence(required(w.expected, "current coordinator fence")?)?;
@@ -536,7 +535,7 @@ impl CatalogBaselineService {
         request: Request<wire::ReadCoordinatorCatalogInvalidationRequest>,
     ) -> Result<Response<wire::ReadCoordinatorCatalogInvalidationResponse>, Status> {
         use wire::read_coordinator_catalog_invalidation_response::Result as R;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let registry = route(required(w.registry_route, "registry route")?)?;
         let expected = fence(required(w.expected, "coordinator fence")?)?;

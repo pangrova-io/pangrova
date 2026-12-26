@@ -3,7 +3,7 @@
 use super::{MAX_RESPONSE_BYTES, hash};
 use crate::{
     codec::{invalid, required, route, time, wire_log, wire_time},
-    transport::tls::certificate,
+    transport::certificate,
 };
 use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
@@ -16,7 +16,7 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{ReadFailure, RootGroupStatus, TrustedReadClock, read::deadline::ReadDeadline},
+    replica::{ReadFailure, RootGroupStatus, TrustedReadClock, ReadDeadline},
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;

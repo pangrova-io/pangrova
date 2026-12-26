@@ -3,10 +3,10 @@
 //! live PID, open port, or TLS handshake alone as readiness.
 use std::{io, path::Path, sync::Arc, time::Duration};
 use meta_protocol::{command::InstantValue, root::directory::ROOT_DIRECTORY_SCOPE, rpc as wire, state::plus_millis, storage::PersistedLogId};
-use meta_service::peer::directory::RemoteDirectoryClient;
+use meta_service::peer::RemoteDirectoryClient;
 use tokio::sync::Semaphore;
-use meta_raft::state_machine::TrustedReadClock;
-use meta_service::transport::tls::PinnedPeerVerifier;
+use meta_raft::replica::TrustedReadClock;
+use meta_service::transport::PinnedPeerVerifier;
 use rustls::{RootCertStore, pki_types::{CertificateDer, pem::PemObject}};
 use tonic::transport::{ClientTlsConfig, Endpoint, Identity};
 use crate::{config::input::{TLS_FILE_MAX, hex, invalid, read_local}, clock::SystemReadClock};
@@ -284,7 +284,7 @@ pub(crate) async fn run_remote_with_clock(
     let now = clock.now()?;
     let absolute = plus_millis(now, cap.as_millis().min(5000) as i64)
         .map_err(|_| invalid("invalid remote readiness deadline"))?;
-    let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(now, absolute)
+    let deadline = meta_raft::replica::ReadDeadline::start(now, absolute)
         .map_err(|error| ioerr(format!("remote readiness deadline rejected: {error:?}")))?;
     let verified = tokio::time::timeout_at(deadline.monotonic_end(), client.current(&placement, deadline))
         .await

@@ -1,5 +1,6 @@
 [package]
 name = "meta-service"
+description = "Authenticated metadata RPCs, wire admission, client channels and status mapping"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

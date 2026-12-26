@@ -9,7 +9,7 @@ use meta_protocol::{
     state::GroupPlacementIdentity,
     storage::{MembershipLimits, PersistedLogId},
 };
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::replica::TrustedReadClock;
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,

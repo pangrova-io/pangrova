@@ -15,9 +15,9 @@ mod transport;
 pub use bootstrap::SourceBootstrapService;
 pub use transport::{SourceAuthorityTransport, MAX_CATALOG_ACL_RESPONSE_BYTES};
 
-use crate::transport::tls::certificate;
+use crate::transport::certificate;
 use meta_protocol::rpc as wire;
-use meta_raft::{node::RunningGroup, state_machine::TrustedReadClock};
+use meta_raft::{node::RunningGroup, replica::TrustedReadClock};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tonic::{Request, Response, Status};

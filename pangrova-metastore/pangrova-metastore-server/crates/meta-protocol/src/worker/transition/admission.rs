@@ -1,7 +1,7 @@
 //! Deterministic rejections and shared receipt admission for an atomic transition.
 use super::super::command::WorkerCommand;
 use super::super::receipt::{WorkerOutcome, WorkerReceipt, WorkerRejection};
-use super::super::registry::actual_record_bytes;
+use super::super::keys::actual_record_bytes;
 use super::{WorkerInput, WorkerPlan};
 use crate::codec::CodecError;
 use crate::state;

@@ -1,8 +1,8 @@
 use crate::node::RunningGroup;
-use crate::state_machine::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,root::emergency::{self,EmergencyPreflight}};
+use crate::replica::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,root::emergency::{self,EmergencyPreflight}};
 use meta_protocol::command::{TypedCommand,TypedResponse};
 use std::sync::Arc;
-pub use crate::state_machine::root::emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
+pub use crate::replica::root::emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
 impl RunningGroup{
  pub async fn recover_root_administrator(&self,signed:SignedRootEmergencyIntent,presented:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<OriginalEmergencyReceipt,ReadFailure>{
   let intent=signed.details(presented)?;let digest=intent.digest().map_err(|_|ReadFailure::PermissionDenied)?;

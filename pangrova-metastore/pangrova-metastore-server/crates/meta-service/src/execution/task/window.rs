@@ -9,7 +9,7 @@ mod transport;
 use crate::execution::ExecutionOwnerService;
 use crate::{
     codec::{required, time, wire_log, wire_time},
-    transport::tls::certificate,
+    transport::certificate,
 };
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedResponse},
@@ -19,8 +19,8 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
-        read::deadline::ReadDeadline, ReadFailure, TaskWindowOperationStatus, TrustedReadClock,
+    replica::{
+        ReadDeadline, ReadFailure, TaskWindowOperationStatus, TrustedReadClock,
     },
 };
 use std::{io, sync::Arc};

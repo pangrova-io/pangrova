@@ -5,7 +5,7 @@ use super::{
     RootBackupRunResult, RootBackupSupervisor, SealedBackupSource, CHUNK,
 };
 use meta_protocol::receipt::archive::transfer::{ProviderDispatch, SlotPhase, TransferSlot};
-use meta_raft::state_machine::RootRecoveryCapture;
+use meta_raft::replica::RootRecoveryCapture;
 use std::{
     io::{self, Cursor},
     time::Duration,

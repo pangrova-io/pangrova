@@ -5,8 +5,8 @@ use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time};
 use meta_protocol::command::TypedResponse;
 use meta_protocol::rpc as wire;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::ReadFailure;
 use sha2::{Digest, Sha256};
 use tonic::{Response, Status};
 

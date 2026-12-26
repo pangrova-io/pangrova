@@ -9,14 +9,11 @@ use meta_raft::{
     codec::{log_from_library, stored_from_library, MetaConfig},
     node::{PeerTransportLimits, RunningGroup},
     peer::PeerFrameGuard,
-    store_adapter::CanonicalLogCodec,
+    log_store::CanonicalLogCodec,
 };
 use meta_service::{
-    peer::{
-        authority::PeerEndpointResolver,
-        network::{PeerConnection, PeerNetworkFactory},
-    },
-    transport::tls::ClientIdentity,
+    peer::{PeerConnection, PeerEndpointResolver, PeerNetworkFactory},
+    transport::ClientIdentity,
 };
 use openraft::{
     async_runtime::WatchReceiver,

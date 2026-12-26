@@ -4,11 +4,11 @@
 //! a URI supplied by a request.
 use std::{io,sync::Arc,time::Duration};
 use meta_protocol::{rpc as wire,command::InstantValue};
-use meta_raft::state_machine::{TrustedReadClock,read::deadline::ReadDeadline};
+use meta_raft::replica::{TrustedReadClock,ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use sha2::{Digest,Sha256};
 use tonic::{Request,transport::Channel};
-use crate::{transport::tls::ClientIdentity,codec::time};
+use crate::{transport::ClientIdentity,codec::time};
 mod channel;
 use channel::{Connection, ProviderTransport};
 const CONTROL:usize=16*1024;
@@ -20,11 +20,11 @@ use meta_protocol::receipt::archive::transfer::ProviderIdentity;
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
 pub struct RootProviderResolver{
- root:std::sync::Weak<meta_raft::node::RunningGroup>,pub(super) network:Arc<dyn crate::peer::network::RootRecoveryPeerClient>,
+ root:std::sync::Weak<meta_raft::node::RunningGroup>,pub(super) network:Arc<dyn crate::peer::RootRecoveryPeerClient>,
  pub(super) certificate:[u8;32],pub(super) clock:Arc<dyn TrustedReadClock>,
 }
 impl RootProviderResolver{
- pub fn new(root:&Arc<meta_raft::node::RunningGroup>,network:Arc<dyn crate::peer::network::RootRecoveryPeerClient>,
+ pub fn new(root:&Arc<meta_raft::node::RunningGroup>,network:Arc<dyn crate::peer::RootRecoveryPeerClient>,
   certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
   if certificate==[0;32]{return Err(invalid())}// The physical snapshot authority retains the provider client; a
   // strong resolver backreference would keep its RocksDB owner alive.
@@ -50,7 +50,7 @@ impl RootProviderResolver{
 /// The sealed capture, its bounded manifest, or the selected terminal
 /// receipt/index bytes released by the original committed START.
 pub(super) enum SealedBackupSource{
- Manifest(std::io::Cursor<Vec<u8>>),Capture(meta_raft::state_machine::RootRecoveryCapture),
+ Manifest(std::io::Cursor<Vec<u8>>),Capture(meta_raft::replica::RootRecoveryCapture),
  Receipt(std::io::Cursor<Vec<u8>>),Index(std::io::Cursor<Vec<u8>>),
 }
 impl std::io::Read for SealedBackupSource{
@@ -209,7 +209,7 @@ impl BackupProviderClient{
   if !matches!(&input.captured_archive_member,Some(M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),None,deadline,None).await
  }
- pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::OperationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+ pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,witness:&dyn meta_protocol::receipt::archive::index::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::replica::OperationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::ReceiptAdmissionWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),Some(intent),deadline,Some(clock.as_ref())).await
  }

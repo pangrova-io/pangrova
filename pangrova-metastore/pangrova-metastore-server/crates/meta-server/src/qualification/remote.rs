@@ -27,7 +27,7 @@ use meta_protocol::{
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
-use meta_raft::state_machine::{read::deadline::ReadDeadline, TrustedReadClock};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,

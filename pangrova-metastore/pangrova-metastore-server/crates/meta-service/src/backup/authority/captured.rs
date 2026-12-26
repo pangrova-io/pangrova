@@ -86,7 +86,7 @@ impl BackupAuthorityService {
             let claim =
                 receipt_admission_claim(read, intent_length, intent_digest, length, digest)?;
             let clock =
-                meta_raft::state_machine::OperationClock::new(self.clock.clone(), deadline, now)
+                meta_raft::replica::OperationClock::new(self.clock.clone(), deadline, now)
                     .map_err(|_| status(ReadFailure::Unavailable))?;
             let pre = self
                 .root
@@ -223,7 +223,7 @@ impl BackupAuthorityService {
             return Ok(Response::new(response));
         }
         let clock =
-            meta_raft::state_machine::OperationClock::tracking(self.clock.clone(), deadline);
+            meta_raft::replica::OperationClock::tracking(self.clock.clone(), deadline);
         if header.original_intent_bytes.is_some() || !header.original_intent_sha256.is_empty() {
             return Err(invalid());
         }

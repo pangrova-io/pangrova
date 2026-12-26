@@ -12,7 +12,7 @@ use meta_protocol::{
         self as telemetry, WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerTenantUsage,
     },
 };
-use meta_raft::state_machine::WorkerReadRevision;
+use meta_raft::replica::WorkerReadRevision;
 use tonic::Status;
 mod registration;
 use registration::{decode_registration, encode_registration};
@@ -226,7 +226,7 @@ pub(super) fn parse_cursor(v: &wire::WorkerWatchCursor) -> Result<(WatchCursor, 
     ))
 }
 pub(super) fn peer_identity_cut(
-    v: &meta_raft::state_machine::WorkerPeerIdentityObservation,
+    v: &meta_raft::replica::WorkerPeerIdentityObservation,
 ) -> wire::WorkerReadCut {
     cut(WorkerReadRevision {
         route: v.route.clone(),

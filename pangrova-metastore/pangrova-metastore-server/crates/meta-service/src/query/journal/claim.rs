@@ -2,7 +2,7 @@
 use super::codec::{hash, wire_actor};
 use crate::{
     codec::{invalid, required, route, time, wire_log, wire_route, wire_time},
-    transport::cursor::ReadCursorSeal,
+    transport::ReadCursorSeal,
 };
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
@@ -11,12 +11,10 @@ use meta_protocol::{
     source::transport::SourceTransportActor,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::{
-    query::journal::{
-        JournalClaimIdentity, JournalReadCut, QueryJournalAcceptanceReadIntent,
-        QueryJournalAcceptedFrameIdentity, SelectedJournalClaim,
-    },
-    read::deadline::{DeadlineFailure, ReadDeadline},
+use meta_raft::replica::{
+    JournalClaimIdentity, JournalReadCut, QueryJournalAcceptanceReadIntent,
+    QueryJournalAcceptedFrameIdentity, SelectedJournalClaim,
+    DeadlineFailure, ReadDeadline,
     ReadFailure, TrustedReadClock,
 };
 use tonic::Status;

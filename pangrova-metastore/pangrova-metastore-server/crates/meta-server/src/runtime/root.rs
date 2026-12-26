@@ -9,7 +9,7 @@ use crate::{
     authority::current::{transition::RootPeerTransition, CurrentRootAuthority},
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
-use meta_service::peer::{network::PeerNetworkFactory, service::PeerService};
+use meta_service::peer::{PeerNetworkFactory, PeerService};
 use rustls::crypto::CryptoProvider;
 use std::{
     io,
@@ -39,7 +39,7 @@ pub struct BootstrappingHost {
     genesis_command: meta_protocol::root::genesis::RootGenesisCommand,
     collector: PeerNetworkFactory<Arc<RootPeerTransition>>,
     operation_timeout: Duration,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
 }
 impl BootstrappingHost {
     pub fn monitor(&self) -> &HostMonitor {
@@ -281,7 +281,7 @@ pub async fn start_root(
     genesis_command: meta_protocol::root::genesis::RootGenesisCommand,
     actual_process_incarnation: &[u8],
     current: Arc<CurrentRootAuthority>,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     provider: Arc<CryptoProvider>,
 ) -> io::Result<BootstrappingHost> {
     use meta_raft::node::{PreparedRootBootstrap, RunningRootBootstrap};
@@ -517,7 +517,7 @@ pub async fn start_existing_root(
     actual_process_incarnation: &[u8],
     current: Arc<CurrentRootAuthority>,
     provider: Arc<CryptoProvider>,
-    clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+    clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
 ) -> io::Result<RunningHost> {
     let end = end_after(validated.startup)?;
     let root_index = validated

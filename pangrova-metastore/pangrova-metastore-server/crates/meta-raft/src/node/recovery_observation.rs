@@ -1,7 +1,7 @@
 //! Task-scoped observations of the actual root recovery status owner. Only
 //! host qualifications enable this feature. No credentials or proof bytes
 //! leave the operation, and concurrent roots cannot share an observation.
-use crate::state_machine::RootBackupRecoveryStatus;
+use crate::replica::RootBackupRecoveryStatus;
 use std::{cell::RefCell, future::Future, io};
 
 tokio::task_local! {

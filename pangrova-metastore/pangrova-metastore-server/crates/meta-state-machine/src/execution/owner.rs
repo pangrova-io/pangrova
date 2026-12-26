@@ -1,0 +1,298 @@
+//! Original generic execution owner, same selected ApplyCore transaction as
+//! root global token, exact Coordinator authority and shared receipt ledger.
+//! No storage I/O/provider call or detached approval during deterministic apply.
+use std::io;
+use meta_storage::{AtomicBatch,Family,ReadView,StateFamily,ScanStart};
+use meta_protocol::{
+ command::{TypedResponse,InstantValue,MetaScopeRoute},
+ coordinator::{self,CoordinatorMembershipCell,CoordinatorCredentialIndex,CoordinatorLifecycle,CoordinatorInvalidationMark,CoordinatorFence,COORDINATOR_REGISTRY_SCOPE},
+ root::directory::{self,RootActorEnrollment,RootActorRole,RootActorProcess,ScopeRoute,ROOT_DIRECTORY_SCOPE,EXECUTION_OWNER_SCOPE},
+ root::genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},
+ execution::owner::{self as model,ExecutionAction,ExecutionOwnerCommand,ExecutionOwnerReceipt,ExecutionOwnerOutcome,ExecutionOwnerIntent,ExpectedExecution,ExecutionOwnerRejection as Reject,ExecutionOwnerBudget,ExecutionTokenHighwater,ExecutionProtection,ExecutionReadWindow,ExecutionReadWindowIndex,WindowProof,ExecutionExpiryIndex},
+ state::{self,AnchorState,OwnerIndex,OperationReceipt,ReceiptBudget},storage::{PersistedLogId,MembershipLimits,PersistedStoredMembership},
+ receipt::archive::{ReceiptKind,retention::AdmissionDecision},snapshot::SnapshotLimits,
+};
+use crate::preimage::{err,need,prior};
+type SelectedResult<T>=io::Result<Result<T,Reject>>;
+pub(crate) struct ExecutionAuthority{pub clock_key:Vec<u8>,pub clock_raw:Vec<u8>,pub invalidation_mark:Option<CoordinatorInvalidationMark>,pub invalidation_qualified:bool}
+/// Every accepted mutation or exact replay requires a current enrolled and
+/// qualified Coordinator in this same actual root/registry/target group.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize(view:&ReadView<'_>,g:u64,before:PersistedLogId,route:&MetaScopeRoute,activation:u64,owner:&CoordinatorFence,certificate:[u8;32],enrollment_revision:u64,now:InstantValue,allow_draining:bool,batch:&mut AtomicBatch,membership_limits:MembershipLimits,required_features:u64)->SelectedResult<ExecutionAuthority>{
+ if route.scope_id!=EXECUTION_OWNER_SCOPE{return Ok(Err(Reject::StaleRoute))}
+ let prev=before.index;
+ let marker_raw=need(view,Family::HardState,ROOT_GENESIS_KEY)?;let marker=RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
+ if marker.retention_released.as_ref().is_none_or(|v|!v.released_at.at_or_before(before)){return Ok(Err(Reject::StaleRoute))}
+ batch.compare(Family::HardState,ROOT_GENESIS_KEY,Some(&marker_raw)).map_err(err)?;
+ let root_key=directory::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;let root_raw=need(view,Family::State,&root_key)?;let root=ScopeRoute::decode(&root_raw).map_err(err)?;prior(root.directory_revision,prev)?;
+ if root.cluster_incarnation!=route.cluster_incarnation||root.home_group_id!=route.group_id||!root.permits_ordinary(&root.binding().map_err(err)?).map_err(err)?{return Ok(Err(Reject::StaleRoute))}
+ batch.compare(Family::State,&root_key,Some(&root_raw)).map_err(err)?;
+ let group_key=directory::group_key(g,&root.home_group_id).map_err(err)?;let group_raw=need(view,Family::State,&group_key)?;let(gr,group)=directory::GroupDescriptor::decode(&group_raw).map_err(err)?;prior(gr,prev)?;
+ let member_raw=need(view,Family::HardState,state::APPLIED_MEMBERSHIP_KEY)?;let member=PersistedStoredMembership::decode(&member_raw,membership_limits).map_err(err)?;
+ if group.group_id!=route.group_id||group.cluster_incarnation!=route.cluster_incarnation||group.capability_set&required_features!=required_features||group.require_current_membership(&member,before).is_err(){return Ok(Err(Reject::StaleRoute))}
+ batch.compare(Family::State,&group_key,Some(&group_raw)).map_err(err)?;
+ let target_dir_key=directory::scope_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let Some(target_dir_raw)=view.read(Family::State,&target_dir_key).map_err(err)?else{return Ok(Err(Reject::StaleRoute))};
+ let target_dir=ScopeRoute::decode(&target_dir_raw).map_err(err)?;prior(target_dir.directory_revision,prev)?;
+ if !target_dir.permits_ordinary(route).map_err(err)?{return Ok(Err(Reject::StaleRoute))}
+ if !crate::root::admin::scope_qualified(view,g,&target_dir,before,batch)?{return Ok(Err(Reject::StaleRoute))}
+ batch.compare(Family::State,&target_dir_key,Some(&target_dir_raw)).map_err(err)?;
+ let key=state::route_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let raw=need(view,Family::State,&key)?;let(rr,actual,act)=state::decode_route(&raw).map_err(err)?;prior(rr,prev)?;
+ if &actual!=route||act!=activation{return Ok(Err(Reject::StaleRoute))}batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;
+ let registry_key=directory::scope_key(g,COORDINATOR_REGISTRY_SCOPE).map_err(err)?;let registry_raw=need(view,Family::State,&registry_key)?;let registry=ScopeRoute::decode(&registry_raw).map_err(err)?;prior(registry.directory_revision,prev)?;
+ let registry_route=registry.binding().map_err(err)?;
+ if registry.home_group_id!=route.group_id||registry.cluster_incarnation!=route.cluster_incarnation||!registry.permits_ordinary(&registry_route).map_err(err)?{return Ok(Err(Reject::StaleRoute))}
+ if !crate::root::admin::scope_qualified(view,g,&registry,before,batch)?{return Ok(Err(Reject::StaleRoute))}
+ batch.compare(Family::State,&registry_key,Some(&registry_raw)).map_err(err)?;
+ let rk=state::route_key(g,COORDINATOR_REGISTRY_SCOPE).map_err(err)?;let rv=need(view,Family::State,&rk)?;let(rr,stored,_) =state::decode_route(&rv).map_err(err)?;prior(rr,prev)?;if stored!=registry_route{return Err(err("original Coordinator directory/physical route mismatch"))}batch.compare(Family::State,&rk,Some(&rv)).map_err(err)?;
+ let actor_key=directory::actor_enrollment_key(g,certificate).map_err(err)?;let Some(actor_raw)=view.read(Family::State,&actor_key).map_err(err)?else{return Ok(Err(Reject::PermissionDenied))};let(ar,actor)=RootActorEnrollment::decode(&actor_raw).map_err(err)?;prior(ar,prev)?;
+ if actor.certificate_sha256!=certificate{return Err(err("original execution actor enrollment key mismatch"))}
+ if !actor.active||actor.role!=RootActorRole::Coordinator||ar!=enrollment_revision||actor.logical_id!=owner.identity.coordinator_id||actor.process_incarnation!=owner.identity.incarnation||actor.cluster_incarnation!=route.cluster_incarnation||actor.root_authority_epoch!=root.authority_epoch||actor.registry_authority_epoch!=registry_route.authority_epoch||actor.allowed_scopes.binary_search(&EXECUTION_OWNER_SCOPE.to_vec()).is_err()||actor.allowed_scopes.binary_search(&COORDINATOR_REGISTRY_SCOPE.to_vec()).is_err(){return Ok(Err(Reject::PermissionDenied))}
+ let process=RootActorProcess::for_actor(&actor).map_err(err)?;let pk=process.key(g).map_err(err)?;let pv=need(view,Family::State,&pk)?;let(pr,index)=RootActorProcess::decode(&pv).map_err(err)?;prior(pr,prev)?;
+ if index!=process{return Err(err("original execution Coordinator permanent process mismatch"))}
+ batch.compare(Family::State,&actor_key,Some(&actor_raw)).map_err(err)?;batch.compare(Family::State,&pk,Some(&pv)).map_err(err)?;
+ let ck=coordinator::member_key(g,&owner.identity.coordinator_id).map_err(err)?;let Some(cv)=view.read(Family::State,&ck).map_err(err)?else{return Ok(Err(Reject::PermissionDenied))};let(cr,c)=CoordinatorMembershipCell::decode(&cv).map_err(err)?;prior(cr,prev)?;
+ if c.member.fence!=*owner||c.enrollment.enrollment_revision!=ar||c.enrollment.certificate_sha256!=certificate||c.enrollment.require_current_credential(&registry_route,certificate).is_err()||c.member.expires_at<=now||!(c.member.lifecycle==CoordinatorLifecycle::Ready||allow_draining&&c.member.lifecycle==CoordinatorLifecycle::Draining){return Ok(Err(Reject::PermissionDenied))}
+ let ik=coordinator::credential_key(g,certificate).map_err(err)?;let iv=need(view,Family::Auxiliary,&ik)?;let(ir,index)=CoordinatorCredentialIndex::decode(&iv).map_err(err)?;prior(ir,prev)?;if index.require_current(&c,&registry_route,certificate).is_err(){return Err(err("original live Coordinator credential reverse mismatch"))}
+ let tk=coordinator::retired_key(g,&owner.identity).map_err(err)?;if view.read(Family::Auxiliary,&tk).map_err(err)?.is_some(){return Err(err("live original Coordinator has terminal tombstone"))}
+ batch.compare(Family::State,&ck,Some(&cv)).map_err(err)?;batch.compare(Family::Auxiliary,&ik,Some(&iv)).map_err(err)?;batch.compare(Family::Auxiliary,&tk,None).map_err(err)?;
+ for scope in [ROOT_DIRECTORY_SCOPE,COORDINATOR_REGISTRY_SCOPE]{let k=state::clock_key(g,scope).map_err(err)?;let v=need(view,Family::State,&k)?;let(r,t)=state::decode_clock(&v).map_err(err)?;prior(r,prev)?;if now<t{return Ok(Err(Reject::ClockRegression))}if scope==COORDINATOR_REGISTRY_SCOPE{c.require_clock_floor(t).map_err(err)?;}batch.compare(Family::State,&k,Some(&v)).map_err(err)?;}
+ let clock_key=state::clock_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let clock_raw=need(view,Family::State,&clock_key)?;let(r,t)=state::decode_clock(&clock_raw).map_err(err)?;prior(r,prev)?;if now<t{return Ok(Err(Reject::ClockRegression))}
+ Ok(Ok(ExecutionAuthority{clock_key,clock_raw,invalidation_mark:c.member.invalidation_mark,invalidation_qualified:c.member.invalidation_qualified}))
+}
+fn byte_count(key:&[u8],value:&[u8])->io::Result<u64>{u64::try_from(key.len().checked_add(value.len()).ok_or_else(||err("execution physical byte overflow"))?).map_err(err)}
+fn sum(a:u64,b:u64)->io::Result<u64>{a.checked_add(b).ok_or_else(||err("execution physical occupancy overflow"))}
+fn windows(view:&ReadView<'_>,g:u64,execution:&str,previous:u64,protection:Option<&ExecutionProtection>,budget:ExecutionOwnerBudget,limits:crate::ApplyLimits,batch:&mut AtomicBatch)->io::Result<WindowProof>{
+ let(lo,hi)=model::window_index_range(g,execution).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ let mut rows=Vec::new();loop{
+  let page=cursor.next_page(limits.scan_records,limits.scan_bytes).map_err(err)?;
+  if page.records.is_empty()&&page.has_more{return Err(err("execution original read-window range made no progress"))}
+  for row in page.records{
+   if rows.len()>=budget.max_windows_per_execution as usize{return Err(err("execution original read-window roster exceeds committed bound"))}
+   let(rev,index)=ExecutionReadWindowIndex::decode(&row.value).map_err(err)?;prior(rev,previous)?;
+   if index.window.execution_id!=execution||model::window_index_key(g,execution,index.window.read_id).map_err(err)?!=row.key{return Err(err("execution read-window reverse key mismatch"))}
+   let key=model::read_window_key(g,index.window.read_id).map_err(err)?;let raw=need(view,Family::State,&key)?;let(r,w)=ExecutionReadWindow::decode(&raw).map_err(err)?;prior(r,previous)?;
+   if r!=rev{return Err(err("execution read-window primary/reverse revision mismatch"))}index.require(&w,r).map_err(err)?;
+   batch.compare(Family::Auxiliary,&row.key,Some(&row.value)).map_err(err)?;batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;
+   rows.push((r,w,index));
+  }
+  if !page.has_more{break}
+ }
+ let proof=WindowProof::verify(execution,protection,&rows,budget.max_windows_per_execution).map_err(err)?;
+ if proof.summary().windows>budget.windows||proof.summary().bytes>budget.bytes{return Err(err("execution window roster exceeds global committed occupancy"))}Ok(proof)
+}
+/// Local placement must cover the entire original bounded window roster plus
+/// fixed current actor/anchor/receipt and outer progress compares. This is a
+/// local qualification failure, never a differing replicated business result.
+pub fn require_execution_policy(budget:ExecutionOwnerBudget,apply:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
+ if budget.future_records().map_err(err)?>snapshot.max_records||budget.future_bytes().map_err(err)?>snapshot.max_stream_bytes{return Err(err("execution committed policy exceeds actual local snapshot capability"))}
+ let key=state::max_state_key_bytes().max(model::max_window_key_bytes()).max(meta_protocol::journal::acceptance::max_journal_key_bytes());
+ let fixed=meta_protocol::root::directory::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes)
+  .max(state::max_state_value_bytes().map_err(err)?).max(meta_protocol::storage::max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(err)?)
+  .max(meta_protocol::storage::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?);
+ let window=model::max_window_value_bytes().map_err(err)?;let n=(budget.max_windows_per_execution as usize).checked_mul(2).ok_or_else(||err("execution window compare bound overflow"))?;
+ let entries=64usize.checked_add(n).ok_or_else(||err("execution physical batch count overflow"))?;
+ let bytes=64usize.checked_mul(key.checked_add(fixed).ok_or_else(||err("execution fixed record bound overflow"))?).and_then(|v|v.checked_add(n.checked_mul(model::max_window_key_bytes().checked_add(window)?)?)).ok_or_else(||err("execution physical batch bytes overflow"))?;
+ if !physical.covers(entries,key,fixed.max(window),bytes)||snapshot.max_key_bytes+9<key||snapshot.max_value_bytes<window{return Err(err("actual physical batch cannot cover complete original execution window and owner policy"))}Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,cmd:&ExecutionOwnerCommand,batch:&mut AtomicBatch,limits:crate::ApplyLimits,snapshot:SnapshotLimits)->io::Result<TypedResponse>{
+ let intent=cmd.intent().map_err(err)?;let revision=applied.index;let op=&intent.operation_id;let digest=cmd.intent_sha256;
+ let reject=|reason|TypedResponse::ExecutionOwnerRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
+ let Some(before)=previous else{return Ok(reject(Reject::StaleRoute))};let prev=before.index;
+ let authority=match authorize(view,g,before,&cmd.route,cmd.activation_version,&intent.owner,cmd.certificate_sha256,cmd.enrollment_revision,cmd.observed_at,matches!(&intent.action,ExecutionAction::Yield{..}|ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned),batch,snapshot.membership,ExecutionOwnerCommand::REQUIRED_FEATURES)?{Ok(v)=>v,Err(r)=>return Ok(reject(r))};
+ let token_key=model::token_key(g).map_err(err)?;let token_raw=need(view,Family::State,&token_key)?;let(tr,highwater)=ExecutionTokenHighwater::decode(&token_raw).map_err(err)?;prior(tr,prev)?;batch.compare(Family::State,&token_key,Some(&token_raw)).map_err(err)?;
+ let decision=crate::archive::admission::decide_selected(view,g,prev,crate::archive::admission::OperationIdentity{scope:EXECUTION_OWNER_SCOPE,operation:op,kind:ReceiptKind::ExecutionOwner,intent_sha256:digest},cmd.archive_evidence.as_ref(),Some(batch))?;
+ match decision{
+  AdmissionDecision::ExactReplay(OperationReceipt::ExecutionOwner(r))=>{r.require_replay(&intent).map_err(err)?;r.require_issued(highwater).map_err(err)?;return Ok(TypedResponse::ExecutionOwner(r))},
+  AdmissionDecision::ExactReplay(_)=>return Err(err("exact execution receipt kind changed")),
+  AdmissionDecision::Conflict=>return Ok(reject(Reject::Conflict)),
+  AdmissionDecision::NotAdmittedUnavailable=>return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision}),
+  AdmissionDecision::ProvenNewOperation=>(),
+ }
+ if !crate::recovery::horizon::require_current(view,g,before,&cmd.route,cmd.observed_at,snapshot.membership,batch)?{return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})}
+ batch.compare(Family::State,&authority.clock_key,Some(&authority.clock_raw)).map_err(err)?;
+ let advance=|batch:&mut AtomicBatch|batch.put(Family::State,&authority.clock_key,&state::encode_clock(cmd.observed_at,revision).map_err(err)?).map_err(err);
+ let budget_key=model::budget_key(g).map_err(err)?;let budget_raw=need(view,Family::State,&budget_key)?;let(br,budget)=ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;prior(br,prev)?;
+ require_execution_policy(budget,limits,snapshot,batch.limits())?;
+ batch.compare(Family::State,&budget_key,Some(&budget_raw)).map_err(err)?;
+ if matches!(intent.action,ExecutionAction::ClaimExpired{..}){return stage_claim(view,g,prev,revision,&intent,cmd.observed_at,highwater,budget,limits,snapshot,batch,&advance,&token_key,&budget_key)}
+ if matches!(intent.action,ExecutionAction::RenewOwned{..}|ExecutionAction::YieldOwned){if cmd.observed_at>=intent.absolute_deadline{return Ok(reject(Reject::Conflict))}return stage_bulk(view,g,prev,revision,&intent,cmd.observed_at,highwater,budget,limits,snapshot,batch,&advance)}
+ if matches!(intent.action,ExecutionAction::AcquireFresh{..})&&!require_current_catalog(view,g,before,&cmd.route,&authority,cmd.observed_at,batch)?{return Ok(reject(Reject::PermissionDenied))}
+ let anchor_key=state::authoritative_anchor_key(g,&intent.execution_id).map_err(err)?;let anchor_raw=view.read(Family::State,&anchor_key).map_err(err)?;
+ let anchor=anchor_raw.as_ref().map(|raw|{let(ar,a)=AnchorState::decode(raw).map_err(err)?;prior(ar,prev)?;if a.anchor.execution_id!=intent.execution_id{return Err(err("execution anchor key mismatch"))}Ok((ar,a))}).transpose()?;
+ let original_index=if let Some((ar,a))=&anchor{let k=state::authoritative_owner_index_key(g,&a.anchor.owner_id,&a.anchor.owner_incarnation,&intent.execution_id).map_err(err)?;let raw=need(view,Family::Auxiliary,&k)?;let(ir,index)=OwnerIndex::decode(&raw).map_err(err)?;prior(ir,prev)?;if ir!=*ar||index.token!=a.anchor.fencing_token||index.version!=a.version{return Err(err("execution anchor/owner index mismatch"))}Some((k,raw,index))}else{None};
+ batch.compare(Family::State,&anchor_key,anchor_raw.as_deref()).map_err(err)?;
+ if let Some((k,raw,_))=&original_index{batch.compare(Family::Auxiliary,k,Some(raw)).map_err(err)?;}
+ let new_index_key=state::authoritative_owner_index_key(g,&intent.owner.identity.coordinator_id,&intent.owner.identity.incarnation,&intent.execution_id).map_err(err)?;
+ if original_index.as_ref().is_none_or(|(k,_,_)|k!=&new_index_key){if view.read(Family::Auxiliary,&new_index_key).map_err(err)?.is_some(){return Err(err("execution unexpected duplicate owner index"))}batch.compare(Family::Auxiliary,&new_index_key,None).map_err(err)?;}
+ let pkey=model::protection_key(g,&intent.execution_id).map_err(err)?;let praw=view.read(Family::State,&pkey).map_err(err)?;let protection=praw.as_ref().map(|raw|{let(r,p)=ExecutionProtection::decode(raw).map_err(err)?;prior(r,prev)?;if p.execution_id!=intent.execution_id{return Err(err("execution original protection key mismatch"))}Ok((r,p))}).transpose()?;
+ if anchor.is_some()&&protection.is_none(){return Err(err("existing execution lacks actual durable read-window protection state"))}
+ batch.compare(Family::State,&pkey,praw.as_deref()).map_err(err)?;
+ let proof=windows(view,g,&intent.execution_id,prev,protection.as_ref().map(|(_,p)|p),budget,limits,batch)?;
+ if matches!(intent.action,ExecutionAction::AcquireFresh{..}|ExecutionAction::ReplaceExpired{..})&&original_index.as_ref().is_none_or(|(k,_,_)|k!=&new_index_key){
+  let rb=state::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let raw=need(view,Family::State,&rb)?;let(rr,receipt_policy)=ReceiptBudget::decode(&raw).map_err(err)?;prior(rr,prev)?;
+  require_bulk_renewal_policy(receipt_policy,limits,snapshot,batch.limits())?;
+  if owner_count(view,g,prev,&intent.owner,budget,receipt_policy,limits)? >=u64::from(receipt_policy.max_roster_anchors){advance(batch)?;return Ok(reject(Reject::Capacity))}
+ }
+ let plan=match model::plan(&intent,cmd.observed_at,anchor.as_ref().map(|(_,a)|a),original_index.as_ref().map(|(_,_,i)|*i),&proof,highwater,budget).map_err(err)?{Ok(v)=>v,Err(reason)=>{advance(batch)?;return Ok(reject(reason))}};
+ let value=plan.anchor.encode(revision).map_err(err)?;let iv=OwnerIndex{token:plan.anchor.anchor.fencing_token,version:plan.anchor.version}.encode(revision).map_err(err)?;
+ let mut old=0;if let Some(raw)=&anchor_raw{old=sum(old,byte_count(&anchor_key,raw)?)?;}
+ if let Some((k,raw,_))=&original_index{old=sum(old,byte_count(k,raw)?)?;}
+ let mut new=sum(byte_count(&anchor_key,&value)?,byte_count(&new_index_key,&iv)?)?;
+ let new_protection=if protection.is_none(){let v=proof.summary().encode(revision).map_err(err)?;new=sum(new,byte_count(&pkey,&v)?)?;Some(v)}else{None};
+ let next_protection_revision=protection.as_ref().map_or(revision,|(r,_)|*r);
+ let expiry=prepare_expiry(view,g,anchor.as_ref().map(|(r,a)|(a,*r)),protection.as_ref().map(|(r,p)|(p,*r)),&plan.anchor,revision,proof.summary(),next_protection_revision,batch)?;
+ old=sum(old,expiry.old_bytes()?)?;new=sum(new,expiry.new_bytes()?)?;
+ let Some(next_budget)=budget.replace_occupancy(old,new,anchor.is_none(),protection.is_none()).map_err(err)?else{advance(batch)?;return Ok(reject(Reject::Capacity))};
+ let receipt=ExecutionOwnerReceipt{operation_id:op.clone(),intent_sha256:digest,absolute_deadline:intent.absolute_deadline,applied_revision:revision,owner:intent.owner.clone(),outcome:ExecutionOwnerOutcome::Anchor{anchor:plan.anchor.anchor.clone(),anchor_version:plan.anchor.version,recovery_drain_state:plan.anchor.recovery_drain_state}};
+ let receipt_value=OperationReceipt::ExecutionOwner(receipt.clone());let rb_key=state::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let rb_raw=need(view,Family::State,&rb_key)?;let(rr,rb)=ReceiptBudget::decode(&rb_raw).map_err(err)?;prior(rr,prev)?;
+ let amount=match state::operation_receipt_storage_bytes(EXECUTION_OWNER_SCOPE,&receipt_value,rb.max_receipt_payload as usize){Ok(n)=>n,Err(meta_protocol::storage::CodecError::Bounds)=>{advance(batch)?;return Ok(reject(Reject::Capacity))},Err(e)=>return Err(err(e))};let Some(rb)=rb.admit_encoded_bytes(amount).map_err(err)?else{advance(batch)?;return Ok(TypedResponse::NotAdmitted{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})};
+ let rkey=state::receipt_key(g,EXECUTION_OWNER_SCOPE,op).map_err(err)?;batch.compare(Family::State,&rb_key,Some(&rb_raw)).map_err(err)?;batch.compare(Family::Auxiliary,&rkey,None).map_err(err)?;
+ if let Some((k,_,_))=&original_index{if k!=&new_index_key{batch.delete(Family::Auxiliary,k).map_err(err)?;}}
+ expiry.stage(batch)?;
+ if plan.allocated{batch.put(Family::State,&token_key,&plan.token.encode(revision).map_err(err)?).map_err(err)?;}
+ if let Some(v)=new_protection{batch.put(Family::State,&pkey,&v).map_err(err)?;}
+ batch.put(Family::State,&anchor_key,&value).map_err(err)?;batch.put(Family::Auxiliary,&new_index_key,&iv).map_err(err)?;
+ batch.put(Family::State,&budget_key,&next_budget.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&rb_key,&rb.encode(revision).map_err(err)?).map_err(err)?;
+ batch.put(Family::Auxiliary,&rkey,&receipt_value.encode(rb.max_receipt_payload as usize).map_err(err)?).map_err(err)?;advance(batch)?;
+ Ok(TypedResponse::ExecutionOwner(receipt))
+}
+
+/// Only a newly admitted query acquire requires current catalog invalidation
+/// qualification. Original receipt replay never starts another query.
+fn require_current_catalog(view:&ReadView<'_>,g:u64,applied:PersistedLogId,route:&MetaScopeRoute,auth:&ExecutionAuthority,now:InstantValue,batch:&mut AtomicBatch)->io::Result<bool>{
+ use meta_protocol::{root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE as S,watch::{WatchWatermark,watermark_key}};
+ let k=directory::scope_key(g,S).map_err(err)?;let Some(raw)=view.read(Family::State,&k).map_err(err)?else{return Ok(false)};let dir=ScopeRoute::decode(&raw).map_err(err)?;prior(dir.directory_revision,applied.index)?;
+ let binding=dir.binding().map_err(err)?;if dir.home_group_id!=route.group_id||dir.cluster_incarnation!=route.cluster_incarnation||!dir.permits_ordinary(&binding).map_err(err)?{return Ok(false)}
+ if !crate::root::admin::scope_qualified(view,g,&dir,applied,batch)?{return Ok(false)}
+ let rk=state::route_key(g,S).map_err(err)?;let rv=need(view,Family::State,&rk)?;let(r,actual,_)=state::decode_route(&rv).map_err(err)?;prior(r,applied.index)?;if actual!=binding{return Err(err("source catalog directory/physical route mismatch"))}
+ let ck=state::clock_key(g,S).map_err(err)?;let cv=need(view,Family::State,&ck)?;let(r,clock)=state::decode_clock(&cv).map_err(err)?;prior(r,applied.index)?;
+ let wk=watermark_key(g,S).map_err(err)?;let wv=need(view,Family::State,&wk)?;let w=WatchWatermark::decode(&wv).map_err(err)?;w.require_applied(applied).map_err(err)?;
+ let expected=Some(match w.newest{None=>CoordinatorInvalidationMark::Empty,Some(position)=>CoordinatorInvalidationMark::Position(position)});
+ if now<clock||!auth.invalidation_qualified||auth.invalidation_mark!=expected{return Ok(false)}
+ for (key,value) in [(k,raw),(rk,rv),(ck,cv),(wk,wv)]{batch.compare(Family::State,&key,Some(&value)).map_err(err)?}Ok(true)
+}
+#[allow(clippy::too_many_arguments)]
+fn stage_bulk(view:&ReadView<'_>,g:u64,previous:u64,revision:u64,intent:&ExecutionOwnerIntent,now:InstantValue,highwater:ExecutionTokenHighwater,policy:ExecutionOwnerBudget,limits:crate::ApplyLimits,snapshot:SnapshotLimits,batch:&mut AtomicBatch,advance:&impl Fn(&mut AtomicBatch)->io::Result<()>)->io::Result<TypedResponse>{
+ let scope=EXECUTION_OWNER_SCOPE;let rb_key=state::receipt_budget_key(g,scope).map_err(err)?;let rb_raw=need(view,Family::State,&rb_key)?;let(rr,rb)=ReceiptBudget::decode(&rb_raw).map_err(err)?;prior(rr,previous)?;
+ require_bulk_renewal_policy(rb,limits,snapshot,batch.limits())?;
+ let n=usize::try_from(rb.max_roster_anchors).map_err(err)?.checked_add(1).ok_or_else(||err("bulk owner bound overflow"))?;
+ let owner=&intent.owner.identity;let(lo,hi)=state::owner_index_range(g,scope,&owner.coordinator_id,&owner.incarnation).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ let mut selected=std::collections::BTreeMap::new();
+ 'scan:loop{let page=cursor.next_page(limits.scan_records,limits.scan_bytes).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("owner roster made no progress"))}
+  for row in page.records{let id=state::decode_owner_index_key(g,scope,&owner.coordinator_id,&owner.incarnation,&row.key).map_err(err)?;let(ir,index)=OwnerIndex::decode(&row.value).map_err(err)?;prior(ir,previous)?;
+   let key=state::authoritative_anchor_key(g,&id).map_err(err)?;let raw=need(view,Family::State,&key)?;let(ar,anchor)=AnchorState::decode(&raw).map_err(err)?;prior(ar,previous)?;
+   if ar!=ir||anchor.anchor.execution_id!=id||anchor.anchor.owner_id!=owner.coordinator_id||anchor.anchor.owner_incarnation!=owner.incarnation||index.token!=anchor.anchor.fencing_token||index.version!=anchor.version{return Err(err("exact original owner roster primary/reverse mismatch"))}highwater.require_issued(index.token).map_err(err)?;
+   batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;batch.compare(Family::Auxiliary,&row.key,Some(&row.value)).map_err(err)?;
+   if selected.insert(id,(anchor,index,key,raw,row.key,row.value)).is_some(){return Err(err("duplicate original owner execution ID"))}if selected.len()==n{break 'scan}
+  }if !page.has_more{break}
+ }
+ if selected.len() as u64>policy.anchors{return Err(err("original owner roster exceeds global occupancy"))}
+ let roster:Vec<_>=selected.values().map(|(a,i,..)|(a.clone(),*i)).collect();
+ let plan=model::plan_owned_leases(intent,now,revision,&roster,highwater,policy,rb).map_err(err)?;
+ let mut expiry_changes=Vec::with_capacity(plan.changed.len());for changed in &plan.changed{
+  let(old,_,_,raw,_,_)=selected.get(&changed.anchor.execution_id).ok_or_else(||err("renewal selected roster changed"))?;let(ar,_)=AnchorState::decode(raw).map_err(err)?;
+  let pk=model::protection_key(g,&changed.anchor.execution_id).map_err(err)?;let pv=need(view,Family::State,&pk)?;let(pr,protection)=ExecutionProtection::decode(&pv).map_err(err)?;prior(pr,previous)?;batch.compare(Family::State,&pk,Some(&pv)).map_err(err)?;
+  let expiry=prepare_expiry(view,g,Some((old,ar)),Some((&protection,pr)),changed,revision,&protection,pr,batch)?;
+  if expiry.old_bytes()?!=expiry.new_bytes()?{return Err(err("fixed owned lease mutation changed expiry occupancy"))}expiry_changes.push(expiry);
+ }
+ let receipt=OperationReceipt::ExecutionOwner(plan.receipt.clone());let amount=state::operation_receipt_storage_bytes(scope,&receipt,rb.max_receipt_payload as usize).map_err(err)?;
+ let Some(next)=rb.admit_encoded_bytes(amount).map_err(err)?else{advance(batch)?;return Ok(TypedResponse::NotAdmitted{operation_id:intent.operation_id.clone(),intent_sha256:intent.digest().map_err(err)?,applied_revision:revision})};
+ let rk=state::receipt_key(g,scope,&intent.operation_id).map_err(err)?;batch.compare(Family::State,&rb_key,Some(&rb_raw)).map_err(err)?;batch.compare(Family::Auxiliary,&rk,None).map_err(err)?;
+ for expiry in expiry_changes{expiry.stage(batch)?;}
+ for changed in &plan.changed{let(_,_,key,raw,ik,iraw)=selected.get(&changed.anchor.execution_id).ok_or_else(||err("renewal selected roster changed"))?;let value=changed.encode(revision).map_err(err)?;let idx=OwnerIndex{token:changed.anchor.fencing_token,version:changed.version}.encode(revision).map_err(err)?;
+  if byte_count(key,raw)?!=byte_count(key,&value)?||byte_count(ik,iraw)?!=byte_count(ik,&idx)?{return Err(err("fixed renewal changed physical occupancy"))}
+  batch.put(Family::State,key,&value).map_err(err)?;batch.put(Family::Auxiliary,ik,&idx).map_err(err)?;
+ }
+ batch.put(Family::State,&rb_key,&next.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::Auxiliary,&rk,&receipt.encode(next.max_receipt_payload as usize).map_err(err)?).map_err(err)?;advance(batch)?;Ok(TypedResponse::ExecutionOwner(plan.receipt))
+}
+
+/// Shared actual physical admission for every execution scope provision and
+/// reopened selected receipt policy. Same bounded roster used in the planner.
+pub fn require_bulk_renewal_policy(rb:ReceiptBudget,limits:crate::ApplyLimits,snapshot:SnapshotLimits,physical:meta_storage::BatchLimits)->io::Result<()>{
+ if usize::try_from(rb.max_receipt_payload).map_err(err)?>model::MAX_EXECUTION_RECEIPT_PAYLOAD{return Err(err("execution receipt policy exceeds canonical direct bulk response cap"))}
+ limits.require_committed_budget(&rb)?;
+ if (rb.max_receipt_payload as usize)<model::MIN_EXECUTION_OWNER_RECEIPT_PAYLOAD{return Err(err("execution receipt policy cannot encode original capacity result"))}
+ let n=usize::try_from(rb.max_roster_anchors).map_err(err)?.checked_add(1).ok_or_else(||err("bulk owner bound overflow"))?;
+ let key=state::max_state_key_bytes();let value=state::max_state_value_bytes().map_err(err)?;let rows=n.checked_mul(14).ok_or_else(||err("bulk owner batch count overflow"))?;
+ let fixed=meta_protocol::root::directory::max_group_encoded_bytes().map_err(err)?.min(snapshot.max_value_bytes).max(value)
+ .max(meta_protocol::storage::max_encoded_envelope_bytes(limits.max_receipt_bytes).map_err(err)?)
+ .max(meta_protocol::storage::max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(err)?);
+ let entries=rows.checked_add(64).ok_or_else(||err("bulk owner batch count overflow"))?;
+ let bytes=rows.checked_mul(key.checked_add(value).ok_or_else(||err("bulk owner row bound overflow"))?).and_then(|v|v.checked_add(64usize.checked_mul(key.checked_add(fixed)?)?)).ok_or_else(||err("bulk owner batch byte bound overflow"))?;
+ if !physical.covers(entries,key,fixed,bytes)||snapshot.max_key_bytes.checked_add(9).is_none_or(|v|v<key)||snapshot.max_value_bytes<fixed{return Err(err("local physical capacity cannot admit complete committed owner roster"))}Ok(())
+}
+
+struct ExpiryChange{old:Option<(Vec<u8>,Vec<u8>)>,new:Option<(Vec<u8>,Vec<u8>)>}
+impl ExpiryChange{
+ fn old_bytes(&self)->io::Result<u64>{self.old.as_ref().map_or(Ok(0),|(k,v)|byte_count(k,v))}
+ fn new_bytes(&self)->io::Result<u64>{self.new.as_ref().map_or(Ok(0),|(k,v)|byte_count(k,v))}
+ fn stage(self,batch:&mut AtomicBatch)->io::Result<()>{if let Some((key,_))=&self.old{if self.new.as_ref().is_none_or(|(k,_)|k!=key){batch.delete(Family::Auxiliary,key).map_err(err)?}}if let Some((k,v))=self.new{batch.put(Family::Auxiliary,&k,&v).map_err(err)?}Ok(())}
+}
+#[allow(clippy::too_many_arguments)]
+fn prepare_expiry(view:&ReadView<'_>,g:u64,old_anchor:Option<(&AnchorState,u64)>,old_protection:Option<(&ExecutionProtection,u64)>,next:&AnchorState,next_revision:u64,next_protection:&ExecutionProtection,next_protection_revision:u64,batch:&mut AtomicBatch)->io::Result<ExpiryChange>{
+ let mut compared=None;let old=if let Some((a,ar))=old_anchor{
+  let(p,pr)=old_protection.ok_or_else(||err("old original anchor lacks durable window protection"))?;let key=model::expiry_key(g,a.anchor.expires_at,&a.anchor.execution_id).map_err(err)?;
+  let expected=ExecutionExpiryIndex::for_selected(a,ar,p,pr).map_err(err)?;let value=view.read(Family::Auxiliary,&key).map_err(err)?;
+  match(&expected,&value){(Some(index),Some(raw)) if index.encode().map_err(err)?==*raw=>(),(None,None)=>(),_=>return Err(err("original execution expiry index/primary/protection mismatch"))}
+  batch.compare(Family::Auxiliary,&key,value.as_deref()).map_err(err)?;compared=Some(key.clone());value.map(|v|(key,v))
+ }else{None};
+ let new=ExecutionExpiryIndex::for_selected(next,next_revision,next_protection,next_protection_revision).map_err(err)?.map(|index|Ok::<_,io::Error>((index.key(g).map_err(err)?,index.encode().map_err(err)?))).transpose()?;
+ if let Some((key,_))=&new{if compared.as_ref()!=Some(key){if view.read(Family::Auxiliary,key).map_err(err)?.is_some(){return Err(err("unexpected duplicate execution expiry index"))}batch.compare(Family::Auxiliary,key,None).map_err(err)?;}}
+ Ok(ExpiryChange{old,new})
+}
+
+/// The single ApplyCore owner and outer progress CAS already pin this roster
+/// count to the same selected cut; changed primary/index rows have additional
+/// exact raw compares. No independent count or fallback authority.
+fn owner_count(view:&ReadView<'_>,g:u64,previous:u64,owner:&CoordinatorFence,policy:ExecutionOwnerBudget,receipt_policy:ReceiptBudget,limits:crate::ApplyLimits)->io::Result<u64>{
+ let who=&owner.identity;let(lo,hi)=state::owner_index_range(g,EXECUTION_OWNER_SCOPE,&who.coordinator_id,&who.incarnation).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;let mut count=0u64;
+ loop{let page=cursor.next_page(limits.scan_records,limits.scan_bytes).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("owner count range made no progress"))}
+ for row in page.records{let id=state::decode_owner_index_key(g,EXECUTION_OWNER_SCOPE,&who.coordinator_id,&who.incarnation,&row.key).map_err(err)?;let(ir,index)=OwnerIndex::decode(&row.value).map_err(err)?;prior(ir,previous)?;let k=state::authoritative_anchor_key(g,&id).map_err(err)?;let raw=need(view,Family::State,&k)?;let(ar,a)=AnchorState::decode(&raw).map_err(err)?;prior(ar,previous)?;
+  if ar!=ir||a.anchor.execution_id!=id||a.anchor.owner_id!=who.coordinator_id||a.anchor.owner_incarnation!=who.incarnation||index.token!=a.anchor.fencing_token||index.version!=a.version{return Err(err("owner count selected primary/reverse mismatch"))}
+  count=count.checked_add(1).ok_or_else(||err("owner count overflow"))?;if count>policy.anchors{return Err(err("owner count exceeds authoritative global occupancy"))}if count>=u64::from(receipt_policy.max_roster_anchors){return Ok(count)}
+ }if !page.has_more{return Ok(count)}}
+}
+struct ClaimChange{key:Vec<u8>,value:Vec<u8>,old_owner:Vec<u8>,new_owner:Vec<u8>,new_index:Vec<u8>,expiry:ExpiryChange}
+#[allow(clippy::too_many_arguments)]
+fn stage_claim(view:&ReadView<'_>,g:u64,previous:u64,revision:u64,intent:&ExecutionOwnerIntent,now:InstantValue,highwater:ExecutionTokenHighwater,policy:ExecutionOwnerBudget,limits:crate::ApplyLimits,snapshot:SnapshotLimits,batch:&mut AtomicBatch,advance:&impl Fn(&mut AtomicBatch)->io::Result<()>,token_key:&[u8],budget_key:&[u8])->io::Result<TypedResponse>{
+ let ExecutionAction::ClaimExpired{lease_millis,max_batch}=intent.action else{return Err(err("wrong typed claim action"))};let digest=intent.digest().map_err(err)?;let op=&intent.operation_id;let reject=|reason|TypedResponse::ExecutionOwnerRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
+ if lease_millis>policy.max_lease_millis||now>=intent.absolute_deadline{advance(batch)?;return Ok(reject(Reject::Capacity))}
+ let rb_key=state::receipt_budget_key(g,EXECUTION_OWNER_SCOPE).map_err(err)?;let rb_raw=need(view,Family::State,&rb_key)?;let(rr,rb)=ReceiptBudget::decode(&rb_raw).map_err(err)?;prior(rr,previous)?;require_bulk_renewal_policy(rb,limits,snapshot,batch.limits())?;
+ let cap=u64::from(rb.max_roster_anchors);let mut owned=owner_count(view,g,previous,&intent.owner,policy,rb,limits)?;
+ let limit=usize::try_from(max_batch.min(rb.max_roster_anchors)).map_err(err)?;
+ let(lo,hi)=model::expiry_range(g,now).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ let mut selected=std::collections::BTreeMap::new();let mut changes=Vec::new();let mut next_token=highwater;let mut next_policy=policy;let mut scanned=0usize;let who=&intent.owner.identity;
+ 'scan:loop{
+  let remaining=limit.checked_sub(scanned).ok_or_else(||err("claim scan bound overflow"))?;if remaining==0{break}
+  let page=cursor.next_page(remaining.min(limits.scan_records),limits.scan_bytes).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("expiry index made no progress"))}
+  for row in page.records{
+   scanned+=1;let expiry=ExecutionExpiryIndex::decode(&row.value).map_err(err)?;prior(expiry.revision(),previous)?;if expiry.key(g).map_err(err)?!=row.key||expiry.eligible_after>now{return Err(err("selected expiry index key/eligibility mismatch"))}
+   let key=state::authoritative_anchor_key(g,&expiry.execution_id).map_err(err)?;let raw=need(view,Family::State,&key)?;let(ar,anchor)=AnchorState::decode(&raw).map_err(err)?;prior(ar,previous)?;
+   let pk=model::protection_key(g,&expiry.execution_id).map_err(err)?;let pv=need(view,Family::State,&pk)?;let(pr,protection)=ExecutionProtection::decode(&pv).map_err(err)?;prior(pr,previous)?;expiry.require(&anchor,ar,&protection,pr).map_err(err)?;
+   let old_owner=state::authoritative_owner_index_key(g,&anchor.anchor.owner_id,&anchor.anchor.owner_incarnation,&expiry.execution_id).map_err(err)?;let old_index=need(view,Family::Auxiliary,&old_owner)?;let(ir,index)=OwnerIndex::decode(&old_index).map_err(err)?;prior(ir,previous)?;if ir!=ar||index.token!=anchor.anchor.fencing_token||index.version!=anchor.version{return Err(err("selected expiry anchor/owner index mismatch"))}
+   let new_owner=state::authoritative_owner_index_key(g,&who.coordinator_id,&who.incarnation,&expiry.execution_id).map_err(err)?;
+   if old_owner!=new_owner&&owned>=cap{if changes.is_empty(){advance(batch)?;return Ok(reject(Reject::Capacity))}break 'scan}
+   batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;batch.compare(Family::State,&pk,Some(&pv)).map_err(err)?;batch.compare(Family::Auxiliary,&old_owner,Some(&old_index)).map_err(err)?;
+   if old_owner!=new_owner{if view.read(Family::Auxiliary,&new_owner).map_err(err)?.is_some(){return Err(err("duplicate new owner index on expired claim"))}batch.compare(Family::Auxiliary,&new_owner,None).map_err(err)?;}
+   let exact=windows(view,g,&expiry.execution_id,previous,Some(&protection),policy,limits,batch)?;if !exact.positively_drained(){return Err(err("expiry index contains undrained original read window"))}
+   let one=ExecutionOwnerIntent{operation_id:op.clone(),execution_id:expiry.execution_id.clone(),owner:intent.owner.clone(),absolute_deadline:intent.absolute_deadline,action:ExecutionAction::ReplaceExpired{old:ExpectedExecution{owner_id:anchor.anchor.owner_id.clone(),owner_incarnation:anchor.anchor.owner_incarnation.clone(),token:index.token,version:index.version},lease_millis}};
+   let plan=model::plan(&one,now,Some(&anchor),Some(index),&exact,next_token,next_policy).map_err(err)?.map_err(|_|err("eligible selected expiry failed exact current replacement"))?;
+   let value=plan.anchor.encode(revision).map_err(err)?;let ni=OwnerIndex{token:plan.anchor.anchor.fencing_token,version:plan.anchor.version}.encode(revision).map_err(err)?;
+   let expiry_change=prepare_expiry(view,g,Some((&anchor,ar)),Some((&protection,pr)),&plan.anchor,revision,&protection,pr,batch)?;
+   let old_bytes=sum(sum(byte_count(&key,&raw)?,byte_count(&old_owner,&old_index)?)?,expiry_change.old_bytes()?)?;let new_bytes=sum(sum(byte_count(&key,&value)?,byte_count(&new_owner,&ni)?)?,expiry_change.new_bytes()?)?;
+   let Some(candidate_policy)=next_policy.replace_occupancy(old_bytes,new_bytes,false,false).map_err(err)?else{if changes.is_empty(){advance(batch)?;return Ok(reject(Reject::Capacity))}break 'scan};
+   if selected.insert(expiry.execution_id.clone(),plan.anchor.anchor.clone()).is_some(){return Err(err("duplicate selected expired execution"))}
+   let trial=ExecutionOwnerReceipt{operation_id:op.clone(),intent_sha256:digest,absolute_deadline:intent.absolute_deadline,applied_revision:revision,owner:intent.owner.clone(),outcome:ExecutionOwnerOutcome::ClaimedExpired{anchors:selected.values().cloned().collect()}};
+   match trial.encode(rb.max_receipt_payload as usize){Ok(_)=>(),Err(meta_protocol::storage::CodecError::Bounds)=>{selected.remove(&expiry.execution_id);if changes.is_empty(){advance(batch)?;return Ok(reject(Reject::Capacity))}break 'scan},Err(e)=>return Err(err(e))}
+   if old_owner!=new_owner{owned=owned.checked_add(1).ok_or_else(||err("claim owner count overflow"))?;}next_policy=candidate_policy;next_token=plan.token;changes.push(ClaimChange{key,value,old_owner,new_owner,new_index:ni,expiry:expiry_change});
+  }
+  if !page.has_more{break}
+ }
+ let receipt=ExecutionOwnerReceipt{operation_id:op.clone(),intent_sha256:digest,absolute_deadline:intent.absolute_deadline,applied_revision:revision,owner:intent.owner.clone(),outcome:ExecutionOwnerOutcome::ClaimedExpired{anchors:selected.into_values().collect()}};let r=OperationReceipt::ExecutionOwner(receipt.clone());
+ let amount=state::operation_receipt_storage_bytes(EXECUTION_OWNER_SCOPE,&r,rb.max_receipt_payload as usize).map_err(err)?;let Some(next_receipt)=rb.admit_encoded_bytes(amount).map_err(err)?else{advance(batch)?;return Ok(TypedResponse::NotAdmitted{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision})};
+ let rk=state::receipt_key(g,EXECUTION_OWNER_SCOPE,op).map_err(err)?;batch.compare(Family::State,&rb_key,Some(&rb_raw)).map_err(err)?;batch.compare(Family::Auxiliary,&rk,None).map_err(err)?;
+ if !changes.is_empty(){batch.put(Family::State,token_key,&next_token.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,budget_key,&next_policy.encode(revision).map_err(err)?).map_err(err)?}
+ for c in changes{c.expiry.stage(batch)?;if c.old_owner!=c.new_owner{batch.delete(Family::Auxiliary,&c.old_owner).map_err(err)?;}batch.put(Family::State,&c.key,&c.value).map_err(err)?;batch.put(Family::Auxiliary,&c.new_owner,&c.new_index).map_err(err)?;}
+ batch.put(Family::State,&rb_key,&next_receipt.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::Auxiliary,&rk,&r.encode(next_receipt.max_receipt_payload as usize).map_err(err)?).map_err(err)?;advance(batch)?;Ok(TypedResponse::ExecutionOwner(receipt))
+}

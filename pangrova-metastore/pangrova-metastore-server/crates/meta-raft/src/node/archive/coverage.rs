@@ -3,10 +3,10 @@
 use crate::node::RunningGroup;
 use std::{io,sync::Arc};
 use meta_protocol::{storage::PersistedLogId,command::{TypedCommand,TypedResponse},receipt::archive::{control::ArchiveControlOutcome,index::coverage::extension::ExtensionAdmission}};
-use crate::state_machine::{ReadFailure,TrustedReadClock,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow},archive::coverage::{read_current_coverage_extension,read_after_known_coverage_admit}};
-pub use crate::state_machine::archive::coverage::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted};
+use crate::replica::{ReadFailure,TrustedReadClock,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow},archive::coverage::{read_current_coverage_extension,read_after_known_coverage_admit}};
+pub use crate::replica::archive::coverage::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted};
 impl RunningGroup{
- pub async fn read_coverage_extension_authority(&self,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CoverageExtensionAuthorityObservation,crate::state_machine::ReadPublication),ReadFailure>{
+ pub async fn read_coverage_extension_authority(&self,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CoverageExtensionAuthorityObservation,crate::replica::ReadPublication),ReadFailure>{
   let cut=read_current_coverage_extension(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await?;
   Ok((cut.observation,cut.publication))
  }
@@ -29,23 +29,23 @@ impl RunningGroup{
  }
 }
 
-pub use crate::state_machine::archive::coverage::CoverageWitnessClaim;
+pub use crate::replica::archive::coverage::CoverageWitnessClaim;
 impl RunningGroup{
  pub async fn read_current_coverage_witness_preflight(&self,claim:CoverageWitnessClaim,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::node::CapturedWitnessPreflight,ReadFailure>{
-  crate::state_machine::archive::coverage::current_coverage_witness_preflight(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await
+  crate::replica::archive::coverage::current_coverage_witness_preflight(&self.raft,claim,provider,original_peer,self.limits.snapshot,deadline,clock).await
  }
  pub async fn read_current_coverage_witness(&self,claim:CoverageWitnessClaim,source:Arc<dyn meta_protocol::receipt::archive::index::WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::node::BackupAuthorityObservation,ReadFailure>{
-  crate::state_machine::archive::coverage::current_coverage_witness(&self.raft,claim,source,provider,original_peer,self.limits.snapshot,deadline,clock).await
+  crate::replica::archive::coverage::current_coverage_witness(&self.raft,claim,source,provider,original_peer,self.limits.snapshot,deadline,clock).await
  }
 }
 
-pub use crate::state_machine::archive::coverage::CoverageMaintenanceWork;
+pub use crate::replica::archive::coverage::CoverageMaintenanceWork;
 impl RunningGroup{
  /// Use precisely the original floor owner planner for live anchor/ordinary
  /// role renewal, without starting a new floor attempt before coverage can
  /// complete. Never rotate an ordinary role underneath current progress.
  pub async fn refresh_coverage_maintenance_authority(&self,credential:[u8;32],window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<()>{
-  use crate::state_machine::root::maintenance::{self,NextFloorMaintenance};
+  use crate::replica::root::maintenance::{self,NextFloorMaintenance};
   use meta_protocol::snapshot::role::{RoleAction,AdminOutcome};
   loop{
    let command=match maintenance::next(&self.raft,credential,false,window,deadline,clock.clone()).await?{
@@ -62,7 +62,7 @@ impl RunningGroup{
  }
  pub async fn needs_coverage_intermediate_floor(&self)->io::Result<bool>{self.log_read.coverage_intermediate_required().await}
  pub async fn coverage_maintenance_work(&self,credential:[u8;32],provider:[u8;32],window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
-  crate::state_machine::archive::coverage::read_coverage_maintenance_work(&self.raft,credential,provider,self.limits.snapshot,window,deadline,clock).await
+  crate::replica::archive::coverage::read_coverage_maintenance_work(&self.raft,credential,provider,self.limits.snapshot,window,deadline,clock).await
  }
  pub async fn submit_coverage_maintenance(&self,work:&CoverageMaintenanceWork,action:meta_protocol::receipt::archive::control::ArchiveAction,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<PersistedLogId,ReadFailure>{
   let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;deadline.check(now,None).map_err(|_|ReadFailure::DeadlineExceeded)?;

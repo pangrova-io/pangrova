@@ -33,6 +33,23 @@ responsibilities.
 | `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
 | `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
 
+The host hands recovered groups to `meta-service`. Each service builds its
+own transport through `into_server()` and applies its wire limits before
+decoding a request. The host owns listener capacity and shutdown order.
+Only the reverse backup authority stays available during maintenance drain.
+RPC handlers reach metadata through typed operations on `RunningGroup`.
+The service depends on `meta-protocol` and `meta-raft`. It has no direct
+dependency on RocksDB, `meta-storage` or `meta-state-machine`.
+
+Within `meta-raft`, `node` owns group lifecycle, peer ingress and the
+proposal queue. `log_store` implements the OpenRaft log reader and writer.
+It persists votes and commit markers, checks log ordering and bounds
+purging by the durable recovery floor. `replica::RaftReplica` implements
+`RaftStateMachine`. It serializes application with snapshot installation,
+tracks the applied position and establishes linearizable reads.
+The log and replica share a physical group. Only `meta-storage` opens
+RocksDB and manages WAL files, atomic batches and snapshot artifacts.
+
 Protocol, storage, state-machine, Raft and the operator command line share
 the private `meta-common` library. Each caller chooses the bytes and enforces its own
 limits. Version tags, domain prefixes, field ordering, streaming and the
@@ -41,15 +58,15 @@ decoder checks that a supplied SHA-256 value has exactly 32 bytes and
 preserves it verbatim.
 
 The `meta-state-machine` crate groups committed transitions by capability.
-For example, `root/actor/apply.rs` changes actor enrollment,
-`root/admin/authority.rs` verifies the current administrator and
+For example, `root/actor.rs` changes actor enrollment,
+`root/admin.rs` verifies the current administrator and
 `scope/recovery/roster.rs` selects recovery grants. The shared
 `preimage` module checks required records and revision bounds on the
 selected view. These checks do not confer an administrator role.
 
 Raft dispatches ordinary commands through `meta_state_machine::stage`.
 Genesis and target bootstrap require the membership position held by
-the Raft adapter. Worker authorization precedes receipt lookup. A
+the Raft replica. Worker authorization precedes receipt lookup. A
 replayed receipt must match the original identity, deadline and worker
 pool. Only a new operation proceeds to the live recovery horizon check
 and stages changes in the caller's atomic batch. Task window writes use
@@ -60,9 +77,9 @@ Within `meta-protocol`, `source::acl` defines access records and
 `source::publication` defines the request and receipt. The host loads
 configuration through `config::input`. The service authenticates the
 caller and admits a bounded request before the Raft owner selects a
-read view or proposes a change. For example, `query::journal` in the
-service handles transport while `state_machine::query::journal` in
-Raft selects the committed records. The storage group owns the pinned
+read view or proposes a change. For example, the host registers
+`meta_service::query::QueryJournalService`. The service calls the group
+API. The replica selects committed journal records behind its read barrier. The storage group owns the pinned
 view and its WAL manifest. A snapshot artifact is opened and verified
 separately from the group's active data.
 
@@ -228,6 +245,20 @@ external work. For a new operation the state machine checks recovery coverage
 where required and stages all changes, quota deltas, watch records and the
 receipt in the same storage batch. A storage fault aborts the operation.
 
+Managed Iceberg catalog writes, file space changes and storage profile
+changes require a Ready Coordinator with current enrollment, a matching
+credential and a live lease. The state machine checks this evidence before
+receipt replay and again when applying a new change. Draining and retired
+Coordinators cannot submit these changes or recover their receipts.
+Existing execution reads have their own lifecycle rules.
+
+The earlier of the request deadline and the exclusive lease expiry limits
+proposal queueing and publication. A cold receipt lookup selects authority
+again and shortens its budget if the current lease ends sooner. A clock
+rollback before dispatch stops the proposal. If a submitted change loses
+authorization before its reply can be sent, its outcome remains unknown.
+Resolve the original operation under current authority before retrying.
+
 For example, an execution request enters `meta-service::execution`. The shared
 codec validates required fields, route epochs and timestamps. Transport identity
 comes from the verified TLS connection. The service selects an owned group and
@@ -356,6 +387,15 @@ Each voter checks the execution anchor and window against that time, even
 if the proposal waited while the signed request and Coordinator lease were
 both valid. The operation ID, canonical intent and archive proof stay
 unchanged. Once dispatched, a missing reply still requires resolution.
+
+When the Java Coordinator uses MetaServer for execution ownership, an
+unresolved acquisition must be checked against its original receipt.
+The current owner record alone cannot establish that the caller received
+the grant. A late grant cannot authorize dispatch. A confirmed fresh grant
+that was never delivered can be yielded after matching the renewed roster
+and the current version. A replacement or a claimed expired execution can
+still have outstanding work. Neither lease expiry nor yielding the lease
+proves that physical work has stopped.
 
 Task windows use the execution owner's validated root and trusted clock.
 They have an independent admission limit. Before publishing an observation,

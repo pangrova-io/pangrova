@@ -1,10 +1,6 @@
 //! Source publication protocols grouped by their persisted domain.
 pub mod acl;
-pub mod bootstrap {
-    pub mod command;
-    pub mod import;
-    pub mod receipt;
-}
+pub mod bootstrap;
 pub mod budget;
 pub mod catalog;
 pub mod file;
@@ -14,8 +10,7 @@ pub mod prepare;
 pub mod publication;
 pub mod qualification;
 pub mod session;
+pub mod stage;
 pub mod subject;
 pub mod task;
 pub mod transport;
-
-pub mod stage;

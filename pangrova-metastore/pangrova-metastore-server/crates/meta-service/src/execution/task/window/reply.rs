@@ -14,7 +14,7 @@ use meta_protocol::{
         MAX_TASK_WINDOW_SLOTS,
     },
 };
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadFailure;
 use prost::Message;
 
 fn wire_owner_fence(value: TaskWindowOwnerFence) -> wire::TaskWindowOwnerFence {

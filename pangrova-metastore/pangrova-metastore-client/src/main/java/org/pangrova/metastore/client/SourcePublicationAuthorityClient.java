@@ -62,6 +62,7 @@ public final class SourcePublicationAuthorityClient {
     private static final int MAX_REQUEST = 512 * 1024 + 4096;
     private static final int MAX_REGISTER_REQUEST = 8 * 1024 * 1024;
     private static final int MAX_RESPONSE = 16 * 1024;
+    private static final int NANOS_PER_MILLISECOND = 1_000_000;
     private static final long BYTE_MASK_LONG = 0xffL;
     private static final byte[] TASK_REGISTRATION_OP_DOMAIN =
             "PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
@@ -392,7 +393,7 @@ public final class SourcePublicationAuthorityClient {
                     || workerId.getBytes(StandardCharsets.UTF_8).length > MAX_SELECTOR_BYTES) {
                 throw new IllegalArgumentException("Original source task selector exceeds 128 UTF-8 bytes");
             }
-            if (deadline == null || deadline.isBefore(Instant.EPOCH) || deadline.getNano() % 1_000_000 != 0
+            if (deadline == null || deadline.isBefore(Instant.EPOCH) || deadline.getNano() % NANOS_PER_MILLISECOND != 0
                     || deadline.isAfter(Instant.ofEpochMilli(Long.MAX_VALUE))) {
                 throw new IllegalArgumentException("Original source task requires an exact millisecond deadline");
             }
@@ -618,7 +619,8 @@ public final class SourcePublicationAuthorityClient {
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case MISSING ->
-                new Missing(SourceAuthorityChecks.requireMissing(original.request, statusDeadline, result.getMissing()));
+                new Missing(SourceAuthorityChecks.requireMissing(
+                        original.request, statusDeadline, result.getMissing()));
             case UNAVAILABLE -> unavailable(result.getUnavailable());
             default -> throw invalid("Absent original source status");
         };

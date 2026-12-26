@@ -8,8 +8,8 @@ use meta_protocol::{command::TypedResponse,source::bootstrap::command::SourceBoo
 use meta_storage::{ReadView,AtomicBatch,Family};
 use crate::preimage::{err,need,prior};
 
-pub(crate) fn pending_root(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,root_route:&meta_protocol::command::MetaScopeRoute,root_activation:u64,target_route:&meta_protocol::command::MetaScopeRoute,target_activation:Option<u64>,certificate:[u8;32],admin_revision:u64,observed:meta_protocol::command::InstantValue,batch:&mut AtomicBatch,snapshot:meta_protocol::snapshot::SnapshotLimits)->io::Result<Result<(crate::root::admin::authority::CurrentRootAdmin,PersistedLogId,ScopeRecoveryPending,SourceScopePolicy),RootActorRejection>>{
- let current=match crate::root::admin::authority::authorize(view,g,previous,root_route,root_activation,certificate,admin_revision,observed,batch,snapshot.membership)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+pub(crate) fn pending_root(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,root_route:&meta_protocol::command::MetaScopeRoute,root_activation:u64,target_route:&meta_protocol::command::MetaScopeRoute,target_activation:Option<u64>,certificate:[u8;32],admin_revision:u64,observed:meta_protocol::command::InstantValue,batch:&mut AtomicBatch,snapshot:meta_protocol::snapshot::SnapshotLimits)->io::Result<Result<(crate::root::admin::CurrentRootAdmin,PersistedLogId,ScopeRecoveryPending,SourceScopePolicy),RootActorRejection>>{
+ let current=match crate::root::admin::authorize(view,g,previous,root_route,root_activation,certificate,admin_revision,observed,batch,snapshot.membership)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let before=previous.ok_or_else(||err("source bootstrap before root baseline"))?;
  let marker=meta_protocol::root::genesis::RootGenesisCommitment::decode(&need(view,Family::HardState,meta_protocol::root::genesis::ROOT_GENESIS_KEY)?).map_err(err)?;
  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(before)){return Ok(Err(RootActorRejection::PermissionDenied))}
@@ -65,7 +65,7 @@ pub(crate) fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,app
  },
  SourceBootstrapAction::VerifyComplete(evidence)=>{
   if evidence.verify(&pending,&policy,before,provider).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
-  let plan=crate::source::scope::activation::prepare_source_bootstrap_receipt(view,g,before,applied,cmd.observed_at,&policy,&pending,evidence,provider)?;
+  let plan=crate::source::activation::prepare_source_bootstrap_receipt(view,g,before,applied,cmd.observed_at,&policy,&pending,evidence,provider)?;
   if !plan.is_new(){return Err(err("source bootstrap completion admitted without original receipt"))}
   let receipt_sha256=Sha256::digest(plan.receipt.encode().map_err(err)?).into();plan.append_to(batch)?;SourceOutcome::BootstrapComplete{receipt_sha256}
  }};

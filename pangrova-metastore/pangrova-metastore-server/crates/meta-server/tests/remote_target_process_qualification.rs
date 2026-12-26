@@ -28,8 +28,8 @@ use meta_protocol::{
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
-use meta_raft::state_machine::{
-    read::deadline::ReadDeadline, TrustedReadClock,
+use meta_raft::replica::{
+    ReadDeadline, TrustedReadClock,
 };
 use meta_server::{
     config::OperatorConfig,
@@ -37,7 +37,7 @@ use meta_server::{
     runtime::{self, RootStart},
     clock::SystemReadClock,
 };
-use meta_service::peer::directory::{RemoteDirectoryClient, RootDirectorySeed};
+use meta_service::peer::{RemoteDirectoryClient, RootDirectorySeed};
 use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
     RootCertStore,

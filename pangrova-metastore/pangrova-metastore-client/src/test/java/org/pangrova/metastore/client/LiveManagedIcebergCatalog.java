@@ -150,12 +150,49 @@ final class LiveManagedIcebergCatalog {
         var client = coordinator.managedIcebergCatalogAuthority(route);
         requireNamespaces(client,
                 List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
+        var authority = coordinator.sourcePublicationAuthority(route);
+        var fence = membership.expectedPrivatePeerFence();
+        var duringDrain = prepareWrite(client, authority, "draining");
+        var afterRetirement = prepareWrite(client, authority, "retired");
         var draining = membership.beginDrain(Instant.now().plus(LIMIT));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING, draining.getLifecycle());
+        assertEquals(fence, draining.getFence());
         requireDenied(client, PRINCIPAL);
+        requireWriteDenied(client, authority, duringDrain);
         var retired = membership.retire(Instant.now().plus(LIMIT));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
+        assertEquals(fence, retired.getFence());
         requireDenied(client, PRINCIPAL);
+        requireWriteDenied(client, authority, afterRetirement);
+    }
+
+    private record PendingWrite(ManagedIcebergCatalogIntentCodec.Intent intent,
+            SourcePublicationAuthorityClient.OriginalCall original) {}
+
+    private static PendingWrite prepareWrite(ManagedIcebergCatalogAuthorityClient client,
+            SourcePublicationAuthorityClient authority, String name) {
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+                new ManagedIcebergCatalogIntentCodec.CreateNamespace(name, PROPERTIES));
+        var operation = ByteString.copyFromUtf8("managed-namespace-" + name);
+        Instant deadline = Instant.now().plus(LIMIT);
+        var original = authority.originalManagedIceberg(intent, operation, deadline);
+        // The same authenticated Ready process can resolve this exact unused operation before the transition.
+        var result = authority.resolve(original, deadline, MetaCallDeadline.start(deadline, LIMIT));
+        var missing = assertInstanceOf(SourcePublicationAuthorityClient.Missing.class, result, result::toString);
+        assertEquals(operation, missing.observation().getOperationId());
+        assertEquals(original.originalIntentSha256(), missing.observation().getIntentSha256());
+        return new PendingWrite(intent, original);
+    }
+
+    private static void requireWriteDenied(ManagedIcebergCatalogAuthorityClient client,
+            SourcePublicationAuthorityClient authority, PendingWrite write) {
+        var original = write.original();
+        var deadline = original.originalDeadline();
+        var result = client.mutate(write.intent(), original.operationId(), deadline,
+                MetaCallDeadline.start(deadline, LIMIT));
+        assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Denied.class, result, result::toString);
+        // Resolve only. The other Ready Coordinator checks the exact original receipts and namespace roster.
+        requireStatusDenied(authority, original);
     }
 
     private static void requireContents(MetaClient coordinator, MetaRoute route) {

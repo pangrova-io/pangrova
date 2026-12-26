@@ -3,22 +3,16 @@
 mod apply;
 pub mod archive;
 pub mod catalog;
-mod preimage;
-mod coordinator {
-    pub(crate) mod membership {
-        pub(crate) mod apply;
-    }
-}
+pub mod coordinator;
 pub mod execution;
+mod preimage;
 pub mod recovery;
 pub mod root;
 pub mod scope;
 pub mod snapshot;
 pub mod source;
 pub mod task;
-mod watch {
-    pub(crate) mod stage;
-}
+mod watch;
 pub mod worker;
 
 pub use apply::{stage, ApplyLimits};

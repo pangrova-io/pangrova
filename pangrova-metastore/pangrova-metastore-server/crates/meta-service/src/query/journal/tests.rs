@@ -1,3 +1,6 @@
+use super::transport::{COMMAND_BYTES, FRAME_BYTES};
+use crate::transport::ORDINARY_WIRE_BYTES as ORDINARY_BYTES;
+use meta_protocol::rpc::query_journal_service_server::QueryJournalService as JournalRpc;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{net::TcpListener, sync::oneshot};

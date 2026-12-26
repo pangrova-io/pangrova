@@ -9,7 +9,7 @@ use meta_protocol::{
         TaskWindowCommand, TaskWindowIntent, TaskWindowSnapshot,
     },
 };
-use crate::state_machine::{
+use crate::replica::{
     ReadFailure, ReadPublication, TrustedReadClock, read::deadline::ReadDeadline,
     execution::owner, task::window::{self, TaskWindowOperationStatus},
 };
@@ -30,7 +30,7 @@ impl RunningGroup {
         let mut clock = clock;
         let evidence = if evidence.is_none() {
             use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state::OperationReceipt};
-            let request = crate::state_machine::ReceiptAdmissionRequest {
+            let request = crate::replica::ReceiptAdmissionRequest {
                 route: route.clone(),
                 user_certificate: certificate,
                 intent: Arc::new(ReceiptAdmissionIntent::TaskWindow { intent: intent.clone(), resolve: false }),
@@ -71,7 +71,7 @@ impl RunningGroup {
         if !matches!(result, TaskWindowOperationStatus::Unavailable) {
             return Ok((result, publication, clock));
         }
-        let request = crate::state_machine::ReceiptAdmissionRequest {
+        let request = crate::replica::ReceiptAdmissionRequest {
             route,
             user_certificate: certificate,
             intent: Arc::new(ReceiptAdmissionIntent::TaskWindow { intent, resolve: true }),
@@ -101,7 +101,7 @@ impl RunningGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state_machine::OperationClock;
+    use crate::replica::OperationClock;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     fn at(epoch_second: i64) -> InstantValue {

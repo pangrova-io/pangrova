@@ -10,8 +10,8 @@ use meta_protocol::{
     source::transport::SourceTransportActor,
     storage::PersistedLogId,
 };
-use meta_raft::state_machine::{
-    query::journal::{QueryJournalOriginal, SelectedJournalClaim},
+use meta_raft::replica::{
+    QueryJournalOriginal, SelectedJournalClaim,
     ReadFailure,
 };
 use tonic::Status;

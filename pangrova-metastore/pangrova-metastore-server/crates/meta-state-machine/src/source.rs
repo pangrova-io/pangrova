@@ -1,12 +1,13 @@
 //! Same original security/source authority and storage batch. No detached
 //! ACL precheck, copied grants, external I/O or independent commit.
+pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
 mod file;
 mod format;
 mod iceberg;
 pub(crate) mod journal;
-mod policy;
+mod proof_policy;
 mod publication;
 pub(crate) mod read;
 mod selection;
@@ -16,12 +17,9 @@ pub(crate) mod bootstrap {
     pub(crate) mod page;
     pub(crate) mod root;
 }
-pub(crate) mod scope {
-    pub(crate) mod activation;
-}
 pub mod snapshot;
 
-pub use admission::{prepare_original_task_selection, qualify_source_transport};
+pub use admission::{prepare_original_task_selection, qualify_source_transport, SourceAuthorization};
 pub use file::registry::read_file_registry;
 pub use journal::{
     qualify_query_journal_start, qualify_query_journal_transport,
@@ -45,7 +43,7 @@ use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
     coordinator::{
         self, COORDINATOR_REGISTRY_SCOPE, CoordinatorCredentialIndex, CoordinatorMembershipCell,
-        CoordinatorPurpose, VerifiedCoordinatorActor,
+        CoordinatorPurpose,
     },
     receipt::archive::{ReceiptKind, retention::AdmissionDecision},
     root::directory::{
@@ -717,7 +715,7 @@ pub(crate) fn stage_source_authority(
     // after both original domain and shared receipt admission. Same atomic
     // ApplyCore; no event on rejected, prepared, or replayed publication.
     if let Some((name, incarnation, descriptor_revision, sha)) = catalog_watch {
-        crate::watch::stage::stage_catalog_change(
+        crate::watch::stage_catalog_change(
             view,
             g,
             SECURITY_SOURCE_PUBLICATION_SCOPE,

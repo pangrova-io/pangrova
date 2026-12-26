@@ -5,8 +5,11 @@ use meta_protocol::receipt::admission::ReceiptAdmissionIntent;
 use meta_protocol::source::bootstrap::command::SourceBootstrapIntent;
 use meta_protocol::source::publication::SourceIntentPreimage;
 use meta_protocol::source::session::{SqlSessionReadPurpose,SqlSessionReceiptRead};
-use crate::state_machine::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,ReceiptAdmissionRequest,source::authority::{self,SourceAuthorityOriginal,SourceAuthorityPrepared,SourceAuthorityResolved,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,SelectedSqlSessionObservation,SourceSqlSessionReadOutcome,OriginalSqlSessionRead,CatalogAclReadObservation,ManagedIcebergCatalogReadObservation}};
+use crate::replica::{ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,ReceiptAdmissionRequest,source::authority::{self,SourceAuthorityOriginal,SourceAuthorityPrepared,SourceAuthorityResolved,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,SelectedSqlSessionObservation,SourceSqlSessionReadOutcome,OriginalSqlSessionRead,CatalogAclReadObservation,ManagedIcebergCatalogReadObservation}};
 use crate::node::RunningGroup;
+use crate::replica::ReadPublication;
+
+type SourceResult<T> = Result<(T, ReadPublication, Arc<dyn TrustedReadClock>), ReadFailure>;
 impl RunningGroup{
  pub(in crate::node) async fn cold_source_evidence(&self,route:MetaScopeRoute,certificate:[u8;32],intent:ReceiptAdmissionIntent,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(ReadDeadline,Arc<dyn TrustedReadClock>,Option<ArchiveAdmissionEvidence>),ReadFailure>{
   let request=ReceiptAdmissionRequest{route,user_certificate:certificate,intent:Arc::new(intent)};
@@ -34,23 +37,39 @@ impl RunningGroup{
   if read.operation_id().map_err(|_|ReadFailure::PermissionDenied)?!=operation_id{return Err(ReadFailure::PermissionDenied)}
   self.cold_source_evidence(route,certificate,ReceiptAdmissionIntent::SourceAuthorityHistory{read},deadline,clock).await
  }
- pub async fn read_file_registry(&self,route:meta_protocol::command::MetaScopeRoute,query:meta_protocol::source::file::FileRegistryQuery,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::state_machine::source::file::SelectedFileRegistryObservation,ReadFailure>{crate::state_machine::source::file::read_file_registry(&self.raft,route,query,certificate,deadline,clock).await}
- pub async fn mutate_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
-  let(mut deadline,mut clock)=(deadline,clock);
-  let mut original=original;
-  let prepared=match authority::prepare(&self.raft,original.clone(),certificate,deadline,clock.clone()).await?{
-   SourceAuthorityPrepared::Cold(cold)=>{
-    let(bounded,accumulated,evidence)=self.cold_source_authority_original(&cold,false,certificate,deadline,clock).await?;
-    deadline=bounded;clock=accumulated;original=cold;original.archive_evidence=evidence;
-    authority::prepare(&self.raft,original,certificate,deadline,clock.clone()).await?
-   },
-   other=>other,
-  };
-  match prepared{
-   SourceAuthorityPrepared::Known(r)=>Ok(TypedResponse::SourceAuthority(r)),
-   SourceAuthorityPrepared::New(c)=>self.submit_root_control_command(TypedCommand::SourceAuthority(c),deadline,clock).await,
-   SourceAuthorityPrepared::Cold(_)|SourceAuthorityPrepared::ColdTask{..}=>Err(ReadFailure::Unavailable),
-  }
+ pub async fn read_file_registry(&self,route:meta_protocol::command::MetaScopeRoute,query:meta_protocol::source::file::FileRegistryQuery,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::replica::source::file::SelectedFileRegistryObservation,ReadFailure>{crate::replica::source::file::read_file_registry(&self.raft,route,query,certificate,deadline,clock).await}
+ pub async fn mutate_source_authority(
+     &self, original: SourceAuthorityOriginal, certificate: [u8; 32],
+     deadline: ReadDeadline, mut clock: Arc<dyn TrustedReadClock>,
+ ) -> SourceResult<TypedResponse> {
+     let (prepared, publication) =
+         authority::prepare(&self.raft, original, certificate, deadline, clock.clone()).await?;
+     let (prepared, publication) = match prepared {
+         SourceAuthorityPrepared::Cold(mut cold) => {
+             let limit = publication.continuation(clock.as_ref())?;
+             let (bounded, accumulated, evidence) =
+                 self.cold_source_authority_original(&cold, false, certificate, limit, clock).await?;
+             clock = accumulated;
+             cold.archive_evidence = evidence;
+             authority::prepare(&self.raft, cold, certificate, bounded, clock.clone()).await?
+         }
+         other => (other, publication),
+     };
+     let reply = match prepared {
+         SourceAuthorityPrepared::Known(receipt) => TypedResponse::SourceAuthority(receipt),
+         SourceAuthorityPrepared::New(command) => {
+             // Queueing, the append and its reply share the selected member
+             // lease. The original intent and its digest never change.
+             let limit = publication.proposal_deadline(command.absolute_deadline)?;
+             self.submit_root_control_command(
+                 TypedCommand::SourceAuthority(command), limit, clock.clone(),
+             ).await?
+         }
+         SourceAuthorityPrepared::Cold(_) | SourceAuthorityPrepared::ColdTask { .. } => {
+             return Err(ReadFailure::Unavailable);
+         }
+     };
+     Ok((reply, publication, clock))
  }
  pub async fn register_original_source_task(&self,route:meta_protocol::command::MetaScopeRoute,request:meta_protocol::source::task::OriginalTaskSelectionRequest,archive_evidence:Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
   let(mut deadline,mut clock)=(deadline,clock);
@@ -72,23 +91,38 @@ impl RunningGroup{
    SourceAuthorityPrepared::Cold(_)|SourceAuthorityPrepared::ColdTask{..}=>Err(ReadFailure::Unavailable),
   }
  }
- pub async fn resolve_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceAuthorityStatus,ReadFailure>{
-  match authority::resolve(&self.raft,original,certificate,deadline,clock.clone()).await?{
-   SourceAuthorityResolved::Status(s)=>Ok(s),
-   SourceAuthorityResolved::Cold(cold)=>{
-    let(bounded,accumulated,evidence)=match self.cold_source_authority_original(&cold,true,certificate,deadline,clock).await{
-     Ok(v)=>v,Err(ReadFailure::Unavailable|ReadFailure::NoQuorum)=>return Ok(SourceAuthorityStatus::Unavailable),Err(e)=>return Err(e),
-    };
-    let mut original=cold;original.archive_evidence=evidence;
-    match authority::resolve(&self.raft,original,certificate,bounded,accumulated).await?{
-     SourceAuthorityResolved::Status(s)=>Ok(s),
-     SourceAuthorityResolved::Cold(_)=>Ok(SourceAuthorityStatus::Unavailable),
-    }
-   },
-  }
+ pub async fn resolve_source_authority(
+     &self, original: SourceAuthorityOriginal, certificate: [u8; 32],
+     deadline: ReadDeadline, mut clock: Arc<dyn TrustedReadClock>,
+ ) -> SourceResult<SourceAuthorityStatus> {
+     let (result, publication) =
+         authority::resolve(&self.raft, original, certificate, deadline, clock.clone()).await?;
+     let (result, publication) = match result {
+         SourceAuthorityResolved::Cold(mut cold) => {
+             let limit = publication.continuation(clock.as_ref())?;
+             let (bounded, accumulated, evidence) = match self
+                 .cold_source_authority_original(&cold, true, certificate, limit, clock.clone()).await
+             {
+                 Ok(value) => value,
+                 Err(ReadFailure::Unavailable | ReadFailure::NoQuorum) => {
+                     return Ok((SourceAuthorityStatus::Unavailable, publication, clock));
+                 }
+                 Err(error) => return Err(error),
+             };
+             cold.archive_evidence = evidence;
+             clock = accumulated;
+             authority::resolve(&self.raft, cold, certificate, bounded, clock.clone()).await?
+         }
+         other => (other, publication),
+     };
+     let status = match result {
+         SourceAuthorityResolved::Status(status) => status,
+         SourceAuthorityResolved::Cold(_) => SourceAuthorityStatus::Unavailable,
+     };
+     Ok((status, publication, clock))
  }
  pub async fn read_catalog_config_transfer(&self,original:SourceAuthorityOriginal,purpose:meta_protocol::source::catalog::CatalogConfigReadPurpose,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source::catalog::CatalogConfigTransfer>,ReadFailure>{authority::read_catalog_config_transfer(&self.raft,original,purpose,certificate,deadline,clock).await}
- pub async fn read_source_query_admission(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(SourceSelectedObservation<meta_protocol::source::session::OriginalQueryAdmission>,crate::state_machine::ReadPublication),ReadFailure>{authority::read_source_query_admission(&self.raft,original,certificate,deadline,clock).await}
+ pub async fn read_source_query_admission(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(SourceSelectedObservation<meta_protocol::source::session::OriginalQueryAdmission>,crate::replica::ReadPublication),ReadFailure>{authority::read_source_query_admission(&self.raft,original,certificate,deadline,clock).await}
  pub async fn read_current_source_actor(&self,route:meta_protocol::command::MetaScopeRoute,role:meta_protocol::root::directory::RootActorRole,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CurrentSourceActorObservation,ReadFailure>{authority::read_current_source_actor(&self.raft,route,role,certificate,deadline,clock).await}
  pub async fn read_catalog_acl(&self,route:meta_protocol::command::MetaScopeRoute,tenant:String,principal:String,check:Option<meta_state_machine::source::CatalogAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{authority::read_catalog_acl(&self.raft,route,tenant,principal,check,expected_authorization_revision,certificate,deadline,clock).await}
  pub async fn read_file_acl(&self,route:meta_protocol::command::MetaScopeRoute,tenant:Option<String>,principal:String,check:Option<meta_state_machine::source::FileAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{authority::read_file_acl(&self.raft,route,tenant,principal,check,expected_authorization_revision,certificate,deadline,clock).await}
@@ -107,5 +141,5 @@ impl RunningGroup{
    },
   }
  }
- pub async fn read_worker_execution_authority(&self,root:meta_protocol::command::MetaScopeRoute,registry:meta_protocol::command::MetaScopeRoute,intent:meta_state_machine::source::WorkerExecutionProofIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::state_machine::WorkerExecutionAuthorityObservation,ReadFailure>{authority::worker::read_worker_execution_authority(&self.raft,root,registry,intent,certificate,deadline,clock).await}
+ pub async fn read_worker_execution_authority(&self,root:meta_protocol::command::MetaScopeRoute,registry:meta_protocol::command::MetaScopeRoute,intent:meta_state_machine::source::WorkerExecutionProofIntent,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::replica::WorkerExecutionAuthorityObservation,ReadFailure>{authority::worker::read_worker_execution_authority(&self.raft,root,registry,intent,certificate,deadline,clock).await}
 }

@@ -1,5 +1,11 @@
 use super::*;
 
+/// A Coordinator lease must continue to bound dispatch and receipt delivery
+/// after the selected storage view is released.
+pub struct SourceAuthorization {
+    pub coordinator_expires_at: Option<meta_protocol::command::InstantValue>,
+}
+
 /// Same actual source transport, root/registry and original domain
 /// authorization on a strong pinned read. No receipt is disclosed merely
 /// because its operation identifier is known, and no write or actor mint
@@ -15,7 +21,7 @@ pub fn qualify_source_transport(
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<bool> {
+) -> io::Result<Option<SourceAuthorization>> {
     let mut selected = Selected {
         view,
         generation: g,
@@ -30,7 +36,7 @@ pub fn qualify_source_transport(
     };
     macro_rules! no {
         () => {
-            return Ok(false)
+            return Ok(None)
         };
     }
     let Some((policy, config)) =
@@ -120,6 +126,7 @@ pub fn qualify_source_transport(
             && o.subject.tenant == lance.table.tenant
             && o.subject.original_query_admission_sha256 == p.query_admission_sha256)
     }
+    let mut coordinator_expires_at = None;
     match intent {
         SourceIntent::Accept(i) => {
             if !require_write(
@@ -469,9 +476,10 @@ pub fn qualify_source_transport(
             }
         }
         SourceIntent::ManagedIcebergCatalog(i) => {
-            if !iceberg::authorize(&mut selected, i, target, now)? {
+            let Some(expires) = iceberg::authorize(&mut selected, i, target, now)? else {
                 no!()
-            }
+            };
+            coordinator_expires_at = Some(expires);
         }
         // Dedicated pending root-admin entry is not an ordinary status/prepare.
         SourceIntent::ManagedFormat(i) => {
@@ -480,18 +488,19 @@ pub fn qualify_source_transport(
             }
         }
         SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
-            if !file::require_authority(&mut selected, target, now, intent)? {
+            let Some(expires) = file::require_authority(&mut selected, target, now, intent)? else {
                 no!()
-            }
+            };
+            coordinator_expires_at = Some(expires);
         }
         SourceIntent::QualifyCatalogConfig(_) => no!(),
         SourceIntent::QualifyNativeProofPolicy(i) => {
             let _signature_only =
-                policy::verify_signature_cut(&mut selected, i, target, now, provider)?;
+                proof_policy::verify_signature_cut(&mut selected, i, target, now, provider)?;
             no!()
         }
     }
-    Ok(!selected.exhausted)
+    Ok((!selected.exhausted).then_some(SourceAuthorization { coordinator_expires_at }))
 }
 
 /// Exact original task-selection verification outside replicated apply. Raw

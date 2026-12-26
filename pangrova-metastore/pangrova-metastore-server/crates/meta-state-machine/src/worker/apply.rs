@@ -114,7 +114,7 @@ pub(super) fn authorize(view:&ReadView<'_>,g:u64,command:&WorkerCommand,
  if directory.state!=RouteState::Active||directory.transfer_id.is_some()||directory.binding().map_err(ioerr)?!=*registry{
   return deny(WorkerRejection::StaleRoute)
  }
- if !crate::root::admin::authority::scope_qualified(view,g,&directory,before,batch)?{return deny(WorkerRejection::StaleRoute)}
+ if !crate::root::admin::scope_qualified(view,g,&directory,before,batch)?{return deny(WorkerRejection::StaleRoute)}
  // Current route comparison is owned by the shared receipt gate (replay)
  // or original Worker planner (new operation), never independently duplicated.
  let key=state::route_key(g,&registry.scope_id).map_err(ioerr)?;
@@ -248,7 +248,7 @@ pub(super) fn stage(view:&ReadView<'_>,generation:u64,command:&WorkerCommand,
  if let Some(next)=&plan.changed{
   if !plan.persist_receipt||next.revision!=revision||next.fence.identity!=*identity{return Err(err("worker changed without original exact receipt and identity"))}
   let (r,l)=next.split_records().map_err(ioerr)?;
-  crate::watch::stage::stage_worker_change(view,generation,scope,applied,previous_id,l.clone(),plan.registration_changed,batch)?;
+  crate::watch::stage_worker_change(view,generation,scope,applied,previous_id,l.clone(),plan.registration_changed,batch)?;
   let r=r.encode().map_err(ioerr)?;let l=l.encode().map_err(ioerr)?;
   let actual=worker::actual_record_bytes(&registration_key,&r).map_err(ioerr)?
     .checked_add(worker::actual_record_bytes(&lease_key,&l).map_err(ioerr)?).ok_or_else(||err("worker encoded bytes overflow"))?;

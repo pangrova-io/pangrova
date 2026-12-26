@@ -282,7 +282,7 @@ mod restart_qualification{
    b.put(Family::State,&source_domain_budget_key(generation).unwrap(),&policy.domain_budget().unwrap().encode(2).unwrap()).unwrap();
    assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
    {let view=db.read_view().unwrap();
-    assert!(crate::source::scope::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());
+    assert!(crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());
     assert!(prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&page,&provider).is_err());
     config.verify(&policy,&provider).unwrap();
     let mut b=AtomicBatch::new(limits);
@@ -310,7 +310,7 @@ mod restart_qualification{
      let mut b=AtomicBatch::new(limits);
      match replacement{Some(ref cell)=>b.put(Family::State,&key,cell).unwrap(),None=>b.delete(Family::State,&key).unwrap()};
      assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-     {let view=db.read_view().unwrap();assert!(crate::source::scope::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());}
+     {let view=db.read_view().unwrap();assert!(crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());}
      let mut b=AtomicBatch::new(limits);b.put(Family::State,&key,&raw).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
     }
    }
@@ -319,7 +319,7 @@ mod restart_qualification{
    {let view=db.read_view().unwrap();
     let exact=prepare_source_bootstrap_page(&view,generation,id(10),id(11),&policy,pending,&page,&provider).unwrap();
     assert!(exact.writes.is_empty());
-    let completed=crate::source::scope::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).unwrap();
+    let completed=crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).unwrap();
     receipts.push(completed.receipt.encode().unwrap());
     let mut b=AtomicBatch::new(limits);completed.append_to(&mut b).unwrap();drop(view);
     assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
@@ -330,7 +330,7 @@ mod restart_qualification{
     let raw=view.read(Family::State,&source_bootstrap_receipt_key(generation).unwrap()).unwrap().unwrap();
     let receipt=SourceBootstrapReceipt::decode(&raw).unwrap();
     let proof=VerifiedSourceBootstrap::qualify(receipt,pending,&policy,id(11),&provider).unwrap();
-    let plan=crate::source::scope::activation::prepare_source_scope_activation(&view,generation,id(11),clock,&policy,pending,&proof,&provider).unwrap();
+    let plan=crate::source::activation::prepare_source_scope_activation(&view,generation,id(11),clock,&policy,pending,&proof,&provider).unwrap();
     let mut b=AtomicBatch::new(limits);plan.compare_selected(&mut b).unwrap();
     // Test-only idempotent physical write forces native CAS evaluation;
     // real root promotion owns its own same-batch directory mutations.
@@ -342,7 +342,7 @@ mod restart_qualification{
     let mut b=AtomicBatch::new(limits);b.put(Family::State,&changed.identity().key(generation).unwrap(),&changed.encode(12).unwrap()).unwrap();
     assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
     let view=db.read_view().unwrap();
-    assert!(crate::source::scope::activation::prepare_source_scope_activation(&view,generation,id(12),clock,&policy,pending,&proof,&provider).is_err());
+    assert!(crate::source::activation::prepare_source_scope_activation(&view,generation,id(12),clock,&policy,pending,&proof,&provider).is_err());
    }
    drop(db);
   }
@@ -376,7 +376,7 @@ mod restart_qualification{
   batch.put(Family::State,&source_scope_policy_key(generation).unwrap(),&policy.encode(2).unwrap()).unwrap();batch.put(Family::State,&source_domain_budget_key(generation).unwrap(),&policy.domain_budget().unwrap().encode(2).unwrap()).unwrap();
   batch.put(Family::State,&meta_protocol::source::qualification::catalog_config_qualification_key(generation).unwrap(),&config.encode(3).unwrap()).unwrap();assert_eq!(db.commit(batch).unwrap(),CommitOutcome::Applied);
   {let view=db.read_view().unwrap();let admission=prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&page,&provider).unwrap();assert_eq!(admission.progress.records,records);let mut b=AtomicBatch::new(limits);admission.append_to(&mut b).unwrap();drop(view);assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);}
-  {let view=db.read_view().unwrap();let result=crate::source::scope::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),InstantValue{epoch_second:2,nano:0},&policy,pending,&evidence,&provider);
+  {let view=db.read_view().unwrap();let result=crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),InstantValue{epoch_second:2,nano:0},&policy,pending,&evidence,&provider);
    let error=result.err().expect("otherwise canonical signed foreign roster must not qualify");assert!(error.to_string().contains("source tenant/SQL session roster set mismatch"),"{error}");
    assert!(view.read(Family::State,&source_bootstrap_receipt_key(generation).unwrap()).unwrap().is_none());}
   drop(db);std::fs::remove_dir_all(root).unwrap();

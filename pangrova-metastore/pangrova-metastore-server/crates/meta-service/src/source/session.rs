@@ -4,8 +4,8 @@ use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
 use meta_protocol::source::session::SqlProperty;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_raft::state_machine::ReadFailure;
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::ReadFailure;
 use tonic::{Response, Status};
 
 pub(super) async fn read_admission(
@@ -98,7 +98,7 @@ pub(super) async fn read_actor(
             enrollment_sha256: v.actor.enrollment_sha256.to_vec(),
             permanent_process_sha256: v.actor.permanent_process_sha256.to_vec(),
         });
-        meta_raft::state_machine::check_publication(
+        meta_raft::replica::check_publication(
             d,
             service.clock.as_ref(),
             v.observed,
@@ -122,7 +122,7 @@ pub(super) async fn read_sql_session(
         SqlOwner, SqlProperties, SqlSessionOpenReadIntent, SqlSessionReadIntent,
         SqlSessionReadPurpose,
     };
-    use meta_raft::state_machine::{OriginalSqlSessionRead, SelectedSqlSessionObservation};
+    use meta_raft::replica::{OriginalSqlSessionRead, SelectedSqlSessionObservation};
     use wire::{
         read_source_sql_session_request::Purpose as P,
         read_source_sql_session_response::Result as R,

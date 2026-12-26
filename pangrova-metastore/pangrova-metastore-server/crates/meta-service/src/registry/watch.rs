@@ -1,8 +1,8 @@
 //! Shared catalog and Worker read positions and one-use continuation cleanup.
 use crate::codec::{wire_log, wire_route, wire_time};
 use meta_protocol::{rpc as wire, watch::WatchPosition};
-use meta_raft::state_machine::{
-    ReadFailure, TrustedReadClock, WorkerReadRevision, read::deadline::ReadDeadline,
+use meta_raft::replica::{
+    ReadFailure, TrustedReadClock, WorkerReadRevision, ReadDeadline,
 };
 use std::collections::BTreeMap;
 

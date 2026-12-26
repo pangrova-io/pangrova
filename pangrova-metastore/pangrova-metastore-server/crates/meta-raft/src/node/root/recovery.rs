@@ -2,7 +2,7 @@
 //! same root proposal owner. No public network submission of arbitrary proof.
 use crate::node::RunningGroup;
 use std::{io,sync::Arc};
-use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,RootRecoveryAuthority,TrustedReadClock,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
+use crate::{peer::{VerifiedPeer,PeerRole},replica::{LocalRootRecoveryIdentity,RootRecoveryAuthority,TrustedReadClock,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use meta_protocol::{root::genesis::{RootGenesisRecoveryAck,RootGenesisRetentionProof,RootGenesisRetentionCommand},
     receipt::archive::backup::proof::VerifiedBackupCoverage,storage::PersistedLogId,command::{TypedCommand,TypedResponse}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -14,10 +14,10 @@ impl RunningGroup{
         let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;
         if member.process_incarnation!=local.process_incarnation||member.peer_certificate_sha256!=local.certificate_sha256{return Err(err("actual host root process identity differs"))}
         let peer=VerifiedPeer{placement:self.placement.clone(),process_incarnation:member.process_incarnation.clone(),role:PeerRole::Voter,membership_log_id:descriptor.membership_log_id};
-        let selected=crate::state_machine::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),
+        let selected=crate::replica::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),
             completed,backup.commitment().map_err(err)?,self.limits.snapshot,clock.clone(),deadline).await?;
         if &selected!=backup{return Err(err("actual local selected backup differs from requested current completion"))}
-        let result=crate::state_machine::qualify_root_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,
+        let result=crate::replica::qualify_root_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,
             self.limits.snapshot,clock.clone(),deadline).await?;
         let now=clock.now()?;
         if now.nano%1000!=0||now>=result.expires||deadline.check(now,Some(result.observed)).is_err(){return Err(err("actual local recovery evidence expired before collection"))}
@@ -30,9 +30,9 @@ impl RunningGroup{
         let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;
         if member.process_incarnation!=local.process_incarnation||member.peer_certificate_sha256!=local.certificate_sha256{return Err(err("actual host root process identity differs"))}
         let peer=VerifiedPeer{placement:self.placement.clone(),process_incarnation:member.process_incarnation.clone(),role:PeerRole::Voter,membership_log_id:descriptor.membership_log_id};
-        let selected=crate::state_machine::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),completed,backup.commitment().map_err(err)?,self.limits.snapshot,clock.clone(),deadline).await?;
+        let selected=crate::replica::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),completed,backup.commitment().map_err(err)?,self.limits.snapshot,clock.clone(),deadline).await?;
         if &selected!=backup{return Err(err("actual selected pending scope completion differs"))}
-        let result=crate::state_machine::qualify_scope_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,self.limits.snapshot,clock.clone(),deadline).await?;
+        let result=crate::replica::qualify_scope_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,self.limits.snapshot,clock.clone(),deadline).await?;
         let now=clock.now()?;if now.nano%1000!=0||now>=result.expires||deadline.check(now,Some(result.observed)).is_err(){return Err(err("actual scope recovery evidence expired before collection"))}Ok(result.ack)
     }
     pub async fn declare_scope_recovery(&self,proof:meta_protocol::scope::recovery::release::ScopeRecoveryReleaseProof,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<PersistedLogId>{
@@ -45,7 +45,7 @@ impl RunningGroup{
     /// The service never receives raw proposal permission and each phase is
     /// independently reselected after the known original committed response.
     pub async fn prepare_floor_maintenance(&self,credential:[u8;32],clock:Arc<dyn TrustedReadClock>,window:RecoveryMaintenanceWindow,deadline:ReadDeadline)->io::Result<bool>{
-        use crate::state_machine::root::maintenance::{self,NextFloorMaintenance};
+        use crate::replica::root::maintenance::{self,NextFloorMaintenance};
         use meta_protocol::snapshot::role::AdminOutcome;
         loop{
             let now=clock.now()?;deadline.check(now,None).map_err(|_|err("floor maintenance deadline"))?;

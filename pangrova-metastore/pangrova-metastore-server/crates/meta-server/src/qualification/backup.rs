@@ -27,7 +27,7 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{read::deadline::ReadDeadline, RootBackupRecoveryStatus, TrustedReadClock},
+    replica::{ReadDeadline, RootBackupRecoveryStatus, TrustedReadClock},
 };
 use sha2::{Digest, Sha256};
 use std::{

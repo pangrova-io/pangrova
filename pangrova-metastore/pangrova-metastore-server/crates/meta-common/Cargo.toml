@@ -1,5 +1,6 @@
 [package]
 name = "meta-common"
+description = "Stateless digest and hexadecimal operations on caller-provided bytes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

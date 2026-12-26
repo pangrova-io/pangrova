@@ -406,6 +406,22 @@ impl<'a, 'b> Selected<'a, 'b> {
         now: meta_protocol::command::InstantValue,
         purpose: CoordinatorPurpose,
     ) -> io::Result<Option<meta_protocol::command::InstantValue>> {
+        self.coordinator_lease(
+            cert, Some((expected_revision, owner, incarnation)), target, now, purpose,
+        )
+    }
+
+    // Some metadata intents identify the caller only by its transport
+    // certificate. Derive its process from the selected enrollment. Where
+    // the intent also names an owner, all three fields must match.
+    pub(super) fn coordinator_lease(
+        &mut self,
+        cert: [u8; 32],
+        expected: Option<(u64, &str, &str)>,
+        target: &MetaScopeRoute,
+        now: meta_protocol::command::InstantValue,
+        purpose: CoordinatorPurpose,
+    ) -> io::Result<Option<meta_protocol::command::InstantValue>> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
             return Ok(None);
         };
@@ -422,10 +438,11 @@ impl<'a, 'b> Selected<'a, 'b> {
         };
         let (rev, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
         prior(rev, self.previous)?;
-        if !self.actor_process(&actor, rev)?
-            || rev != expected_revision
-            || actor.logical_id != owner
-            || actor.process_incarnation != incarnation
+        let owner = actor.logical_id.as_str();
+        let incarnation = actor.process_incarnation.as_str();
+        let enrollment_revision = rev;
+        if expected.is_some_and(|identity| identity != (rev, owner, incarnation))
+            || !self.actor_process(&actor, rev)?
             || !actor.permits_coordinator_read(&root, &registry, target, cert)
         {
             return Ok(None);
@@ -454,33 +471,19 @@ impl<'a, 'b> Selected<'a, 'b> {
         };
         let (clock_rev, floor) = state::decode_clock(&raw).map_err(err)?;
         prior(clock_rev, self.previous)?;
-        let identity = &member.member.fence.identity;
-        let verified = VerifiedCoordinatorActor {
-            fence: index.fence.clone(),
-            membership_route: registry.clone(),
-            authorized_route: target.clone(),
-        };
-        if identity.coordinator_id != owner
-            || identity.incarnation != incarnation
-            || member.enrollment.enrollment_revision != expected_revision
-            || now < floor
-            || member.require_clock_floor(floor).is_err()
-            || index.require_current(&member, &registry, cert).is_err()
-            || coordinator::check_actor(
-                &member.member,
-                &verified,
-                &registry,
-                target,
-                now,
-                purpose,
-                None,
-            )
-            .is_err()
-        {
+        if now < floor || member.require_clock_floor(floor).is_err() {
             return Ok(None);
         }
-        Ok(Some(member.member.expires_at))
+        let registration = crate::coordinator::CoordinatorLeaseEvidence {
+            enrollment: &actor,
+            enrollment_revision,
+            registry: &registry,
+            member: &member,
+            credential: &index,
+        };
+        Ok(registration.authorized_until(target, now, purpose))
     }
+
     pub(super) fn original_execution_anchor(
         &mut self,
         execution: &str,

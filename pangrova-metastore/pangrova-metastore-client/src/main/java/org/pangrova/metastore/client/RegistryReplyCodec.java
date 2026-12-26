@@ -14,7 +14,6 @@ import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersResponse;
-import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
@@ -484,7 +483,8 @@ final class RegistryReplyCodec {
         requireToken(c.getSealedToken());
         if (c.hasAfter()) {
             requirePosition(c.getAfter());
-            require(MetaWireCodec.covers(c.getAfter().getProducingLog(), c.getApplied()), "Watch position beyond applied cut");
+            require(MetaWireCodec.covers(c.getAfter().getProducingLog(), c.getApplied()),
+                    "Watch position beyond applied cut");
         }
     }
 

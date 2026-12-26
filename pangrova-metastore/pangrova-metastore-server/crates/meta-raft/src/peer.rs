@@ -1,7 +1,7 @@
 //! Sole actual MetaConfig peer ingress semantic boundary. Transport authentication
 //! and committed directory membership/placement are the external authority;
 //! this layer does not infer identity from request fields, Raft terms or DNS.
-use crate::{codec::MetaConfig,live_horizon::LiveHorizon,store_adapter::{CanonicalLogCodec,LogCodec,StoreLimits}};
+use crate::{codec::MetaConfig,live_horizon::LiveHorizon,log_store::{CanonicalLogCodec,LogCodec,LogStoreLimits}};
 use meta_protocol::{state::GroupPlacementIdentity,storage::PersistedLogId};
 use openraft::{Config,entry::RaftEntry,raft::{AppendEntriesRequest,AppendError,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},type_config::alias::{LogIdOf,SnapshotMetaOf,VoteOf}};
 use std::{future::Future,io};
@@ -32,7 +32,7 @@ pub struct PeerFrameGuard{
     horizon:LiveHorizon,codec:CanonicalLogCodec,max_append:usize,max_bytes:usize,
 }
 impl PeerFrameGuard{
-    pub fn new(horizon:LiveHorizon,codec:CanonicalLogCodec,limits:StoreLimits,config:&Config)->io::Result<Self>{
+    pub fn new(horizon:LiveHorizon,codec:CanonicalLogCodec,limits:LogStoreLimits,config:&Config)->io::Result<Self>{
         let worst=codec.max_encoded_entry_bytes()?.checked_add(8).ok_or_else(||fail("peer entry bound overflow"))?;
         let max_append=limits.max_entries.min(limits.max_bytes/worst);
         let allowed=u64::try_from(max_append).map_err(|_|fail("peer append bound overflow"))?;
@@ -161,7 +161,7 @@ impl PeerFrameGuard{
             membership:MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096},
             supported_features:FEATURE_RENEW_OWNED};
         PeerFrameGuard::new(LiveHorizon::new(8,8).unwrap(),CanonicalLogCodec::new(entry),
-            StoreLimits{batch:BatchLimits::new(512,4096,262144,16*1024*1024).unwrap(),max_entries:128,max_bytes:1024*1024,
+            LogStoreLimits{batch:BatchLimits::new(512,4096,262144,16*1024*1024).unwrap(),max_entries:128,max_bytes:1024*1024,
                 page_entries:16,page_bytes:131072,recovery_timeout:Duration::from_secs(60)},&config)
     }
     #[test]fn actual_peer_frame_bound_identity_and_original_response_variants(){

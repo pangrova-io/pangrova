@@ -114,7 +114,8 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         var response = client.getWorker(workers, GetWorkerRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(workers))
                 .setWorkerId(registration.getIdentity().getWorkerId())
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(
+                        Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
                 .build());
         if (response.hasUnavailable()) {
             throw new IllegalStateException("Meta current Worker member read unavailable: "
@@ -170,7 +171,8 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         var request = ReportWorkerSoftTelemetryRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(workers))
                 .setExpected(current.getFence())
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(
+                        Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
                 .setSample(sample)
                 .build();
         var response = client.reportWorkerSoftTelemetry(workers, request);

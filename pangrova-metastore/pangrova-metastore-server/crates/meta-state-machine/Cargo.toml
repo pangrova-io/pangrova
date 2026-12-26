@@ -1,5 +1,6 @@
 [package]
 name = "meta-state-machine"
+description = "Deterministic metadata decisions, pinned-state queries and staged transitions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

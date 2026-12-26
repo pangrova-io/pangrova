@@ -78,7 +78,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             req.absolute_deadline,
             "root recovery absolute deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start_recovery(
+        let deadline = meta_raft::replica::ReadDeadline::start_recovery(
             self.clock.now().map_err(peer_error)?,
             absolute,
             self.recovery_timeout,
@@ -155,7 +155,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             req.absolute_deadline,
             "scope recovery absolute deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start_recovery(
+        let deadline = meta_raft::replica::ReadDeadline::start_recovery(
             self.clock.now().map_err(peer_error)?,
             absolute,
             self.recovery_timeout,
@@ -218,7 +218,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             req.absolute_deadline,
             "backup provider role absolute deadline",
         )?)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start(
+        let deadline = meta_raft::replica::ReadDeadline::start(
             self.clock.now().map_err(peer_error)?,
             absolute,
         )

@@ -1,7 +1,7 @@
 //! Actual sole co-located Coordinator membership proposal/read methods.
 use std::sync::Arc;
 use meta_protocol::{command::{MetaScopeRoute,TypedCommand,TypedResponse},coordinator::{CoordinatorMembershipIntent,CoordinatorMembershipCommand}};
-use crate::state_machine::{CurrentCoordinatorEnrollment,CoordinatorOperationStatus,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,coordinator::membership};
+use crate::replica::{CurrentCoordinatorEnrollment,CoordinatorOperationStatus,ReadFailure,TrustedReadClock,read::deadline::ReadDeadline,coordinator::membership};
 use crate::node::RunningGroup;
 impl RunningGroup{
  pub async fn read_coordinator_enrollment(&self,route:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CurrentCoordinatorEnrollment,ReadFailure>{membership::read_enrollment(&self.raft,route,certificate,deadline,clock).await}

@@ -1,5 +1,5 @@
 //! Explicit current signed target bootstrap. Same physical GroupDb, log,
-//! StateMachine, Raft owner and proposal gate as existing root startup.
+//! RaftReplica, Raft owner and proposal gate as existing root startup.
 use crate::node::*;
 use meta_protocol::{group::provision::{VerifiedPendingGroupBootstrap,GroupBootstrapMarker,QualifiedGroupProvision,RootGroupCommand,GROUP_BOOTSTRAP_KEY},root::directory::GroupDescriptor,storage::{PersistedLogId,PersistedMembership},command::{TypedCommand,TypedResponse}};
 use meta_storage::Family;
@@ -33,7 +33,7 @@ impl PreparedGroup{
     where N:RaftNetworkFactory<MetaConfig>,N::Network:NetSnapshot<MetaConfig,SnapshotData=SnapshotData>,F:FnOnce(PeerFrameGuard,PeerTransportLimits)->io::Result<N>{
         require_current(&verified,placement,leaf,process,now)?;
         let expected=preflight(settings,&verified)?;
-        let(db,state)=StateMachine::create_new_target(directory,placement,settings.log.batch,settings.entry,settings.apply,settings.snapshot,settings.runtime,permits.clone(),&verified,leaf,process,now,recovery.crypto.clone()).await?;
+        let(db,state)=RaftReplica::create_new_target(directory,placement,settings.log.batch,settings.entry,settings.apply,settings.snapshot,settings.runtime,permits.clone(),&verified,leaf,process,now,recovery.crypto.clone()).await?;
         let log=ActualLog::open(db,CanonicalLogCodec::new(settings.entry),settings.log,permits).await?;
         let prepared=Self::prepare_owned(placement,raft_config,network,log,state,settings.horizon,recovery).await?;
         if prepared.startup!=StartupRelation::Empty||prepared.membership.log_id.is_some()||prepared.target_marker.as_ref()!=Some(verified.marker()){return Err(err("fresh target does not have exact empty original marker"))}
@@ -43,14 +43,14 @@ impl PreparedGroup{
     where N:RaftNetworkFactory<MetaConfig>,N::Network:NetSnapshot<MetaConfig,SnapshotData=SnapshotData>,F:FnOnce(PeerFrameGuard,PeerTransportLimits)->io::Result<N>{
         require_current(&verified,placement,leaf,process,now)?;
         let expected=preflight(settings,&verified)?;
-        let id=crate::state_machine::physical_identity(placement)?;let directory=directory.clone();let batch=settings.log.batch;
+        let id=crate::replica::physical_identity(placement)?;let directory=directory.clone();let batch=settings.log.batch;
         let permit=permits.clone().acquire_owned().await.map_err(err)?;
         let db=tokio::task::spawn_blocking(move||{let _permit=permit;GroupDb::open_existing(&directory,&id,batch).map_err(err)}).await.map_err(err)??;
         if db.read(Family::HardState,meta_protocol::root::genesis::ROOT_GENESIS_KEY).map_err(err)?.is_some(){return Err(err("explicit target resume cannot open root owner"))}
         let raw=db.read(Family::HardState,GROUP_BOOTSTRAP_KEY).map_err(err)?.ok_or_else(||err("original target marker absent"))?;
         let marker=GroupBootstrapMarker::decode(&raw).map_err(err)?;
         if !same_origin(&marker,verified.marker()){return Err(err("original target marker differs; never repair or recreate"))}
-        let state=StateMachine::claim(db.clone(),batch,settings.entry,settings.apply,settings.snapshot,settings.runtime,permits.clone(),placement,recovery.crypto.clone()).await?;
+        let state=RaftReplica::claim(db.clone(),batch,settings.entry,settings.apply,settings.snapshot,settings.runtime,permits.clone(),placement,recovery.crypto.clone()).await?;
         let mut log=ActualLog::open(db,CanonicalLogCodec::new(settings.entry),settings.log,permits).await?;
         if let Some(first)=log.try_get_log_entry(0).await.map_err(err)?{
             let EntryPayload::Membership(m)=&first.payload else{return Err(err("target first retained entry not membership"))};
@@ -96,7 +96,7 @@ impl TargetInitializer{
     }
 }
 impl TargetBootstrapProposer{
-    pub async fn commit(self,fresh:&VerifiedPendingGroupBootstrap,now:InstantValue,deadline:crate::state_machine::read::deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->io::Result<TypedResponse>{
+    pub async fn commit(self,fresh:&VerifiedPendingGroupBootstrap,now:InstantValue,deadline:crate::replica::ReadDeadline,clock:Arc<dyn crate::replica::TrustedReadClock>)->io::Result<TypedResponse>{
         require_current(fresh,self.group.placement(),self.leaf,&self.process,now)?;
         if fresh.marker()!=&self.original||deadline.absolute>fresh.pending().expires_at(){return Err(err("current target proposal proof or deadline differs"))}
         let actual=self.group.state.target_bootstrap_marker(self.group.receiver.db_for_startup()).await?.ok_or_else(||err("target original marker absent"))?;
@@ -112,9 +112,9 @@ impl<A: PeerAuthorizer> PeerIngress<A> {
     /// current root observation. Read only this existing Raft owner's state.
     pub async fn local_target_applied(
         &self, descriptor: GroupDescriptor, qualified: QualifiedGroupProvision,
-        root_applied: PersistedLogId, local: crate::state_machine::LocalRootRecoveryIdentity,
+        root_applied: PersistedLogId, local: crate::replica::LocalRootRecoveryIdentity,
     ) -> io::Result<PersistedLogId> {
-        crate::state_machine::directory::readiness::local_target_applied(
+        crate::replica::directory::readiness::local_target_applied(
             &self.group.raft, self.group.placement.clone(), descriptor, qualified, root_applied, local,
         ).await
     }

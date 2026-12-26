@@ -1,7 +1,6 @@
-//! Typed hard Worker membership transition for the selected Meta scope.
-//! The service must authenticate the process and validate the actual canonical
-//! capability inventory before proposing a command. This module grants no
-//! credentials, makes no local clock reads, and contains no soft telemetry.
+//! Worker membership commands, durable registry records and deterministic transitions.
+//! The service authenticates the process and validates its capability inventory.
+//! Advisory telemetry is isolated from the committed membership model.
 
 pub mod telemetry;
 
@@ -13,11 +12,11 @@ mod codec;
 mod command;
 mod identity;
 mod intent;
+mod keys;
 mod lease;
 mod member;
 mod receipt;
 mod registration;
-mod registry;
 mod snapshot;
 mod transition;
 
@@ -27,6 +26,10 @@ pub use command::WorkerCommand;
 pub(crate) use identity::canonical_uuid;
 pub use identity::{WorkerFence, WorkerIdentity};
 pub use intent::{RegisterMode, WorkerAction, WorkerIntent};
+pub use keys::{
+    actual_record_bytes, lease_key, lease_key_by_id, max_worker_key_bytes, registration_key,
+    registration_key_by_id, registration_range, retired_identity_key, worker_budget_key,
+};
 pub use lease::{WorkerLeaseRecord, WorkerLifecycle, WorkerRetiredIdentity};
 pub use member::{WorkerMember, WorkerRegistrationRecord};
 pub use receipt::{
@@ -35,10 +38,6 @@ pub use receipt::{
     MIN_WORKER_RECEIPT_PAYLOAD,
 };
 pub use registration::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle};
-pub use registry::{
-    actual_record_bytes, lease_key, lease_key_by_id, max_worker_key_bytes, registration_key,
-    registration_key_by_id, registration_range, retired_identity_key, worker_budget_key,
-};
 pub use snapshot::{validate_worker_relative_record, WorkerRelativeRecord, WorkerRelativeValue};
 pub use transition::{plan_worker_mutation, WorkerInput, WorkerPlan};
 

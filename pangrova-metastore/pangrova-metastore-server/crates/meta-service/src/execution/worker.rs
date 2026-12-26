@@ -1,6 +1,6 @@
 //! Exact Worker role2 task proof on the existing ExecutionOwnerService.
 use super::*;
-use meta_raft::state_machine::WorkerExecutionProofIntent;
+use meta_raft::replica::WorkerExecutionProofIntent;
 use prost::Message;
 fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
     let parsed: [u8; 32] = v
@@ -17,9 +17,9 @@ impl ExecutionOwnerService {
         request: Request<wire::ReadWorkerExecutionAuthorityRequest>,
     ) -> Result<Response<wire::ReadWorkerExecutionAuthorityResponse>, Status> {
         use wire::read_worker_execution_authority_response::Result as W;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
-        if w.encoded_len() > 4096 {
+        if w.encoded_len() > transport::WORKER_PROOF_BYTES {
             return Err(invalid("original Worker task proof request bound"));
         }
         let root = route(required(w.root_route, "original Worker root route")?)?;
@@ -89,14 +89,14 @@ impl ExecutionOwnerService {
                 admission_seal_sha256: seal_sha256.to_vec(),
                 original_control_epoch: Some(original_control_epoch),
             };
-            if observation.encoded_len() > 4096 {
+            if observation.encoded_len() > transport::WORKER_PROOF_BYTES {
                 return Err(ReadFailure::Unavailable);
             }
             v.publication.check(self.clock.as_ref())?;
             Ok(W::Observation(observation))
         }
         .await
-        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
         Ok(Response::new(wire::ReadWorkerExecutionAuthorityResponse {
             result: Some(result),
         }))

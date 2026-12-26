@@ -2,13 +2,14 @@
 //! only carries provenance to a separately selected current dedicated actor.
 mod claim;
 mod codec;
+mod transport;
+use transport::QueryJournalTransport;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     codec::{invalid, post_commit_failure, required, route, time, wire_log, wire_route, wire_time},
-    transport::cursor::ReadCursorSeal,
-    transport::tls::certificate,
+    transport::{certificate, ReadCursorSeal},
 };
 use claim::{decode_claim, make_claim, FrameProof, DOMAIN};
 use codec::{event, failure, frames, hash, original_request, policy, receipt, wire_actor};
@@ -20,13 +21,11 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{
+    replica::{
         check_publication,
-        query::journal::{
-            JournalAcceptanceRead, JournalTransferReadPurpose, QueryJournalAcceptanceReadIntent,
-            QueryJournalTransferReadIntent,
-        },
-        read::deadline::ReadDeadline,
+        JournalAcceptanceRead, JournalTransferReadPurpose, QueryJournalAcceptanceReadIntent,
+        QueryJournalTransferReadIntent,
+        ReadDeadline,
         ReadFailure, ReadPublication, TrustedReadClock,
     },
 };
@@ -424,80 +423,5 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
         Ok(Response::new(wire::ReadCurrentSourceActorResponse {
             result: Some(result),
         }))
-    }
-}
-
-// Only original mutation/status canonical bodies may take the larger command
-// decoder. Actual selected read requests are independently bounded before
-// prost allocation and handler entry; one shared service/admission/crypto.
-use std::{
-    convert::Infallible,
-    task::{Context, Poll},
-};
-use tonic::{
-    body::Body as TonicBody,
-    codegen::{http, Body, BoxFuture, Service, StdError},
-    server::NamedService,
-};
-use wire::query_journal_service_server::{
-    QueryJournalService as JournalRpc, QueryJournalServiceServer,
-};
-const MUTATE_PATH: &str = "/pangrova.protocol.meta.v1.QueryJournalService/MutateQueryJournal";
-const RESOLVE_PATH: &str = "/pangrova.protocol.meta.v1.QueryJournalService/ResolveQueryJournal";
-const FRAME_PATH: &str =
-    "/pangrova.protocol.meta.v1.QueryJournalService/ReadQueryJournalAcceptedFrame";
-const COMMAND_BYTES: usize = meta_protocol::journal::command::MAX_JOURNAL_COMMAND_BYTES + 4096;
-const ORDINARY_BYTES: usize = 16 * 1024;
-const FRAME_BYTES: usize = ORDINARY_BYTES + 1024; // bounded sealed canonical body plus wrapper/token
-pub struct QueryJournalTransport<T: JournalRpc> {
-    ordinary: QueryJournalServiceServer<T>,
-    frame: QueryJournalServiceServer<T>,
-    command: QueryJournalServiceServer<T>,
-}
-impl<T: JournalRpc> Clone for QueryJournalTransport<T> {
-    fn clone(&self) -> Self {
-        Self {
-            ordinary: self.ordinary.clone(),
-            frame: self.frame.clone(),
-            command: self.command.clone(),
-        }
-    }
-}
-impl<T: JournalRpc> QueryJournalTransport<T> {
-    pub fn new(service: T) -> Self {
-        let inner = Arc::new(service);
-        Self {
-            ordinary: QueryJournalServiceServer::from_arc(inner.clone())
-                .max_decoding_message_size(ORDINARY_BYTES)
-                .max_encoding_message_size(COMMAND_BYTES),
-            frame: QueryJournalServiceServer::from_arc(inner.clone())
-                .max_decoding_message_size(FRAME_BYTES)
-                .max_encoding_message_size(COMMAND_BYTES),
-            command: QueryJournalServiceServer::from_arc(inner)
-                .max_decoding_message_size(COMMAND_BYTES)
-                .max_encoding_message_size(ORDINARY_BYTES),
-        }
-    }
-}
-impl<T: JournalRpc> NamedService for QueryJournalTransport<T> {
-    const NAME: &'static str = <QueryJournalServiceServer<T> as NamedService>::NAME;
-}
-impl<T: JournalRpc, B> Service<http::Request<B>> for QueryJournalTransport<T>
-where
-    B: Body + Send + 'static,
-    B::Error: Into<StdError> + Send + 'static,
-{
-    type Response = http::Response<TonicBody>;
-    type Error = Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        match req.uri().path() {
-            MUTATE_PATH | RESOLVE_PATH => self.command.call(req),
-            FRAME_PATH => self.frame.call(req),
-            _ => self.ordinary.call(req),
-        }
     }
 }

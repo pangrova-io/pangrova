@@ -1,5 +1,6 @@
 //! Per-method original Worker wire limit before generated protobuf decoding.
 //! All decoder variants share the exact same service Arc and receipt owner.
+use crate::transport::{LARGE_WIRE_BYTES as LARGE_BYTES, ORDINARY_WIRE_BYTES as ORDINARY_BYTES};
 use meta_protocol::rpc::worker_registry_service_server::{
     WorkerRegistryService, WorkerRegistryServiceServer,
 };
@@ -13,8 +14,6 @@ use tonic::{
     codegen::{Body, BoxFuture, Service, StdError, http},
     server::NamedService,
 };
-pub const ORDINARY_BYTES: usize = 16 * 1024;
-pub const LARGE_BYTES: usize = 8 * 1024 * 1024;
 pub const SOFT_TELEMETRY_BYTES: usize = 128 * 1024;
 const REGISTRATION: &str =
     "/pangrova.protocol.meta.v1.WorkerRegistryService/MutateWorkerRegistration";
@@ -44,7 +43,7 @@ impl<T: WorkerRegistryService> Clone for WorkerRegistryTransport<T> {
     }
 }
 impl<T: WorkerRegistryService> WorkerRegistryTransport<T> {
-    pub fn new(service: T) -> Self {
+    pub(super) fn new(service: T) -> Self {
         let inner = Arc::new(service);
         Self {
             ordinary: WorkerRegistryServiceServer::from_arc(inner.clone())

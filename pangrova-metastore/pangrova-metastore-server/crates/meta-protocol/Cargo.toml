@@ -1,5 +1,6 @@
 [package]
 name = "meta-protocol"
+description = "Canonical wire and persistence formats, typed commands and domain invariants"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

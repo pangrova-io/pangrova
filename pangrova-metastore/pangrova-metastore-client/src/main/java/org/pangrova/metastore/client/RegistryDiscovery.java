@@ -338,7 +338,8 @@ public final class RegistryDiscovery implements AutoCloseable {
         var response = client.getWorker(route, GetWorkerRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(route))
                 .setWorkerId(expected.getFence().getIdentity().getWorkerId()).setExpected(expected.getFence())
-                .setMinimumApplied(minimum.getApplied()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
+                .setMinimumApplied(minimum.getApplied())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
         if (!response.hasObservation() || !response.getObservation().hasMember()) {
             throw new IllegalStateException("exact Watch static record no longer available");
         }

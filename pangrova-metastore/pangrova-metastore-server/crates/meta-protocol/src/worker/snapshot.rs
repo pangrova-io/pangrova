@@ -3,7 +3,7 @@ use super::budget::WorkerRegistryBudget;
 use super::identity::read_identity;
 use super::lease::{WorkerLeaseRecord, WorkerRetiredIdentity};
 use super::member::WorkerRegistrationRecord;
-use super::registry::{
+use super::keys::{
     actual_record_bytes, lease_key, registration_key, retired_identity_key, worker_budget_key,
     BUDGET_TAG, LEASE_TAG, REGISTRATION_TAG, RETIRED_TAG,
 };

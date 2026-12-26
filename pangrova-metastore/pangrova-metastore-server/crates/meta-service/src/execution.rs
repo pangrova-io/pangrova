@@ -1,7 +1,10 @@
 //! The actual canonical internal ExecutionAnchor RPC. It has no generic KV
 //! or caller actor, and uses the same selected live Raft owners.
-mod owner;
-mod task {pub(super) mod window;}
+mod codec;
+mod task {
+    pub(super) mod window;
+}
+mod transport;
 mod worker;
 use crate::codec::{
     invalid, post_commit_failure, required, route, time, wire_log, wire_route, wire_time,
@@ -9,10 +12,11 @@ use crate::codec::{
 use meta_protocol::rpc as wire;
 use meta_raft::{
     node::RunningGroup,
-    state_machine::{read::deadline::ReadDeadline, AnchorRequest, ReadFailure, TrustedReadClock},
+    replica::{ReadDeadline, AnchorRequest, ReadFailure, TrustedReadClock},
 };
 use std::{collections::BTreeMap, io, sync::Arc};
 pub use task::window::TaskWindowService;
+use transport::ExecutionOwnerTransport;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
@@ -86,7 +90,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         &self,
         request: Request<wire::ReadCurrentExecutionAnchorRequest>,
     ) -> Result<Response<wire::ReadCurrentExecutionAnchorResponse>, Status> {
-        let cert = crate::transport::tls::certificate(&request)?;
+        let cert = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let route = route(required(w.route, "route presence")?)?;
         let request = AnchorRequest {
@@ -144,14 +148,14 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 observed_at: Some(wire_time(observation.observed_at)),
                 value: Some(match observation.live {
                     None => Value::Absent(wire::CurrentAnchorAbsent {}),
-                    Some(a) => Value::Live(owner::anchor(a)),
+                    Some(a) => Value::Live(codec::anchor(a)),
                 }),
             };
             publication.check(self.clock.as_ref())?;
             Ok(W::Observation(response))
         }
         .await
-        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
         Ok(Response::new(wire::ReadCurrentExecutionAnchorResponse {
             result: Some(result),
         }))
@@ -165,8 +169,8 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         };
 
         use wire::execution_owner_mutation_response::Result as W;
-        let certificate = crate::transport::tls::certificate(&request)?;
-        let (route, intent, digest) = owner::mutation(request.into_inner())?;
+        let certificate = crate::transport::certificate(&request)?;
+        let (route, intent, digest) = codec::mutation(request.into_inner())?;
         let result = async {
             let _permit = self
                 .admission
@@ -179,21 +183,21 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 .await?;
             match result {
                 TypedResponse::ExecutionOwner(r) => {
-                    let receipt = owner::receipt(r, || publication.check(clock.as_ref()))
+                    let receipt = codec::receipt(r, || publication.check(clock.as_ref()))
                         .map_err(post_commit_failure)?;
                     Ok(W::Receipt(receipt))
                 }
                 TypedResponse::ExecutionOwnerRejected { reason, .. } => {
-                    Ok(W::Rejected(owner::rejection(reason)))
+                    Ok(W::Rejected(codec::rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(W::Rejected(owner::rejection(
+                TypedResponse::NotAdmitted { .. } => Ok(W::Rejected(codec::rejection(
                     ExecutionOwnerRejection::Capacity,
                 ))),
                 _ => Err(ReadFailure::Unavailable),
             }
         }
         .await
-        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
         Ok(Response::new(wire::ExecutionOwnerMutationResponse {
             result: Some(result),
         }))
@@ -202,14 +206,14 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         &self,
         request: Request<wire::ResolveExecutionOwnerRequest>,
     ) -> Result<Response<wire::ResolveExecutionOwnerResponse>, Status> {
-        use meta_raft::state_machine::ExecutionOperationStatus;
+        use meta_raft::replica::ExecutionOperationStatus;
 
         use wire::resolve_execution_owner_response::Result as W;
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let absolute = time(required(w.status_deadline, "status deadline")?)?;
         let (route, intent, digest) =
-            owner::mutation(required(w.original, "original execution mutation")?)?;
+            codec::mutation(required(w.original, "original execution mutation")?)?;
         let operation_id = intent.operation_id.clone();
         let result = async {
             let _permit = self
@@ -222,7 +226,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 .resolve_execution_owner(route, intent, digest, certificate, d, self.clock.clone())
                 .await?;
             match result {
-                ExecutionOperationStatus::Receipt(r) => Ok(W::Receipt(owner::receipt(r, || {
+                ExecutionOperationStatus::Receipt(r) => Ok(W::Receipt(codec::receipt(r, || {
                     publication.check(clock.as_ref())
                 })?)),
                 ExecutionOperationStatus::KnownMissing {
@@ -242,7 +246,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             }
         }
         .await
-        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
         Ok(Response::new(wire::ResolveExecutionOwnerResponse {
             result: Some(result),
         }))
@@ -254,7 +258,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         use wire::{
             execution_ownership_observation::Value, read_execution_ownership_response::Result as W,
         };
-        let certificate = crate::transport::tls::certificate(&request)?;
+        let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "execution owner route")?)?;
         let execution_id = w.execution_id;
@@ -285,7 +289,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             let value = match v.anchor {
                 None => Value::Missing(wire::CurrentAnchorAbsent {}),
                 Some(a) => Value::Owner(wire::PersistedExecutionOwnership {
-                    anchor: Some(owner::anchor(a.anchor)),
+                    anchor: Some(codec::anchor(a.anchor)),
                     version: Some(a.version),
                     recovery_drain_state: Some(a.recovery_drain_state.into()),
                 }),
@@ -301,73 +305,9 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             Ok(W::Observation(observation))
         }
         .await
-        .unwrap_or_else(|e| W::Unavailable(owner::unavailable(e)));
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
         Ok(Response::new(wire::ReadExecutionOwnershipResponse {
             result: Some(result),
         }))
-    }
-}
-
-// The existing original ExecutionOwner service, with a narrow predecode bound for the exact Worker selected proof.
-use std::{
-    convert::Infallible,
-    task::{Context, Poll},
-};
-use tonic::{
-    body::Body as TonicBody,
-    codegen::{http, Body, BoxFuture, Service, StdError},
-    server::NamedService,
-};
-use wire::execution_owner_service_server::{
-    ExecutionOwnerService as ExecutionRpc, ExecutionOwnerServiceServer,
-};
-const WORKER_PROOF_PATH: &str =
-    "/pangrova.protocol.meta.v1.ExecutionOwnerService/ReadWorkerExecutionAuthority";
-const WORKER_PROOF_BYTES: usize = 4096;
-pub struct ExecutionOwnerTransport<T: ExecutionRpc> {
-    original: ExecutionOwnerServiceServer<T>,
-    worker: ExecutionOwnerServiceServer<T>,
-}
-impl<T: ExecutionRpc> Clone for ExecutionOwnerTransport<T> {
-    fn clone(&self) -> Self {
-        Self {
-            original: self.original.clone(),
-            worker: self.worker.clone(),
-        }
-    }
-}
-impl<T: ExecutionRpc> ExecutionOwnerTransport<T> {
-    pub fn new(service: T) -> Self {
-        let inner = Arc::new(service);
-        Self {
-            original: ExecutionOwnerServiceServer::from_arc(inner.clone())
-                .max_decoding_message_size(16 * 1024)
-                .max_encoding_message_size(owner::BULK_REPLY_BYTES),
-            worker: ExecutionOwnerServiceServer::from_arc(inner)
-                .max_decoding_message_size(WORKER_PROOF_BYTES)
-                .max_encoding_message_size(WORKER_PROOF_BYTES),
-        }
-    }
-}
-impl<T: ExecutionRpc> NamedService for ExecutionOwnerTransport<T> {
-    const NAME: &'static str = <ExecutionOwnerServiceServer<T> as NamedService>::NAME;
-}
-impl<T: ExecutionRpc, B> Service<http::Request<B>> for ExecutionOwnerTransport<T>
-where
-    B: Body + Send + 'static,
-    B::Error: Into<StdError> + Send + 'static,
-{
-    type Response = http::Response<TonicBody>;
-    type Error = Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        if req.uri().path() == WORKER_PROOF_PATH {
-            self.worker.call(req)
-        } else {
-            self.original.call(req)
-        }
     }
 }

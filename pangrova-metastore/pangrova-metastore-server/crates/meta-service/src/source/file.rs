@@ -5,7 +5,7 @@ use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::command::InstantValue;
 use meta_protocol::rpc as wire;
 use meta_protocol::source::file::{FileRegistryObservation, FileRegistryQuery, FileSpaceType};
-use meta_raft::state_machine::read::deadline::ReadDeadline;
+use meta_raft::replica::ReadDeadline;
 use tonic::{Response, Status};
 
 fn wire_cut(

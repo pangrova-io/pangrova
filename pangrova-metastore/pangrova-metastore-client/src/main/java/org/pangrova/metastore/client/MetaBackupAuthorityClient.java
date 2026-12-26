@@ -354,7 +354,8 @@ public final class MetaBackupAuthorityClient {
             case OPERATION_NOT_SET -> throw new IllegalArgumentException("Missing exact backup operation");
         };
         deadline.limit(absolute);
-        return requireObservation(request, MetaClient.unary(channel, READ, request, MAX_FRAME, deadline), absolute, deadline);
+        return requireObservation(request,
+                MetaClient.unary(channel, READ, request, MAX_FRAME, deadline), absolute, deadline);
     }
 
     private void requireBackupClaim(MetaBackupSlotClaim claim) {
@@ -398,7 +399,8 @@ public final class MetaBackupAuthorityClient {
         };
         if (minimum != null) {
             requireLog(minimum);
-            if (!minimum.equals(result.getObservedApplied()) && !MetaWireCodec.later(minimum, result.getObservedApplied())) {
+            if (!minimum.equals(result.getObservedApplied())
+                    && !MetaWireCodec.later(minimum, result.getObservedApplied())) {
                 throw invalid("Backup authority observation regressed behind original operation");
             }
         }
@@ -522,7 +524,8 @@ public final class MetaBackupAuthorityClient {
         if (!response.hasRequest() || !response.getRequest().equals(request) || !response.hasObservedApplied()
                 || !response.hasExpiresAt()) throw invalid("Coverage authority exact observation differs");
         requireLog(response.getObservedApplied());
-        if (!minimum.equals(response.getObservedApplied()) && !MetaWireCodec.later(minimum, response.getObservedApplied())) {
+        if (!minimum.equals(response.getObservedApplied())
+                && !MetaWireCodec.later(minimum, response.getObservedApplied())) {
             throw invalid("Coverage authority regressed behind original operation");
         }
         if (request.hasPreviewStarted()) {

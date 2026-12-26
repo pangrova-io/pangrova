@@ -5,7 +5,7 @@ use super::{
     runtime::RunningUserHost, shift, Ordering, ProviderCounters, ReadDeadline,
     RootBackupRecoveryStatus, RunningGroup, TrustedReadClock,
 };
-use meta_raft::state_machine::RootBackupPlan;
+use meta_raft::replica::RootBackupPlan;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,

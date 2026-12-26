@@ -4,7 +4,7 @@ use super::{
     denied, unavailable, Client, PinnedPeerVerifier, RemoteDirectoryClient, Seed, Transport,
 };
 use crate::peer::directory::endpoint;
-use meta_raft::state_machine::read::deadline::ReadDeadline;
+use meta_raft::replica::ReadDeadline;
 use std::{
     io,
     sync::{Arc, Mutex, Weak},

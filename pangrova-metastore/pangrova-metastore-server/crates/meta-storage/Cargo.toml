@@ -1,5 +1,6 @@
 [package]
 name = "meta-storage"
+description = "Physical group storage, atomic batches, pinned views and snapshot artifacts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -163,21 +163,29 @@ fn clock_floor(selected: &Selected<'_, '_>, now: InstantValue) -> io::Result<boo
 pub(super) fn authorize(
     selected: &mut Selected<'_, '_>, intent: &ManagedIcebergCatalogIntent,
     target: &MetaScopeRoute, now: InstantValue,
-) -> io::Result<bool> {
+) -> io::Result<Option<InstantValue>> {
     let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if &current != target {
-        return Ok(false);
+        return Ok(None);
     }
     if !clock_floor(selected, now)? {
-        return Ok(false);
+        return Ok(None);
     }
+    // No execution anchor accompanies this request. A draining process
+    // cannot start a new mutation or disclose a previous receipt.
+    let Some(expires) = selected.coordinator_lease(
+        intent.coordinator_certificate_sha256, None, target, now,
+        meta_protocol::coordinator::CoordinatorPurpose::NewQuery,
+    )? else {
+        return Ok(None);
+    };
     if catalog_descriptor(selected, intent)?.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(acl) = load_acl(selected, &intent.tenant, &intent.principal)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let refs = acl.refs();
     let view = acl.view(&refs);
@@ -211,7 +219,7 @@ pub(super) fn authorize(
             check(&intent.catalog, Some(namespace), Some(table), "DROP")
         }
     };
-    Ok(allowed)
+    Ok(allowed.then_some(expires))
 }
 
 pub(super) fn plan(

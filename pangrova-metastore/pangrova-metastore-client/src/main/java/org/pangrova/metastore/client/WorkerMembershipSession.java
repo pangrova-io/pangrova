@@ -112,7 +112,8 @@ public final class WorkerMembershipSession {
         samplePendingClock();
         var response = client.resolveWorkerOperation(route, ResolveWorkerOperationRequest.newBuilder()
                 .setRoute(pending.getRoute()).setOperationId(pending.getOperationId())
-                .setIntentSha256(pending.getIntentSha256()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
+                .setIntentSha256(pending.getIntentSha256())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
         if (!response.hasReceipt()) return Optional.empty();
         return Optional.of(accept(response.getReceipt()));
     }

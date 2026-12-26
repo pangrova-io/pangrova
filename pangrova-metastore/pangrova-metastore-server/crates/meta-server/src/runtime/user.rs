@@ -4,19 +4,9 @@ use super::{
     confirm_listener, end_after, fail, report_held, startup_error, trust, HostMonitor, HostState,
     RunningHost,
 };
-use crate::config::{
-    admission::{LARGE_WIRE_BYTES, ORDINARY_WIRE_BYTES},
-    UserListenerConfig,
-};
-use meta_protocol::rpc::{
-    coordinator_membership_service_server::CoordinatorMembershipServiceServer,
-    root_directory_read_service_server::RootDirectoryReadServiceServer,
-};
-use meta_raft::state_machine::read::deadline::ReadDeadline;
-use meta_service::backup::supervisor::RootBackupRunResult;
-use meta_service::{
-    transport::listener::bounded_incoming, registry::WorkerRegistryTransport,
-};
+use crate::config::UserListenerConfig;
+use meta_raft::replica::ReadDeadline;
+use meta_service::{backup::RootBackupRunResult, transport::bounded_incoming};
 use rustls::crypto::CryptoProvider;
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{
@@ -81,7 +71,7 @@ impl RunningUserHost {
             .host
             .monitor
             .spawn("floor_maintenance_exited", async move {
-                use meta_raft::state_machine::read::deadline::RECOVERY_MAINTENANCE_POLL_MILLIS;
+                use meta_raft::replica::RECOVERY_MAINTENANCE_POLL_MILLIS;
                 let interval = Duration::from_millis(RECOVERY_MAINTENANCE_POLL_MILLIS);
                 let mut previous = None;
                 loop {
@@ -173,7 +163,7 @@ impl RunningHost {
         self,
         root_group_id: &[u8],
         cfg: UserListenerConfig,
-        clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+        clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
         crypto: Arc<CryptoProvider>,
     ) -> io::Result<RunningUserHost> {
         let (stop, stopped) = oneshot::channel();
@@ -215,7 +205,7 @@ impl RunningHost {
         &self,
         root_group_id: &[u8],
         cfg: UserListenerConfig,
-        clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
+        clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
         crypto: Arc<CryptoProvider>,
         stopped: oneshot::Receiver<()>,
     ) -> io::Result<(
@@ -246,7 +236,7 @@ impl RunningHost {
             .ok_or_else(|| fail("exact local root owner missing"))?;
         let tls = trust(cfg.tls)?;
         let ordinary = Arc::new(Semaphore::new(cfg.requests));
-        let seal = Arc::new(meta_service::transport::cursor::ReadCursorSeal::new(crypto)?);
+        let seal = Arc::new(meta_service::transport::ReadCursorSeal::new(crypto)?);
         let service = meta_service::execution::ExecutionOwnerService::new(
             root.clone(),
             self.groups.values().cloned().collect(),
@@ -254,7 +244,7 @@ impl RunningHost {
             clock.clone(),
             ordinary.clone(),
         )?;
-        let directory = meta_service::directory::route::RootDirectoryReadService::new(
+        let directory = meta_service::directory::RootDirectoryReadService::new(
             root.clone(),
             clock.clone(),
             ordinary.clone(),
@@ -281,7 +271,7 @@ impl RunningHost {
                 cfg.admission.catalog_total_bytes,
                 cfg.admission.catalog_workflow_millis,
             )?;
-        let journal = meta_service::query::journal::QueryJournalService::new(
+        let journal = meta_service::query::QueryJournalService::new(
             root.clone(),
             clock.clone(),
             seal,
@@ -291,12 +281,12 @@ impl RunningHost {
             &service,
             cfg.admission.task_window_requests,
         )?;
-        let admin = meta_service::root::recovery::RootRecoveryService::new(
+        let admin = meta_service::root::RootRecoveryService::new(
             root.clone(),
             clock.clone(),
             Arc::new(Semaphore::new(cfg.admin_requests)),
         );
-        let provider = meta_service::backup::authority::BackupAuthorityService::new(
+        let provider = meta_service::backup::BackupAuthorityService::new(
             root.clone(),
             clock.clone(),
             Arc::new(Semaphore::new(cfg.provider_control_requests)),
@@ -342,25 +332,13 @@ impl RunningHost {
             .tls_config(tls)
             .map_err(|_| fail("user TLS config rejected"))?
             .add_service(admission.guard(service.into_server()))
-            .add_service(
-                admission.guard(
-                    RootDirectoryReadServiceServer::new(directory)
-                        .max_decoding_message_size(ORDINARY_WIRE_BYTES)
-                        .max_encoding_message_size(ORDINARY_WIRE_BYTES),
-                ),
-            )
+            .add_service(admission.guard(directory.into_server()))
             .add_service(admission.guard(admin.into_server()))
             // In-flight maintenance still needs its original reverse
             // authority until it has handed off physical custody.
             .add_service(provider.into_server())
-            .add_service(admission.guard(WorkerRegistryTransport::new(workers)))
-            .add_service(
-                admission.guard(
-                    CoordinatorMembershipServiceServer::new(coordinators)
-                        .max_decoding_message_size(ORDINARY_WIRE_BYTES)
-                        .max_encoding_message_size(LARGE_WIRE_BYTES),
-                ),
-            )
+            .add_service(admission.guard(workers.into_server()))
+            .add_service(admission.guard(coordinators.into_server()))
             .add_service(admission.guard(journal.into_server()))
             .add_service(admission.guard(task_windows.into_server()))
             .add_service(admission.guard(source.into_server()))

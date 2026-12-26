@@ -6,9 +6,9 @@ use meta_protocol::{root::bootstrap::VerifiedRootBootstrap, state::GroupPlacemen
 use meta_raft::{
     node::{RootBootstrapStatus, RunningGroup},
     peer::{PeerRole, VerifiedPeer},
-    state_machine::TrustedReadClock,
+    replica::TrustedReadClock,
 };
-use meta_service::peer::authority::{
+use meta_service::peer::{
     descriptor_endpoint, CommittedPeerResolver, PeerAssignment, PeerEndpoint, PeerEndpointResolver,
 };
 use std::{

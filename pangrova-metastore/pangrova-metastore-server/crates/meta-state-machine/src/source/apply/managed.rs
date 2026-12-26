@@ -12,7 +12,7 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let clock = self.cmd.observed_at;
         Ok({
-            if !iceberg::authorize(selected, i, route, clock)? {
+            if iceberg::authorize(selected, i, route, clock)?.is_none() {
                 return Err(PlanError::Denied);
             }
             let replay = self.admit(selected)?;

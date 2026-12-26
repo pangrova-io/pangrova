@@ -14,7 +14,7 @@ pub(super) type WorkerClient =
     wire::worker_registry_service_client::WorkerRegistryServiceClient<Channel>;
 
 pub(super) fn inventory() -> Vec<u8> {
-    let hex = include_str!("../../../meta-raft/src/state_machine/worker/tests/fixture_inventory.hex").trim();
+    let hex = include_str!("../../../testing/worker-inventory.hex").trim();
     hex.as_bytes()
         .chunks_exact(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())

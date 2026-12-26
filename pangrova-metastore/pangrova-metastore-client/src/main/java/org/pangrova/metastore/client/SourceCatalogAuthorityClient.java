@@ -178,10 +178,12 @@ public final class SourceCatalogAuthorityClient {
         statusWorkflow.limit(statusDeadline);
         var request = request(original, subject, action, originalDeadline);
         var response = MetaClient.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
-                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, statusWorkflow);
+                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(),
+                MAX_FRAME, statusWorkflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
-            case MISSING -> new Missing(SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing()));
+            case MISSING -> new Missing(
+                    SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing()));
             case UNAVAILABLE -> unavailable(response.getUnavailable());
             default -> throw invalid("Absent source resolution result");
         };
@@ -237,7 +239,8 @@ public final class SourceCatalogAuthorityClient {
         }
         var request = request(original, subject, action, originalDeadline);
         var response = MetaClient.unary(channel, READ, ReadCatalogConfigTransferRequest.newBuilder()
-                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).setPurpose(purpose).build(),
+                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline))
+                .setPurpose(purpose).build(),
                 MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing original catalog transfer observation");

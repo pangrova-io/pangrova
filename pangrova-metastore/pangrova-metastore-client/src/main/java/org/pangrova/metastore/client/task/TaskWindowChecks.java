@@ -12,6 +12,8 @@ import org.pangrova.protocol.meta.v1.TaskWindowState;
 /** Bounded window and receipt invariants after the execution owner verifies the read cut. */
 @Internal
 public final class TaskWindowChecks {
+    public static final long MAX_CREDITS = 1_000_000L;
+
     private static final ByteString ZERO_ATTEMPT = ByteString.copyFrom(new byte[16]);
     private static final ByteString ZERO_DIGEST = ByteString.copyFrom(new byte[32]);
 
@@ -43,7 +45,7 @@ public final class TaskWindowChecks {
         require(count > 0 && count <= current.getSlotCount() && current.getSlotCount() <= 64
                 && current.hasSlotsReserved() && current.getSlotsReserved() == current.getSlotsCount()
                 && current.getSlotsCount() <= count && current.hasCreditsUsed() && current.getCreditsUsed() >= 0
-                && current.getReservedCredits() > 0 && current.getReservedCredits() <= 1_000_000
+                && current.getReservedCredits() > 0 && current.getReservedCredits() <= MAX_CREDITS
                 && current.getCreditsUsed() <= current.getReservedCredits(), "Invalid window quota");
         require(validDigest(current.getPlanRosterSha256()) && validDigest(current.getParticipantSetSha256())
                 && !roster.revision().scopeSha256().equals("0".repeat(64))
@@ -64,7 +66,8 @@ public final class TaskWindowChecks {
         // Only the latest attempt is visible for each slot. Earlier attempts
         // may still hold credits and an individual attempt can cost more than one.
         require(current.getCreditsUsed() >= visibleHolds, "Window credits below the visible holds");
-        long bits = coverage(current.getCoverageBitmap(), current.hasConfirmedFrontier(), current.getConfirmedFrontier());
+        long bits = coverage(current.getCoverageBitmap(), current.hasConfirmedFrontier(),
+                current.getConfirmedFrontier());
         require(count == 64 || bits >>> count == 0, "Out-of-range window coverage");
         return current.getOwnerFence().equals(original.getReplace().getOwnerFence())
                 && expected.matches(current) && (bits & 1L << expected.slotIndex()) == 0
@@ -78,10 +81,12 @@ public final class TaskWindowChecks {
         return bits;
     }
 
+    /** Checks that a replacement receipt matches the original request and its task window. */
     public static void requireReceipt(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt) {
         var expected = original.getReplace();
         var outcome = receipt.getReplaced();
-        require(original.hasReplace() && receipt.hasReplaced() && receipt.getOperationId().equals(original.getOperationId())
+        require(original.hasReplace() && receipt.hasReplaced()
+                && receipt.getOperationId().equals(original.getOperationId())
                 && receipt.getIntentSha256().equals(original.getIntentSha256())
                 && receipt.getOriginalDeadline().equals(original.getAbsoluteDeadline())
                 && receipt.hasAppliedRevision() && Long.compareUnsigned(receipt.getAppliedRevision(),
@@ -93,7 +98,7 @@ public final class TaskWindowChecks {
                 && receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_OPEN
                 && receipt.hasReleased() && !receipt.getReleased()
                 && receipt.getSlotsReserved() > 0 && receipt.getSlotsReserved() <= 64
-                && receipt.getCreditsUsed() >= expected.getCreditCost() && receipt.getCreditsUsed() <= 1_000_000
+                && receipt.getCreditsUsed() >= expected.getCreditCost() && receipt.getCreditsUsed() <= MAX_CREDITS
                 && outcome.getOwnerFence().equals(expected.getOwnerFence())
                 && outcome.hasSlotIndex() && outcome.getSlotIndex() == expected.getSlotIndex()
                 && outcome.getSupersededAttemptNumber() == expected.getSupersededAttemptNumber()

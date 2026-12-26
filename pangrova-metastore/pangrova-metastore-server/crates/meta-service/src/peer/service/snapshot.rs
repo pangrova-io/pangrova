@@ -83,7 +83,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             .ok_or_else(|| Status::deadline_exceeded("snapshot sender timeout"))?
             .min(self.recovery_timeout);
         let now = self.clock.now().map_err(peer_error)?;
-        let deadline = meta_raft::state_machine::read::deadline::ReadDeadline::start_recovery(
+        let deadline = meta_raft::replica::ReadDeadline::start_recovery(
             now,
             wall_upper(now, left)?,
             left,

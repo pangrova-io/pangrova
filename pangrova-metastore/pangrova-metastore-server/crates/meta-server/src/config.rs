@@ -6,8 +6,8 @@ pub(crate) mod input;
 
 use meta_protocol::{storage::entry::EntryLimits,snapshot::SnapshotLimits,state::GroupPlacementIdentity,storage::MembershipLimits};
 use meta_raft::{live_horizon::LiveHorizon,node::GroupStorageConfig,
-    peer::PeerFrameGuard,state_machine::{ApplyLimits,SnapshotRuntimeLimits},
-    store_adapter::{CanonicalLogCodec,StoreLimits}};
+    peer::PeerFrameGuard,replica::{ApplyLimits,SnapshotRuntimeLimits},
+    log_store::{CanonicalLogCodec,LogStoreLimits}};
 use meta_storage::{BatchLimits,GroupDirectory};
 use openraft::{Config,SnapshotPolicy};
 use std::{collections::BTreeSet,ffi::OsStr,io,net::SocketAddr,path::Path,sync::Arc,time::Duration};
@@ -40,7 +40,7 @@ pub(crate) struct ProviderConfig {
     pub dns: String,
     pub certificate: [u8; 32],
     pub admin: PeerTlsMaterial,
-    pub spool: Arc<meta_service::backup::spool::WitnessSpoolPool>,
+    pub spool: Arc<meta_service::backup::WitnessSpoolPool>,
 }
 
 pub struct ValidatedHost{
@@ -56,7 +56,7 @@ enum ValidatedAuthority{
     Remote{authority:Option<ValidatedRemoteAuthority>},
 }
 pub struct ValidatedRemoteAuthority{
-    pub seeds:Vec<meta_service::peer::directory::RootDirectorySeed>,
+    pub seeds:Vec<meta_service::peer::RootDirectorySeed>,
     /// Public original operator signer pin, not a private/admin credential.
     pub operator_signer_sha256:[u8;32],
 }
@@ -122,9 +122,9 @@ impl OperatorConfig{
         // Host configured admission is conservative charged payload, not a
         // promise about exact process RSS/allocator or RocksDB cache memory.
         // Use the actual hard canonical frame cap, including snapshot/header.
-        let directory_response=meta_service::peer::directory::max_directory_response_bytes()?;
+        let directory_response=meta_service::peer::max_directory_response_bytes()?;
         let peer_connections=[host.peer_requests,host.peer_recovery_requests,host.peer_role_requests,host.root_directory_requests].into_iter().try_fold(0usize,|n,v|n.checked_add(v).ok_or_else(||invalid("peer connection capacity overflow")))?;
-        let peer_bytes=meta_service::transport::listener::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
+        let peer_bytes=meta_service::transport::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
             .checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024).ok_or_else(||invalid("provider I/O payload quota overflow"))?).ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
         buffered=buffered.checked_add(peer_bytes).ok_or_else(||invalid("host buffered payload bound overflow"))?;
         let tls=PeerTlsMaterial{ca:read_local(&self.tls.ca_pem,TLS_FILE_MAX,false)?,
@@ -155,14 +155,14 @@ impl OperatorConfig{
         if provider_tls.certificate==tls.certificate||provider_tls.key==tls.key||provider_tls.certificate==user_listener.tls.certificate||provider_tls.key==user_listener.tls.key{
             return Err(invalid("separate actual original backup admin TLS credential required"))
         }
-        if p.max_captured_witness_bytes!=meta_service::backup::spool::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
+        if p.max_captured_witness_bytes!=meta_service::backup::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
         let simultaneous=u64::try_from(host.provider_io_workers.checked_add(user_listener.provider_control_requests).ok_or_else(||invalid("captured witness worker count overflow"))?).map_err(other)?;
-        let required_spool=simultaneous.checked_mul(meta_service::backup::spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
+        let required_spool=simultaneous.checked_mul(meta_service::backup::MAX_CANONICAL_ADMISSION_SPOOL_BYTES).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
         // Both local builders and independent reverse verifiers can use the
         // same selected scope. Reserving their complete actual concurrency
         // prevents outgoing proofs from consuming their own reverse quota.
         if required_spool>p.captured_witness_scope_bytes||required_spool>p.captured_witness_spool_bytes{return Err(invalid("captured witness spool cannot cover actual concurrent outbound and reverse proof owners"))}
-        let spool=meta_service::backup::spool::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
+        let spool=meta_service::backup::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
         // Disk proof quota is independent of in-memory incremental page
         // parser resources; charge actual bounded outbound and reverse concurrency.
         // Bound decoded original typed intent, raw body, canonical recheck and
@@ -177,12 +177,12 @@ impl OperatorConfig{
                 let operator_signer_sha256=sha32(&operator_signer_sha256_hex,"exact original operator signer SHA-256 pin")?;
                 if operator_signer_sha256==[0;32]{return Err(invalid("zero original operator signer pin"))}
                 if root_seeds.is_empty()||root_seeds.len()>5{return Err(invalid("invalid bounded original root seed roster"))}
-                let mut seeds:Vec<meta_service::peer::directory::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
+                let mut seeds:Vec<meta_service::peer::RootDirectorySeed>=Vec::with_capacity(root_seeds.len());
                 for raw in root_seeds{
                     let group_id=hex(&raw.group_id_hex)?;
                     if groups.iter().any(|g|g.placement.group_id==group_id){return Err(invalid("remote-only host cannot own a root discovery group"))}
                     let placement=GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id,node_id:raw.node_id,storage_generation:raw.storage_generation};
-                    let seed=meta_service::peer::directory::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
+                    let seed=meta_service::peer::RootDirectorySeed{placement,process_incarnation:hex(&raw.process_incarnation_hex)?,
                         certificate_sha256:sha32(&raw.certificate_sha256_hex,"exact root seed SHA-256")?,
                         https:raw.https_uri,dns_name:raw.dns_name};
                     seed.validate()?;
@@ -201,7 +201,7 @@ impl OperatorConfig{
         }
         let recovery_operation=finite(host.recovery_operation_ms)?;let ack_persistence=finite(host.ack_persistence_ms)?;
         if matches!(&authority,ValidatedAuthority::Root{..}){
-            meta_raft::state_machine::read::deadline::RecoveryMaintenanceWindow::new(recovery_operation).map_err(|_|invalid("two complete root recovery operations cannot fit original signed anchor lease and polling margins"))?;
+            meta_raft::replica::RecoveryMaintenanceWindow::new(recovery_operation).map_err(|_|invalid("two complete root recovery operations cannot fit original signed anchor lease and polling margins"))?;
         }
         if recovery_operation<=finite(host.peer_rpc_ms)?||ack_persistence>recovery_operation{return Err(invalid("invalid recovery/ACK duration relative to ordinary peer bound"))}
         Ok(ValidatedHost{authority,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,root_directory_requests:host.root_directory_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
@@ -215,7 +215,7 @@ impl StorageConfig{
             max_nodes:self.membership.max_nodes,max_endpoint_bytes:self.membership.max_endpoint_bytes,max_payload_bytes:self.membership.max_payload_bytes};
         let entry=EntryLimits{membership,max_entry_payload_bytes:self.max_entry_payload_bytes,max_command_bytes:self.max_command_bytes,supported_features:self.supported_features};
         let batch=BatchLimits::new(self.batch_entries,self.batch_key_bytes,self.batch_value_bytes,self.batch_total_bytes).map_err(other)?;
-        let log=StoreLimits{batch,max_entries:self.log_entries,max_bytes:self.log_bytes,page_entries:self.log_page_entries,page_bytes:self.log_page_bytes,recovery_timeout:finite(self.recovery_ms)?};
+        let log=LogStoreLimits{batch,max_entries:self.log_entries,max_bytes:self.log_bytes,page_entries:self.log_page_entries,page_bytes:self.log_page_bytes,recovery_timeout:finite(self.recovery_ms)?};
         let horizon=LiveHorizon::new(self.max_live_index,self.max_live_term)?;
         let apply=ApplyLimits{max_anchors:self.apply.max_anchors,max_receipt_bytes:self.apply.max_receipt_bytes,scan_records:self.apply.scan_records,scan_bytes:self.apply.scan_bytes};
         meta_protocol::managed::format::require_source_feature_pair(entry.supported_features)
@@ -233,7 +233,7 @@ impl StorageConfig{
     }
 }
 impl RaftConfig{
-    fn convert(&self,placement:&GroupPlacementIdentity,log:StoreLimits)->io::Result<Config>{
+    fn convert(&self,placement:&GroupPlacementIdentity,log:LogStoreLimits)->io::Result<Config>{
         let count=usize::try_from(self.max_append_entries).map_err(other)?;
         if count==0||count>log.max_entries||self.api_batch_capacity>self.max_append_entries||self.api_batch_capacity==0||
             [self.api_channel_size,self.notification_channel_size,self.state_machine_channel_size].into_iter().any(|v|v==0||v>Semaphore::MAX_PERMITS as u64)||
@@ -292,11 +292,11 @@ mod tests{
         insufficient_source["groups"][0]["storage"]["apply"]["scan_bytes"]=serde_json::json!(8*1024*1024);
         assert!(validate(&insufficient_source).err().unwrap().to_string().contains("all original SQL session quota heads"));
         assert!(!root.join("group-zero").exists());
-        let maximum=meta_service::backup::spool::MAX_CANONICAL_WITNESS_BYTES;
+        let maximum=meta_service::backup::MAX_CANONICAL_WITNESS_BYTES;
         let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
         assert!(validate(&under).err().unwrap().to_string().contains("full legal canonical"));
         for field in ["captured_witness_scope_bytes","captured_witness_spool_bytes"]{
-            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*meta_service::backup::spool::MAX_CANONICAL_ADMISSION_SPOOL_BYTES-1);
+            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*meta_service::backup::MAX_CANONICAL_ADMISSION_SPOOL_BYTES-1);
             assert!(validate(&insufficient).err().unwrap().to_string().contains("actual concurrent outbound and reverse"));
         }
         let mut overflow=fixture.clone();overflow["authority"]["backup_provider"]["captured_witness_spool_bytes"]=serde_json::json!(u64::MAX);

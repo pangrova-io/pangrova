@@ -18,8 +18,8 @@ pub(super) enum HostState {
 #[derive(Clone)]
 pub struct HostMonitor {
     pub(super) state: watch::Sender<HostState>,
-    pub(super) peer: Arc<meta_service::transport::listener::ListenerMetrics>,
-    pub(super) user: Arc<meta_service::transport::listener::ListenerMetrics>,
+    pub(super) peer: Arc<meta_service::transport::ListenerMetrics>,
+    pub(super) user: Arc<meta_service::transport::ListenerMetrics>,
     pub(super) groups: Arc<[std::sync::Weak<RunningGroup>]>,
 }
 

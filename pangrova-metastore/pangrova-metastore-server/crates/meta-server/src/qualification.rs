@@ -14,7 +14,7 @@ pub(super) mod wire;
 mod worker;
 
 use meta_protocol::command::InstantValue;
-use meta_raft::state_machine::TrustedReadClock;
+use meta_raft::replica::TrustedReadClock;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use sha2::{Digest, Sha256};
 use std::{

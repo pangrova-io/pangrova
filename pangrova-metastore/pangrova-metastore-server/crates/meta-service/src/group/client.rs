@@ -9,9 +9,9 @@ use meta_protocol::{
     group::provision::{MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction, RootGroupIntent},
     rpc as wire,
 };
-use meta_raft::state_machine::{
+use meta_raft::replica::{
     TrustedReadClock,
-    read::deadline::{DeadlineFailure, ReadDeadline},
+    DeadlineFailure, ReadDeadline,
 };
 use std::{io, time::Duration};
 use tonic::{Request, transport::Channel};

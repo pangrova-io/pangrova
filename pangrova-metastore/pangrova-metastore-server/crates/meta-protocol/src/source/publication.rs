@@ -2,8 +2,6 @@
 //! privilege revoke. One co-located security/publication authority; external
 //! native/provider I/O must be positively retained before this typed command.
 //! No other format or authorization mode is silently admitted.
-#[cfg(test)]
-mod interop;
 
 use crate::{
     index::Hash,
@@ -652,7 +650,8 @@ pub fn validate_source_relative_record(auxiliary:bool,key:&[u8],raw:&[u8])->Resu
     Ok(SourceRelativeRecord{revision,scope_id:crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value})
 }
 #[cfg(test)]
-mod source_snapshot_tests {
+mod tests {
+    mod interop;
     use super::*;
     use crate::source::acl::AclCell;
     #[test]fn original_snapshot_key_scope_kind_and_revision(){
