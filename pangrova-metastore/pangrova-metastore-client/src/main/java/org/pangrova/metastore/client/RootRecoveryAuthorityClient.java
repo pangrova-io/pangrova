@@ -6,6 +6,7 @@ import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.CurrentRootRecoveryActor;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
@@ -883,6 +884,6 @@ public final class RootRecoveryAuthorityClient {
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
             MetaCallDeadline workflow) {
         MetaWireCodec.requireKnown(request);
-        return MetaWireCodec.unary(selected, method, request, MAX_FRAME, workflow);
+        return MetaClient.unary(selected, method, request, MAX_FRAME, workflow);
     }
 }

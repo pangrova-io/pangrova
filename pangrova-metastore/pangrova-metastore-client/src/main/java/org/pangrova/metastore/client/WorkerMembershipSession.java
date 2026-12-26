@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.BeginWorkerDrain;
 import org.pangrova.protocol.meta.v1.MarkWorkerReady;
 import org.pangrova.protocol.meta.v1.RegisterWorker;

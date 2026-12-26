@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.JournalQualifyProviderIntent;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
 import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;

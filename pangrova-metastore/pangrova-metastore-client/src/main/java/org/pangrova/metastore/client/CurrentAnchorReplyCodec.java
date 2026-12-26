@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest;

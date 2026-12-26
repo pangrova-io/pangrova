@@ -10,6 +10,7 @@ import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorAc
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfileAction;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.FileRegistryCut;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpace;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpaceById;
@@ -128,7 +129,7 @@ public final class FileRegistryAuthorityClient {
                         .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
                 .build();
         workflow.limit(encoded.originalDeadline());
-        var result = MetaWireCodec.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
+        var result = MetaClient.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> {
                 var receipt = requireReceipt(request, result.getReceipt(), workflow);
@@ -163,7 +164,7 @@ public final class FileRegistryAuthorityClient {
                         .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
                 .build();
         workflow.limit(encoded.originalDeadline());
-        var result = MetaWireCodec.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
+        var result = MetaClient.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> {
                 var receipt = requireReceipt(request, result.getReceipt(), workflow);
@@ -331,7 +332,7 @@ public final class FileRegistryAuthorityClient {
     private ReadFileRegistryResponse read(ReadFileRegistryRequest request, Instant deadline,
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
-        var response = MetaWireCodec.unary(channel, READ, request, MAX_REQUEST, workflow);
+        var response = MetaClient.unary(channel, READ, request, MAX_REQUEST, workflow);
         if (!response.hasRoute() || !response.getRoute().equals(route)) {
             throw invalid("File registry read route differs from original route");
         }

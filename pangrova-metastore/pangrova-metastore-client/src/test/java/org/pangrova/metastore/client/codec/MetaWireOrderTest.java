@@ -1,4 +1,4 @@
-package org.pangrova.metastore.client;
+package org.pangrova.metastore.client.codec;
 
 import com.google.protobuf.Message;
 import com.google.protobuf.Parser;

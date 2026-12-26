@@ -20,7 +20,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
-import org.pangrova.metastore.client.MetaWireCodec;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;

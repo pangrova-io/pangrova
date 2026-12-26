@@ -8,6 +8,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;

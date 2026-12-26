@@ -282,6 +282,12 @@ creation/replay/conflict, concurrent reservation capacity, cross-scope
 isolation, stale fences, leader failover with quorum loss/denial, and restart
 durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
+The Java client and the backup provider share the canonical message
+boundary in `org.pangrova.metastore.client.codec`. The codec validates
+the original frame size, field set and byte order. The client owns the
+authenticated channel and checks the remaining call budget before dispatch
+and again on return. Encoding and decoding never start another RPC.
+
 In the Java client, `MetaWireCodec` encodes the exact directory route and
 converts timestamps shared by the generated RPCs. Route epochs and revisions
 retain their unsigned 64-bit representation. Both timestamp fields are

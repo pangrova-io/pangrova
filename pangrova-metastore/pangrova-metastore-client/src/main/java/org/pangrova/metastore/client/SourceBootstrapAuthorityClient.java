@@ -5,6 +5,7 @@ import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.InstallCatalogConfigQualificationRequest;
 import org.pangrova.protocol.meta.v1.ResolveCatalogConfigQualificationRequest;
@@ -312,6 +313,6 @@ public final class SourceBootstrapAuthorityClient {
             MethodDescriptor<Q, S> method, Q request, Instant chosen, MetaCallDeadline workflow) {
         workflow.limit(chosen);
         MetaWireCodec.requireKnown(request);
-        return MetaWireCodec.unary(selected, method, request, MAX_REQUEST, workflow);
+        return MetaClient.unary(selected, method, request, MAX_REQUEST, workflow);
     }
 }

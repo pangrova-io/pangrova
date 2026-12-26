@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;

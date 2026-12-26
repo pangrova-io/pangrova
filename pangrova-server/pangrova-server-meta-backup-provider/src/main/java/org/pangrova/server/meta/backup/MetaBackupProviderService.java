@@ -12,7 +12,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.MetaBackupAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.metastore.client.MetaWireCodec;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAck;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;

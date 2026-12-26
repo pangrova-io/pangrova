@@ -10,6 +10,7 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogAction;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferObservation;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
@@ -153,7 +154,7 @@ public final class SourceCatalogAuthorityClient {
             Instant originalDeadline, MetaCallDeadline workflow) {
         workflow.limit(originalDeadline);
         var request = request(original, subject, action, originalDeadline);
-        var response = MetaWireCodec.unary(channel, MUTATE, request, MAX_FRAME, workflow);
+        var response = MetaClient.unary(channel, MUTATE, request, MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
             case ENTERED -> {
@@ -173,7 +174,7 @@ public final class SourceCatalogAuthorityClient {
             Instant statusDeadline, MetaCallDeadline statusWorkflow) {
         statusWorkflow.limit(statusDeadline);
         var request = request(original, subject, action, originalDeadline);
-        var response = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
+        var response = MetaClient.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
                 .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, statusWorkflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
@@ -232,7 +233,7 @@ public final class SourceCatalogAuthorityClient {
             throw new IllegalArgumentException("Unsupported original catalog read purpose");
         }
         var request = request(original, subject, action, originalDeadline);
-        var response = MetaWireCodec.unary(channel, READ, ReadCatalogConfigTransferRequest.newBuilder()
+        var response = MetaClient.unary(channel, READ, ReadCatalogConfigTransferRequest.newBuilder()
                 .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).setPurpose(purpose).build(),
                 MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
@@ -271,7 +272,7 @@ public final class SourceCatalogAuthorityClient {
             builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
         }
         var request = builder.build();
-        var response = MetaWireCodec.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
+        var response = MetaClient.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
         var value = response.getObservation();
@@ -340,7 +341,7 @@ public final class SourceCatalogAuthorityClient {
             builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
         }
         var request = builder.build();
-        var response = MetaWireCodec.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
+        var response = MetaClient.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
         var value = response.getObservation();

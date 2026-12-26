@@ -6,6 +6,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobStageControlResult;

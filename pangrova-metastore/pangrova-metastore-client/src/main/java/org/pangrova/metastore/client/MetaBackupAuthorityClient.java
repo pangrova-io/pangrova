@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutResponse;
@@ -351,7 +352,7 @@ public final class MetaBackupAuthorityClient {
             case OPERATION_NOT_SET -> throw new IllegalArgumentException("Missing exact backup operation");
         };
         deadline.limit(absolute);
-        return requireObservation(request, MetaWireCodec.unary(channel, READ, request, MAX_FRAME, deadline), absolute, deadline);
+        return requireObservation(request, MetaClient.unary(channel, READ, request, MAX_FRAME, deadline), absolute, deadline);
     }
 
     private void requireBackupClaim(MetaBackupSlotClaim claim) {
@@ -440,7 +441,7 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         Instant absolute = instant(request.getStarted().getClaim().getAbsoluteDeadline());
         deadline.limit(absolute);
-        var result = MetaWireCodec.unary(channel, ADMIT, request, MAX_FRAME, deadline);
+        var result = MetaClient.unary(channel, ADMIT, request, MAX_FRAME, deadline);
         requireProcess(result.getProviderLogicalId(), result.getProviderProcessIncarnation());
         var admission = result.getAdmission();
         if (!result.hasStarted() || !result.getStarted().equals(request.getStarted())
@@ -503,7 +504,7 @@ public final class MetaBackupAuthorityClient {
             absolute = instant(reconcile.getAbsoluteDeadline());
         }
         deadline.limit(absolute);
-        var response = MetaWireCodec.unary(channel, COVERAGE_READ, request, MAX_FRAME, deadline);
+        var response = MetaClient.unary(channel, COVERAGE_READ, request, MAX_FRAME, deadline);
         requireProcess(response.getProviderLogicalId(), response.getProviderProcessIncarnation());
         if (!response.hasRequest() || !response.getRequest().equals(request) || !response.hasObservedApplied()
                 || !response.hasExpiresAt()) throw invalid("Coverage authority exact observation differs");
@@ -561,7 +562,7 @@ public final class MetaBackupAuthorityClient {
         }
         var absolute = instant(start.getAbsoluteDeadline());
         deadline.limit(absolute);
-        var response = MetaWireCodec.unary(channel, COVERAGE_ADMIT, request, MAX_FRAME, deadline);
+        var response = MetaClient.unary(channel, COVERAGE_ADMIT, request, MAX_FRAME, deadline);
         requireProcess(response.getProviderLogicalId(), response.getProviderProcessIncarnation());
         if (!response.hasOriginalStart() || !response.getOriginalStart().equals(start)
                 || !response.hasAdmission() || !response.hasExpiresAt()) {

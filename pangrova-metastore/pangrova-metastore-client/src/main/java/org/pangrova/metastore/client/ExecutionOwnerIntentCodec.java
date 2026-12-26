@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 

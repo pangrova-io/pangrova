@@ -1,9 +1,14 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
 import io.grpc.Grpc;
 import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import io.grpc.TlsChannelCredentials;
+import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
@@ -71,6 +76,18 @@ public final class MetaClient implements AutoCloseable {
         }
         anchorClient = new CurrentAnchorClient(channel);
         registryClient = new RegistryClient(channel);
+    }
+
+    /** One bounded dispatch. The supplied descriptor enforces the method's response limit. */
+    static <Q extends Message, S extends Message> S unary(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, int maxRequestBytes, MetaCallDeadline workflow) {
+        if (request.getSerializedSize() > maxRequestBytes) {
+            throw new IllegalArgumentException("Meta request exceeds method bound");
+        }
+        var response = ClientCalls.blockingUnaryCall(channel, method,
+                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        workflow.requireLive();
+        return response;
     }
 
     /** Returns only an authoritative live anchor or authoritative no-live observation; failures throw. */

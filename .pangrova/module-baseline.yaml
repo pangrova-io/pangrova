@@ -2431,6 +2431,8 @@ artifacts:
     path: pangrova-metastore/pangrova-metastore-client
     mainPackages:
       - org.pangrova.metastore.client
+      - org.pangrova.metastore.client.codec
+      - org.pangrova.metastore.client.task
     pomDependencies:
       pangrova-common: compile
       pangrova-coordination-api: compile
@@ -2454,6 +2456,7 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.metastore.client
+      - org.pangrova.metastore.client.codec
     providers:
       {}
   pangrova-metastore-coordination-api:

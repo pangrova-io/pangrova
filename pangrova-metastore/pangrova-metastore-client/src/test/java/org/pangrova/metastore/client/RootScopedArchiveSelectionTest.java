@@ -17,6 +17,7 @@ import org.pangrova.metastore.client.RootRecoveryAuthorityClient.AnchorFence;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.NoPending;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotReceipt;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotSlot;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest;
 import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotResponse;

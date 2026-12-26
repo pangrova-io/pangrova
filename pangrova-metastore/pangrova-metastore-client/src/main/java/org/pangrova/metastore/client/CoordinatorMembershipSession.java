@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorBeginDrain;
 import org.pangrova.protocol.meta.v1.CoordinatorCommitInvalidation;
 import org.pangrova.protocol.meta.v1.WorkerWatchPosition;

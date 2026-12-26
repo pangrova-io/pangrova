@@ -15,6 +15,7 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupAuthorityRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupDataChunk;

@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;

@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
 import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
 import org.pangrova.protocol.meta.v1.WorkerTelemetryPeerGrant;

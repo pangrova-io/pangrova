@@ -15,6 +15,7 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Preparation;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
 import org.pangrova.protocol.meta.v1.ManagedIcebergOperationIntent;
@@ -440,7 +441,7 @@ public final class SourcePublicationAuthorityClient {
         }
         var operationId = registrationOperationId(request);
         workflow.limit(original.absoluteDeadline());
-        var result = MetaWireCodec.unary(channel, REGISTER_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
+        var result = MetaClient.unary(channel, REGISTER_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new TaskRegistered(requireRegistrationReceipt(
                     result.getReceipt(), operationId, original.absoluteDeadline(), request.getRoute()));
@@ -570,7 +571,7 @@ public final class SourcePublicationAuthorityClient {
     public Mutation mutate(OriginalCall original, MetaCallDeadline workflow) {
         requireOriginal(original);
         workflow.limit(original.originalDeadline());
-        var result = MetaWireCodec.unary(channel, MUTATE, original.request, MAX_REQUEST, workflow);
+        var result = MetaClient.unary(channel, MUTATE, original.request, MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case ENTERED -> {
@@ -611,7 +612,7 @@ public final class SourcePublicationAuthorityClient {
             OriginalCall original, Instant statusDeadline, MetaCallDeadline workflow) {
         requireOriginal(original);
         workflow.limit(statusDeadline);
-        var result = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
+        var result = MetaClient.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
                 .setOriginal(original.request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(),
                 MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {

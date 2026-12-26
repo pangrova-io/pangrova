@@ -24,6 +24,7 @@ import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotSlot;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cursor;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;

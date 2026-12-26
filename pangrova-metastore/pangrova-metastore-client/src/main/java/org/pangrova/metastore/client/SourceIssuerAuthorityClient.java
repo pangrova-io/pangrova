@@ -14,6 +14,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SessionAction;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
@@ -394,7 +395,7 @@ public final class SourceIssuerAuthorityClient {
     public AdmissionResult readAdmission(FreezeQuery query, Instant originalDeadline, Instant statusDeadline,
             MetaCallDeadline workflow) {
         workflow.limit(statusDeadline);
-        var response = MetaWireCodec.unary(channel, READ, ReadSourceQueryAdmissionRequest.newBuilder()
+        var response = MetaClient.unary(channel, READ, ReadSourceQueryAdmissionRequest.newBuilder()
                 .setOriginal(request(SourceIssuerIntentCodec.freeze(query, originalDeadline)))
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return rejected(response.getUnavailable());
@@ -455,7 +456,7 @@ public final class SourceIssuerAuthorityClient {
             SourceIssuerIntentCodec.FrozenAdmission original, Instant authenticatedAt, Instant subjectExpiresAt,
             String statementSha256, MetaCallDeadline workflow) {
         workflow.requireLive();
-        var status = MetaWireCodec.unary(channel, RESOLVE_SUBJECT, ResolveSourceAuthorityRequest.newBuilder()
+        var status = MetaClient.unary(channel, RESOLVE_SUBJECT, ResolveSourceAuthorityRequest.newBuilder()
                 .setOriginal(request).setStatusDeadline(request.getAbsoluteDeadline()).build(), MAX_FRAME, workflow);
         return switch (status.getResultCase()) {
             case RECEIPT -> {
@@ -520,7 +521,7 @@ public final class SourceIssuerAuthorityClient {
     private SourceAuthorityMutationResponse mutate(SourceAuthorityMutationRequest request, Instant deadline,
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
-        return MetaWireCodec.unary(channel, MUTATE, request, MAX_FRAME, workflow);
+        return MetaClient.unary(channel, MUTATE, request, MAX_FRAME, workflow);
     }
 
     private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest request,

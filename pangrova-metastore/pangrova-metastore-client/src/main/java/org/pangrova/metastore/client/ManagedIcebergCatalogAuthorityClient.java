@@ -10,6 +10,7 @@ import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalCall;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;

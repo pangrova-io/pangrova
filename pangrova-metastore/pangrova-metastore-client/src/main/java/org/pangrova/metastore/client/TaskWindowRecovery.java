@@ -5,6 +5,7 @@ import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -83,7 +84,7 @@ public final class TaskWindowRecovery {
         var read = ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(original.getExecutionId())
                 .setWindowId(original.getWindowId()).setWindowAttemptNumber(original.getWindowAttemptNumber())
                 .setAbsoluteDeadline(original.getAbsoluteDeadline()).build();
-        var response = MetaWireCodec.unary(channel, READ, read, MAX_REQUEST, workflow);
+        var response = MetaClient.unary(channel, READ, read, MAX_REQUEST, workflow);
         try {
             Selection result = switch (response.getResultCase()) {
                 case ABSENT -> new Absent();
@@ -116,7 +117,7 @@ public final class TaskWindowRecovery {
         /** An exact committed receipt proves supersession only. Dispatch needs its own live authorization. */
         public TaskWindowMutationResponse submit() {
             if (!entered.compareAndSet(false, true)) throw new IllegalStateException("Replacement already entered");
-            var reply = MetaWireCodec.unary(channel, MUTATE, original, MAX_REQUEST, workflow);
+            var reply = MetaClient.unary(channel, MUTATE, original, MAX_REQUEST, workflow);
             try {
                 switch (reply.getResultCase()) {
                     case RECEIPT -> {
@@ -143,7 +144,7 @@ public final class TaskWindowRecovery {
                 "Changed original task window replacement");
         var request = ResolveTaskWindowRequest.newBuilder().setOriginal(original)
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
-        var response = MetaWireCodec.unary(channel, RESOLVE, request, MAX_RESOLVE, workflow);
+        var response = MetaClient.unary(channel, RESOLVE, request, MAX_RESOLVE, workflow);
         try {
             switch (response.getResultCase()) {
                 case RECEIPT -> TaskWindowChecks.requireReceipt(original, response.getReceipt());

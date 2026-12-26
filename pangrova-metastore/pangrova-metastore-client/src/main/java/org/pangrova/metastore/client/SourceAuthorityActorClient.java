@@ -7,6 +7,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
