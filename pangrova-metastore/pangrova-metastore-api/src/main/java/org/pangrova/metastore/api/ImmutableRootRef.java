@@ -23,6 +23,7 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
     public static final int MAX_ROOT_REF_BYTES = 8192;
     public static final int MAX_SCOPE_BYTES = 128;
     public static final String OBJECT_VERSION_CUSTODY_SCOPE = "system/object-version-custody/v1";
+    private static final String ZERO_SHA256 = "0".repeat(64);
     private static final long FEATURE_DATASET_CUSTODY = 16;
     public static final long MANAGED_NATIVE_FEATURES = 256L | 2048L;
     public static final String SOURCE_PUBLICATION_SCOPE = "system/security-source-publication/v1";
@@ -197,7 +198,7 @@ public record ImmutableRootRef(RootType rootType, Owner owner, int writerSchemaV
         Objects.requireNonNull(scope);
         requireDigest(digest);
         byte[] sourceScope = SOURCE_PUBLICATION_SCOPE.getBytes(StandardCharsets.US_ASCII);
-        if (digest.equals("0".repeat(64)) || !Arrays.equals(scope.bytes(), sourceScope)) {
+        if (Sha256Digests.equalSha256(digest, ZERO_SHA256) || !Arrays.equals(scope.bytes(), sourceScope)) {
             throw invalid();
         }
     }

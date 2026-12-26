@@ -106,6 +106,21 @@ class ImmutableRootRefCodecTest {
     }
 
     @Test
+    void nativeOwnersRequireNonzeroCanonicalIdentityInTheSourceScope() {
+        var source = new ScopeId(ImmutableRootRef.SOURCE_PUBLICATION_SCOPE.getBytes(StandardCharsets.US_ASCII));
+        var other = new ScopeId(ImmutableRootRef.OBJECT_VERSION_CUSTODY_SCOPE.getBytes(StandardCharsets.US_ASCII));
+        String zero = "0".repeat(64);
+        String lastBit = "0".repeat(63) + "1";
+        var format = ImmutableRootRef.NativeFormat.ICEBERG;
+        assertThrows(IllegalArgumentException.class, () -> new ImmutableRootRef.ManagedFormatOwner(source, format, zero));
+        assertThrows(IllegalArgumentException.class, () -> new ImmutableRootRef.NativePhysicalNamesOwner(source, zero));
+        assertThrows(IllegalArgumentException.class, () -> new ImmutableRootRef.NativePhysicalNamesOwner(source, "A".repeat(64)));
+        assertThrows(IllegalArgumentException.class, () -> new ImmutableRootRef.ManagedFormatOwner(other, format, lastBit));
+        assertEquals(lastBit, new ImmutableRootRef.ManagedFormatOwner(source, format, lastBit).stableTableSha256());
+        assertEquals(lastBit, new ImmutableRootRef.NativePhysicalNamesOwner(source, lastBit).exclusiveNamespaceSha256());
+    }
+
+    @Test
     void registeredTypesRoundTripTheSameCanonicalBytesAsRust() throws Exception {
         var limits = new Limits(8 * 1024 * 1024, 100_000_000, 31 | ImmutableRootRef.MANAGED_NATIVE_FEATURES);
         var input = getClass().getResourceAsStream("/immutable-root-wire-registry.tsv");
