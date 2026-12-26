@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
-import org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.ShuffleAccessCapability;
 import org.pangrova.protocol.v2.TaskRequest;

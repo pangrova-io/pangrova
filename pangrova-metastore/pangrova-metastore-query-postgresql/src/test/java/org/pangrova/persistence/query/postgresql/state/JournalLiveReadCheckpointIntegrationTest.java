@@ -388,9 +388,9 @@ class JournalLiveReadCheckpointIntegrationTest {
             assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
                     selected, 1, registration, cohort)).isFalse();
             var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(task.issuance().admissionSeal());
-            var part = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(
+            var part = new org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.PartitionIntent(
                     0, task.issuance().drainIdentity().attemptSha256(), seal.getDeadlineEpochMs(), List.of("frozen-input"));
-            var intent = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent(second.executionId(),
+            var intent = new org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent(second.executionId(),
                     second.ownerId(), second.ownerIncarnation(), second.fencingToken(), 1, 1,
                     "same-original-compute-output", List.of(part)).encode();
             assertThat(journal.reserveOriginalAdaptiveShuffleIntent(second, "tenant", retry, observed,
@@ -401,7 +401,7 @@ class JournalLiveReadCheckpointIntegrationTest {
                     selected, 1, registration, cohort)).isTrue();
             assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
                     selected, 1, registration, cohort)).isFalse();
-            var exactIntent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(intent);
+            var exactIntent = org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.decode(intent);
             assertAdaptiveExitCohort(db, second, exactIntent, false);
             assertThat(journal.observeOriginalResultFrontier(second, "tenant", retry)).isEmpty();
             verifyCurrentResultExit(db, journal, second, task);
@@ -479,7 +479,7 @@ class JournalLiveReadCheckpointIntegrationTest {
     }
 
     private static void assertAdaptiveExitCohort(DataSource db, ExecutionAnchor claim,
-            org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent intent, boolean complete) throws Exception {
+            org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent intent, boolean complete) throws Exception {
         try (var connection = db.getConnection()) {
             connection.setAutoCommit(false);
             assertThat(!JournalRecoveredResultDrainSql.successfulAdaptiveExitRows(connection, claim, intent).isEmpty())
@@ -490,7 +490,7 @@ class JournalLiveReadCheckpointIntegrationTest {
 
     private static byte[] assertExactProspectiveComputeIssuance(ExecutionAnchor owner, byte[] layoutBytes)
             throws Exception {
-        var layout = org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader.inspect(layoutBytes);
+        var layout = org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader.inspect(layoutBytes);
         var producers = org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum.forContiguousPartitions(
                 owner.executionId(), layout.computeStage(), 1, 1);
         String allocation = "same-original-compute-output";

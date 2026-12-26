@@ -3,7 +3,7 @@ package org.pangrova.persistence.query.postgresql.state;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent;
 import org.pangrova.protocol.catalog.OriginalResultReadIntent;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;

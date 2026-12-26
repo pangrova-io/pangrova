@@ -188,14 +188,14 @@ class OriginalShuffleObservationIntegrationTest {
                         java.util.Map.of("partitions", java.util.Map.of(
                                 "startInclusive", 1, "endExclusive", 2), "ranges", List.of()))));
         long deadline = expiry - 1_000;
-        var slot = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(0,
+        var slot = new org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.PartitionIntent(0,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()), deadline,
                 List.of("adaptive-prior"));
         var second = attempt.toBuilder().setTaskId("original-compute-second").setPartitionId(1).build();
-        var slot2 = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(1,
+        var slot2 = new org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.PartitionIntent(1,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(second.toByteArray()), deadline,
                 List.of("adaptive-prior"));
-        var intent = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent("lost-register",
+        var intent = new org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent("lost-register",
                 owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(), 2, 1, output,
                 List.of(slot, slot2));
         try (var c = db.getConnection(); var put = c.prepareStatement("""

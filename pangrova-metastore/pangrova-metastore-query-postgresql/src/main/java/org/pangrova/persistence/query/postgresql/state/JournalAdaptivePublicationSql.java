@@ -1,7 +1,7 @@
 package org.pangrova.persistence.query.postgresql.state;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.JournalSessionPayload;
 

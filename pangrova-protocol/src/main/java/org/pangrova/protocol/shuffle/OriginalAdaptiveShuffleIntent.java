@@ -1,8 +1,9 @@
-package org.pangrova.protocol.catalog;
+package org.pangrova.protocol.shuffle;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -119,7 +120,7 @@ public record OriginalAdaptiveShuffleIntent(String queryId, String ownerId, Stri
     }
 
     private static String attemptDigest(TaskAttemptId attempt) {
-        CanonicalTaskRequests.validateAttempt(attempt);
+        TaskAttemptIdentity.requireValid(attempt);
         return Sha256Digests.sha256Hex(attempt.toByteArray());
     }
 

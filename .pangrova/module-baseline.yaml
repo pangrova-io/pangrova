@@ -3777,6 +3777,7 @@ artifacts:
       - org.pangrova.protocol.rest.task.exchange
       - org.pangrova.protocol.rest.worker
       - org.pangrova.protocol.retrieval
+      - org.pangrova.protocol.shuffle
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
       - org.pangrova.protocol.source.enums
@@ -3841,6 +3842,7 @@ artifacts:
       - org.pangrova.protocol.rest.task.exchange
       - org.pangrova.protocol.rest.worker
       - org.pangrova.protocol.retrieval
+      - org.pangrova.protocol.shuffle
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
       - org.pangrova.protocol.source.enums
