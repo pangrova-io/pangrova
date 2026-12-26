@@ -66,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -103,6 +104,27 @@ final class FileRegistryAuthorityClientTlsTest {
                 true, "", "", false, "", "writer", false));
         assertThrows(IllegalArgumentException.class, () -> new Create(SpaceType.VOLUME, "lake", "raw", "v",
                 false, "", "s3://bucket/x", false, "", "writer", false));
+    }
+
+    @Test
+    void expiredMutationCannotBorrowALaterTransportDeadline() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            Instant expired = Instant.now().minusSeconds(1);
+            Instant live = Instant.now().plusSeconds(30);
+            var create = new Create(SpaceType.STAGE, "lake", "raw", "events",
+                    false, "", "", true, "first", "writer", false);
+            var profile = new SourceFileRegistryIntentCodec.StorageProfile("media", StorageType.S3, "bucket",
+                    "prefix", "https://s3.example", "us-east-1", Map.of());
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutateFileSpace(ACTOR, create, SourceFileRegistryIntentCodec.newOperationId(),
+                            expired, workflow(live))).getStatus().getCode());
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutateStorageProfile(ACTOR, new CreateIfAbsent(profile),
+                            SourceFileRegistryIntentCodec.newOperationId(), expired, workflow(live)))
+                    .getStatus().getCode());
+            assertNull(f.service.lastMutation);
+        }
     }
 
     @Test

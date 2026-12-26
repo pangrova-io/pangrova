@@ -1,22 +1,48 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMissing;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.security.MessageDigest;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 
-/** Shared original source-authority response checks, not a metadata or permission cache. */
+/** Shared generated source-authority methods, original identity and response checks. */
 final class SourceAuthorityChecks {
     private static final byte[] ZERO_DIGEST = new byte[32];
 
     private SourceAuthorityChecks() {}
+
+    static MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> mutationMethod(
+            int maxResponseBytes) {
+        return MetaWireCodec.strict(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
+                SourceAuthorityMutationResponse.parser(), maxResponseBytes);
+    }
+
+    static MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> resolutionMethod(
+            int maxResponseBytes) {
+        return MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
+                ResolveSourceAuthorityResponse.parser(), maxResponseBytes);
+    }
+
+    static SourceAuthorityMutationRequest.Builder original(ReadRoute route, ByteString operationId,
+            ByteString intentSha256, Instant deadline) {
+        return SourceAuthorityMutationRequest.newBuilder().setRoute(route).setOperationId(operationId)
+                .setIntentSha256(intentSha256).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline));
+    }
 
     static void requireNonzeroDigest(byte[] value, String label) {
         requireDigestSize(value, label);
@@ -48,28 +74,55 @@ final class SourceAuthorityChecks {
         }
     }
 
+    static SourceAuthorityUnavailable.Reason requireReason(SourceAuthorityUnavailable value) {
+        var reason = value.getReason();
+        if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
+                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) {
+            throw invalid("Unknown source authority rejection");
+        }
+        return reason;
+    }
+
+    static SourceAuthorityMissing requireMissing(SourceAuthorityMutationRequest original, Instant statusDeadline,
+            SourceAuthorityMissing missing) {
+        if (!missing.getOperationId().equals(original.getOperationId())
+                || !missing.getIntentSha256().equals(original.getIntentSha256())
+                || !missing.hasApplied() || !missing.hasObservedAt()) {
+            throw invalid("Wrong exact original source absence");
+        }
+        requireObservation(original.getRoute(), missing.getApplied(), missing.getObservedAt(), statusDeadline);
+        return missing;
+    }
+
     static Instant requireCut(ReadRoute expected, ReadRoute actual, RaftLogId applied, boolean hasCellRevision,
             long cellRevision, AnchorInstant observedAt, Instant deadline) {
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(observedAt);
-        if (!actual.equals(expected) || !applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex()
-                || applied.getIndex() == 0 || !hasCellRevision || cellRevision == 0
-                || Long.compareUnsigned(cellRevision, applied.getIndex()) > 0
-                || Long.compareUnsigned(applied.getIndex(), expected.getDirectoryRevision()) < 0
-                || !observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
-            throw invalid("Wrong selected current source read cut");
+        if (!hasCellRevision || cellRevision == 0 || Long.compareUnsigned(cellRevision, applied.getIndex()) > 0) {
+            throw invalid("Invalid selected source cell revision");
         }
-        return observed;
+        return requireReadCut(expected, actual, applied, observedAt, deadline);
     }
 
     /** Exact current selected read cut without a single cell revision. */
     static Instant requireReadCut(ReadRoute expected, ReadRoute actual, RaftLogId applied,
             AnchorInstant observedAt, Instant deadline) {
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(observedAt);
-        if (!actual.equals(expected) || !applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex()
-                || applied.getIndex() == 0
-                || Long.compareUnsigned(applied.getIndex(), expected.getDirectoryRevision()) < 0
-                || !observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
+        if (!actual.equals(expected)) throw invalid("Changed selected source route");
+        return requireObservation(expected, applied, observedAt, deadline);
+    }
+
+    static Instant requireObservation(ReadRoute route, RaftLogId applied, AnchorInstant observedAt, Instant deadline) {
+        if (!applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex() || applied.getIndex() == 0
+                || Long.compareUnsigned(applied.getIndex(), route.getDirectoryRevision()) < 0) {
             throw invalid("Wrong selected current source read cut");
+        }
+        Instant observed;
+        try {
+            observed = CurrentAnchorReplyCodec.decodeInstant(observedAt);
+        } catch (IllegalArgumentException | DateTimeException malformed) {
+            throw Status.DATA_LOSS.withDescription("Invalid source observation timestamp")
+                    .withCause(malformed).asRuntimeException();
+        }
+        if (!observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
+            throw invalid("Source observation outside the read deadline");
         }
         return observed;
     }

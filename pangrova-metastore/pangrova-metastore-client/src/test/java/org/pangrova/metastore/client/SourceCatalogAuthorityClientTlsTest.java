@@ -40,6 +40,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceCatalogConfigProgressOutcome;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
+import java.io.ByteArrayInputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,6 +64,27 @@ final class SourceCatalogAuthorityClientTlsTest {
     private static final ByteString DIGEST = ByteString.copyFrom(new byte[32]);
     private static final String SUBJECT = "21".repeat(32);
     private static final Start START = new Start(new ProviderActor("19".repeat(32), 3));
+
+    @Test
+    void sharedMutationAndResolutionDecodersKeepTheirOwnInclusiveBounds() {
+        var original = SourceAuthorityChecks.original(CurrentAnchorReplyCodec.encodeRoute(ROUTE),
+                ByteString.copyFromUtf8("catalog-op"), ByteString.copyFromUtf8("a".repeat(32)), Instant.now()).build();
+        var receipt = FixtureService.receipt(original);
+        var mutation = SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build();
+        var resolution = ResolveSourceAuthorityResponse.newBuilder().setReceipt(receipt).build();
+        byte[] first = mutation.toByteArray();
+        byte[] second = resolution.toByteArray();
+        assertEquals(mutation, SourceAuthorityChecks.mutationMethod(first.length)
+                .parseResponse(new ByteArrayInputStream(first)));
+        assertEquals(resolution, SourceAuthorityChecks.resolutionMethod(second.length)
+                .parseResponse(new ByteArrayInputStream(second)));
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> SourceAuthorityChecks.mutationMethod(first.length - 1)
+                        .parseResponse(new ByteArrayInputStream(first))).getStatus().getCode());
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> SourceAuthorityChecks.resolutionMethod(second.length - 1)
+                        .parseResponse(new ByteArrayInputStream(second))).getStatus().getCode());
+    }
 
     @Test
     void onlyFirstEnteredAllowsProviderStartAndExplicitResolutionCannotEnter() throws Exception {

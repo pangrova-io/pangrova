@@ -60,7 +60,7 @@ final class CurrentAnchorReplyCodec {
                 .build();
     }
 
-    private static AnchorInstant encodeInstant(Instant instant) {
+    static AnchorInstant encodeInstant(Instant instant) {
         return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
     }
 

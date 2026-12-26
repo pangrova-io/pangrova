@@ -194,13 +194,13 @@ final class SourceSelectedReadsTlsTest {
             String expected = SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected.admission(), start,
                     expires, SUBJECT);
             f.service.subjectExpected = expected;
-            for (int mode : List.of(21, 22, 23, 24, 25, 26, 27, 28, 29)) {
+            for (int mode : List.of(21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)) {
                 f.service.subjectMode = mode;
                 int writes = f.service.subjectWrites, reads = f.service.subjectReads;
                 if (mode == 21 || mode == 26) {
                     assertEquals(expected, assertInstanceOf(SourceIssuerAuthorityClient.SubjectCommitted.class,
                             client.issueSubject(ISSUER, selected, start, expires, SUBJECT, deadline, live)).attestationSha256());
-                } else if (mode >= 27) {
+                } else if (mode >= 27 && mode <= 29) {
                     var denied = assertInstanceOf(SourceIssuerAuthorityClient.Rejected.class,
                             client.issueSubject(ISSUER, selected, start, expires, SUBJECT, deadline, live));
                     assertEquals(mode == 28 ? SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
@@ -550,12 +550,21 @@ final class SourceSelectedReadsTlsTest {
                 out.onError(Status.INVALID_ARGUMENT.asRuntimeException()); return;
             }
             var status = org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse.newBuilder();
-            if (subjectMode == 29) {
+            if (subjectMode == 32) {
+                status.setUnavailable(SourceAuthorityUnavailable.getDefaultInstance());
+            } else if (subjectMode == 33) {
+                out.onNext(status.build());
+                out.onCompleted();
+                return;
+            } else if (subjectMode == 29) {
                 status.setUnavailable(SourceAuthorityUnavailable.newBuilder()
                         .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
-            } else if (subjectMode == 22 || subjectMode == 27) {
-                status.setMissing(org.pangrova.protocol.meta.v1.SourceAuthorityMissing.newBuilder()
-                        .setOperationId(original.getOperationId()).setIntentSha256(original.getIntentSha256()));
+            } else if (subjectMode == 22 || subjectMode == 27 || subjectMode == 30 || subjectMode == 31) {
+                var missing = org.pangrova.protocol.meta.v1.SourceAuthorityMissing.newBuilder()
+                        .setOperationId(original.getOperationId()).setIntentSha256(original.getIntentSha256());
+                if (subjectMode != 30) missing.setApplied(log()).setObservedAt(at(Instant.now()));
+                if (subjectMode == 31) missing.setIntentSha256(bytes(POLICY));
+                status.setMissing(missing);
             } else {
                 status.setReceipt(SourceAuthorityMutationReceipt.newBuilder().setOperationId(original.getOperationId())
                         .setIntentSha256(subjectMode == 23 ? bytes(POLICY) : original.getIntentSha256())
@@ -670,7 +679,7 @@ final class SourceSelectedReadsTlsTest {
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
-            if (subjectMode >= 21 && subjectMode <= 29) {
+            if (subjectMode >= 21 && subjectMode <= 33) {
                 subjectWrites++;
                 lastSubject = request;
                 if (subjectMode >= 26) {

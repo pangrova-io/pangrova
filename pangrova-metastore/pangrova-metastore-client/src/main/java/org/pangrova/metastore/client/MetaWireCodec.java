@@ -4,19 +4,35 @@ import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import com.google.protobuf.Parser;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
+import io.grpc.stub.ClientCalls;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /** The shared strict original Meta generated-message boundary. */
 @org.pangrova.common.api.annotation.Internal
 public final class MetaWireCodec {
     private MetaWireCodec() {}
+
+    /** One bounded dispatch. The supplied descriptor enforces the method's response limit. */
+    static <Q extends Message, S extends Message> S unary(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, int maxRequestBytes, MetaCallDeadline workflow) {
+        if (request.getSerializedSize() > maxRequestBytes) {
+            throw new IllegalArgumentException("Meta request exceeds method bound");
+        }
+        var response = ClientCalls.blockingUnaryCall(channel, method,
+                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        workflow.requireLive();
+        return response;
+    }
 
     static <T extends Message> T parseCanonical(byte[] wire, Parser<T> parser, int maxBytes) {
         if (wire.length > maxBytes) throw new IllegalArgumentException("Meta response exceeds method bound");

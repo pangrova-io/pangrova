@@ -1,19 +1,15 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.Message;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogAction;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferObservation;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
@@ -42,8 +38,9 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.OptionalLong;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
 /** Original catalog transactions on the sole current authenticated Meta channel. No automatic retries. */
 @Internal
@@ -52,11 +49,9 @@ public final class SourceCatalogAuthorityClient {
     private static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final ByteString ZERO_DIGEST = ByteString.copyFrom(new byte[32]);
     private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
-                    SourceAuthorityMutationResponse.parser(), MAX_FRAME);
+            SourceAuthorityChecks.mutationMethod(MAX_FRAME);
     private static final MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> RESOLVE =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
-                    ResolveSourceAuthorityResponse.parser(), MAX_FRAME);
+            SourceAuthorityChecks.resolutionMethod(MAX_FRAME);
     private static final int MAX_READ_FRAME = 16 * 1024;
     private static final int MAX_CATALOG_ACL_FRAME = 4 * 1024 * 1024;
     private static final int MAX_CATALOG_ACL_REQUEST = 16 * 1024;
@@ -158,7 +153,7 @@ public final class SourceCatalogAuthorityClient {
             Instant originalDeadline, MetaCallDeadline workflow) {
         workflow.limit(originalDeadline);
         var request = request(original, subject, action, originalDeadline);
-        var response = unary(MUTATE, request, workflow);
+        var response = MetaWireCodec.unary(channel, MUTATE, request, MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
             case ENTERED -> {
@@ -178,11 +173,11 @@ public final class SourceCatalogAuthorityClient {
             Instant statusDeadline, MetaCallDeadline statusWorkflow) {
         statusWorkflow.limit(statusDeadline);
         var request = request(original, subject, action, originalDeadline);
-        var response = unary(RESOLVE, ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
-                .setStatusDeadline(instant(statusDeadline)).build(), statusWorkflow);
+        var response = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
+                .setOriginal(request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, statusWorkflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
-            case MISSING -> new Missing(requireMissing(request, statusDeadline, response.getMissing()));
+            case MISSING -> new Missing(SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing()));
             case UNAVAILABLE -> unavailable(response.getUnavailable());
             default -> throw invalid("Absent source resolution result");
         };
@@ -237,8 +232,9 @@ public final class SourceCatalogAuthorityClient {
             throw new IllegalArgumentException("Unsupported original catalog read purpose");
         }
         var request = request(original, subject, action, originalDeadline);
-        var response = unary(READ, ReadCatalogConfigTransferRequest.newBuilder().setOriginal(request)
-                .setStatusDeadline(instant(statusDeadline)).setPurpose(purpose).build(), workflow);
+        var response = MetaWireCodec.unary(channel, READ, ReadCatalogConfigTransferRequest.newBuilder()
+                .setOriginal(request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).setPurpose(purpose).build(),
+                MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing original catalog transfer observation");
         return requireTransfer(original, action, response.getObservation(), statusDeadline, purpose,
@@ -264,7 +260,7 @@ public final class SourceCatalogAuthorityClient {
         }
         workflow.limit(absoluteDeadline);
         var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setTenant(tenant)
-                .setPrincipal(principal).setAbsoluteDeadline(instant(absoluteDeadline));
+                .setPrincipal(principal).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(absoluteDeadline));
         if (check.isPresent()) {
             var selected = check.orElseThrow();
             builder.setPrivilege(protoPrivilege(selected.privilege())).setCatalog(selected.catalog());
@@ -275,10 +271,7 @@ public final class SourceCatalogAuthorityClient {
             builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
         }
         var request = builder.build();
-        if (request.getSerializedSize() > MAX_CATALOG_ACL_REQUEST) {
-            throw new IllegalArgumentException("Effective catalog ACL request exceeds bounded frame");
-        }
-        var response = unary(READ_CATALOG_ACL, request, workflow);
+        var response = MetaWireCodec.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
         var value = response.getObservation();
@@ -328,7 +321,7 @@ public final class SourceCatalogAuthorityClient {
         }
         workflow.limit(absoluteDeadline);
         var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setPrincipal(principal)
-                .setAbsoluteDeadline(instant(absoluteDeadline));
+                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(absoluteDeadline));
         if (tenant.isPresent()) {
             builder.setTenant(tenant.orElseThrow());
         } else {
@@ -347,10 +340,7 @@ public final class SourceCatalogAuthorityClient {
             builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
         }
         var request = builder.build();
-        if (request.getSerializedSize() > MAX_CATALOG_ACL_REQUEST) {
-            throw new IllegalArgumentException("Effective catalog ACL request exceeds bounded frame");
-        }
-        var response = unary(READ_CATALOG_ACL, request, workflow);
+        var response = MetaWireCodec.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
         var value = response.getObservation();
@@ -456,8 +446,7 @@ public final class SourceCatalogAuthorityClient {
     private SourceAuthorityMutationRequest request(DraftIntent original, String subject, CatalogAction action,
             Instant deadline) {
         var encoded = SourceCatalogIntentCodec.encodeIntent(original, subject, action, deadline);
-        return SourceAuthorityMutationRequest.newBuilder().setRoute(route).setOperationId(encoded.operationId())
-                .setIntentSha256(encoded.intentSha256()).setAbsoluteDeadline(instant(deadline))
+        return SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(), deadline)
                 .setCatalog(SourceCatalogOperationIntent.newBuilder()
                         .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
     }
@@ -482,47 +471,11 @@ public final class SourceCatalogAuthorityClient {
         return receipt;
     }
 
-    private static SourceAuthorityMissing requireMissing(SourceAuthorityMutationRequest request, Instant statusDeadline,
-            SourceAuthorityMissing missing) {
-        var log = missing.getApplied();
-        if (!missing.getOperationId().equals(request.getOperationId())
-                || !missing.getIntentSha256().equals(request.getIntentSha256())
-                || !missing.hasApplied() || !log.hasTerm() || !log.hasNodeId() || !log.hasIndex()
-                || log.getIndex() == 0
-                || Long.compareUnsigned(log.getIndex(), request.getRoute().getDirectoryRevision()) < 0
-                || !missing.hasObservedAt()
-                || !CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt()).isBefore(statusDeadline)
-                || CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt()).isAfter(Instant.now())) {
-            throw invalid("Wrong exact source absence observation");
-        }
-        return missing;
-    }
-
     private static Unavailable unavailable(SourceAuthorityUnavailable value) {
-        var reason = value.getReason();
-        if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
-                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) throw invalid("Unknown source rejection");
-        return new Unavailable(reason);
+        return new Unavailable(SourceAuthorityChecks.requireReason(value));
     }
 
     private static void requireDigest(ByteString value) {
         if (value.size() != 32 || value.equals(ZERO_DIGEST)) throw invalid("Invalid source outcome digest");
-    }
-
-    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
-            MetaCallDeadline deadline) {
-        if (request.getSerializedSize() > MAX_FRAME) throw new IllegalArgumentException("Source frame bound");
-        var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
-                .withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
-        return response;
-    }
-
-    private static AnchorInstant instant(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
-    }
-
-    private static RuntimeException invalid(String message) {
-        return Status.DATA_LOSS.withDescription(message).asRuntimeException();
     }
 }

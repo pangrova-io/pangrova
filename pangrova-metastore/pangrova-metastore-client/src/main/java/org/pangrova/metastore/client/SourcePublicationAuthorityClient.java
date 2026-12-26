@@ -2,13 +2,9 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
-import com.google.protobuf.Message;
 
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
-import io.grpc.Status;
-import io.grpc.stub.ClientCalls;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -20,7 +16,6 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Preparation;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
 import org.pangrova.protocol.meta.v1.ManagedIcebergOperationIntent;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
@@ -45,13 +40,13 @@ import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.security.DigestOutputStream;
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
 /**
  * Original typed publication/Stage operations through the sole authenticated source-authority
@@ -69,20 +64,10 @@ public final class SourcePublicationAuthorityClient {
     private static final byte[] TASK_REGISTRATION_OP_DOMAIN =
             "PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
                     .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-    private static final MethodDescriptor<
-                    SourceAuthorityMutationRequest, SourceAuthorityMutationResponse>
-            MUTATE =
-                    MetaWireCodec.strict(
-                            SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
-                            SourceAuthorityMutationResponse.parser(),
-                            MAX_RESPONSE);
-    private static final MethodDescriptor<
-                    ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse>
-            RESOLVE =
-                    MetaWireCodec.strict(
-                            SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
-                            ResolveSourceAuthorityResponse.parser(),
-                            MAX_RESPONSE);
+    private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
+            SourceAuthorityChecks.mutationMethod(MAX_RESPONSE);
+    private static final MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> RESOLVE =
+            SourceAuthorityChecks.resolutionMethod(MAX_RESPONSE);
     private static final MethodDescriptor<
                     RegisterOriginalSourceTaskRequest, SourceAuthorityMutationResponse>
             REGISTER_ORIGINAL_TASK =
@@ -458,7 +443,7 @@ public final class SourcePublicationAuthorityClient {
         }
         var operationId = registrationOperationId(request);
         workflow.limit(original.absoluteDeadline());
-        var result = unary(REGISTER_ORIGINAL_TASK, request, workflow, MAX_REGISTER_REQUEST);
+        var result = MetaWireCodec.unary(channel, REGISTER_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new TaskRegistered(requireRegistrationReceipt(
                     result.getReceipt(), operationId, original.absoluteDeadline(), request.getRoute()));
@@ -470,7 +455,7 @@ public final class SourcePublicationAuthorityClient {
     private RegisterOriginalSourceTaskRequest registrationRequest(OriginalTaskRegistration original) {
         var builder = RegisterOriginalSourceTaskRequest.newBuilder()
                 .setRoute(route)
-                .setAbsoluteDeadline(instant(original.absoluteDeadline()))
+                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(original.absoluteDeadline()))
                 .setExecutionId(original.executionId())
                 .setTaskId(original.taskId())
                 .setWorkerId(original.workerId())
@@ -534,7 +519,7 @@ public final class SourcePublicationAuthorityClient {
         if (!receipt.getOperationId().equals(operationId)
                 || receipt.getIntentSha256().size() != 32
                 || !receipt.hasOriginalDeadline()
-                || !receipt.getOriginalDeadline().equals(instant(deadline))
+                || !receipt.getOriginalDeadline().equals(CurrentAnchorReplyCodec.encodeInstant(deadline))
                 || !receipt.hasAppliedRevision()
                 || Long.compareUnsigned(receipt.getAppliedRevision(), route.getDirectoryRevision()) <= 0
                 || !receipt.hasTaskProgress()
@@ -597,7 +582,7 @@ public final class SourcePublicationAuthorityClient {
     public Mutation mutate(OriginalCall original, MetaCallDeadline workflow) {
         requireOriginal(original);
         workflow.limit(original.originalDeadline());
-        var result = unary(MUTATE, original.request, workflow);
+        var result = MetaWireCodec.unary(channel, MUTATE, original.request, MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case ENTERED -> {
@@ -638,29 +623,21 @@ public final class SourcePublicationAuthorityClient {
             OriginalCall original, Instant statusDeadline, MetaCallDeadline workflow) {
         requireOriginal(original);
         workflow.limit(statusDeadline);
-        var result =
-                unary(
-                        RESOLVE,
-                        ResolveSourceAuthorityRequest.newBuilder()
-                                .setOriginal(original.request)
-                                .setStatusDeadline(instant(statusDeadline))
-                                .build(),
-                        workflow);
+        var result = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
+                .setOriginal(original.request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(),
+                MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case MISSING ->
-                new Missing(requireMissing(original, statusDeadline, result.getMissing()));
+                new Missing(SourceAuthorityChecks.requireMissing(original.request, statusDeadline, result.getMissing()));
             case UNAVAILABLE -> unavailable(result.getUnavailable());
             default -> throw invalid("Absent original source status");
         };
     }
 
     private SourceAuthorityMutationRequest.Builder request(EncodedIntent original) {
-        return SourceAuthorityMutationRequest.newBuilder()
-                .setRoute(route)
-                .setOperationId(original.operationId())
-                .setIntentSha256(original.intentSha256())
-                .setAbsoluteDeadline(instant(original.originalDeadline()));
+        return SourceAuthorityChecks.original(
+                route, original.operationId(), original.intentSha256(), original.originalDeadline());
     }
 
     private void requireOriginal(OriginalCall original) {
@@ -787,73 +764,7 @@ public final class SourcePublicationAuthorityClient {
         return new java.util.UUID(most, least).toString();
     }
 
-    private static SourceAuthorityMissing requireMissing(
-            OriginalCall original, Instant deadline, SourceAuthorityMissing missing) {
-        var cut = missing.getApplied();
-        if (!missing.getOperationId().equals(original.operationId())
-                || !missing.getIntentSha256().equals(original.originalIntentSha256())
-                || !missing.hasApplied()
-                || !cut.hasTerm()
-                || !cut.hasNodeId()
-                || !cut.hasIndex()
-                || cut.getIndex() == 0
-                || Long.compareUnsigned(
-                                cut.getIndex(), original.request.getRoute().getDirectoryRevision())
-                        < 0
-                || !missing.hasObservedAt()) {
-            throw invalid("Wrong exact original source absence");
-        }
-        Instant observed;
-        try {
-            observed = CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt());
-        } catch (IllegalArgumentException | DateTimeException malformed) {
-            throw Status.DATA_LOSS.withDescription("Invalid original source absence timestamp")
-                    .withCause(malformed).asRuntimeException();
-        }
-        if (!observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
-            throw invalid("Wrong exact original source absence");
-        }
-        return missing;
-    }
-
     private static Unavailable unavailable(SourceAuthorityUnavailable value) {
-        var reason = value.getReason();
-        if (reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED
-                || reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED) {
-            throw invalid("Unknown source status");
-        }
-        return new Unavailable(reason);
-    }
-
-    private <Q extends Message, S extends Message> S unary(
-            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline workflow) {
-        return unary(method, request, workflow, MAX_REQUEST);
-    }
-
-    private <Q extends Message, S extends Message> S unary(
-            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline workflow, int maxRequestBytes) {
-        if (request.getSerializedSize() > maxRequestBytes) {
-            throw new IllegalArgumentException("Source request bound");
-        }
-        var response =
-                ClientCalls.blockingUnaryCall(
-                        channel,
-                        method,
-                        CallOptions.DEFAULT.withDeadlineAfter(
-                                workflow.remainingNanos(), TimeUnit.NANOSECONDS),
-                        request);
-        workflow.requireLive();
-        return response;
-    }
-
-    private static AnchorInstant instant(Instant value) {
-        return AnchorInstant.newBuilder()
-                .setEpochSecond(value.getEpochSecond())
-                .setNano(value.getNano())
-                .build();
-    }
-
-    private static RuntimeException invalid(String message) {
-        return SourceAuthorityChecks.invalid(message);
+        return new Unavailable(SourceAuthorityChecks.requireReason(value));
     }
 }

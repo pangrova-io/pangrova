@@ -84,6 +84,23 @@ creation/replay/conflict, concurrent reservation capacity, cross-scope
 isolation, stale fences, leader failover with quorum loss/denial, and restart
 durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
+The Java issuer, catalog, publication and file registry clients share the
+generated `SourceAuthorityService` mutation protocol. Each client enforces
+its own request and response size limits. The original route, operation ID,
+intent digest and absolute deadline travel together. The transport also
+checks the remaining monotonic budget before dispatch and after the reply.
+This includes both file-space and storage-profile mutations.
+
+The issuer, catalog and publication clients can resolve an unconfirmed
+operation by sending its original request under a bounded status deadline.
+A matching receipt reports the original outcome. Only an explicit entry
+response to the mutation can allow a new external action. An absence
+observation must match the operation ID and intent digest and include a
+complete applied log ID at or beyond the route revision, with an observation
+time before the status deadline. Absence at that revision does not rule out
+a later commit. An invalid response, denied lookup or unavailable service
+cannot establish absence or authorize a retry.
+
 The Rust MetaServer's S29 FILE/Stage namespace slice uses the same
 `system/security-source-publication/v1` SourceAuthority scope rather than a new
 Meta service or Raft record family. It owns only the authoritative Volume/Stage

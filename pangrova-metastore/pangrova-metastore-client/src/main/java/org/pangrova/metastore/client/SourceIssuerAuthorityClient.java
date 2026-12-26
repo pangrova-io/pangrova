@@ -1,7 +1,6 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.Message;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
@@ -17,6 +16,8 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SessionAction;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
@@ -57,18 +58,16 @@ public final class SourceIssuerAuthorityClient {
     private static final int SESSION_DISCRIMINATOR = 25;
     private static final int FREEZE_DISCRIMINATOR = 26;
     private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
-                    SourceAuthorityMutationResponse.parser(), MAX_FRAME);
+            SourceAuthorityChecks.mutationMethod(MAX_FRAME);
     private static final MethodDescriptor<ReadSourceQueryAdmissionRequest, ReadSourceQueryAdmissionResponse> READ =
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceQueryAdmissionMethod(),
                     ReadSourceQueryAdmissionResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadSourceSqlSessionRequest, ReadSourceSqlSessionResponse> SESSION_READ =
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceSqlSessionMethod(),
                     ReadSourceSqlSessionResponse.parser(), MAX_FRAME);
-    private static final MethodDescriptor<org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest,
-            org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse> RESOLVE_SUBJECT =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
-                    org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ResolveSourceAuthorityRequest,
+            ResolveSourceAuthorityResponse> RESOLVE_SUBJECT =
+            SourceAuthorityChecks.resolutionMethod(MAX_FRAME);
 
     private final Channel channel;
     private final ReadRoute route;
@@ -270,7 +269,7 @@ public final class SourceIssuerAuthorityClient {
         SourceIssuerIntentCodec.requireOwner(owner);
         workflow.limit(deadline);
         builder.setRoute(route).setTenant(owner.tenant()).setPrincipal(owner.principal())
-                .setAbsoluteDeadline(instant(deadline));
+                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline));
         if (!builder.hasOpenReceipt()) builder.setSessionId(SourceIssuerIntentCodec.sessionId(session));
         var original = builder.build();
         long started = System.nanoTime();
@@ -395,9 +394,9 @@ public final class SourceIssuerAuthorityClient {
     public AdmissionResult readAdmission(FreezeQuery query, Instant originalDeadline, Instant statusDeadline,
             MetaCallDeadline workflow) {
         workflow.limit(statusDeadline);
-        var response = unary(READ, ReadSourceQueryAdmissionRequest.newBuilder()
+        var response = MetaWireCodec.unary(channel, READ, ReadSourceQueryAdmissionRequest.newBuilder()
                 .setOriginal(request(SourceIssuerIntentCodec.freeze(query, originalDeadline)))
-                .setStatusDeadline(instant(statusDeadline)).build(), workflow);
+                .setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return rejected(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing selected original query admission");
         var value = response.getObservation();
@@ -456,14 +455,27 @@ public final class SourceIssuerAuthorityClient {
             SourceIssuerIntentCodec.FrozenAdmission original, Instant authenticatedAt, Instant subjectExpiresAt,
             String statementSha256, MetaCallDeadline workflow) {
         workflow.requireLive();
-        var status = unary(RESOLVE_SUBJECT, org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest.newBuilder()
-                .setOriginal(request).setStatusDeadline(request.getAbsoluteDeadline()).build(), workflow);
-        if (!status.hasReceipt()) return java.util.Optional.empty();
-        var known = status.getReceipt();
-        SourceAuthorityChecks.requireReceipt(request, known);
-        workflow.requireLive();
-        return java.util.Optional.of(requireOriginalSubject(issuer, original, authenticatedAt, subjectExpiresAt,
-                statementSha256, known));
+        var status = MetaWireCodec.unary(channel, RESOLVE_SUBJECT, ResolveSourceAuthorityRequest.newBuilder()
+                .setOriginal(request).setStatusDeadline(request.getAbsoluteDeadline()).build(), MAX_FRAME, workflow);
+        return switch (status.getResultCase()) {
+            case RECEIPT -> {
+                var known = status.getReceipt();
+                SourceAuthorityChecks.requireReceipt(request, known);
+                workflow.requireLive();
+                yield java.util.Optional.of(requireOriginalSubject(issuer, original, authenticatedAt,
+                        subjectExpiresAt, statementSha256, known));
+            }
+            case MISSING -> {
+                SourceAuthorityChecks.requireMissing(request,
+                        CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), status.getMissing());
+                yield java.util.Optional.empty();
+            }
+            case UNAVAILABLE -> {
+                SourceAuthorityChecks.requireReason(status.getUnavailable());
+                yield java.util.Optional.empty();
+            }
+            default -> throw invalid("Absent source subject resolution");
+        };
     }
 
     private static SubjectResult requireOriginalSubject(Issuer issuer, SourceIssuerIntentCodec.FrozenAdmission original,
@@ -491,8 +503,8 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private SourceAuthorityMutationRequest request(EncodedIssuerIntent original) {
-        var request = SourceAuthorityMutationRequest.newBuilder().setRoute(route).setOperationId(original.operationId())
-                .setIntentSha256(original.intentSha256()).setAbsoluteDeadline(instant(original.originalDeadline()));
+        var request = SourceAuthorityChecks.original(route, original.operationId(), original.intentSha256(),
+                original.originalDeadline());
         switch (original.discriminator()) {
             case SUBJECT_DISCRIMINATOR -> request.setSubject(SourceSubjectOperationIntent.newBuilder()
                     .setCanonicalOriginalBody(original.canonicalOriginalBody()));
@@ -508,7 +520,7 @@ public final class SourceIssuerAuthorityClient {
     private SourceAuthorityMutationResponse mutate(SourceAuthorityMutationRequest request, Instant deadline,
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
-        return unary(MUTATE, request, workflow);
+        return MetaWireCodec.unary(channel, MUTATE, request, MAX_FRAME, workflow);
     }
 
     private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest request,
@@ -520,19 +532,7 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static Rejected rejected(SourceAuthorityUnavailable unavailable) {
-        var reason = unavailable.getReason();
-        if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
-                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) throw invalid("Unknown source rejection");
-        return new Rejected(reason);
-    }
-
-    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
-            MetaCallDeadline workflow) {
-        if (request.getSerializedSize() > MAX_FRAME) throw new IllegalArgumentException("Source issuer frame bound");
-        var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
-                .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        return response;
+        return new Rejected(SourceAuthorityChecks.requireReason(unavailable));
     }
 
     private static UUID uuid(ByteString bytes) {
@@ -543,9 +543,5 @@ public final class SourceIssuerAuthorityClient {
             throw invalid("Zero source session UUID");
         }
         return uuid;
-    }
-
-    private static AnchorInstant instant(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
     }
 }
