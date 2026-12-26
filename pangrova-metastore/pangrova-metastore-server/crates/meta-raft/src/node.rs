@@ -2,6 +2,9 @@
 //! authenticated peer service; this module does not construct a fake network,
 //! initialize membership, or infer group authority from a storage path.
 pub use crate::recovery_floor_guard::GroupRecoveryRuntime;
+#[cfg(feature = "recovery-test-ledger")]
+#[doc(hidden)]
+pub mod recovery_observation;
 mod target_bootstrap;
 pub use target_bootstrap::{PreparedTargetBootstrap,RunningTargetBootstrap,TargetInitializer,TargetBootstrapProposer};
 use crate::{ActualRaft,peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
@@ -547,7 +550,10 @@ impl RunningGroup{
     }
     pub async fn root_backup_recovery_status(&self,credential:[u8;32],clock:Arc<dyn crate::state_machine::TrustedReadClock>,
         deadline:crate::state_machine::read_deadline::ReadDeadline)->io::Result<crate::state_machine::RootBackupRecoveryStatus>{
-        crate::state_machine::recovery_status(&self.raft,self.placement.clone(),credential,clock,deadline,self.limits.snapshot).await
+        let result=crate::state_machine::recovery_status(&self.raft,self.placement.clone(),credential,clock,deadline,self.limits.snapshot).await;
+        #[cfg(feature = "recovery-test-ledger")]
+        recovery_observation::record(&result);
+        result
     }
     pub async fn reopen_root_backup_capture(&self,plan:crate::state_machine::RootBackupPlan,clock:Arc<dyn crate::state_machine::TrustedReadClock>,
         deadline:crate::state_machine::read_deadline::ReadDeadline,chunk:usize)->io::Result<Option<crate::state_machine::RootRecoveryCapture>>{

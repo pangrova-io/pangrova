@@ -52,6 +52,8 @@ use tonic::{
 
 #[path = "../../testing/pki.rs"]
 mod pki;
+mod provider_budget;
+mod status_reads;
 
 const CLUSTER: &[u8] = b"root-backup-recovery-qualification";
 const ROOT_GROUP: &[u8] = b"root";
@@ -320,6 +322,7 @@ struct ProviderStub {
     fail_next_retention_read: Arc<AtomicBool>,
     fail_next_content_put_ack: Arc<AtomicBool>,
     fail_preflight_at: Arc<AtomicUsize>,
+    preflight_gate: provider_budget::PreflightGate,
     preflight_calls: Arc<AtomicUsize>,
     put_calls: Arc<AtomicUsize>,
     verify_calls: Arc<AtomicUsize>,
@@ -383,6 +386,7 @@ struct ProviderCounters {
     fail_next_retention_read: Arc<AtomicBool>,
     fail_next_content_put_ack: Arc<AtomicBool>,
     fail_preflight_at: Arc<AtomicUsize>,
+    preflight_gate: provider_budget::PreflightGate,
     preflight_calls: Arc<AtomicUsize>,
     put_calls: Arc<AtomicUsize>,
     verify_calls: Arc<AtomicUsize>,
@@ -417,6 +421,7 @@ async fn start_provider(
         fail_next_retention_read: counters.fail_next_retention_read,
         fail_next_content_put_ack: counters.fail_next_content_put_ack,
         fail_preflight_at: counters.fail_preflight_at,
+        preflight_gate: counters.preflight_gate,
         preflight_calls: counters.preflight_calls,
         put_calls: counters.put_calls,
         verify_calls: counters.verify_calls,
@@ -485,6 +490,7 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         if available < requested || requested <= now {
             return Err(Status::permission_denied("provider protection horizon"));
         }
+        self.preflight_gate.after_authorization().await?;
         Ok(Response::new(wire::MetaBackupPreflightResponse {
             claim: req.claim,
             observed_applied: observation.observed_applied,
@@ -1654,7 +1660,7 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     // provider fails its Verify RPC. The root must keep the exact original
     // Acknowledged slot and expose no release.
     counters.fail_next_verify.store(true, Ordering::Release);
-    let failed = serving.run_root_recovery(recovery_deadline(clock.as_ref())).await;
+    let failed = status_reads::recover(&serving, clock.as_ref(), &["Idle", "Idle"]).await;
     assert!(failed.is_err(), "simulated provider Verify outage was ignored");
     assert_eq!(
         counters.put_calls.load(Ordering::Acquire),
@@ -1696,10 +1702,15 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         crypto.clone(),
     )
     .await;
-    let resumed = resumed_serving
-        .run_root_recovery(recovery_deadline(clock.as_ref()))
-        .await
-        .unwrap();
+    status_reads::reject_provider(&resumed_serving, clock.as_ref(), provider_leaf, &counters).await;
+    // Dispatch once, refresh after manifest and content, and observe durable Finish.
+    let resumed = status_reads::recover(
+        &resumed_serving,
+        clock.as_ref(),
+        &["Active", "Active", "Active", "Completed"],
+    )
+    .await
+    .unwrap();
     assert!(resumed.released_at.index > 0, "restart did not complete root recovery release");
     resumed.floor_hydration.unwrap();
     assert_eq!(
@@ -1749,8 +1760,7 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         crypto.clone(),
     )
     .await;
-    let repeated = final_serving
-        .run_root_recovery(recovery_deadline(clock.as_ref()))
+    let repeated = status_reads::recover(&final_serving, clock.as_ref(), &["Released", "Released"])
         .await
         .unwrap();
     assert_eq!(repeated.released_at, resumed.released_at);
@@ -1922,7 +1932,7 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     counters
         .fail_next_retention_read
         .store(true, Ordering::Release);
-    let failed = serving.run_root_recovery(recovery_deadline(clock.as_ref())).await;
+    let failed = status_reads::recover(&serving, clock.as_ref(), &["Idle", "Idle", "Completed"]).await;
     assert!(
         failed.is_err(),
         "simulated post-Finish retention read outage was ignored"
@@ -2046,8 +2056,8 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
         "Completed restart performed provider read before recovery dispatch"
     );
 
-    let resumed = resumed_serving
-        .run_root_recovery(recovery_deadline(clock.as_ref()))
+    status_reads::reject_provider(&resumed_serving, clock.as_ref(), provider_leaf, &counters).await;
+    let resumed = status_reads::recover(&resumed_serving, clock.as_ref(), &["Completed"])
         .await
         .unwrap();
     assert!(resumed.released_at.index > 0, "Completed restart did not release retention");
@@ -2115,8 +2125,7 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     )
     .await
     .unwrap();
-    let repeated = final_serving
-        .run_root_recovery(recovery_deadline(clock.as_ref()))
+    let repeated = status_reads::recover(&final_serving, clock.as_ref(), &["Released", "Released"])
         .await
         .unwrap();
     assert_eq!(repeated.released_at, released_at);
@@ -3145,6 +3154,16 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         }
     }
     fs::write(&first_artifact, &original_artifact).unwrap();
+
+    provider_budget::saturate_before_start(
+        servings[old_leader].as_ref().unwrap(),
+        groups[old_leader].as_ref().unwrap(),
+        clock.clone(),
+        admin_leaf,
+        &plan,
+        &counters,
+    )
+    .await;
 
     // Leader failover: quorum 2/3 rejects the old leader and elects a node
     // that never held the node-local artifact.

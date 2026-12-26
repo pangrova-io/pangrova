@@ -202,6 +202,8 @@ pub struct RunningHost {
     )>,
     witness_spool: Option<Arc<meta_service::witness_spool::WitnessSpoolPool>>,
     recovery_operation: Duration,
+    #[cfg(test)]
+    provider_budget: Option<Arc<Semaphore>>,
     activation_config: Option<GroupActivationConfig>,
     activation_task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
@@ -216,6 +218,8 @@ impl RunningHost {
             recovery: None,
             witness_spool: None,
             recovery_operation,
+            #[cfg(test)]
+            provider_budget: None,
             activation_config: None,
             activation_task: None,
         }

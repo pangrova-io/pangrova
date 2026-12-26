@@ -311,9 +311,17 @@ receive separate interfaces to the same provider and I/O budget. A session
 opened for one purpose cannot be substituted at another entry point. The
 Raft pool remains available for the reverse authority read.
 
-The Rust MetaServer root recovery backup records preflight, START, one-use
-provider admission, ACK and VERIFY as durable Raft transitions; the only
-physical writer is the admitted backup provider. If the leader fails after
+The Rust MetaServer preflights both backup targets before reservation and
+checks each reserved target again before START. It acquires provider I/O
+capacity before committing a backup or retention-extension START. A timeout
+in that queue leaves the reservation intact. START, single-use provider
+admission, ACK and VERIFY are durable Raft transitions. Only the admitted
+backup provider writes the physical object.
+
+On restart, the supervisor selects the active or completed attempt from
+one linearizable read. It reads again after coverage maintenance, a claim
+or a slot transition. Each mutation still checks its own authority, deadline
+and expected state. If the leader fails after
 capture and before a provider ACK commits, the new leader cannot reuse the old
 leader's node-local capture artifact. It resumes only from durable
 ACK/VERIFIED state without repeating a PUT. Otherwise it may commit an

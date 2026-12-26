@@ -105,6 +105,7 @@ fn peer_host() -> RunningHost {
         recovery: None,
         witness_spool: None,
         recovery_operation: LIMIT,
+        provider_budget: None,
         activation_config: None,
         activation_task: None,
     }
@@ -251,4 +252,21 @@ async fn unconfirmed_manual_recovery_never_reports_clean_shutdown() {
     };
     let error = serving.shutdown().await.unwrap_err();
     assert!(error.to_string().contains("shutdown not confirmed"));
+}
+
+impl RunningUserHost {
+    pub(crate) fn provider_budget(&self) -> Arc<Semaphore> {
+        self.host.provider_budget.clone().unwrap()
+    }
+
+    // Use the same owner without replacing the configured administrator.
+    pub(crate) async fn qualify_recovery_credential(
+        &self,
+        credential: [u8; 32],
+        deadline: ReadDeadline,
+    ) -> io::Result<RootBackupRunResult> {
+        let (supervisor, admin) = self.host.recovery.as_ref().unwrap();
+        assert_ne!(*admin, credential);
+        supervisor.run(credential, deadline).await
+    }
 }

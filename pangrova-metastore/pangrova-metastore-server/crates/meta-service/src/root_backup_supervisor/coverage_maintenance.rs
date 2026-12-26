@@ -150,6 +150,8 @@ impl RootBackupSupervisor{
     if let Some(kind)=reserved{
      let slot=extension.slot(kind);let edge=deadline.absolute_deadline().min(slot.before.retained_through).min(p.identity.required);
      let single=deadline.shorten_recovery_to(now,edge).map_err(|_|err("coverage extension START deadline"))?;
+     // A local capacity timeout must not consume a one-shot extension.
+     let permit=self.permit(single).await?;
      let id=self.coverage_commit(&work,ArchiveAction::StartCoverageExtension{expected_progress:progress,provider:work.provider.clone(),kind,deadline:single.absolute_deadline()},single).await?;
      let current=self.coverage_work(credential,single).await?.ok_or_else(||err("known coverage START no longer selected"))?;
      let p=current.progress.as_ref().ok_or_else(||err("known coverage START progress absent"))?;
@@ -157,7 +159,7 @@ impl RootBackupSupervisor{
      if current.route!=work.route||current.owner!=work.owner||current.provider!=work.provider||
        !matches!(slot.phase,ExtensionPhase::Started{at,deadline} if at==id&&deadline==single.absolute_deadline()){return Err(err("known original coverage START changed"))}
      let start=start_wire(&current,slot,kind,p.commitment().map_err(err)?,id,single.absolute_deadline())?;
-     let permit=self.permit(single).await?;let(ack,retention)=self.upload.extend_coverage_retention_once(start,single,permit).await?;
+     let(ack,retention)=self.upload.extend_coverage_retention_once(start,single,permit).await?;
      let a=crate::backup_authority_service::coverage_extension::coverage_admission(ack.admission).map_err(err)?;
      let expected=ack.admitted_progress_sha256.try_into().map_err(|_|err("exact admitted progress digest"))?;
      self.observe_coverage(&current,slot,kind,&a,expected,ExtensionObservation::OriginalAckReadback,retention,single).await?;continue

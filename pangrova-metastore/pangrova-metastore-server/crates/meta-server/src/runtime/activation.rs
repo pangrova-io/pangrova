@@ -43,6 +43,10 @@ impl RunningHost {
     ) -> Self {
         let mut host = Self::new(shutdown, recovery.recovery_timeout);
         host.witness_spool = Some(assembly.witness_spool());
+        #[cfg(test)]
+        {
+            host.provider_budget = Some(recovery.authority.provider_io_permits());
+        }
         host.activation_config = Some(GroupActivationConfig {
             root_group_id: recovery.placement.group_id.clone(),
             identity: tls.identity.clone(),

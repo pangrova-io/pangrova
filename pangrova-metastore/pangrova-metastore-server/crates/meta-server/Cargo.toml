@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+recovery-test-ledger = ["meta-raft/recovery-test-ledger"]
+
 [dependencies]
 meta-protocol = { path = "../meta-protocol", features = ["rpc", "bootstrap-signature"] }
 meta-storage = { path = "../meta-storage" }
