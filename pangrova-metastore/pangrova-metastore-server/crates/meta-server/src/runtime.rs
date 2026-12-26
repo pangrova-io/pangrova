@@ -507,7 +507,7 @@ impl RunningHost{
             let end=end_after(cfg.startup)?;
             let ordinary=Arc::new(Semaphore::new(cfg.requests));
             let seal=Arc::new(meta_service::read_cursor_seal::ReadCursorSeal::new(crypto)?);
-            let service=meta_service::anchor_service::ExecutionOwnerService::new(root.clone(),self.groups.values().cloned().collect(),
+            let service=meta_service::execution::ExecutionOwnerService::new(root.clone(),self.groups.values().cloned().collect(),
                 cfg.max_groups,clock.clone(),ordinary.clone())?;
             let directory=meta_service::directory_route_service::RootDirectoryReadService::new(root.clone(),clock.clone(),ordinary.clone());
             let workers=meta_service::worker_registry_service::WorkerRegistryService::new(root.clone(),self.groups.values().cloned().collect(),

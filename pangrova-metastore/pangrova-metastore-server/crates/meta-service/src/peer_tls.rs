@@ -4,6 +4,17 @@ use rustls::{RootCertStore,client::{WebPkiServerVerifier,danger::{ServerCertVeri
     pki_types::{CertificateDer,ServerName,UnixTime},DigitallySignedStruct,SignatureScheme,Error,CertificateError,DistinguishedName};
 use sha2::{Digest,Sha256};
 use std::{io,sync::Arc};
+use tonic::{Request, Status};
+
+/// Extract identity exclusively from the verified TLS connection.
+pub(crate) fn certificate<T>(req:&Request<T>)->Result<[u8;32],Status>{
+    let certs=req.peer_certs().ok_or_else(||Status::unauthenticated("mutual TLS required"))?;
+    if certs.is_empty()||certs.len()>8{return Err(Status::unauthenticated("invalid mutual TLS certificate chain"))}
+    let leaf=certs[0].as_ref();
+    if leaf.is_empty()||leaf.len()>65536{return Err(Status::unauthenticated("invalid mutual TLS leaf certificate"))}
+    Ok(Sha256::digest(leaf).into())
+}
+
 
 #[derive(Debug)]
 pub struct PinnedPeerVerifier{

@@ -7,7 +7,7 @@ use meta_protocol::{rpc as wire,root_directory_model::{self,GroupDescriptor},sta
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
-use super::{peer_tls::PinnedPeerVerifier,anchor_service::wire_time,peer_service::id};
+use super::{peer_tls::PinnedPeerVerifier,codec::wire_time,peer_service::id};
 type Client=wire::meta_peer_service_client::MetaPeerServiceClient<Channel>;
 #[derive(Clone)]
 pub struct RootDirectorySeed{

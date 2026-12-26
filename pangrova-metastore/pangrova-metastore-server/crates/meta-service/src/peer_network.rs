@@ -157,7 +157,7 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
                 endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
             let route=wire_route(&endpoint);
             let mut req=Request::new(wire::PeerBackupProviderRoleRequest{route:Some(route.clone()),provider_certificate_sha256:certificate.to_vec(),
-                absolute_deadline:Some(super::anchor_service::wire_time(deadline.absolute_deadline()))});
+                absolute_deadline:Some(super::codec::wire_time(deadline.absolute_deadline()))});
             req.set_timeout(remaining(end)?);
             let ack=client.read_backup_provider_role(req).await.map_err(|_|unavailable())?.into_inner();
             connection.require_current(&endpoint).await?;remaining(end)?;
@@ -195,7 +195,7 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
                 endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
             let route=wire_route(&endpoint);
             let mut req=Request::new(wire::PeerRootRecoveryRequest{route:Some(route.clone()),completed_at:Some(encode_id(meta_raft::codec::log_to_library(completed))),
-                backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::anchor_service::wire_time(absolute))});
+                backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::codec::wire_time(absolute))});
             req.set_timeout(remaining(end)?);
             let ack=client.read_root_recovery(req).await.map_err(|_|unavailable())?.into_inner();
             connection.require_current(&endpoint).await?;remaining(end)?;
@@ -206,7 +206,7 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
             let hash=|v:Vec<u8>|->io::Result<[u8;32]>{let v:[u8;32]=v.try_into().map_err(|_|unavailable())?;if v==[0;32]{return Err(unavailable())}Ok(v)};
             let local_applied=decode_id(ack.local_applied)?;
             let grant_issued_at=decode_id(ack.grant_issued_at)?;
-            let retained_through=super::anchor_service::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
+            let retained_through=super::codec::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
             if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||
                 ack.peer_certificate_sha256!=remote.peer_certificate_sha256||decode_id(ack.ready_at)?!=ready||
                 decode_id(ack.recoverable_snapshot_applied)?!=backup.applied()||ack.snapshot_manifest_sha256!=manifest_sha||
@@ -231,13 +231,13 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
             let(endpoint,mut client)=connection.client().await?;
             if endpoint.remote!=remote.placement||endpoint.remote_role!=PeerRole::Voter||endpoint.membership_log_id!=membership||endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
             let route=wire_route(&endpoint);
-            let mut req=Request::new(wire::PeerRootRecoveryRequest{route:Some(route.clone()),completed_at:Some(encode_id(meta_raft::codec::log_to_library(completed))),backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::anchor_service::wire_time(deadline.absolute_deadline()))});
+            let mut req=Request::new(wire::PeerRootRecoveryRequest{route:Some(route.clone()),completed_at:Some(encode_id(meta_raft::codec::log_to_library(completed))),backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::codec::wire_time(deadline.absolute_deadline()))});
             req.set_timeout(remaining(end)?);
             let ack=client.read_scope_recovery(req).await.map_err(|_|unavailable())?.into_inner();
             connection.require_current(&endpoint).await?;remaining(end)?;
             let reverse=wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision};
             let local_applied=meta_raft::codec::log_from_library(&crate::peer_service::id(required(ack.local_applied)?).map_err(|_|unavailable())?);
-            let retained_through=super::anchor_service::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
+            let retained_through=super::codec::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
             let roster:[u8;32]=ack.complete_grant_roster_sha256.try_into().map_err(|_|unavailable())?;let count=u16::try_from(required(ack.complete_grant_roster_count)?).map_err(|_|unavailable())?;
             if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||ack.peer_certificate_sha256!=remote.peer_certificate_sha256||ack.immutable_backup_sha256!=commitment||!completed.at_or_before(local_applied)||retained_through<backup.required_horizon()||roster==[0;32]||!(2..=64).contains(&count){return Err(unavailable())}
             Ok(meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck{node_id:remote.placement.node_id,storage_generation:remote.placement.storage_generation,process_incarnation:remote.process_incarnation.clone(),peer_certificate_sha256:remote.peer_certificate_sha256,local_applied,complete_grant_roster_sha256:roster,complete_grant_roster_count:count,immutable_backup_sha256:commitment,retained_through})
@@ -425,7 +425,7 @@ impl GroupBootstrapClient{
    target_group_id:descriptor.group_id.clone(),target_node_id:Some(target.placement.node_id),target_storage_generation:Some(target.placement.storage_generation),
    root_created:Some(encode_id(meta_raft::codec::log_to_library(pending.created))),original_manifest_sha256:manifest_sha256.to_vec(),
    bootstrap_body_sha256:body_sha256.to_vec(),initial_membership_sha256:initial_membership_sha256.to_vec(),
-   absolute_deadline:Some(super::anchor_service::wire_time(deadline.absolute_deadline())),
+   absolute_deadline:Some(super::codec::wire_time(deadline.absolute_deadline())),
    authorization_sha256:authorization_sha256.to_vec(),root_membership:Some(encode_id(meta_raft::codec::log_to_library(root_membership)))};
   let endpoint=Endpoint::from_shared(target.peer_endpoint.clone()).map_err(|_|Self::err("pending group bootstrap target endpoint invalid"))?;
   let uri=endpoint.uri();

@@ -16,6 +16,35 @@ Federation factory providers implement `org.pangrova.metadata.api.catalog.Federa
 
 > **Summary.** Unified metadata ownership, catalog federation, tiered metadata caching, and schema evolution.
 
+## MetaServer ownership and request processing
+
+The Rust workspace builds one `meta-server` executable. Its host selects the
+configured stores, binds the listeners and supplies the live group owners, TLS
+material, trusted clock and admission limits. The workspace separates these
+responsibilities.
+
+| Component | Responsibilities |
+| --- | --- |
+| `meta-protocol` | Generated v1 messages, canonical encodings, typed intents and model invariants |
+| `meta-storage` | RocksDB durability, snapshots, bounded atomic batches and physical read views |
+| `meta-state-machine` | Deterministic application of committed operations and domain state validation |
+| `meta-raft` | Replication, leadership, ReadIndex barriers, pinned views and trusted read deadlines |
+| `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
+| `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
+
+For example, an execution request enters `meta-service::execution`. The shared
+codec validates required fields, route epochs and timestamps. Transport identity
+comes from the verified TLS connection. The service selects an owned group and
+passes one ordinary request deadline through the consistency and authorization
+checks. The local limit is five seconds. The caller's earlier deadline wins.
+Catalog bootstrap and recovery retain their explicit budgets. A failed or
+noncanonical trusted clock makes the ordinary operation unavailable.
+
+Execution ownership and Worker task proofs share an execution service while
+retaining different authorization rules and message limits. Missing state at
+an observed revision, rejected requests and unavailable authority are distinct.
+A failed response after dispatch cannot establish that a mutation did not commit.
+
 The Rust MetaServer also owns the V17 S28 bounded TaskWindow runtime for
 execution-scoped task issuance and recovery. A TaskWindow binds one exact
 execution/window identity, the current per-scope ExecutionAnchor owner fence,

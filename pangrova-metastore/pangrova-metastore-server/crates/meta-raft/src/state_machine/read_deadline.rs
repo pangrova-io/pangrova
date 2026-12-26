@@ -109,6 +109,20 @@ impl SnapshotStreamDeadline{
   }
  }
 impl ReadDeadline{
+ /// Sample trusted time once for an ordinary user request. Never reset this
+ /// deadline when the request passes through additional authority checks.
+ pub fn for_request(clock: &dyn super::TrustedReadClock, absolute: InstantValue) -> Result<Self, super::ReadFailure> {
+     use super::ReadFailure;
+     let now = clock.now().map_err(|_| ReadFailure::Unavailable)?;
+     if now.nano % 1000 != 0 {
+         return Err(ReadFailure::Unavailable);
+     }
+     Self::start(now, absolute).map_err(|error| match error {
+         DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
+         DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,
+     })
+ }
+
  pub fn start(start_wall:InstantValue,absolute:InstantValue)->Result<Self,DeadlineFailure>{
   Self::start_bounded(start_wall,absolute,Duration::from_secs(5))
  }
@@ -163,6 +177,23 @@ impl ReadDeadline{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[tokio::test]
+ async fn ordinary_request_distinguishes_invalid_time_from_expiry() {
+     use crate::state_machine::{ReadFailure, TrustedReadClock};
+     struct Clock(InstantValue);
+     impl TrustedReadClock for Clock {
+         fn now(&self) -> std::io::Result<InstantValue> { Ok(self.0) }
+     }
+     let start = InstantValue { epoch_second: 100, nano: 0 };
+     let future = InstantValue { epoch_second: 180, nano: 0 };
+     let valid = Clock(start);
+     let deadline = ReadDeadline::for_request(&valid, future).unwrap();
+     assert!(deadline.remaining_monotonic() <= Duration::from_secs(5));
+     assert_eq!(deadline.absolute_deadline(), future);
+     assert_eq!(ReadDeadline::for_request(&valid, start).unwrap_err(), ReadFailure::DeadlineExceeded);
+     let invalid = Clock(InstantValue { nano: 1, ..start });
+     assert_eq!(ReadDeadline::for_request(&invalid, future).unwrap_err(), ReadFailure::Unavailable);
+ }
  #[tokio::test]
  async fn actual_recovery_bound_never_resets_or_widens_ordinary(){
    let start=InstantValue{epoch_second:100,nano:0};let absolute=InstantValue{epoch_second:160,nano:0};

@@ -1,10 +1,10 @@
 //! Dedicated bounded large-page ingress, same actual root mTLS and proposal
 //! owner. No ordinary user endpoints or generic command bytes.
 use std::sync::Arc;
-use meta_protocol::{rpc as wire,command_model::{TypedResponse,MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportPage,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES},source_bootstrap_receipt::SourceBootstrapEvidence,source_publication_model::{SourceAuthorityReceipt,SourceOutcome},source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalReleaseRole},root_actor_command::RootActorRejection};
-use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceBootstrapStatus,CatalogConfigQualificationOriginal,read_deadline::{ReadDeadline,DeadlineFailure}}};
+use meta_protocol::{rpc as wire,command_model::{TypedResponse,MetaScopeRoute},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportPage,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES},source_bootstrap_receipt::SourceBootstrapEvidence,source_publication_model::{SourceAuthorityReceipt,SourceOutcome},source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalReleaseRole},root_actor_command::RootActorRejection};
+use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceBootstrapStatus,CatalogConfigQualificationOriginal,read_deadline::ReadDeadline}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{anchor_service::{required,invalid,route,time,wire_time},peer_service::certificate};
+use super::{codec::{required,invalid,route,time,wire_time},peer_tls::certificate};
 fn hash(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source bootstrap digest"))?;if h==[0;32]{return Err(invalid("zero source bootstrap digest"))}Ok(h)}
 fn decode(w:wire::SourceBootstrapMutationRequest)->Result<(MetaScopeRoute,SourceBootstrapIntent),Status>{
  use wire::source_bootstrap_mutation_request::Action;
@@ -32,7 +32,6 @@ pub struct SourceBootstrapService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedRe
 impl SourceBootstrapService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,maximum_concurrent:usize)->std::io::Result<Self>{if maximum_concurrent==0||maximum_concurrent>16{return Err(std::io::Error::other("invalid dedicated source bootstrap concurrency"))}Ok(Self{root,clock,admission:Arc::new(Semaphore::new(maximum_concurrent))})}
  pub fn into_server(self)->wire::source_bootstrap_service_server::SourceBootstrapServiceServer<Self>{wire::source_bootstrap_service_server::SourceBootstrapServiceServer::new(self).max_decoding_message_size(MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES).max_encoding_message_size(16384)}
- fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.clock.now().map_err(|_|ReadFailure::Unavailable)?,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
 }
 #[tonic::async_trait]
 impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBootstrapService{
@@ -40,7 +39,7 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   use wire::source_bootstrap_mutation_response::Result as R;
   let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source qualification admission"))?;
   let(root,command)=decode_qualification(request.into_inner())?;
-  let result=async{let d=self.deadline(command.absolute_deadline)?;match self.root.install_catalog_config_qualification(root,command,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), command.absolute_deadline)?;match self.root.install_catalog_config_qualification(root,command,certificate,d,self.clock.clone()).await?{
    TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
    TypedResponse::RootActorRejected{reason,..}=>Ok(R::Unavailable(unavailable(match reason{RootActorRejection::PermissionDenied=>3,RootActorRejection::StaleRoute=>2,RootActorRejection::ClockRegression=>8,RootActorRejection::Conflict=>5,RootActorRejection::Capacity=>6}))),
    TypedResponse::NotAdmitted{..}=>Ok(R::Unavailable(unavailable(6))),TypedResponse::ArchiveUnavailable{..}=>Ok(R::Unavailable(unavailable(7))),_=>Err(ReadFailure::Unavailable)}}.await.unwrap_or_else(|e|R::Unavailable(failed(e)));
@@ -51,9 +50,9 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source qualification admission"))?;
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent qualifier status deadline")?)?;let(root,command)=decode_qualification(required(w.original,"exact original qualifier intent")?)?;
   let operation_id=command.operation_id.clone();let intent_sha256=command.intent_sha256.to_vec();
-  let result=async{let d=self.deadline(absolute)?;match self.root.resolve_catalog_config_qualification(root,command,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;match self.root.resolve_catalog_config_qualification(root,command,certificate,d,self.clock.clone()).await?{
    SourceBootstrapStatus::Receipt(r)=>Ok(R::Receipt(receipt(r)?)),
-   SourceBootstrapStatus::KnownMissing{applied}=>Ok(R::Missing(wire::RootRecoveryOperationMissing{operation_id,intent_sha256,applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)})})),
+   SourceBootstrapStatus::KnownMissing{applied}=>Ok(R::Missing(wire::RootRecoveryOperationMissing{operation_id,intent_sha256,applied:Some(crate::codec::wire_log(applied))})),
    SourceBootstrapStatus::Unavailable=>Ok(R::Unavailable(unavailable(7)))}}
   .await.unwrap_or_else(|e|R::Unavailable(failed(e)));
   Ok(Response::new(wire::ResolveSourceBootstrapResponse{result:Some(result)}))
@@ -62,7 +61,7 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   use wire::source_bootstrap_mutation_response::Result as R;
   let certificate=certificate(&request)?;let permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source bootstrap admission"))?;
   let(root,intent)=decode(request.into_inner())?;
-  let result=async{let d=self.deadline(intent.absolute_deadline)?;
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), intent.absolute_deadline)?;
    match self.root.mutate_source_bootstrap(root,intent,None,certificate,d,self.clock.clone()).await?{
     TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
     TypedResponse::RootActorRejected{reason,..}=>Ok(R::Unavailable(unavailable(match reason{RootActorRejection::PermissionDenied=>3,RootActorRejection::StaleRoute=>2,RootActorRejection::ClockRegression=>8,RootActorRejection::Conflict=>5,RootActorRejection::Capacity=>6}))),
@@ -77,9 +76,9 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent source status deadline")?)?;
   let(root,intent)=decode(required(w.original,"exact original source bootstrap intent")?)?;
   let operation_id=intent.operation_id().map_err(|_|invalid("source operation identity"))?;let intent_sha256=intent.digest().map_err(|_|invalid("source operation digest"))?.to_vec();
-  let result=async{let d=self.deadline(absolute)?;match self.root.resolve_source_bootstrap(root,intent,None,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;match self.root.resolve_source_bootstrap(root,intent,None,certificate,d,self.clock.clone()).await?{
    SourceBootstrapStatus::Receipt(r)=>Ok(R::Receipt(receipt(r)?)),
-   SourceBootstrapStatus::KnownMissing{applied}=>Ok(R::Missing(wire::RootRecoveryOperationMissing{operation_id,intent_sha256,applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)})})),
+   SourceBootstrapStatus::KnownMissing{applied}=>Ok(R::Missing(wire::RootRecoveryOperationMissing{operation_id,intent_sha256,applied:Some(crate::codec::wire_log(applied))})),
    SourceBootstrapStatus::Unavailable=>Ok(R::Unavailable(unavailable(7)))}}
   .await.unwrap_or_else(|e|R::Unavailable(failed(e)));
   drop(permit);Ok(Response::new(wire::ResolveSourceBootstrapResponse{result:Some(result)}))

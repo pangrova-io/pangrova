@@ -20,7 +20,7 @@ use meta_raft::{
     node::RunningGroup,
     state_machine::{
         ReadFailure, TrustedReadClock, TaskWindowOperationStatus,
-        read_deadline::{ReadDeadline, DeadlineFailure},
+        read_deadline::ReadDeadline,
     },
 };
 use prost::Message;
@@ -28,9 +28,9 @@ use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, body::Body as TonicBody, codegen::{Body, BoxFuture, Service, StdError, http}, server::NamedService};
 
 use super::{
-    anchor_service::{invalid, required, route, time, wire_route, wire_time},
+    codec::{wire_log,invalid, required, route, time, wire_route, wire_time},
     coordinator_membership_service::{fence, wf},
-    peer_service::certificate,
+    peer_tls::certificate,
 };
 
 const MUTATE_PATH: &str = "/pangrova.protocol.meta.v1.TaskWindowService/MutateTaskWindow";
@@ -328,9 +328,6 @@ fn wire_receipt(value: TaskWindowReceipt) -> Result<wire::TaskWindowMutationRece
     if wire.encoded_len() + 8 > TASK_WINDOW_REPLY_BYTES { return Err(ReadFailure::Unavailable); }
     Ok(wire)
 }
-fn wire_log(value: PersistedLogId) -> wire::RaftLogId {
-    wire::RaftLogId { term: Some(value.term), node_id: Some(value.node_id), index: Some(value.index) }
-}
 fn wire_observation(
     route: &MetaScopeRoute, applied: PersistedLogId, observed: InstantValue, snapshot: TaskWindowSnapshot,
 ) -> Result<wire::TaskWindowObservation, ReadFailure> {
@@ -453,13 +450,6 @@ impl TaskWindowService {
         })
     }
     pub fn into_server(self) -> TaskWindowTransport<Self> { TaskWindowTransport::new(self) }
-    fn deadline(&self, absolute: InstantValue) -> Result<ReadDeadline, ReadFailure> {
-        ReadDeadline::start(self.clock.now().map_err(|_| ReadFailure::Unavailable)?, absolute)
-            .map_err(|error| match error {
-                DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
-                DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,
-            })
-    }
     fn target(&self, route: &MetaScopeRoute) -> Result<Arc<RunningGroup>, ReadFailure> {
         if route.scope_id != EXECUTION_OWNER_SCOPE
             || route.cluster_incarnation != self.root.placement().cluster_incarnation
@@ -481,7 +471,7 @@ impl wire::task_window_service_server::TaskWindowService for TaskWindowService {
         let _permit = self.admission.try_acquire().map_err(|_| Status::resource_exhausted("task window admission"))?;
         let (route, intent, digest) = mutation(request.into_inner())?;
         let result = async {
-            let deadline = self.deadline(intent.absolute_deadline)?;
+            let deadline = ReadDeadline::for_request(self.clock.as_ref(), intent.absolute_deadline)?;
             let target = self.target(&route)?;
             match target.mutate_task_window(route, intent, digest, certificate, deadline, self.clock.clone()).await? {
                 TypedResponse::TaskWindow(receipt) => Ok(R::Receipt(wire_receipt(receipt)?)),
@@ -504,14 +494,14 @@ impl wire::task_window_service_server::TaskWindowService for TaskWindowService {
         let (route, intent, digest) = mutation(required(value.original, "original task window mutation")?)?;
         let operation_id = intent.operation_id.clone();
         let result = async {
-            let deadline = self.deadline(absolute)?;
+            let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
             let target = self.target(&route)?;
             match target.resolve_task_window(route, intent, digest, certificate, deadline, self.clock.clone()).await? {
                 TaskWindowOperationStatus::Receipt(receipt) => Ok(R::Receipt(wire_receipt(receipt)?)),
                 TaskWindowOperationStatus::KnownMissing { applied, observed } => Ok(R::Missing(wire::TaskWindowMissing {
                     operation_id,
                     intent_sha256: digest.to_vec(),
-                    applied: Some(wire::RaftLogId { term: Some(applied.term), node_id: Some(applied.node_id), index: Some(applied.index) }),
+                    applied: Some(crate::codec::wire_log(applied)),
                     observed_at: Some(wire_time(observed)),
                 })),
                 TaskWindowOperationStatus::Unavailable => Err(ReadFailure::Unavailable),
@@ -536,7 +526,7 @@ impl wire::task_window_service_server::TaskWindowService for TaskWindowService {
         if identity.validate().is_err() { return Err(invalid("invalid task window identity")); }
         let absolute = time(required(value.absolute_deadline, "task window read deadline")?)?;
         let result = async {
-            let deadline = self.deadline(absolute)?;
+            let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
             let target = self.target(&route)?;
             match target.read_task_window(route.clone(), identity, certificate, deadline, self.clock.clone()).await? {
                 Some((snapshot, applied, observed)) => {

@@ -4,13 +4,13 @@
 use meta_protocol::{rpc as wire,command_model::InstantValue,immutable_root_ref::{ObjectProvider,ImmutableObjectTarget,ImmutableObjectRef},
  storage_model::PersistedLogId,receipt_archive_model::{transfer::{OriginalProviderSlotKind,ProviderAdmission,ProviderIdentity},transfer::{ArchiveActor,ArchiveAuthority}}};
 use meta_raft::{node::{RunningGroup,BackupAuthorityClaim,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection},
- state_machine::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,DeadlineFailure}}};
+ state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline}};
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use sha2::{Digest,Sha256};
 use super::witness_spool::{WitnessSpoolPool,WITNESS_CHUNK_BYTES,MAX_CANONICAL_WITNESS_BYTES};
 use tokio::sync::Semaphore;
 use tonic::{Request,Response,Status};
-use super::{peer_service::certificate,anchor_service::{required,route,time,wire_time}};
+use super::{peer_tls::certificate,codec::{wire_log,required,route,time,wire_time}};
 const LIMIT:usize=16*1024;
 pub(super) const CAPTURED_CONTROL:usize=WITNESS_CHUNK_BYTES+4096;
 use meta_protocol::{receipt_archive_model::{index_pages::{WitnessProofSource,OriginalReadUse},transfer::SlotKind},immutable_index_pages::PathReadLimits};
@@ -51,7 +51,6 @@ fn hash(bytes:Vec<u8>)->Result<[u8;32],Status>{
 fn log(v:Option<wire::RaftLogId>)->Result<PersistedLogId,Status>{
  let v=required(v,"backup full LogId")?;Ok(PersistedLogId{term:required(v.term,"term")?,node_id:required(v.node_id,"node ID")?,index:required(v.index,"index")?})
 }
-pub(super) fn wire_log(v:PersistedLogId)->wire::RaftLogId{wire::RaftLogId{term:Some(v.term),node_id:Some(v.node_id),index:Some(v.index)}}
 fn target(v:Option<wire::MetaBackupObjectTarget>)->Result<ImmutableObjectTarget,Status>{
  let v=required(v,"original target presence")?;
  let t=ImmutableObjectTarget{provider:match v.provider{1=>ObjectProvider::S3,2=>ObjectProvider::Oss,_=>return Err(invalid())},
@@ -112,7 +111,7 @@ impl BackupAuthorityService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>,spool:Arc<WitnessSpoolPool>,recovery_cap:Duration)->std::io::Result<Self>{if recovery_cap.is_zero(){return Err(std::io::Error::other("invalid captured recovery deadline"))}Ok(Self{root,clock,admission,spool,recovery_cap})}
  pub fn into_server(self)->BackupAuthorityTransport{BackupAuthorityTransport::new(self)}
  fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,Status>{
-  ReadDeadline::start(self.clock.now().map_err(|_|status(ReadFailure::Unavailable))?,absolute).map_err(|f|status(match f{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable}))
+  ReadDeadline::for_request(self.clock.as_ref(),absolute).map_err(status)
  }
 }
 pub(super) mod coverage_extension;

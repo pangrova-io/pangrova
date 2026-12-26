@@ -11,13 +11,12 @@ use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,
 use prost::Message;
 use tonic::{Request,Response,Status};
 use tokio::sync::Semaphore;
-use super::{anchor_service::{invalid,required,route,time,wire_time,wire_route},peer_service::certificate,read_cursor_seal::ReadCursorSeal};
+use super::{codec::{wire_log,invalid,required,route,time,wire_time,wire_route},peer_tls::certificate,read_cursor_seal::ReadCursorSeal};
 const DOMAIN:&[u8]=b"PANGROVA-META-QUERY-JOURNAL-ACCEPTED-FRAME-READ-V17\0";
 fn failure(f:ReadFailure)->wire::SourceAuthorityUnavailable{wire::SourceAuthorityUnavailable{reason:match f{ReadFailure::NoQuorum=>7,ReadFailure::StaleRoute=>1,ReadFailure::PermissionDenied=>2,ReadFailure::DeadlineExceeded=>8,ReadFailure::Unavailable=>10}}}
 fn hash(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact journal SHA"))?;if h==[0;32]{return Err(invalid("zero journal SHA"))}Ok(h)}
 fn event(v:Vec<u8>)->Result<[u8;16],Status>{let id:[u8;16]=v.try_into().map_err(|_|invalid("exact journal event id"))?;if id==[0;16]{return Err(invalid("zero journal event id"))}Ok(id)}
-fn log(v:wire::RaftLogId)->Result<PersistedLogId,Status>{let id=PersistedLogId{term:required(v.term,"journal term")?,node_id:required(v.node_id,"journal node")?,index:required(v.index,"journal index")?};if id.index==0{return Err(invalid("zero journal index"))}Ok(id)}
-fn wire_log(v:PersistedLogId)->wire::RaftLogId{wire::RaftLogId{term:Some(v.term),node_id:Some(v.node_id),index:Some(v.index)}}
+fn log(v:wire::RaftLogId)->Result<PersistedLogId,Status>{let id=crate::codec::log(v)?;if id.index==0{return Err(invalid("zero journal index"))}Ok(id)}
 fn wire_actor(route:MetaScopeRoute,actor:SourceTransportActor,role:i32,applied:PersistedLogId,observed:InstantValue,expires:InstantValue)->wire::CurrentSourceActorObservation{
  wire::CurrentSourceActorObservation{route:Some(wire_route(route)),root_route:Some(wire_route(actor.root_route)),registry_route:Some(wire_route(actor.registry_route)),applied:Some(wire_log(applied)),observed_at:Some(wire_time(observed)),expires_at:Some(wire_time(expires)),role,certificate_sha256:actor.certificate_sha256.to_vec(),enrollment_revision:Some(actor.enrollment_revision),enrollment_sha256:actor.enrollment_sha256.to_vec(),permanent_process_sha256:actor.permanent_process_sha256.to_vec()}
 }
@@ -79,7 +78,6 @@ pub struct QueryJournalService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadC
 impl QueryJournalService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,seal:Arc<ReadCursorSeal>,admission:Arc<Semaphore>)->Self{Self{root,clock,seal,admission}}
  fn now(&self)->Result<InstantValue,ReadFailure>{self.clock.now().map_err(|_|ReadFailure::Unavailable)}
- fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.now()?,absolute).map_err(|_|ReadFailure::DeadlineExceeded)}
  pub fn into_server(self)->QueryJournalTransport<Self>{QueryJournalTransport::new(self)}
 }
 #[tonic::async_trait]
@@ -88,7 +86,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   use wire::query_journal_mutation_response::Result as R;let cert=certificate(&request)?;
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("journal admission"))?;
   let original=original_request(request.into_inner())?;
-  let result=async{let deadline=self.deadline(original.absolute_deadline)?;match self.root.mutate_query_journal(original,cert,deadline,self.clock.clone()).await?{
+  let result=async{let deadline=ReadDeadline::for_request(self.clock.as_ref(), original.absolute_deadline)?;match self.root.mutate_query_journal(original,cert,deadline,self.clock.clone()).await?{
    TypedResponse::QueryJournal(r)=>Ok(R::Receipt(receipt(r))),TypedResponse::QueryJournalEntered{receipt:r}=>Ok(R::Entered(wire::QueryJournalEntered{receipt:Some(receipt(r))})),_=>Err(ReadFailure::Unavailable)
   }}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::QueryJournalMutationResponse{result:Some(result)}))
  }
@@ -97,14 +95,14 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("journal admission"))?;
   let w=request.into_inner();let original=original_request(required(w.original,"exact original journal action")?)?;
   let absolute=time(required(w.status_deadline,"exact independent resolution deadline")?)?;
-  let result=async{let deadline=self.deadline(absolute)?;let r=self.root.resolve_query_journal(original,cert,deadline,self.clock.clone()).await?;Ok(R::Receipt(receipt(r)))}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ResolveQueryJournalResponse{result:Some(result)}))
+  let result=async{let deadline=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let r=self.root.resolve_query_journal(original,cert,deadline,self.clock.clone()).await?;Ok(R::Receipt(receipt(r)))}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ResolveQueryJournalResponse{result:Some(result)}))
  }
  async fn read_query_journal_acceptance(&self,request:Request<wire::ReadQueryJournalAcceptanceRequest>)->Result<Response<wire::ReadQueryJournalAcceptanceResponse>,Status>{
   use wire::read_query_journal_acceptance_response::Result as R;let cert=certificate(&request)?;
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("journal admission"))?;
   let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"original retained read deadline")?)?;let provider=hash(w.expected_journal_provider_certificate_sha256)?;
   let intent=QueryJournalAcceptanceReadIntent{source_route:route(required(w.source_route,"source route")?)?,execution_route:route(required(w.execution_route,"execution route")?)?,owner:SqlOwner{tenant:w.tenant,principal:w.principal},original_idempotency_key_sha256:hash(w.original_idempotency_key_sha256)?,original_scoped_request_sha256:hash(w.original_scoped_request_sha256)?};
-  let result=async{let d=self.deadline(absolute)?;let cut=match self.root.read_query_journal_acceptance(intent.clone(),cert,provider,d,self.clock.clone()).await?{JournalAcceptanceRead::Selected(v)=>v,JournalAcceptanceRead::PendingHeld=>return Ok(R::Condition(1)),JournalAcceptanceRead::Conflict=>return Ok(R::Condition(2)),JournalAcceptanceRead::ReceiptExpired=>return Ok(R::Condition(3)),JournalAcceptanceRead::Absent=>return Ok(R::Condition(4))};
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let cut=match self.root.read_query_journal_acceptance(intent.clone(),cert,provider,d,self.clock.clone()).await?{JournalAcceptanceRead::Selected(v)=>v,JournalAcceptanceRead::PendingHeld=>return Ok(R::Condition(1)),JournalAcceptanceRead::Conflict=>return Ok(R::Condition(2)),JournalAcceptanceRead::ReceiptExpired=>return Ok(R::Condition(3)),JournalAcceptanceRead::Absent=>return Ok(R::Condition(4))};
    let mut claim=make_claim(&intent,&cut);let now=self.now()?;let sealed_deadline=d.shorten_to(now,cut.expires).map_err(|_|ReadFailure::DeadlineExceeded)?;
    claim.sealed_token=self.seal.issue_bytes(DOMAIN,&claim.encode_to_vec(),&provider,cut.observed,cut.expires,now,sealed_deadline).map_err(|_|ReadFailure::Unavailable)?;
    let(a,t,body)=frames(&cut.value)?;let v=&cut.value.accepted;let original=&v.acceptance;
@@ -117,7 +115,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"frame read deadline")?)?;let mut claim=required(w.original_claim,"exact original claim")?;let token=std::mem::take(&mut claim.sealed_token);let canonical=claim.encode_to_vec();let identity=decode_claim(claim)?;
   let result=async{
    let now=self.now()?;if identity.provider.certificate_sha256!=cert||!self.seal.verify_bytes(DOMAIN,&canonical,&cert,&token,now){return Err(ReadFailure::PermissionDenied)}
-   let d=self.deadline(absolute)?.shorten_to(now,identity.expires).map_err(|_|ReadFailure::DeadlineExceeded)?;
+   let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?.shorten_to(now,identity.expires).map_err(|_|ReadFailure::DeadlineExceeded)?;
    let source=identity.intent.source_route.clone();let exec=identity.intent.execution_route.clone();
    let cut=self.root.redeem_query_journal_claim(identity,cert,d,self.clock.clone()).await?;
    if !self.seal.verify_bytes(DOMAIN,&canonical,&cert,&token,self.now()?){return Err(ReadFailure::PermissionDenied)}
@@ -131,7 +129,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"journal transfer deadline")?)?;
   let purpose=match w.purpose{1=>JournalTransferReadPurpose::LiveOriginalOwner,2=>JournalTransferReadPurpose::OriginalStartedCustody,_=>return Err(invalid("exact journal transfer purpose"))};
   let intent=QueryJournalTransferReadIntent{route:route(required(w.execution_route,"execution route")?)?,selector:JournalEventSelector{query_id:w.query_id,event_id:event(w.event_id)?,draft_sha256:hash(w.original_draft_sha256)?},terminal:required(w.terminal,"exact original terminal selection")?,purpose};let route=intent.route.clone();let query=intent.selector.query_id.clone();let terminal=intent.terminal;
-  let result=async{let d=self.deadline(absolute)?;let cut=self.root.read_query_journal_transfer(intent,cert,d,self.clock.clone()).await?;let v=cut.value;let t=v.transfer;let max=v.policy.maximum_event_bytes;
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let cut=self.root.read_query_journal_transfer(intent,cert,d,self.clock.clone()).await?;let v=cut.value;let t=v.transfer;let max=v.policy.maximum_event_bytes;
    let target=t.target_bytes(max).map_err(|_|ReadFailure::Unavailable)?;let ack=t.acknowledged_ref_bytes(max).map_err(|_|ReadFailure::Unavailable)?;let start=t.start_sha256().map(|h|h.to_vec());
    Ok(R::Observation(wire::QueryJournalTransferObservation{execution_route:Some(wire_route(route)),applied:Some(wire_log(cut.applied)),observed_at:Some(wire_time(cut.observed)),observation_expires_at:Some(wire_time(cut.expires)),primary_revision:Some(v.primary_revision),purpose:w.purpose,phase:t.phase.number().into(),query_id:query,event_id:t.event_id.to_vec(),original_draft_sha256:t.draft_sha256.to_vec(),terminal:Some(terminal),canonical_original_reserve_body:t.canonical_original_reserve_body,canonical_immutable_target:target,original_start_sha256:start,original_start_certificate_sha256:t.starter.as_ref().map(|a|a.certificate_sha256.to_vec()),original_start_enrollment_revision:t.starter.as_ref().map(|a|a.enrollment_revision),canonical_acknowledged_ref:ack,original_event_acceptance_sha256:t.original_event_acceptance_sha256.to_vec(),provider_policy:Some(policy(v.policy,v.policy_sha256,v.acceptance_sha256)),original_live_valid_through:v.valid_through.map(wire_time),original_start_deadline:t.started_deadline.map(wire_time)}))
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadQueryJournalTransferResponse{result:Some(result)}))
@@ -140,7 +138,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
   use wire::read_current_source_actor_response::Result as R;let cert=certificate(&request)?;
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("journal admission"))?;
   let w=request.into_inner();let route=route(required(w.execution_route,"execution route")?)?;let absolute=time(required(w.absolute_deadline,"journal actor read deadline")?)?;
-  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_current_query_journal_provider_actor(route,cert,d,self.clock.clone()).await?;Ok(R::Observation(wire_actor(v.route,v.actor,8,v.applied,v.observed,v.expires_at)))}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:Some(result)}))
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_current_query_journal_provider_actor(route,cert,d,self.clock.clone()).await?;Ok(R::Observation(wire_actor(v.route,v.actor,8,v.applied,v.observed,v.expires_at)))}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:Some(result)}))
  }
 }
 

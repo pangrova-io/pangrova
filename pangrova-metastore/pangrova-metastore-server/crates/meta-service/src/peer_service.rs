@@ -6,14 +6,12 @@ use meta_raft::{codec::{MetaConfig,decode_entry,decode_stored_membership},
 use openraft::{LogId,impls::{Vote,leader_id_adv::LeaderId},
     raft::{AppendEntriesRequest,AppendError,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},
     type_config::alias::{LogIdOf,VoteOf,SnapshotMetaOf}};
-use sha2::{Digest,Sha256};
+use crate::{codec::{invalid, required}, peer_tls::certificate};
 use std::{collections::BTreeMap,future::Future,io,time::Duration,sync::{Arc,RwLock}};
 use tonic::{Request,Response,Status,Streaming,transport::{Certificate,Identity,Server,ServerTlsConfig}};
 use tokio::{net::TcpListener,sync::{Semaphore,OwnedSemaphorePermit}};
 use crate::bounded_transport::{bounded_incoming,payload_charge};
 
-fn invalid(s:&str)->Status{Status::invalid_argument(s.to_owned())}
-fn required<T>(v:Option<T>,name:&str)->Result<T,Status>{v.ok_or_else(||invalid(name))}
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"current exact peer authority denied")}
 fn peer_error(e:io::Error)->Status{
     match e.kind(){io::ErrorKind::PermissionDenied=>Status::permission_denied("peer authority denied"),
@@ -67,13 +65,6 @@ impl ClaimedRoute{
 /// A TLS-only context. The certificate identity is derived from the actual
 /// Tonic TLS transport extension, not metadata or the request payload.
 pub struct TlsPeerContext{leaf:[u8;32],claim:ClaimedRoute}
-pub(crate) fn certificate<T>(req:&Request<T>)->Result<[u8;32],Status>{
-    let certs=req.peer_certs().ok_or_else(||Status::unauthenticated("mutual TLS required"))?;
-    if certs.is_empty()||certs.len()>8{return Err(Status::unauthenticated("invalid mutual TLS certificate chain"))}
-    let leaf=certs[0].as_ref();
-    if leaf.is_empty()||leaf.len()>65536{return Err(Status::unauthenticated("invalid mutual TLS leaf certificate"))}
-    Ok(Sha256::digest(leaf).into())
-}
 pub struct TlsPeerAuthority<R>{resolver:Arc<R>}
 impl<R:CommittedPeerResolver> PeerAuthorizer for TlsPeerAuthority<R>{
     type Context=TlsPeerContext;
@@ -239,7 +230,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let commitment:[u8;32]=req.backup_proof_sha256.try_into().map_err(|_|invalid("exact backup proof SHA-256"))?;
         if commitment==[0;32]{return Err(invalid("zero root backup proof"))}
         let completion=meta_raft::codec::log_from_library(&id(required(req.completed_at,"original completed full LogId")?)?);
-        let absolute=super::anchor_service::time(required(req.absolute_deadline,"root recovery absolute deadline")?)?;
+        let absolute=super::codec::time(required(req.absolute_deadline,"root recovery absolute deadline")?)?;
         let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(self.clock.now().map_err(peer_error)?,absolute,self.recovery_timeout)
             .map_err(|_|Status::deadline_exceeded("root recovery deadline"))?;
         let ack=slot.ingress.root_recovery_ack(&context,self.local_recovery.clone(),completion,commitment,req.canonical_snapshot_manifest,self.clock.clone(),deadline).await.map_err(peer_error)?;
@@ -254,7 +245,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
             ready_at:log(ack.ready_at),local_applied:log(ack.local_applied),grant_issued_at:log(ack.grant_issued_at),
             grant_sha256:ack.grant_sha256.to_vec(),role_sha256:ack.role_sha256.to_vec(),
             recoverable_snapshot_applied:log(ack.recoverable_snapshot_applied),snapshot_manifest_sha256:ack.snapshot_manifest_sha256.to_vec(),
-            immutable_archive_proof_sha256:ack.immutable_archive_proof_sha256.to_vec(),retained_through:Some(super::anchor_service::wire_time(ack.retained_through)),
+            immutable_archive_proof_sha256:ack.immutable_archive_proof_sha256.to_vec(),retained_through:Some(super::codec::wire_time(ack.retained_through)),
         })
     }
     async fn scope_recovery_request(&self,request:Request<wire::PeerRootRecoveryRequest>)->Result<wire::PeerScopeRecoveryAck,Status>{
@@ -264,18 +255,18 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let commitment:[u8;32]=req.backup_proof_sha256.try_into().map_err(|_|invalid("exact backup proof SHA-256"))?;
         if commitment==[0;32]{return Err(invalid("zero scope backup proof"))}
         let completion=meta_raft::codec::log_from_library(&id(required(req.completed_at,"original completed full LogId")?)?);
-        let absolute=super::anchor_service::time(required(req.absolute_deadline,"scope recovery absolute deadline")?)?;
+        let absolute=super::codec::time(required(req.absolute_deadline,"scope recovery absolute deadline")?)?;
         let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(self.clock.now().map_err(peer_error)?,absolute,self.recovery_timeout).map_err(|_|Status::deadline_exceeded("scope recovery deadline"))?;
         let ack=slot.ingress.scope_recovery_ack(&context,self.local_recovery.clone(),completion,commitment,req.canonical_snapshot_manifest,self.clock.clone(),deadline).await.map_err(peer_error)?;
         if ack.node_id!=context.claim.target.node_id||ack.storage_generation!=context.claim.target.storage_generation||ack.peer_certificate_sha256!=self.local_recovery.certificate_sha256||ack.process_incarnation!=self.local_recovery.process_incarnation||ack.immutable_backup_sha256!=commitment{return Err(Status::permission_denied("scope recovery responder identity differs"))}
-        Ok(wire::PeerScopeRecoveryAck{reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),process_incarnation:ack.process_incarnation,peer_certificate_sha256:ack.peer_certificate_sha256.to_vec(),local_applied:Some(encode_id(meta_raft::codec::log_to_library(ack.local_applied))),complete_grant_roster_sha256:ack.complete_grant_roster_sha256.to_vec(),complete_grant_roster_count:Some(u32::from(ack.complete_grant_roster_count)),immutable_backup_sha256:ack.immutable_backup_sha256.to_vec(),retained_through:Some(super::anchor_service::wire_time(ack.retained_through))})
+        Ok(wire::PeerScopeRecoveryAck{reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),process_incarnation:ack.process_incarnation,peer_certificate_sha256:ack.peer_certificate_sha256.to_vec(),local_applied:Some(encode_id(meta_raft::codec::log_to_library(ack.local_applied))),complete_grant_roster_sha256:ack.complete_grant_roster_sha256.to_vec(),complete_grant_roster_count:Some(u32::from(ack.complete_grant_roster_count)),immutable_backup_sha256:ack.immutable_backup_sha256.to_vec(),retained_through:Some(super::codec::wire_time(ack.retained_through))})
     }
     async fn backup_provider_role_request(&self,request:Request<wire::PeerBackupProviderRoleRequest>)->Result<wire::PeerBackupProviderRoleResponse,Status>{
         let leaf=certificate(&request)?;let req=request.into_inner();let route=required(req.route,"backup provider root peer route")?;
         let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};let slot=self.group(&context.claim)?;
         let cert:[u8;32]=req.provider_certificate_sha256.try_into().map_err(|_|invalid("exact provider SHA"))?;
         if cert==[0;32]{return Err(invalid("zero provider certificate"))}
-        let absolute=super::anchor_service::time(required(req.absolute_deadline,"backup provider role absolute deadline")?)?;
+        let absolute=super::codec::time(required(req.absolute_deadline,"backup provider role absolute deadline")?)?;
         let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute)
             .map_err(|_|Status::deadline_exceeded("provider role deadline"))?;
         let(applied,p)=slot.ingress.backup_provider_role(&context,cert,deadline,self.clock.clone()).await.map_err(peer_error)?;
@@ -300,7 +291,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         if requester.group_id==root.group_id||raw.requester_process_incarnation.is_empty()||raw.requester_process_incarnation.len()>128{return Err(Status::permission_denied("exact nonroot requester role required"))}
         let slot={let map=self.groups.read().map_err(|_|Status::unavailable("root directory listener unavailable"))?;
             map.get(&root.group_id).filter(|g|g.placement==root).cloned().ok_or_else(||Status::permission_denied("exact root responder placement required"))?};
-        let absolute=super::anchor_service::time(required(raw.absolute_deadline.clone(),"root directory deadline")?)?;
+        let absolute=super::codec::time(required(raw.absolute_deadline.clone(),"root directory deadline")?)?;
         let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute)
             .map_err(|_|Status::deadline_exceeded("root directory deadline"))?;
         let result=match pending{
@@ -337,7 +328,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let claim=GroupBootstrapCollectorClaim{root,root_process:raw.root_process_incarnation.clone(),root_certificate,root_membership:log(raw.root_membership.clone())?,
             target:target.clone(),root_created:log(raw.root_created.clone())?,manifest_sha256:hash(&raw.original_manifest_sha256)?,authorization_sha256:hash(&raw.authorization_sha256)?};
         let body=hash(&raw.bootstrap_body_sha256)?;let initial=hash(&raw.initial_membership_sha256)?;
-        let absolute=super::anchor_service::time(required(raw.absolute_deadline.clone(),"bootstrap witness absolute deadline")?)?;
+        let absolute=super::codec::time(required(raw.absolute_deadline.clone(),"bootstrap witness absolute deadline")?)?;
         let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute).map_err(|_|Status::deadline_exceeded("bootstrap witness deadline"))?;
         let authority=self.bootstrap_authority.as_ref().ok_or_else(||Status::permission_denied("listener has no explicit pending target bootstrap role"))?;
         let slot={let map=self.groups.read().map_err(|_|Status::unavailable("target group routing unavailable"))?;

@@ -4,9 +4,9 @@
 use std::sync::Arc;
 use sha2::{Digest,Sha256};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty,source_file_model::{FileRegistryObservation,FileRegistryQuery,FileSpaceState,FileSpaceType,StorageProfileState}};
-use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::{ReadDeadline,DeadlineFailure}}};
+use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::ReadDeadline}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{anchor_service::{invalid,required,route,time,wire_time,wire_route},peer_service::certificate};
+use super::{codec::{invalid,required,route,time,wire_time,wire_route},peer_tls::certificate};
 fn digest(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source intent SHA"))?;if h==[0;32]{return Err(invalid("zero source intent SHA"))}Ok(h)}
 pub const MAX_CATALOG_ACL_RESPONSE_BYTES:usize=4*1024*1024;
 fn catalog_type_name(v:meta_protocol::source_catalog_model::CatalogType)->&'static str{match v{
@@ -43,7 +43,7 @@ fn wire_storage_profile(v:&StorageProfileState)->wire::FileRegistryStorageProfil
  wire::FileRegistryStorageProfile{name:v.definition.name.clone(),storage_type:v.definition.storage_type.as_u8().into(),bucket:v.definition.bucket.clone(),prefix:v.definition.prefix.clone(),endpoint:v.definition.endpoint.clone(),region:v.definition.region.clone(),options:v.definition.options.iter().map(|(key,value)|wire::FileRegistryStorageProfileOption{key:key.clone(),value:value.clone()}).collect(),incarnation_id:v.incarnation_id.to_vec(),revision:v.revision}
 }
 fn wire_cut(applied:meta_protocol::storage_model::PersistedLogId,observed:InstantValue)->wire::FileRegistryCut{
- wire::FileRegistryCut{applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)}),observed_at:Some(wire_time(observed))}
+ wire::FileRegistryCut{applied:Some(crate::codec::wire_log(applied)),observed_at:Some(wire_time(observed))}
 }
 fn file_acl_check(value:&wire::SourceFileAclCheck)->Result<meta_raft::state_machine::FileAclCheck,Status>{
  let privilege=value.privilege.clone();
@@ -124,7 +124,6 @@ pub struct SourceAuthorityService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedRe
 impl SourceAuthorityService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,maximum_concurrent:usize)->std::io::Result<Self>{if maximum_concurrent==0||maximum_concurrent>64{return Err(std::io::Error::other("invalid source authority admission"))}Ok(Self{root,clock,admission:Arc::new(Semaphore::new(maximum_concurrent))})}
  pub fn into_server(self)->SourceAuthorityTransport<Self>{SourceAuthorityTransport::new(self)}
- fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.clock.now().map_err(|_|ReadFailure::Unavailable)?,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
 }
 #[tonic::async_trait]
 impl wire::source_authority_service_server::SourceAuthorityService for SourceAuthorityService{
@@ -132,7 +131,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   use wire::source_authority_mutation_response::Result as R;
   let certificate=certificate(&request)?;
   let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;let original=decode(request.into_inner())?;
-  let result=async{let d=self.deadline(original.absolute_deadline)?;match self.root.mutate_source_authority(original,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), original.absolute_deadline)?;match self.root.mutate_source_authority(original,certificate,d,self.clock.clone()).await?{
    TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
    TypedResponse::SourceStageEntered{receipt:r}=>Ok(R::Entered(wire::SourceAuthorityEntered{kind:1,receipt:Some(receipt(r)?)})),
    TypedResponse::SourceTaskEntered{receipt:r}=>Ok(R::Entered(wire::SourceAuthorityEntered{kind:2,receipt:Some(receipt(r)?)})),
@@ -149,9 +148,9 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent source status deadline")?)?;
   let original=decode(required(w.original,"exact original source intent")?)?;
   let operation_id=original.operation_id.clone();let intent_sha256=original.intent_sha256.to_vec();
-  let result=async{let d=self.deadline(absolute)?;match self.root.resolve_source_authority(original,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;match self.root.resolve_source_authority(original,certificate,d,self.clock.clone()).await?{
    SourceAuthorityStatus::Receipt(r)=>Ok(R::Receipt(receipt(r)?)),
-   SourceAuthorityStatus::KnownMissing{applied,observed}=>Ok(R::Missing(wire::SourceAuthorityMissing{operation_id,intent_sha256,applied:Some(wire::RaftLogId{term:Some(applied.term),node_id:Some(applied.node_id),index:Some(applied.index)}),observed_at:Some(wire_time(observed))})),
+   SourceAuthorityStatus::KnownMissing{applied,observed}=>Ok(R::Missing(wire::SourceAuthorityMissing{operation_id,intent_sha256,applied:Some(crate::codec::wire_log(applied)),observed_at:Some(wire_time(observed))})),
    SourceAuthorityStatus::Unavailable=>Ok(R::Unavailable(unavailable(9)))}}
   .await.unwrap_or_else(|e|R::Unavailable(failure(e)));
   Ok(Response::new(wire::ResolveSourceAuthorityResponse{result:Some(result)}))
@@ -163,20 +162,20 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent catalog transfer status deadline")?)?;
   let purpose=match w.purpose{1=>P::LiveOriginalDdl,2=>P::OriginalStartedCustody,_=>return Err(invalid("explicit original transfer read purpose"))};let purpose_wire=w.purpose;
   let original=decode(required(w.original,"exact original catalog Reserve or Start")?)?;
-  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_catalog_config_transfer(original,purpose,certificate,d,self.clock.clone()).await?;
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_catalog_config_transfer(original,purpose,certificate,d,self.clock.clone()).await?;
    let transfer=v.value;
    let start=match &transfer.phase{F::Reserved=>None,F::Started{start_sha256}|F::Acknowledged{start_sha256,..}|F::Verified{start_sha256,..}=>Some(start_sha256.to_vec())};
    let verified=if matches!(&transfer.phase,F::Verified{..}){Some(transfer.descriptor().and_then(|d|d.commitment()).map_err(|_|ReadFailure::Unavailable)?.to_vec())}else{None};
-   Ok(R::Observation(wire::CatalogConfigTransferObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),purpose:purpose_wire,phase:Some(transfer.phase.number().into()),transfer_sha256:transfer.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec(),canonical_immutable_target:transfer.canonical_target_bytes().map_err(|_|ReadFailure::Unavailable)?,original_start_sha256:start,canonical_acknowledged_ref:transfer.canonical_acknowledged_ref_bytes().map_err(|_|ReadFailure::Unavailable)?,verified_descriptor_sha256:verified,provider_policy_sha256:transfer.provider_policy_sha256.to_vec(),provider_acceptance_sha256:transfer.provider_acceptance_sha256.to_vec(),original_start_certificate_sha256:transfer.start_actor.as_ref().map(|a|a.certificate_sha256.to_vec()),original_start_enrollment_revision:transfer.start_actor.as_ref().map(|a|a.enrollment_revision)}))
+   Ok(R::Observation(wire::CatalogConfigTransferObservation{route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),purpose:purpose_wire,phase:Some(transfer.phase.number().into()),transfer_sha256:transfer.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec(),canonical_immutable_target:transfer.canonical_target_bytes().map_err(|_|ReadFailure::Unavailable)?,original_start_sha256:start,canonical_acknowledged_ref:transfer.canonical_acknowledged_ref_bytes().map_err(|_|ReadFailure::Unavailable)?,verified_descriptor_sha256:verified,provider_policy_sha256:transfer.provider_policy_sha256.to_vec(),provider_acceptance_sha256:transfer.provider_acceptance_sha256.to_vec(),original_start_certificate_sha256:transfer.start_actor.as_ref().map(|a|a.certificate_sha256.to_vec()),original_start_enrollment_revision:transfer.start_actor.as_ref().map(|a|a.enrollment_revision)}))
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCatalogConfigTransferResponse{result:Some(result)}))
  }
  async fn read_source_query_admission(&self,request:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{
   use wire::read_source_query_admission_response::Result as R;
   let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
   let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent query status deadline")?)?;let original=decode(required(w.original,"exact original FreezeQuery")?)?;
-  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_source_query_admission(original,certificate,d,self.clock.clone()).await?;let a=v.value;
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_source_query_admission(original,certificate,d,self.clock.clone()).await?;let a=v.value;
    let admission_sha256=a.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec();
-   Ok(R::Observation(wire::SourceQueryAdmissionObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),tenant:a.owner.tenant,principal:a.owner.principal,query_operation_id:a.query_operation_id,session_id:a.session_id.to_vec(),session_revision:Some(a.session_revision),admitted_at:Some(wire_time(a.admitted_at)),expires_at:Some(wire_time(a.expires_at)),raw_request_fingerprint:a.raw_request_fingerprint.to_vec(),scoped_request_fingerprint:a.scoped_request_fingerprint.to_vec(),effective_properties_sha256:a.effective_properties_sha256.to_vec(),admission_sha256}))
+   Ok(R::Observation(wire::SourceQueryAdmissionObservation{route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),tenant:a.owner.tenant,principal:a.owner.principal,query_operation_id:a.query_operation_id,session_id:a.session_id.to_vec(),session_revision:Some(a.session_revision),admitted_at:Some(wire_time(a.admitted_at)),expires_at:Some(wire_time(a.expires_at)),raw_request_fingerprint:a.raw_request_fingerprint.to_vec(),scoped_request_fingerprint:a.scoped_request_fingerprint.to_vec(),effective_properties_sha256:a.effective_properties_sha256.to_vec(),admission_sha256}))
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceQueryAdmissionResponse{result:Some(result)}))
  }
  async fn read_current_source_actor(&self,request:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{
@@ -187,8 +186,8 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let target=route(required(w.route,"exact source route")?)?;
   let role=match w.expected_role{4=>RootActorRole::AuthenticationIssuer,7=>RootActorRole::CatalogConfigProvider,_=>return Err(invalid("exact source self role"))};
   let role_wire=w.expected_role;
-  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_current_source_actor(target,role,certificate,d,self.clock.clone()).await?;
-   Ok(R::Observation(wire::CurrentSourceActorObservation{route:Some(wire_route(v.route)),root_route:Some(wire_route(v.actor.root_route)),registry_route:Some(wire_route(v.actor.registry_route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),expires_at:Some(wire_time(v.expires_at)),role:role_wire,certificate_sha256:v.actor.certificate_sha256.to_vec(),enrollment_revision:Some(v.actor.enrollment_revision),enrollment_sha256:v.actor.enrollment_sha256.to_vec(),permanent_process_sha256:v.actor.permanent_process_sha256.to_vec()}))
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_current_source_actor(target,role,certificate,d,self.clock.clone()).await?;
+   Ok(R::Observation(wire::CurrentSourceActorObservation{route:Some(wire_route(v.route)),root_route:Some(wire_route(v.actor.root_route)),registry_route:Some(wire_route(v.actor.registry_route)),applied:Some(crate::codec::wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),expires_at:Some(wire_time(v.expires_at)),role:role_wire,certificate_sha256:v.actor.certificate_sha256.to_vec(),enrollment_revision:Some(v.actor.enrollment_revision),enrollment_sha256:v.actor.enrollment_sha256.to_vec(),permanent_process_sha256:v.actor.permanent_process_sha256.to_vec()}))
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:Some(result)}))
  }
 
@@ -210,10 +209,10 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     i.validate().map_err(|_|invalid("exact original SQL OPEN receipt identity"))?;(OriginalSqlSessionRead::Open(i),O::OpenReceipt(v))
    },
   };
-  let result=async{let d=self.deadline(absolute)?;match self.root.read_source_sql_session(target,intent,None,certificate,d,self.clock.clone()).await?{
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;match self.root.read_source_sql_session(target,intent,None,certificate,d,self.clock.clone()).await?{
    SelectedSqlSessionObservation::Rejected(reason)=>Ok(R::Rejected(wire::SourceSqlSessionRejected{reason:reason as i32})),
    SelectedSqlSessionObservation::Observed{selected:v,expires_at}=>{let a=v.value;
-    Ok(R::Observation(wire::SourceSqlSessionObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(expires_at)),tenant:a.owner.tenant,principal:a.owner.principal,session_id:a.session_id.to_vec(),revision:Some(a.revision),properties:wire_properties(a.properties),expires_at:Some(wire_time(a.expires_at)),row_revision:Some(a.row_revision),purpose:Some(echo)}))
+    Ok(R::Observation(wire::SourceSqlSessionObservation{route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(expires_at)),tenant:a.owner.tenant,principal:a.owner.principal,session_id:a.session_id.to_vec(),revision:Some(a.revision),properties:wire_properties(a.properties),expires_at:Some(wire_time(a.expires_at)),row_revision:Some(a.row_revision),purpose:Some(echo)}))
    }
   }}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:Some(result)}))
  }
@@ -264,7 +263,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   };
   let expected=w.expected_authorization_revision;
   let result=async{
-   let d=self.deadline(absolute)?;
+   let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
    let v=if file_check.is_some()||resolve_tenant{
     let tenant=if resolve_tenant{None}else{Some(w.tenant.clone())};
     self.root.read_file_acl(target.clone(),tenant,w.principal.clone(),file_check,expected,certificate,d,self.clock.clone()).await?
@@ -291,8 +290,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     allowed_tenants:descriptor.allowed_tenants.clone(),
    })).collect::<Result<Vec<_>,ReadFailure>>()?;
    let observation=wire::SourceCatalogAclObservation{
-    route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),
-     node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),
+    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
     observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
     authorization_revision:value.authorization_revision,tenant:value.tenant.tenant.clone(),
     principal:value.membership.principal.clone(),tenant_active:value.tenant.active,
@@ -312,7 +310,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   let w=request.into_inner();let target=route(required(w.route,"exact file registry route")?)?;let absolute=time(required(w.absolute_deadline,"file registry deadline")?)?;
   let query=decode_file_query(required(w.query,"exact file registry query")?)?;
   let route_for_response=wire_route(target.clone());
-  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_file_registry(target,query,certificate,d,self.clock.clone()).await?;let cut=wire_cut(v.applied,v.observed);
+  let result=async{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let v=self.root.read_file_registry(target,query,certificate,d,self.clock.clone()).await?;let cut=wire_cut(v.applied,v.observed);
    Ok(match v.observation{
     FileRegistryObservation::FileSpace(Some(space))=>R::FileSpace(wire::FileRegistryFileSpaceObservation{space:Some(wire_file_space(&space)),cut:Some(cut)}),
     FileRegistryObservation::FileSpace(None)=>R::Missing(wire::FileRegistryMissing{cut:Some(cut)}),
@@ -342,7 +340,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
   Query::Table(v)=>{if v.namespace.is_empty()||v.namespace.len()>identifier||v.namespace.contains('\0')||v.table.is_empty()||v.table.len()>identifier||v.table.contains('\0'){return Err(invalid("managed Iceberg table identity"));}Q::Table{namespace:v.namespace,table:v.table}},
  };
  let result=async{
-  let d=self.deadline(absolute)?;
+  let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
   let v=self.root.read_managed_iceberg_catalog(target,w.tenant,w.principal,w.catalog,query,certificate,d,self.clock.clone()).await?;
   let value=&v.value;
   let namespaces=value.namespaces.iter().map(|n|wire::ManagedIcebergNamespaceObservation{
@@ -357,7 +355,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    format_version:u32::from(t.format_version),head_revision:t.head_revision,
   }).collect();
   let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
-   route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),
+   route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
    catalog:value.catalog.clone(),catalog_incarnation:value.catalog_incarnation.clone(),catalog_revision:value.catalog_revision,
    present:value.present,namespaces,tables,
@@ -418,7 +416,7 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    write_binding_frame,request_frame,authorization_receipt_sha256:auth,partitions};
   if original.validate_selector().is_err(){return Err(invalid("invalid original task selection selector"))}
   let result=async{
-   let d=self.deadline(absolute)?;
+   let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
    match self.root.register_original_source_task(route,original,None,certificate,d,self.clock.clone()).await?{
     TypedResponse::SourceAuthority(r)=>Ok(R::Receipt(receipt(r)?)),
     TypedResponse::SourceAuthorityRejected{reason,..}=>Ok(R::Unavailable(rejected(reason))),
