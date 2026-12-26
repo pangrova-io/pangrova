@@ -230,6 +230,12 @@ uint64_t ExactSourceReadFile::preadv(uint64_t offset, const std::vector<folly::R
   requireExactReadRange(size_, offset, logical);
   auto attempt = budget_->begin(payload);
   bytesRead_ += payload;
+  readVector(offset, buffers, attempt);
+  return logical;
+}
+
+void ExactSourceReadFile::readVector(uint64_t offset, const std::vector<folly::Range<char*>>& buffers,
+    TaskObjectReadBudget::Attempt& attempt) const {
   readBoundedExactBorrowedVector(offset, buffers,
       [&](uint64_t start, uint64_t count, char* destination) {
         readChunk(start, count, destination, attempt);
@@ -243,7 +249,6 @@ uint64_t ExactSourceReadFile::preadv(uint64_t offset, const std::vector<folly::R
           return {};
         }
       }, [&] { checkpoint(); });
-  return logical;
 }
 
 uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common::Region*> regions,
@@ -264,18 +269,34 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
   bytesRead_ += payload;
   std::vector<std::unique_ptr<folly::IOBuf>> completed;
   completed.reserve(regions.size());
-  for (const auto& region : regions) {
+  std::vector<folly::Range<char*>> slices;
+  for (size_t index = 0; index < regions.size();) {
     checkpoint();
+    const auto& region = regions[index];
     if (region.length == 0) {
       completed.push_back(folly::IOBuf::create(0));
+      ++index;
       continue;
     }
-    // DWIO expects one contiguous output per region, not one IOBuf per
-    // provider window. Keep the actual task-pool owner while joining each
-    // original bounded backend call directly into its output slice.
-    auto owner = std::make_unique<TaskReadBuffer>(pool_, region.length);
-    readRange(region.offset, region.length, owner->data(), attempt);
-    completed.push_back(takeTaskReadBuffer(std::move(owner)));
+    // Preserve exact cache keys and per-hit version checks. Uncached
+    // neighbors may share a provider call, never an output allocation.
+    const auto end = range_cache_ ? index + 1 : adjacentExactRegionEnd(regions, index);
+    if (end == index + 1) {
+      auto owner = std::make_unique<TaskReadBuffer>(pool_, region.length);
+      readRange(region.offset, region.length, owner->data(), attempt);
+      completed.push_back(takeTaskReadBuffer(std::move(owner)));
+      ++index;
+      continue;
+    }
+    slices.clear();
+    slices.reserve(end - index);
+    for (; index < end; ++index) {
+      checkpoint();
+      auto owner = std::make_unique<TaskReadBuffer>(pool_, regions[index].length);
+      slices.emplace_back(owner->data(), owner->size());
+      completed.push_back(takeTaskReadBuffer(std::move(owner)));
+    }
+    readVector(region.offset, slices, attempt);
   }
   // The final pre-publication checkpoint is this successful batch's
   // linearization point; moving the already complete outputs cannot fail.

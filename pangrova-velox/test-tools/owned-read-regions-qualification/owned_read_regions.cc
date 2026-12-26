@@ -455,6 +455,16 @@ void completeRegionPreflight() {
     uint64_t offset;
     uint64_t length;
   };
+  // Check the production descriptor bound independently of the scatter
+  // helper, which would otherwise re-split an oversized staging window.
+  std::vector<Region> windows;
+  for (uint64_t i = 0; i <= kMaximumWindowRanges; ++i) windows.push_back({i, 1});
+  windows.push_back({kMaximumWindowRanges + 1, kExactBorrowedScratchBytes - 1});
+  windows.push_back({kMaximumWindowRanges + kExactBorrowedScratchBytes, 1});
+  require(adjacentExactRegionEnd(windows, 0) == kMaximumWindowRanges &&
+      adjacentExactRegionEnd(windows, kMaximumWindowRanges) == kMaximumWindowRanges + 2 &&
+      adjacentExactRegionEnd(windows, kMaximumWindowRanges + 2) == windows.size(),
+      "Owned exact window exceeded its descriptor or scratch limit");
   const std::array<Region, 2> invalid{{{0, 4}, {100, 4}}};
   const std::array<Region, 2> originallyValid{{{0, 4}, {24, 4}}};
   const auto read = [&](const std::array<Region, 2>& regions,

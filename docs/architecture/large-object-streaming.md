@@ -494,9 +494,15 @@ remaining task deadline, capped at 30 seconds. Expiry drops the Rust read
 future before control returns to the owner of the destination buffer. Null vector gaps perform
 no provider I/O; the ordered vector returns its logical span as the Velox API
 requires. Region payloads are allocated in the admitted task memory pool and
-their IOBuf owners retain that pool until consumption. Contiguous caller-owned
-buffers are filled in bounded chunks; the convenience owning-string API has an
-8 MiB limit. Async reads and hidden gap coalescing are not exposed.
+their IOBuf owners retain that pool until consumption. Without a range cache,
+up to 1,024 adjacent, nonempty regions in request order can share one provider
+read of up to 64 KiB. The task pool supplies the temporary buffer. If the pool
+has no scratch capacity, reads use the original destinations directly. Each
+region keeps its own allocation and the complete vector is published together
+after the final cancellation and deadline check. The range cache preserves
+each region's key and version checks. Contiguous caller-owned buffers are
+filled in bounded chunks. The convenience owning-string API has an 8 MiB
+limit. Async reads and hidden gap coalescing are not exposed.
 
 The exact reader bypasses the Velox path cache and asynchronous prefetch.
 Path-only prefetch rejects exact splits. Ordinary warehouse-scoped receipts,

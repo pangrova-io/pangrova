@@ -95,6 +95,8 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
       std::shared_ptr<const ScopedTaskReadDeadline> deadline);
   ScopedTaskReadDeadline::Deadline checkpoint() const;
   void readChunk(uint64_t offset, uint64_t length, char* destination, TaskObjectReadBudget::Attempt& attempt) const;
+  void readVector(uint64_t offset, const std::vector<folly::Range<char*>>& buffers,
+      TaskObjectReadBudget::Attempt& attempt) const;
   void readRange(uint64_t offset, uint64_t length, char* destination, TaskObjectReadBudget::Attempt& attempt) const;
 
   std::shared_ptr<const ExactParquetRangeCache> range_cache_;
