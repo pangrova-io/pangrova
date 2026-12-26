@@ -56,9 +56,7 @@ pub fn owner_index_key(g:u64,s:&[u8],owner:&str,inc:&str,id:&str)->Result<Vec<u8
 pub fn receipt_key(g:u64,s:&[u8],op:&[u8])->Result<Vec<u8>,CodecError>{opaque(op)?;key(g,4,s,&[op])}
 // Exact stable scope receipt roster; a range never includes another owner's receipt.
 pub fn receipt_range(g:u64,s:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{
- let start=key(g,4,s,&[])?;let mut end=start.clone();
- let pos=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
- end[pos]+=1;end.truncate(pos+1);Ok((start,end))
+ let start=key(g,4,s,&[])?;let end=prefix_upper_bound(&start)?;Ok((start,end))
 }
 pub fn archive_root_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,11,s,&[])}
 pub fn archive_retention_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,12,s,&[])}
@@ -355,6 +353,15 @@ pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:u
 mod tests{
  use super::*;
  #[test]
+ fn framed_receipt_range_carries_across_a_maximal_scope_suffix() {
+     let scope = [1, 255, 255];
+     let (start, end) = receipt_range(9, &scope).unwrap();
+     let selected = receipt_key(9, &scope, &[255, 255]).unwrap();
+     assert!(selected.starts_with(&start) && selected < end);
+     assert!(receipt_key(9, &[2, 0, 0], &[1]).unwrap() >= end);
+     assert!(receipt_key(9, &[1, 255, 254], &[1]).unwrap() < start);
+ }
+ #[test]
  fn prefix_upper_bound_excludes_adjacent_keys_without_wrapping() {
      assert_eq!(prefix_upper_bound(&[1, 2, 255]).unwrap(), vec![1, 3]);
      assert_eq!(prefix_upper_bound(&[1, 255, 255]).unwrap(), vec![2]);
@@ -439,9 +446,7 @@ mod tests{
 }
 /// Exact exclusive upper bound of a framed owner prefix; no stored key alias.
 pub fn owner_index_range(g:u64,s:&[u8],owner:&str,inc:&str)->Result<(Vec<u8>,Vec<u8>),CodecError>{
-    let start=owner_index_prefix(g,s,owner,inc)?;let mut end=start.clone();
-    let pos=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
-    end[pos]+=1;end.truncate(pos+1);Ok((start,end))
+    let start=owner_index_prefix(g,s,owner,inc)?;let end=prefix_upper_bound(&start)?;Ok((start,end))
 }
 pub fn decode_owner_index_key(g:u64,s:&[u8],owner:&str,inc:&str,k:&[u8])->Result<String,CodecError>{
     let prefix=owner_index_prefix(g,s,owner,inc)?;let tail=k.strip_prefix(prefix.as_slice()).ok_or(CodecError::Inconsistent)?;

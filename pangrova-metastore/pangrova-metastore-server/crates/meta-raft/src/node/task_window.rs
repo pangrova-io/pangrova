@@ -11,7 +11,7 @@ use meta_protocol::{
 };
 use crate::state_machine::{
     ReadFailure, TrustedReadClock, read_deadline::ReadDeadline,
-    task_window_read::{self, TaskWindowOperationStatus},
+    execution_owner_read, task_window_read::{self, TaskWindowOperationStatus},
 };
 use super::RunningGroup;
 impl RunningGroup {
@@ -23,7 +23,7 @@ impl RunningGroup {
             return Err(ReadFailure::PermissionDenied);
         }
         let (enrollment_revision, mut observed, activation, evidence) =
-            task_window_read::prepare(&self.raft, route.clone(), &intent, certificate, deadline, clock.clone()).await?;
+            execution_owner_read::prepare(&self.raft, &route, &intent.owner, certificate, deadline, clock.clone()).await?;
         let (mut deadline, mut clock) = (deadline, clock);
         let evidence = if evidence.is_none() {
             use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent, receipt_archive_model::retention::AdmissionDecision, state_model::OperationReceipt};

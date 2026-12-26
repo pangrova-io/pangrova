@@ -1,12 +1,12 @@
 //! Root administrator-only group provisioning and exact operation resolution.
 //! ReadIndex current root selection; a pending witness is never an active
 //! directory route or general peer authorization.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use sha2::Digest;
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},group_provision_model::{RootGroupIntent,RootGroupAction,RootGroupReceipt,RootGroupOutcome,GroupProvisionWitness,PendingGroupProvision,group_provision_key,group_provision_range},root_directory_model::{self,RootActorRole,RootActorEnrollment,RootActorProcess,GroupDescriptor,ROOT_DIRECTORY_SCOPE},root_genesis::ROOT_GENESIS_KEY,state_model::{self,OperationReceipt},storage_model::PersistedLogId,receipt_archive_model::retention::ArchiveAdmissionEvidence};
 use meta_storage::{ReadView,Family,ScanStart,StateFamily};
-use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_root_actor,archive_cut,CurrentRootActor},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
+use super::{apply_core::{Inner,Selected},root_control_read::{load_root_actor,archive_cut,CurrentRootActor},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn selected_administrator(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],applied:PersistedLogId,route:&MetaScopeRoute)->io::Result<Result<([u8;32],u64),ReadFailure>>{
  let(lo,hi)=root_directory_model::actor_enrollment_range(selected.generation).map_err(err)?;
@@ -41,7 +41,7 @@ pub(crate) async fn pending_activations(root:&ActualRaft,deadline:ReadDeadline,c
   let Some(root_scope)=super::authority_read::decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
   let root_route=root_scope.binding().map_err(err)?;
   if root_scope.state!=meta_protocol::root_directory_model::RouteState::Active||root_scope.transfer_id.is_some(){return Ok(Err(ReadFailure::Unavailable))}
-  if let Err(e)=super::current_anchor_read::exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
+  if let Err(e)=super::read::exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
   let Some(raw)=view.read(Family::State,&root_directory_model::group_key(selected.generation,group).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::Unavailable))};
   let(revision,root_descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;
   if revision>applied.index||root_descriptor.cluster_incarnation!=cluster||root_descriptor.group_id!=group{return inner.corrupt("root group current descriptor identity mismatch")}

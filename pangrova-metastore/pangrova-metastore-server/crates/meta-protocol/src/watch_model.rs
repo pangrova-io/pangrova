@@ -88,7 +88,7 @@ fn key(generation:u64,tag:u8,scope:&[u8],sequence:Option<u64>)->Result<Vec<u8>,C
 }
 pub fn event_key(generation:u64,scope:&[u8],sequence:u64)->Result<Vec<u8>,CodecError>{key(generation,21,scope,Some(sequence))}
 pub fn watermark_key(generation:u64,scope:&[u8])->Result<Vec<u8>,CodecError>{key(generation,22,scope,None)}
-pub fn event_range(generation:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{let lo=key(generation,21,scope,None)?;let mut hi=lo.clone();let i=hi.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;hi[i]+=1;hi.truncate(i+1);Ok((lo,hi))}
+pub fn event_range(generation:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{let lo=key(generation,21,scope,None)?;let hi=crate::state_model::prefix_upper_bound(&lo)?;Ok((lo,hi))}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum WatchRelativeValue{Event(WatchEvent),Watermark(WatchWatermark)}
 #[derive(Clone,Debug,Eq,PartialEq)]

@@ -41,7 +41,7 @@ pub struct WorkerIdentity {
     pub admission_domain_id: String,
     pub incarnation_id: String,
 }
-fn uuid(s: &str) -> bool {
+pub(crate) fn canonical_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i,b)| if [8,13,18,23].contains(&i) {
             b == b'-'
@@ -52,9 +52,9 @@ fn validate_worker_id(worker_id:&str)->Result<(),CodecError>{
     if worker_id.chars().count()>128||worker_id.contains('\0'){return Err(CodecError::Bounds)}Ok(())
 }
 impl WorkerIdentity {
-    fn validate(&self) -> Result<(), CodecError> {
+    pub(crate) fn validate(&self) -> Result<(), CodecError> {
         validate_worker_id(&self.worker_id)?;
-        if !uuid(&self.admission_domain_id) || !uuid(&self.incarnation_id) { return Err(CodecError::Bounds); }
+        if !canonical_uuid(&self.admission_domain_id) || !canonical_uuid(&self.incarnation_id) { return Err(CodecError::Bounds); }
         Ok(())
     }
     fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -1234,8 +1234,7 @@ pub fn lease_key_by_id(g:u64,scope:&[u8],worker_id:&str)->Result<Vec<u8>,CodecEr
 /// Ordering is the existing generation/scope/length-framed key bytes.
 pub fn registration_range(g:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{
  let start=worker_key(g,7,scope,&[])?;
- let mut end=start.clone();let i=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
- end[i]+=1;end.truncate(i+1);Ok((start,end))
+ let end=crate::state_model::prefix_upper_bound(&start)?;Ok((start,end))
 }
 pub fn retired_identity_key(g:u64,scope:&[u8],identity:&WorkerIdentity)->Result<Vec<u8>,CodecError>{
  identity.validate()?;worker_key(g,9,scope,&[identity.worker_id.as_bytes(),identity.admission_domain_id.as_bytes(),identity.incarnation_id.as_bytes()])

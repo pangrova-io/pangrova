@@ -1,7 +1,7 @@
 //! Check the publication boundary on a recovered OpenRaft voter. The request
 //! clock is independent of the node's recovery and election clock.
 use super::super::{
-    coordinator_catalog_read,
+    authority_read, coordinator_catalog_read, directory_route_read, execution_owner_read,
     snapshot_install_qualification::DenySnapshotAuthority,
     task_window_read::{self, TaskWindowOperationStatus},
 };
@@ -151,6 +151,32 @@ async fn coordinator_read_case() {
     let expiry = member.member.expires_at;
     assert!(expiry > caller_limit);
     assert_eq!(selected.expires, caller_limit);
+    require_final_lease(expiry, async |deadline, clock| {
+        let result = directory_route_read::resolve_scope(
+            &node, f.root.route.clone(), f.route.scope_id.clone(), f.certificate, deadline, clock,
+        )
+        .await?;
+        assert_eq!(result.route, f.route);
+        assert_eq!(result.expires_at, expiry);
+        Ok(())
+    })
+    .await;
+    // Initial own-registry discovery does not require membership. The same
+    // five-second wall cap still applies at the final publication sample.
+    let start = shift(expiry, -2);
+    let cap = shift(start, 5);
+    let initial = |expire_on| Arc::new(PublicationClock { start, expiry: cap, samples: AtomicUsize::new(0), expire_on });
+    let own = |clock| {
+        directory_route_read::resolve_scope(
+            &node, f.root.route.clone(), registry.scope_id.clone(), f.certificate,
+            ReadDeadline::start(start, shift(start, 30)).unwrap(), clock,
+        )
+    };
+    let live = initial(usize::MAX);
+    assert_eq!(own(live.clone()).await.unwrap().expires_at, cap);
+    let last = live.samples.load(Ordering::SeqCst);
+    assert!(last > 1);
+    assert_eq!(own(initial(last)).await, Err(ReadFailure::DeadlineExceeded));
     let capture_deadline = || {
         let t = now().unwrap();
         ReadDeadline::start(t, shift(t, 5)).unwrap()
@@ -226,6 +252,46 @@ async fn coordinator_read_case() {
         Ok(())
     })
     .await;
+    // Mutation preparation shares the owner scope and additionally requires
+    // the ordinary recovery floor. Whichever expires first must still cover
+    // publication of the archive evidence.
+    let live = authority_read::authorize_live(
+        &node, &node, f.route.clone(), f.certificate, capture_deadline(), Arc::new(FixtureClock),
+    )
+    .await
+    .unwrap();
+    assert!(live.unchanged_at(&live, live.observed));
+    assert!(!live.unchanged_at(&live, shift(live.observed, -1)));
+    assert!(!live.unchanged_at(&live, shift(live.observed, 1)));
+    let mut different = live.clone();
+    different.member_expires_at = shift(live.member_expires_at, 1);
+    assert!(!live.unchanged_at(&different, live.observed));
+    let mut other_peer = live.clone();
+    other_peer.certificate[0] ^= 1;
+    assert!(!live.unchanged_at(&other_peer, live.observed));
+    require_final_lease(live.authority_expires_at(), async |deadline, clock| {
+        let (enrollment, _, activation, evidence) = execution_owner_read::prepare(
+            &node, &f.route, &f.coordinator, f.certificate, deadline, clock,
+        )
+        .await?;
+        assert_eq!(enrollment, f.enrollment_revision);
+        assert_eq!(activation, 1);
+        assert!(evidence.is_some());
+        Ok(())
+    })
+    .await;
+    let mut stale = f.coordinator.clone();
+    stale.token += 1;
+    for (scope, owner, expected) in [
+        (registry, &f.coordinator, ReadFailure::StaleRoute),
+        (&f.route, &stale, ReadFailure::PermissionDenied),
+    ] {
+        let result = execution_owner_read::prepare(
+            &node, scope, owner, f.certificate, capture_deadline(), Arc::new(FixtureClock),
+        )
+        .await;
+        assert_eq!(result.err(), Some(expected));
+    }
     let identity =
         TaskWindowIdentity { execution_id: "execution".into(), window_id: b"window".to_vec(), attempt_number: 1 };
     let intent = TaskWindowIntent {

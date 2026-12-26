@@ -3,11 +3,11 @@
 //! linearizable read of a remote leader or permission to publish a snapshot.
 //! Provider I/O occurs outside the serialized state gate; every selected
 //! authority fact is independently rechecked afterward.
-use super::{StateMachine,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,apply_core::{Inner,Selected},current_anchor_read::TrustedReadClock,read_deadline::ReadDeadline};
-use crate::{codec::{MetaConfig,log_from_library},peer::{VerifiedPeer,PeerRole}};
+use crate::ActualRaft;
+use super::{SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,apply_core::{Inner,Selected},read::TrustedReadClock,read_deadline::ReadDeadline};
+use crate::{codec::log_from_library,peer::{VerifiedPeer,PeerRole}};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},state_model::{self,AnchorState,GroupPlacementIdentity,RelativeValue},storage_model::{PersistedLogId,MembershipLimits,CodecError},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget,GroupDescriptor},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisRecoveryAck},snapshot_admin_role,scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},snapshot_model::{SnapshotLimits,SnapshotManifest,SnapshotFamily,read_snapshot},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor,retention::ArchiveRetentionPolicy,backup_proof::VerifiedBackupCoverage,index_pages::coverage::OriginalCoverageReader,snapshot_proof::{self,SnapshotArchiveBudget}},immutable_root_ref::ImmutableObjectRef};
 use meta_storage::{Family,ReadView};
-use openraft::Raft;
 use sha2::{Digest,Sha256};
 use std::{io::{self,Read,Seek,SeekFrom},sync::Arc};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -193,11 +193,11 @@ enum BackupReadTarget{Captured(PersistedLogId),Completed{completed_at:PersistedL
 /// Remote peers name the exact completed log and commitment, not arbitrary
 /// portable proof bytes. The actual selected local durable owner supplies the
 /// canonical backup under its current exact grant and original voter identity.
-pub(crate) async fn read_completed_root_backup(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,completed_at:PersistedLogId,commitment:[u8;32],limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<VerifiedBackupCoverage>{
+pub(crate) async fn read_completed_root_backup(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,completed_at:PersistedLogId,commitment:[u8;32],limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<VerifiedBackupCoverage>{
  let facts=pinned(raft,placement,local,peer,BackupReadTarget::Completed{completed_at,commitment},limits,clock,deadline,None).await?;
  Ok(facts.completed.ok_or_else(||err("selected original completed backup absent"))?.proof)
 }
-async fn pinned(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,target:BackupReadTarget,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,prior_clock:Option<InstantValue>)->io::Result<RootCaptureFacts>{
+async fn pinned(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,target:BackupReadTarget,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,prior_clock:Option<InstantValue>)->io::Result<RootCaptureFacts>{
  let now=require_clock(clock.as_ref(),deadline,prior_clock)?;
  tokio::time::timeout_at(deadline.end,raft.with_state_machine(move|sm|Box::pin(async move{
   let core=sm.current_read_core();
@@ -234,7 +234,7 @@ pub struct RootBackupSessionFacts{
  pub route:MetaScopeRoute,pub captured_archive:meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster,pub grants:Vec<SnapshotGrantIdentity>,pub proof:VerifiedBackupCoverage,
  pub expires_at:InstantValue,pub required_horizon:InstantValue,pub max_archive_object:u64,pub max_witness_bytes:u64,pub retained_through:InstantValue,
 }
-pub(crate) async fn root_backup_session_cut(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,
+pub(crate) async fn root_backup_session_cut(raft:&ActualRaft,placement:GroupPlacementIdentity,
  local:LocalRootRecoveryIdentity,peer:Option<VerifiedPeer>,expected_manifest:[u8;32],released_floor:bool,
  limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<RootBackupSessionFacts>{
  let first=require_clock(clock.as_ref(),deadline,None)?;
@@ -407,7 +407,7 @@ fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementI
 /// Actual local voter proof; caller supplies authenticated peer context and
 /// this process's own trusted identity, never a request-declared credential.
 pub(crate) struct QualifiedRecoveryAck{pub ack:RootGenesisRecoveryAck,pub observed:InstantValue,pub expires:InstantValue}
-async fn qualify_recovery_common(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,
+async fn qualify_recovery_common(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,
  backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<(RootCaptureFacts,RootCaptureFacts,VerifiedBackupCoverage,[u8;32],(InstantValue,InstantValue))>{
  let manifest_sha=sha(&manifest_bytes);let manifest=SnapshotManifest::decode(&manifest_bytes,limits).map_err(err)?;
  backup.require_selected_manifest(&manifest_bytes,limits).map_err(err)?;
@@ -424,12 +424,12 @@ async fn qualify_recovery_common(raft:&Raft<MetaConfig,StateMachine>,placement:G
 
 }
 
-pub(crate) async fn qualify_root_recovery(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
+pub(crate) async fn qualify_root_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
  let(facts,final_facts,backup,manifest_sha,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
  finish_root_recovery_ack(&facts,&final_facts,&placement,local,&backup,manifest_sha,verified,clock.as_ref(),deadline)
 }
 pub(crate) struct QualifiedScopeRecoveryAck{pub ack:meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck,pub observed:InstantValue,pub expires:InstantValue}
-pub(crate) async fn qualify_scope_recovery(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
+pub(crate) async fn qualify_scope_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
  let(facts,final_facts,backup,_,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
  finish_scope_recovery_ack(&facts,&final_facts,&placement,local,&backup,verified,clock.as_ref(),deadline)
 }
@@ -453,6 +453,7 @@ fn finish_root_recovery_ack(facts:&RootCaptureFacts,final_facts:&RootCaptureFact
 #[cfg(test)]
 pub(crate) mod tests{
  use super::*;
+ use crate::{codec::MetaConfig,state_machine::StateMachine};
  use meta_protocol::snapshot_install_grant;
  use meta_protocol::{command_model::{TypedCommand,TypedResponse},root_directory_model::{RootActorEnrollment,RootActorRole,ReplicaNode,FEATURE_ROOT_DIRECTORY},root_genesis::{RootGenesisBody,RootGenesisAppliedAck,RootGenesisReadyMark,RootGenesisReadyProof},receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand,ArchiveControlOutcome},root_backup::{RootBackupTransfer,RootBackupAction,BackupSlotKind,provider_claim_id},transfer::{ProviderIdentity,ProviderAdmission},safety::FixedRetentionEvidence},state_model::ReceiptBudget,storage_model::{PersistedStoredMembership,PersistedMembership}};
  use meta_storage::{BatchLimits,GroupDirectory,GroupDb};

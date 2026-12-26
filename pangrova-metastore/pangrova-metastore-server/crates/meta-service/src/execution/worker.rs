@@ -64,12 +64,6 @@ impl ExecutionOwnerService {
                     self.clock.clone(),
                 )
                 .await?;
-            let f = v.selected.worker_fence;
-            let identity = wire::WorkerProcessIdentity {
-                worker_id: f.identity.worker_id,
-                admission_domain_id: f.identity.admission_domain_id,
-                incarnation_id: f.identity.incarnation_id,
-            };
             let observation = wire::WorkerExecutionAuthorityObservation {
                 root_route: Some(wire_route(v.root)),
                 worker_registry_route: Some(wire_route(v.worker_registry)),
@@ -79,11 +73,7 @@ impl ExecutionOwnerService {
                 observed_at: Some(wire_time(v.observed)),
                 expires_at: Some(wire_time(v.expires_at)),
                 task_revision: Some(v.selected.task_revision),
-                selected_worker: Some(wire::WorkerProcessFence {
-                    identity: Some(identity),
-                    generation: Some(f.generation),
-                    fencing_token: Some(f.token),
-                }),
+                selected_worker: Some(crate::worker_registry_codec::wire_fence(v.selected.worker_fence)),
                 worker_enrollment_revision: Some(v.selected.worker_enrollment_revision),
                 worker_registration_revision: Some(v.selected.worker_registration_revision),
                 attempt_sha256: exact.attempt_sha256.to_vec(),

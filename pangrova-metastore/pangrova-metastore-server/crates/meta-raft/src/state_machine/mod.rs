@@ -17,8 +17,10 @@ mod task_window_native;
 #[cfg(test)]
 mod read_index_qualification;
 pub mod read_deadline;
+mod read;
 mod current_anchor_read;
-pub use current_anchor_read::{ReadFailure,ReadOutcome,ReadRequest,TrustedReadClock};
+pub use read::{install_read_diagnostics,ReadDiagnostic,ReadFailure,TrustedReadClock};
+pub use current_anchor_read::{AnchorRequest,AnchorOutcome};
 
 #[cfg(test)]
 mod worker_state_native_qualification;

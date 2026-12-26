@@ -61,7 +61,7 @@ pub fn grant_key(generation:u64,scope:&[u8],node_id:u64)->Result<Vec<u8>,CodecEr
 }
 pub fn grant_range(generation:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{
  opaque(scope)?;let mut start=generation_prefix(generation)?;start.extend([27,1]);framed(&mut start,scope)?;
- let mut end=start.clone();let i=end.iter().rposition(|v|*v!=u8::MAX).ok_or(CodecError::Bounds)?;end[i]+=1;end.truncate(i+1);Ok((start,end))
+ let end=crate::state_model::prefix_upper_bound(&start)?;Ok((start,end))
 }
 pub fn validate_relative(auxiliary:bool,key:&[u8],value:&[u8])->Result<crate::scope_recovery_slots::RecoveryGrantSlots,CodecError>{
  if auxiliary{return Err(CodecError::Kind)}let mut r=Cursor::new(key);if r.u8()?!=27||r.u8()?!=1{return Err(CodecError::Kind)}let scope=read_frame(&mut r,128)?;let node=u64::from_be_bytes(read_frame(&mut r,8)?.try_into().map_err(|_|CodecError::NonCanonical)?);r.finish()?;let cell=crate::scope_recovery_slots::RecoveryGrantSlots::decode(value)?;let grant=&cell.current.as_ref().or(cell.pending.as_ref()).or(cell.ordinary.as_ref()).ok_or(CodecError::Inconsistent)?.record;if grant.route.scope_id!=scope||grant.target.node_id!=node||grant_key(1,&scope,node)?.get(9..)!=Some(key){return Err(CodecError::Inconsistent)}Ok(cell)

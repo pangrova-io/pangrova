@@ -123,7 +123,7 @@ impl ExecutionReadWindow{
 }
 pub fn read_window_key(g:u64,read_id:[u8;16])->Result<Vec<u8>,CodecError>{key(g,48,EXECUTION_OWNER_SCOPE,&[&read_id])}
 pub fn window_index_key(g:u64,execution:&str,read_id:[u8;16])->Result<Vec<u8>,CodecError>{id(execution)?;key(g,49,EXECUTION_OWNER_SCOPE,&[execution.as_bytes(),&read_id])}
-pub fn window_index_range(g:u64,execution:&str)->Result<(Vec<u8>,Vec<u8>),CodecError>{id(execution)?;let lo=key(g,49,EXECUTION_OWNER_SCOPE,&[execution.as_bytes()])?;let mut hi=lo.clone();let i=hi.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;hi[i]+=1;hi.truncate(i+1);Ok((lo,hi))}
+pub fn window_index_range(g:u64,execution:&str)->Result<(Vec<u8>,Vec<u8>),CodecError>{id(execution)?;let lo=key(g,49,EXECUTION_OWNER_SCOPE,&[execution.as_bytes()])?;let hi=crate::state_model::prefix_upper_bound(&lo)?;Ok((lo,hi))}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ExecutionReadWindowIndex{pub window:ExecutionReadWindow,pub primary_sha256:[u8;32]}
 impl ExecutionReadWindowIndex{

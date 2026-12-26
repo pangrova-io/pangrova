@@ -7,7 +7,7 @@ use super::RunningGroup;
 impl RunningGroup{
  pub async fn mutate_execution_owner(&self,route:MetaScopeRoute,intent:ExecutionOwnerIntent,digest:[u8;32],certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
   if intent.digest().map_err(|_|ReadFailure::PermissionDenied)?!=digest{return Err(ReadFailure::PermissionDenied)}
-  let(enrollment_revision,mut observed,activation,evidence)=execution_owner_read::prepare(&self.raft,route.clone(),&intent,certificate,deadline,clock.clone()).await?;
+  let(enrollment_revision,mut observed,activation,evidence)=execution_owner_read::prepare(&self.raft,&route,&intent.owner,certificate,deadline,clock.clone()).await?;
   let (mut deadline,mut clock)=(deadline,clock);
   let evidence=if evidence.is_none(){
    use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};

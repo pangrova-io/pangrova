@@ -1,15 +1,14 @@
 //! Cold original receipt admission uses the same current selected actor,
 //! root directory and original immutable archive owner. No caller-chosen
 //! location, digest-only authority, new provider write or recovery fallback.
+use crate::ActualRaft;
 use std::{io,sync::{Arc,Mutex},io::Read};
 use sha2::{Digest,Sha256};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},storage_model::PersistedLogId,root_directory_model::{self,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  receipt_admission_intent::{ReceiptAdmissionIntent,ReceiptAdmissionPurpose,ReceiptAdmissionActorCut},receipt_archive_model::{ReceiptKind,transfer::ProviderIdentity,index_pages::{WitnessProofSource,OriginalReadWitness,OriginalReadUse},retention::{ArchiveAdmissionEvidence,AdmissionDecision,resolve_admission,resolve_historical_admission}},worker_model::WorkerIdentity,
  immutable_root_ref::ImmutableObjectRef,immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH};
 use meta_storage::{Family,ReadView};
-use super::{StateMachine,TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},current_anchor_read::with_verified_view,read_deadline::ReadDeadline,authority_read::{self,decode_scope,decode_group,exact_membership,VerifiedActorContext},root_control_read::load_root_actor,root_backup_read::BackupAuthorityObservation};
-use crate::codec::MetaConfig;
-type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},read::with_verified_view,read_deadline::ReadDeadline,authority_read::{self,decode_scope,decode_group,exact_membership,VerifiedActorContext},root_control_read::load_root_actor,root_backup_read::BackupAuthorityObservation};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 /// One private cumulative actual trusted clock for the entire admitted cold
 /// operation, including every proof section, original SDK range and final
@@ -175,7 +174,7 @@ pub(crate) async fn select_receipt_admission(root:&ActualRaft,request:ReceiptAdm
   Ok(Ok(ReceiptAdmissionSelection{request:original,actor,actor_sha256,archive,root_route,observed:now,latest_observed:now,expires_at:expires,worker,provider,provider_logical_id,provider_process}))
  }).await?;
  let mut latest=cut.observed;
- if let Some(before)=ctx{let Some(after)=coordinator_context(root,&request,deadline,clock.clone()).await?else{return Err(ReadFailure::PermissionDenied)};if !super::execution_owner_read::same(&before,&after)||after.observed<latest{return Err(ReadFailure::Unavailable)}latest=after.observed;}
+ if let Some(before)=ctx{let Some(after)=coordinator_context(root,&request,deadline,clock.clone()).await?else{return Err(ReadFailure::PermissionDenied)};if !before.unchanged_at(&after,latest){return Err(ReadFailure::Unavailable)}latest=after.observed;}
  let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;
  final_selected_clock(deadline,now,latest,cut.value.expires_at)?;
  let mut value=cut.value;value.latest_observed=now;Ok(value)

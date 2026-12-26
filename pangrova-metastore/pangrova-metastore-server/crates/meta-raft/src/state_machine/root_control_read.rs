@@ -2,13 +2,12 @@
 //! ingress. The certificate hash originates from the verified TLS leaf; this
 //! private object cannot be submitted as a bearer authority. Every new apply
 //! rechecks the exact original root actor/role/process and current route.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use sha2::{Digest,Sha256};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
-use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-use crate::codec::MetaConfig;
-type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone)]
 pub(crate) struct CurrentRootActor{
@@ -44,12 +43,51 @@ pub(crate) async fn prepare_root_admin(root:&ActualRaft,route:MetaScopeRoute,cer
  }).await?;Ok(cut.value)}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum RootControlOperationStatus{Receipt(OperationReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
-pub(crate) async fn resolve_root_operation(root:&ActualRaft,route:MetaScopeRoute,certificate:[u8;32],operation:Vec<u8>,intent_sha256:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootControlOperationStatus,ReadFailure>{let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
- let _actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,RootActorRole::Administrator)?{Ok(a)=>a,Err(e)=>return Ok(Err(e))};let(root,limits)=archive_cut(inner,view,selected,applied)?;let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&operation).map_err(err)?;
- let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if root.count==0{RootControlOperationStatus::KnownMissing{applied}}else{RootControlOperationStatus::Unavailable}))};let receipt=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
- if receipt.operation_id().map_err(err)?!=operation||receipt.applied_revision().map_err(err)?>applied.index{return inner.corrupt("root current operation key/revision mismatch")}
- if receipt.intent_sha256().map_err(err)?!=intent_sha256||!matches!(&receipt,OperationReceipt::RootActor(_)|OperationReceipt::RootRecoveryAnchor(_)|OperationReceipt::RootScope(_)){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(RootControlOperationStatus::Receipt(receipt)))
- }).await?;Ok(cut.value)}
+/// Authorize before resolving either presence or absence. The request owner
+/// derives the operation identity from this exact administrator enrollment.
+pub(crate) async fn resolve_root_operation(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+    identify: impl FnOnce(&CurrentRootActor) -> Result<(Vec<u8>, [u8; 32]), ReadFailure> + Send + 'static,
+) -> Result<(RootControlOperationStatus, Vec<u8>, [u8; 32]), ReadFailure> {
+    let cut = with_verified_view(root, deadline, clock, move |inner, view, selected, cluster, group, applied, observed| {
+        let actor = match load_root_actor(
+            inner, view, selected, cluster, group, applied, observed, &route, certificate, RootActorRole::Administrator,
+        )? {
+            Ok(actor) => actor,
+            Err(denied) => return Ok(Err(denied)),
+        };
+        let (operation, digest) = match identify(&actor) {
+            Ok(identity) => identity,
+            Err(denied) => return Ok(Err(denied)),
+        };
+        let (archive, limits) = archive_cut(inner, view, selected, applied)?;
+        let key = state_model::receipt_key(selected.generation, ROOT_DIRECTORY_SCOPE, &operation).map_err(err)?;
+        let status = match view.read(Family::Auxiliary, &key).map_err(err)? {
+            None if archive.count == 0 => RootControlOperationStatus::KnownMissing { applied },
+            None => RootControlOperationStatus::Unavailable,
+            Some(raw) => {
+                let receipt = state_model::decode_operation_receipt(
+                    &raw, limits.max_receipt_payload, limits.max_roster_anchors,
+                ).map_err(err)?;
+                if receipt.operation_id().map_err(err)? != operation || receipt.applied_revision().map_err(err)? > applied.index {
+                    return inner.corrupt("root current operation key/revision mismatch");
+                }
+                if receipt.intent_sha256().map_err(err)? != digest || !matches!(&receipt,
+                    OperationReceipt::RootActor(_) | OperationReceipt::RootRecoveryAnchor(_) | OperationReceipt::RootScope(_)
+                ) {
+                    return Ok(Err(ReadFailure::PermissionDenied));
+                }
+                RootControlOperationStatus::Receipt(receipt)
+            }
+        };
+        Ok(Ok((status, operation, digest)))
+    }).await?;
+    Ok(cut.value)
+}
 
 /// The actual root administrator and target physical activation are from one
 /// selected view. Provisioning targets are accepted only for the explicit

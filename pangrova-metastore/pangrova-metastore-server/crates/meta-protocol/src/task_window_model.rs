@@ -182,10 +182,7 @@ pub fn task_window_slots_range(
     identity: &TaskWindowIdentity,
 ) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     let low = identity.key(generation, SLOT_TAG)?;
-    let mut high = low.clone();
-    let pos = high.iter().rposition(|b| *b != u8::MAX).ok_or(CodecError::Bounds)?;
-    high[pos] += 1;
-    high.truncate(pos + 1);
+    let high = crate::state_model::prefix_upper_bound(&low)?;
     Ok((low, high))
 }
 

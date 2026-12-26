@@ -7,20 +7,20 @@ use meta_protocol::rpc as wire;
 use meta_raft::{
     node::RunningGroup,
     state_machine::{
-        read_deadline::ReadDeadline, ReadFailure, ReadOutcome, ReadRequest, TrustedReadClock,
+        read_deadline::ReadDeadline, AnchorOutcome, AnchorRequest, ReadFailure, TrustedReadClock,
     },
 };
 use std::{collections::BTreeMap, io, sync::Arc};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
-fn encode(outcome: ReadOutcome) -> wire::ReadCurrentExecutionAnchorResponse {
+fn encode(outcome: AnchorOutcome) -> wire::ReadCurrentExecutionAnchorResponse {
     use wire::{
         current_anchor_observation::Value, read_current_execution_anchor_response::Result as W,
     };
     let result = match outcome {
-        ReadOutcome::Unavailable(reason) => W::Unavailable(owner::unavailable(reason)),
-        ReadOutcome::Observation {
+        AnchorOutcome::Unavailable(reason) => W::Unavailable(owner::unavailable(reason)),
+        AnchorOutcome::Observation {
             route,
             execution_id,
             applied_revision,
@@ -114,7 +114,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         let cert = super::peer_tls::certificate(&request)?;
         let w = request.into_inner();
         let route = route(required(w.route, "route presence")?)?;
-        let request = ReadRequest {
+        let request = AnchorRequest {
             route: route.clone(),
             execution_id: w.execution_id,
             absolute_deadline: time(required(w.absolute_deadline, "absolute deadline presence")?)?,
@@ -127,14 +127,14 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             return Err(invalid("invalid exact anchor identity or revision"));
         }
         let Ok(_permit) = self.admission.try_acquire() else {
-            return Ok(Response::new(encode(ReadOutcome::Unavailable(
+            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
                 ReadFailure::Unavailable,
             ))));
         };
         let deadline =
             match ReadDeadline::for_request(self.clock.as_ref(), request.absolute_deadline) {
                 Ok(v) => v,
-                Err(error) => return Ok(Response::new(encode(ReadOutcome::Unavailable(error)))),
+                Err(error) => return Ok(Response::new(encode(AnchorOutcome::Unavailable(error)))),
             };
         let current_registry = match self
             .root
@@ -146,15 +146,15 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             .await
         {
             Ok(r) => r,
-            Err(e) => return Ok(Response::new(encode(ReadOutcome::Unavailable(e)))),
+            Err(e) => return Ok(Response::new(encode(AnchorOutcome::Unavailable(e)))),
         };
         let Some(registry) = self.groups.get(&current_registry.home_group_id) else {
-            return Ok(Response::new(encode(ReadOutcome::Unavailable(
+            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
                 ReadFailure::Unavailable,
             ))));
         };
         let Some(target) = self.groups.get(&route.group_id) else {
-            return Ok(Response::new(encode(ReadOutcome::Unavailable(
+            return Ok(Response::new(encode(AnchorOutcome::Unavailable(
                 ReadFailure::StaleRoute,
             ))));
         };

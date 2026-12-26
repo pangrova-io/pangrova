@@ -113,10 +113,7 @@ impl ReadDeadline{
  /// deadline when the request passes through additional authority checks.
  pub fn for_request(clock: &dyn super::TrustedReadClock, absolute: InstantValue) -> Result<Self, super::ReadFailure> {
      use super::ReadFailure;
-     let now = clock.now().map_err(|_| ReadFailure::Unavailable)?;
-     if now.nano % 1000 != 0 {
-         return Err(ReadFailure::Unavailable);
-     }
+     let now = super::read::checked_clock(clock)?;
      Self::start(now, absolute).map_err(|error| match error {
          DeadlineFailure::Exceeded => ReadFailure::DeadlineExceeded,
          DeadlineFailure::ClockRegressed => ReadFailure::Unavailable,

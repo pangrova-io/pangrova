@@ -3,11 +3,11 @@
 //! and original action qualification before any receipt disclosure.
 #[path="worker_execution_authority_raft.rs"]
 pub(crate) mod worker_execution_authority_raft;
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt,SourceOutcome},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
-use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
+use super::{apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -362,7 +362,7 @@ where
         &SourceTransportActor) -> io::Result<Option<T>> + Send + 'static,
 {
     use super::authority_read::coordinator_lease;
-    use super::current_anchor_read::deadline_check;
+    use super::read::deadline_check;
     use meta_protocol::coordinator_model::CoordinatorPurpose;
 
     let cut = with_verified_view(root, deadline, clock.clone(),

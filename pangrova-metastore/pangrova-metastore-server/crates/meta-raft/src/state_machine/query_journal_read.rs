@@ -1,14 +1,14 @@
 //! Current selected QueryJournal reads. The original issuer and intended
 //! provider are independently selected in one actual verified ReadIndex view.
+use crate::ActualRaft;
 use std::sync::Arc;
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::RootActorRole,
  source_transport_model::SourceTransportActor,storage_model::PersistedLogId};
 pub use meta_state_machine::JournalTransferReadPurpose;
 pub use meta_state_machine::{QueryJournalAcceptanceReadIntent,QueryJournalAcceptanceObservation,SelectedQueryJournalAcceptance,
  QueryJournalAcceptedFrameIdentity,QueryJournalAcceptedFrameObservation,QueryJournalTransferReadIntent,QueryJournalTransferObservation};
-use super::{StateMachine,source_authority_read::{select_actor,CurrentSourceActorObservation},
- current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
+use super::{source_authority_read::{select_actor,CurrentSourceActorObservation},
+ read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->std::io::Error{std::io::Error::other(e.to_string())}
 #[derive(Clone,Debug)]
 pub struct JournalReadCut<T>{pub applied:PersistedLogId,pub observed:InstantValue,pub expires:InstantValue,pub value:T}

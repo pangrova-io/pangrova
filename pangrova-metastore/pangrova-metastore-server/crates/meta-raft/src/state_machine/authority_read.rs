@@ -1,13 +1,12 @@
 //! Request-time authority for an internal Coordinator's exact execution read.
 //! No bearer authorization, watch/cache fallback or arbitrary storage lookup.
-use super::{StateMachine,apply_core::{Inner,Selected},current_anchor_read::{ReadRequest,ReadOutcome,ReadFailure,TrustedReadClock,with_verified_view,exact_scope,deadline_check,read_current_anchor_checked},read_deadline::{ReadDeadline,DeadlineFailure}};
-use crate::codec::{MetaConfig,stored_from_library};
+use crate::ActualRaft;
+use super::{apply_core::{Inner,Selected},current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor_checked},read::{ReadFailure,TrustedReadClock,with_verified_view,exact_scope,checked_at,deadline_check},read_deadline::{ReadDeadline,DeadlineFailure}};
+use crate::codec::stored_from_library;
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},coordinator_model::{self,CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,VerifiedCoordinatorActor,CoordinatorPurpose,COORDINATOR_REGISTRY_SCOPE},root_directory_model::{self,GroupDescriptor,ScopeRoute,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,storage_model::PersistedLogId,worker_model::WORKER_REGISTRY_SCOPE};
 use meta_storage::{Family,ReadView};
 use sha2::Digest;
-use openraft::Raft;
 use std::{io,sync::Arc};
-type ActualRaft=Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -30,10 +29,14 @@ pub struct VerifiedWorkerSelfContext{
 }
 impl VerifiedWorkerSelfContext{
  pub(crate) fn authority_expires_at(&self)->InstantValue{self.cut.ordinary_floor.1}
-}
-pub(super) fn worker_self_unchanged(before:&VerifiedWorkerSelfContext,after:&VerifiedWorkerSelfContext,observed:InstantValue)->bool{
- before.certificate==after.certificate&&before.cut==after.cut&&before.root_applied.at_or_before(after.root_applied)
-  &&before.worker_applied.at_or_before(after.worker_applied)&&after.observed>=observed&&after.observed>=before.observed
+ pub(super) fn unchanged_at(&self, after: &Self, observed: InstantValue) -> bool {
+     self.certificate == after.certificate
+         && self.cut == after.cut
+         && self.root_applied.at_or_before(after.root_applied)
+         && self.worker_applied.at_or_before(after.worker_applied)
+         && self.observed <= observed
+         && observed <= after.observed
+ }
 }
 /// Role dispatch probe from one fresh ready root view. It grants no authority
 /// by itself; the chosen exact authorization below still requires its full path.
@@ -88,7 +91,7 @@ pub(super) async fn authorize_worker_self(root:&ActualRaft,worker:&ActualRaft,ta
  Ok(VerifiedWorkerSelfContext{certificate,cut,root_applied,worker_applied:worker_view.applied,observed:worker_view.observed})
 }
 pub(super) fn short_deadline_until(deadline:ReadDeadline,expiry:InstantValue,clock:&dyn TrustedReadClock)->Result<ReadDeadline,ReadFailure>{
- let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;
+ let now=super::read::checked_clock(clock)?;
  deadline.shorten_to(now,expiry).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::PermissionDenied,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})
 }
 pub(super) fn exact_membership(selected:&Selected,expected:&GroupDescriptor,cluster:&[u8],group:&[u8],applied:PersistedLogId)->Result<(),ReadFailure>{
@@ -138,7 +141,22 @@ pub(super) fn require_live_ordinary_floor(inner:&Inner,view:&ReadView<'_>,observ
   _=>Ok(Err(ReadFailure::Unavailable))
  }
 }
-impl VerifiedActorContext{
+impl VerifiedActorContext {
+    /// Both authenticated selections must enclose the exact domain read.
+    /// A renewed lease is a different selection even for the same process.
+    pub(super) fn unchanged_at(&self, after: &Self, observed: InstantValue) -> bool {
+        self.certificate == after.certificate
+            && self.cut == after.cut
+            && self.fence == after.fence
+            && self.member_revision == after.member_revision
+            && self.credential_revision == after.credential_revision
+            && self.member_expires_at == after.member_expires_at
+            && self.root_applied.at_or_before(after.root_applied)
+            && self.registry_applied.at_or_before(after.registry_applied)
+            && self.observed <= observed
+            && observed <= after.observed
+    }
+
  pub(super) fn authority_expires_at(&self)->InstantValue{self.cut.ordinary_floor.map_or(self.member_expires_at,|(_,until)|until.min(self.member_expires_at))}
 }
 pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
@@ -225,21 +243,22 @@ async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaS
 /// registry and target are actual same-owner Raft handles from trusted host
 /// assembly; the certificate hash is derived from verified mTLS leaf DER.
 /// This is *not* a generic ACL grant or write authorization.
-pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:ReadRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->ReadOutcome{
- if deadline.absolute!=request.absolute_deadline{return ReadOutcome::Unavailable(ReadFailure::Unavailable)}
- if let Err(e)=deadline_check(deadline,clock.as_ref(),None){return ReadOutcome::Unavailable(e)}
- let before=match authorize_live(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
+pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:AnchorRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->AnchorOutcome{
+ if deadline.absolute!=request.absolute_deadline{return AnchorOutcome::Unavailable(ReadFailure::Unavailable)}
+ if let Err(e)=deadline_check(deadline,clock.as_ref(),None){return AnchorOutcome::Unavailable(e)}
+ let before=match authorize_live(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return AnchorOutcome::Unavailable(e)};
  let descriptor=before.cut.target_group.clone();let after_first=before.observed;
  let answer=read_current_anchor_checked(target,request.clone(),deadline,clock.clone(),move|selected,cluster,group,applied,observed|{
   if observed<after_first{return Err(ReadFailure::Unavailable)}exact_membership(selected,&descriptor,cluster,group,applied)
  }).await;
- let ReadOutcome::Observation{observed_at,live,..}=&answer else{return answer};
- let after=match authorize_live(root,registry,request.route,certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
- if before.cut!=after.cut||before.fence!=after.fence||before.member_revision!=after.member_revision||before.credential_revision!=after.credential_revision||before.member_expires_at!=after.member_expires_at||!before.root_applied.at_or_before(after.root_applied)||!before.registry_applied.at_or_before(after.registry_applied)||after.observed<*observed_at{return ReadOutcome::Unavailable(ReadFailure::Unavailable)}
- if let Err(e)=deadline_check(deadline,clock.as_ref(),Some(after.observed)){return ReadOutcome::Unavailable(e)}
- let final_wall=match clock.now(){Ok(v)=>v,Err(_)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- match deadline.check(final_wall,Some(after.observed)){Ok(())=>(),Err(DeadlineFailure::Exceeded)=>return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- if let Err(e)=final_lease_check(final_wall,after.authority_expires_at(),live.as_ref().map(|a|a.expires_at)){return ReadOutcome::Unavailable(e)}
+ let AnchorOutcome::Observation{observed_at,live,..}=&answer else{return answer};
+ let after=match authorize_live(root,registry,request.route,certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return AnchorOutcome::Unavailable(e)};
+ if !before.unchanged_at(&after, *observed_at) { return AnchorOutcome::Unavailable(ReadFailure::Unavailable); }
+ let final_wall = match checked_at(deadline, clock.as_ref(), Some(after.observed)) {
+     Ok(wall) => wall,
+     Err(error) => return AnchorOutcome::Unavailable(error),
+ };
+ if let Err(e)=final_lease_check(final_wall,after.authority_expires_at(),live.as_ref().map(|a|a.expires_at)){return AnchorOutcome::Unavailable(e)}
  answer
 }
 

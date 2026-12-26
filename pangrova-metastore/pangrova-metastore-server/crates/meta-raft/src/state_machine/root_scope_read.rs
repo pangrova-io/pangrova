@@ -1,10 +1,10 @@
 //! Original current root admin scope recovery observation from one pinned
 //! ReadIndex. Provisioning is explicit, never reported as ordinary absence.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::{self,RootActorRole,RouteState,ROOT_DIRECTORY_SCOPE},root_scope_model::{ScopeRecoveryPending,scope_recovery_pending_key},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},storage_model::PersistedLogId,state_model};
 use meta_storage::Family;
-use super::{StateMachine,authority_read::{decode_scope,decode_group,exact_membership},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},root_control_read::load_root_actor,read_deadline::ReadDeadline};
-use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{authority_read::{decode_scope,decode_group,exact_membership},read::{with_verified_view,ReadFailure,TrustedReadClock},root_control_read::load_root_actor,read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum RootScopeRecoveryState{Pending(ScopeRecoveryPending),Active(ScopeRecoveryQualified)}
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct RootScopeStatus{pub state:RootScopeRecoveryState,pub applied:PersistedLogId,pub observed:InstantValue}

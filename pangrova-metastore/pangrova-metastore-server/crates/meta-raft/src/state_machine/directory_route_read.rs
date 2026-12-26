@@ -2,11 +2,11 @@
 //! Dynamic lookup is not a permission or peer redirect. Initial own-registry
 //! lookup is allowed before hard membership; other Coordinator scopes use
 //! the same actual current membership/role verifier as ordinary reads.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,RouteState,ROOT_DIRECTORY_SCOPE},storage_model::PersistedLogId,coordinator_model::COORDINATOR_REGISTRY_SCOPE,worker_model::WORKER_REGISTRY_SCOPE};
 use meta_storage::Family;
-use super::{StateMachine,authority_read::{authorize,decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{authority_read::{authorize,decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,deadline_check,check_publication,ReadFailure,TrustedReadClock},read_deadline::{DeadlineFailure,ReadDeadline}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct ResolvedScopeRoute{pub route:MetaScopeRoute,pub root_applied:PersistedLogId,pub group_membership:PersistedLogId,pub observed_at:InstantValue,pub expires_at:InstantValue}
 pub(crate) async fn resolve_scope(root:&ActualRaft,root_route:MetaScopeRoute,scope_id:Vec<u8>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ResolvedScopeRoute,ReadFailure>{
@@ -35,10 +35,17 @@ pub(crate) async fn resolve_scope(root:&ActualRaft,root_route:MetaScopeRoute,sco
   if own&&actor.registry_authority_epoch!=route.authority_epoch{return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok((route,root_group.membership_log_id,own)))
  }).await?;
- let(route,membership,own)=selected.value;let wall_cap=InstantValue{epoch_second:deadline.start_wall.epoch_second.checked_add(5).ok_or(ReadFailure::DeadlineExceeded)?,nano:deadline.start_wall.nano};
- if own{deadline_check(deadline,clock.as_ref(),Some(selected.observed))?;return Ok(ResolvedScopeRoute{route,root_applied:selected.applied,group_membership:membership,observed_at:selected.observed,expires_at:deadline.absolute.min(wall_cap)})}
+ let(route,membership,own)=selected.value;
+ // The absolute observation limit must also hold on a forward wall jump,
+ // even when the monotonic five-second read budget has not yet elapsed.
+ let deadline=deadline.shorten_to(selected.observed,deadline.absolute_deadline()).map_err(|error|match error{
+  DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,
+  DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable,
+ })?;
+ if own{deadline_check(deadline,clock.as_ref(),Some(selected.observed))?;return Ok(ResolvedScopeRoute{route,root_applied:selected.applied,group_membership:membership,observed_at:selected.observed,expires_at:deadline.absolute_deadline()})}
  let current=authorize(root,root,route.clone(),certificate,deadline,clock.clone()).await?;
  if current.cut.root!=initial_root||current.cut.target!=route||current.cut.target_group.membership_log_id!=membership||!selected.applied.at_or_before(current.root_applied)||current.observed<selected.observed{return Err(ReadFailure::StaleRoute)}
- let expiry=deadline.absolute.min(wall_cap).min(current.member_expires_at);let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;if now>=expiry{return Err(ReadFailure::DeadlineExceeded)}deadline_check(deadline,clock.as_ref(),Some(current.observed))?;
+ let expiry=deadline.absolute_deadline().min(current.authority_expires_at());
+ check_publication(deadline,clock.as_ref(),current.observed,expiry)?;
  Ok(ResolvedScopeRoute{route,root_applied:current.root_applied,group_membership:membership,observed_at:current.observed,expires_at:expiry})
 }

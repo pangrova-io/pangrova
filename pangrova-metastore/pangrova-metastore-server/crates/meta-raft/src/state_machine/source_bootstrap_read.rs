@@ -1,10 +1,10 @@
 //! ReadIndex preparation and exact receipt resolution for the original
 //! root-admin pending source bootstrap. No public read of business state.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,ReceiptKind,retention::{AdmissionDecision,ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
-use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_root_actor,CurrentRootActor},authority_read::{decode_scope,decode_group},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
-type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
+use super::{apply_core::{Inner,Selected},root_control_read::{load_root_actor,CurrentRootActor},authority_read::{decode_scope,decode_group},read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 pub(super) fn select_pending_domain(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,root_route:&MetaScopeRoute,certificate:[u8;32],original_certificate:[u8;32],original_revision:u64,target_route:&MetaScopeRoute,pending_only:bool,scope:&[u8])->io::Result<Result<(CurrentRootActor,ArchiveRoot,ArchiveLimits,u64),ReadFailure>>{

@@ -1,10 +1,10 @@
 //! Original operator-signed root transition. The new current TLS leaf is
 //! bound by the committed signer pin, never a caller-supplied credential.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{root_emergency::{RootEmergencyIntent,RootEmergencyCommand,RootEmergencyReceipt},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt},storage_model::PersistedLogId};
 use meta_storage::Family;
-use super::{StateMachine,ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,current_anchor_read::with_verified_view,root_control_read::load_root_actor};
-use crate::codec::MetaConfig;
+use super::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,read::with_verified_view,root_control_read::load_root_actor};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug)]pub struct SignedRootEmergencyIntent{pub canonical_body:Vec<u8>,pub operator_key:[u8;32],pub detached_signature:Vec<u8>}
 impl SignedRootEmergencyIntent{
@@ -15,7 +15,7 @@ impl SignedRootEmergencyIntent{
 }
 #[derive(Clone,Debug)]pub struct OriginalEmergencyReceipt{pub receipt:RootEmergencyReceipt,pub observed_applied:PersistedLogId}
 pub(crate) enum EmergencyPreflight{Known(OriginalEmergencyReceipt),New(RootEmergencyCommand)}
-pub(crate) async fn prepare(raft:&openraft::Raft<MetaConfig,StateMachine>,signed:SignedRootEmergencyIntent,presented:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<EmergencyPreflight,ReadFailure>{
+pub(crate) async fn prepare(raft:&ActualRaft,signed:SignedRootEmergencyIntent,presented:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<EmergencyPreflight,ReadFailure>{
  let intent=signed.details(presented)?;
  if deadline.absolute_deadline()!=intent.absolute_deadline{return Err(ReadFailure::PermissionDenied)}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
@@ -50,7 +50,7 @@ pub(crate) async fn prepare(raft:&openraft::Raft<MetaConfig,StateMachine>,signed
 }
 /// Resolution can outlive the signed *submission* deadline, but only the
 /// current exact newly enrolled administrator may read its original receipt.
-pub(crate) async fn resolve(raft:&openraft::Raft<MetaConfig,StateMachine>,signed:SignedRootEmergencyIntent,presented:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<OriginalEmergencyReceipt,ReadFailure>{
+pub(crate) async fn resolve(raft:&ActualRaft,signed:SignedRootEmergencyIntent,presented:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<OriginalEmergencyReceipt,ReadFailure>{
  let intent=signed.details(presented)?;
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let actor=match load_root_actor(inner,view,selected,cluster,group,applied,now,&intent.route,presented,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};

@@ -117,9 +117,9 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::
 /// inferred absence or second Worker receipt. Current different generations
 /// do not inherit the old process transport fence.
 fn stage_matching_worker_fence(view:&ReadView<'_>,g:u64,previous:meta_protocol::storage_model::PersistedLogId,applied:meta_protocol::storage_model::PersistedLogId,root_route:&meta_protocol::command_model::MetaScopeRoute,actor:&RootActorEnrollment,revoked_raw:&[u8],batch:&mut AtomicBatch)->io::Result<()>{
- use meta_protocol::worker_model::{self,WorkerIdentity,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerMember,WORKER_REGISTRY_SCOPE};
+ use meta_protocol::worker_model::{self,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerMember,WORKER_REGISTRY_SCOPE};
  use sha2::{Digest,Sha256};
- let identity=WorkerIdentity{worker_id:actor.logical_id.clone(),incarnation_id:actor.process_incarnation.clone(),admission_domain_id:actor.worker_admission_domain_id.clone().ok_or_else(||err("worker root process lacks admission domain"))?};
+ let identity=actor.worker_identity().map_err(err)?;
  let rk=worker_model::registration_key_by_id(g,WORKER_REGISTRY_SCOPE,&identity.worker_id).map_err(err)?;let lk=worker_model::lease_key_by_id(g,WORKER_REGISTRY_SCOPE,&identity.worker_id).map_err(err)?;
  let rr=view.read(Family::State,&rk).map_err(err)?;let lr=view.read(Family::State,&lk).map_err(err)?;
  let (rr,lr)=match (rr,lr){(None,None)=>{batch.compare(Family::State,&rk,None).map_err(err)?;batch.compare(Family::State,&lk,None).map_err(err)?;return Ok(())},(Some(r),Some(l))=>(r,l),_=>return Err(err("worker transport fence selected registration/lease mismatch"))};

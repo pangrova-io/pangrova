@@ -1,5 +1,6 @@
 //! Exactly one next action from a fully authorized current root ReadIndex.
 //! No user-supplied authority, separate durable state or remote I/O.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_storage::Family;
 use meta_protocol::{
@@ -14,8 +15,7 @@ use meta_protocol::{
  snapshot_install_grant,state_model::{self,AnchorState},storage_model::PersistedLogId,
  receipt_archive_model::transfer::ArchiveAuthority,
 };
-use super::{StateMachine,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},current_anchor_read::with_verified_view,root_control_read::load_root_actor,authority_read::decode_scope};
-use crate::codec::MetaConfig;
+use super::{TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},read::with_verified_view,root_control_read::load_root_actor,authority_read::decode_scope};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 /// Local construction is permitted only for the exact selected empty root.
  /// This helper accepts no external proof or arbitrary provider address.
@@ -28,7 +28,7 @@ fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
   renewal_evidence(&archive,limits)
  }
  pub(crate) enum NextFloorMaintenance{NoFloor,NotDue,Ready,Submit(TypedCommand)}
-pub(crate) async fn next(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],force:bool,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<NextFloorMaintenance>{
+pub(crate) async fn next(raft:&ActualRaft,credential:[u8;32],force:bool,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<NextFloorMaintenance>{
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let g=selected.generation;
   let need=|family,key:&[u8]|view.read(family,key).map_err(err)?.ok_or_else(||err("exact maintenance state absent"));

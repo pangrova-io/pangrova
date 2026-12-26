@@ -27,6 +27,6 @@ pub(crate) async fn read_worker_execution_authority(root:&ActualRaft,root_route:
  let final_wall=clock.now().map_err(|_|ReadFailure::Unavailable)?;
  if final_wall<cut.observed||final_wall>=cut.value.expires_at{return Err(ReadFailure::DeadlineExceeded)}
  let narrowed=deadline.shorten_to(final_wall,cut.value.expires_at).map_err(|e|match e{super::super::read_deadline::DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,super::super::read_deadline::DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})?;
- super::super::current_anchor_read::deadline_check(narrowed,clock.as_ref(),Some(final_wall))?;
+ super::super::read::deadline_check(narrowed,clock.as_ref(),Some(final_wall))?;
  Ok(cut.value)
 }

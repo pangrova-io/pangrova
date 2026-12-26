@@ -4,7 +4,7 @@
 pub use crate::recovery_floor_guard::GroupRecoveryRuntime;
 mod target_bootstrap;
 pub use target_bootstrap::{PreparedTargetBootstrap,RunningTargetBootstrap,TargetInitializer,TargetBootstrapProposer};
-use crate::{peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
+use crate::{ActualRaft,peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
     state_machine::{ApplyLimits,SnapshotData,SnapshotRuntimeLimits,StateMachine,SnapshotReceiver,SnapshotReceive,SnapshotArchiveAuthority},
     store_adapter::{CanonicalLogCodec,StartupRelation,StoreAdapter,StoreReader,StoreLimits}};
 use meta_protocol::{bootstrap_model::VerifiedRootBootstrap,command_model::InstantValue,storage_model::PersistedStoredMembership,entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity};
@@ -13,7 +13,6 @@ use openraft::{Config,Raft,RaftNetworkFactory,network::NetSnapshot};
 use std::{io,sync::Arc,time::Duration};
 use tokio::sync::Semaphore;
 
-type ActualRaft=Raft<MetaConfig,StateMachine>;
 type ActualLog=StoreAdapter<MetaConfig,CanonicalLogCodec>;
 type ActualLogReader=StoreReader<MetaConfig,CanonicalLogCodec>;
 #[derive(Clone,Copy)]
@@ -501,7 +500,7 @@ impl RunningGroup{
         Ok(())
     }
     /// Exact internal actor read, not a detached grant; service uses actual TLS.
-    pub async fn read_current_execution_anchor(&self,root:&RunningGroup,registry:&RunningGroup,request:crate::state_machine::ReadRequest,certificate_sha256:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->crate::state_machine::ReadOutcome{
+    pub async fn read_current_execution_anchor(&self,root:&RunningGroup,registry:&RunningGroup,request:crate::state_machine::AnchorRequest,certificate_sha256:[u8;32],deadline:crate::state_machine::read_deadline::ReadDeadline,clock:Arc<dyn crate::state_machine::TrustedReadClock>)->crate::state_machine::AnchorOutcome{
         crate::state_machine::read_authorized_current_anchor(&root.raft,&registry.raft,&self.raft,request,certificate_sha256,deadline,clock).await
     }
 
@@ -764,7 +763,11 @@ impl RunningGroup {
   use crate::state_machine::{ReadFailure,worker_mutation_read::prepare_worker_mutation};use meta_protocol::{command_model::TypedCommand,worker_model::{WorkerAction,WorkerCommand}};
   if route.group_id!=self.placement.group_id||route.cluster_incarnation!=self.placement.cluster_incarnation||intent.scope_id!=route.scope_id||intent.absolute_deadline!=deadline.absolute||intent.digest().ok()!=Some(intent_sha256){return Err(ReadFailure::PermissionDenied)}
   let mut prepared=prepare_worker_mutation(&self.raft,route.clone(),certificate,deadline,clock.clone()).await?;if prepared.identity!=intent.identity{return Err(ReadFailure::PermissionDenied)}
-  if let WorkerAction::Register{registration,..}=&intent.action{let validator=meta_protocol::capability_inventory::OriginalInventoryValidator::from_pinned_source().map_err(|_|ReadFailure::Unavailable)?;validator.validate(&registration.capability_inventory).map_err(|_|ReadFailure::PermissionDenied)?;}
+  if let WorkerAction::Register{registration,..}=&intent.action{
+   if !meta_state_machine::verify_inventory(&registration.capability_inventory).map_err(|_|ReadFailure::Unavailable)?{
+    return Err(ReadFailure::PermissionDenied)
+   }
+  }
   let (mut deadline,mut clock)=(deadline,clock);
   let evidence=if prepared.evidence.is_none(){
    use meta_protocol::{receipt_admission_intent::ReceiptAdmissionIntent,receipt_archive_model::retention::AdmissionDecision,state_model::OperationReceipt};

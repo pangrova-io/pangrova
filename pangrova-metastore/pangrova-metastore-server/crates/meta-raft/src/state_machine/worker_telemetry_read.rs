@@ -1,29 +1,26 @@
 //! Strongly consistent Worker soft telemetry authorization. It never writes
 //! Raft, snapshots, receipts or per-sample history; the service-only store
 //! owns the one current observation after exact Ready fence authorization.
+use crate::ActualRaft;
 use super::{
-    StateMachine,
     apply_core::{Inner, Selected},
     authority_read::{authorize_live as authorize, authorize_worker_self_root, exact_membership, short_deadline_until, WorkerSelfCut},
-    current_anchor_read::{deadline_check, exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
+    read::{deadline_check, exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
     read_deadline::ReadDeadline,
     worker_read::WorkerReadRevision,
 };
-use crate::codec::MetaConfig;
 use meta_protocol::{
     command_model::{InstantValue, MetaScopeRoute},
     state_model,
     storage_model::PersistedLogId,
     worker_model::{
-        self, WorkerFence, WorkerIdentity, WorkerLeaseRecord, WorkerLifecycle,
+        self, WorkerFence, WorkerLeaseRecord, WorkerLifecycle,
         WorkerRegistrationRecord, WORKER_REGISTRY_SCOPE,
     },
     worker_telemetry_model::WorkerSoftTelemetryStamp,
 };
 use meta_storage::{Family, ReadView};
-use openraft::Raft;
 use std::{io, sync::Arc};
-type ActualRaft = Raft<MetaConfig, StateMachine>;
 fn err(e: impl std::fmt::Display) -> io::Error { io::Error::other(e.to_string()) }
 
 #[derive(Clone, Debug)]
@@ -136,13 +133,8 @@ async fn report_snapshot(
             Err(e) => return Ok(Err(e)),
         };
         let Some(lease) = current.lease else { return Ok(Err(ReadFailure::PermissionDenied)); };
-        let Some(domain) = lookup.enrollment.worker_admission_domain_id.as_deref() else {
-            return inner.corrupt("worker self enrollment missing admission domain");
-        };
-        let enrolled = WorkerIdentity {
-            worker_id: lookup.enrollment.logical_id.clone(),
-            admission_domain_id: domain.to_owned(),
-            incarnation_id: lookup.enrollment.process_incarnation.clone(),
+        let Ok(enrolled) = lookup.enrollment.worker_identity() else {
+            return inner.corrupt("worker self enrollment identity malformed");
         };
         if lease.fence.identity != enrolled || lease.fence != expected_view {
             return Ok(Err(ReadFailure::PermissionDenied));

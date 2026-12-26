@@ -1,6 +1,7 @@
 //! Exact original provider authority for terminal receipt and index slots.
 //! Same root ReadIndex and provider enrollment as backup; never a generic
 //! object write or lookup, and no fallback from an invalid backup claim.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_storage::{Family,ReadView};
 use meta_protocol::{
@@ -11,10 +12,8 @@ use meta_protocol::{
  snapshot_admin_role::RETENTION,snapshot_model::SnapshotLimits,
 };
 use sha2::{Digest,Sha256};
-use super::{StateMachine,TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},current_anchor_read::with_verified_view,read_deadline::ReadDeadline,root_control_read::load_root_actor,
+use super::{TrustedReadClock,ReadFailure,apply_core::{Inner,Selected},read::with_verified_view,read_deadline::ReadDeadline,root_control_read::load_root_actor,
  root_backup_read::{AuthorizedBackupOperation,BackupAuthorityObservation,BackupAuthorityClaim,BackupSlotClaim,BackupStartedClaim}};
-use crate::codec::MetaConfig;
-type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("actual archive provider selected state absent"))}

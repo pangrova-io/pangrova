@@ -19,7 +19,7 @@ use meta_protocol::{
         TaskWindowIntent, TaskWindowOutcome, TaskWindowOwnerFence, TaskWindowQuotaEnvelope,
         TaskWindowReceipt, TaskWindowReceiptOutcome, TaskWindowRejection, TaskWindowRoot,
         TaskWindowRosterRoot, TaskWindowScopeFence, TaskWindowSinkContract, TaskWindowSlot,
-        TaskWindowState,
+        TaskWindowSnapshot, TaskWindowState,
     },
 };
 use meta_storage::{AtomicBatch, Family, ReadView, ScanStart, StateFamily};
@@ -28,8 +28,9 @@ use super::root_admin_apply::{err, need, prior};
 struct LoadedWindow {
     root_key: Vec<u8>,
     root_raw: Vec<u8>,
-    root: TaskWindowRoot,
-    slots: Vec<(Vec<u8>, Vec<u8>, u64, TaskWindowSlot)>,
+    snapshot: TaskWindowSnapshot,
+    // Only the slot being overwritten needs an exact compare-and-set preimage.
+    slot_preimage: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 struct Prepared {
@@ -55,55 +56,93 @@ fn delta(value: u64) -> io::Result<i64> {
     i64::try_from(value).map_err(|_| err("task window quota delta overflow"))
 }
 
-fn read_root(view: &ReadView<'_>, g: u64, identity: &TaskWindowIdentity, previous: u64) -> io::Result<Option<(Vec<u8>, Vec<u8>, u64, TaskWindowRoot)>> {
-    let key = task_window_root_key(g, identity).map_err(err)?;
-    let Some(raw) = view.read(Family::State, &key).map_err(err)? else { return Ok(None); };
-    let (revision, root) = TaskWindowRoot::decode(&raw).map_err(err)?;
-    prior(revision, previous)?;
-    if root.identity != *identity { return Err(err("task window root identity mismatch")); }
-    Ok(Some((key, raw, revision, root)))
+fn corrupt(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn load_slots(
+
+/// Read the canonical root and its entire bounded slot range on one pinned
+/// generation. Authorization, the applied cut and view lifetime belong to Raft.
+pub fn read_window(
     view: &ReadView<'_>,
-    g: u64,
+    generation: u64,
     identity: &TaskWindowIdentity,
-    previous: u64,
+    applied: u64,
     scan_records: usize,
     scan_bytes: usize,
-) -> io::Result<Vec<(Vec<u8>, Vec<u8>, u64, TaskWindowSlot)>> {
-    let (lo, hi) = task_window_slots_range(g, identity).map_err(err)?;
-    let mut cursor = view.state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi)).map_err(err)?;
-    let mut slots = Vec::new();
-    loop {
-        let page = cursor.next_page(scan_records, scan_bytes).map_err(err)?;
-        if page.records.is_empty() && page.has_more { return Err(err("task window slot range made no progress")); }
-        for row in page.records {
-            let (revision, slot) = TaskWindowSlot::decode(&row.value).map_err(err)?;
-            prior(revision, previous)?;
-            if slot.identity != *identity || task_window_slot_key(g, identity, slot.slot_index).map_err(err)? != row.key {
-                return Err(err("task window slot key/identity mismatch"));
-            }
-            slots.push((row.key, row.value, revision, slot));
+) -> io::Result<Option<TaskWindowSnapshot>> {
+    Ok(load_window(view, generation, identity, applied, scan_records, scan_bytes, None)?
+        .map(|window| window.snapshot))
+}
+
+fn load_window(
+    view: &ReadView<'_>,
+    generation: u64,
+    identity: &TaskWindowIdentity,
+    applied: u64,
+    scan_records: usize,
+    scan_bytes: usize,
+    update_slot: Option<u32>,
+) -> io::Result<Option<LoadedWindow>> {
+    let root_key = task_window_root_key(generation, identity).map_err(err)?;
+    let (lo, hi) = task_window_slots_range(generation, identity).map_err(err)?;
+    let mut cursor = view
+        .state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi))
+        .map_err(err)?;
+    let Some(root_raw) = view.read(Family::State, &root_key).map_err(err)? else {
+        // A missing root is not an empty window if an orphan slot remains.
+        let page = cursor.next_page(scan_records.min(1), scan_bytes).map_err(err)?;
+        if !page.records.is_empty() {
+            return Err(corrupt("task window slot without a root"));
         }
-        if !page.has_more { break; }
+        if page.has_more {
+            return Err(err("task window slot range made no progress"));
+        }
+        return Ok(None);
+    };
+    let (root_revision, root) = TaskWindowRoot::decode(&root_raw)
+        .map_err(|_| corrupt("invalid task window root"))?;
+    if root_revision > applied || root.identity != *identity {
+        return Err(corrupt("task window root identity/revision mismatch"));
     }
-    slots.sort_by_key(|(_, _, _, slot)| slot.slot_index);
-    if slots.windows(2).any(|w| w[0].3.slot_index >= w[1].3.slot_index) {
-        return Err(err("duplicate task window slot index"));
+
+    // Root decoding bounds slots_reserved by the committed roster and the
+    // protocol maximum. Read at most one excess row to prove exact closure.
+    let count = root.slots_reserved as usize;
+    let mut slots = Vec::with_capacity(count);
+    let mut slot_preimage = None;
+    loop {
+        let page = cursor
+            .next_page(scan_records.min(count - slots.len() + 1), scan_bytes)
+            .map_err(err)?;
+        if page.records.is_empty() && page.has_more {
+            return Err(err("task window slot range made no progress"));
+        }
+        for row in page.records {
+            if slots.len() == count {
+                return Err(corrupt("task window contains more slots than reserved"));
+            }
+            let (revision, slot) = TaskWindowSlot::decode(&row.value)
+                .map_err(|_| corrupt("invalid task window slot"))?;
+            // Every slot transition writes the root in the same atomic batch.
+            if revision < root.opened_revision || revision > root_revision
+                || slot.identity != *identity
+                || task_window_slot_key(generation, identity, slot.slot_index).map_err(err)? != row.key
+            {
+                return Err(corrupt("task window slot key/identity/revision mismatch"));
+            }
+            if update_slot == Some(slot.slot_index) {
+                slot_preimage = Some((row.key, row.value));
+            }
+            slots.push(slot);
+        }
+        if !page.has_more {
+            break;
+        }
     }
-    Ok(slots)
-}
-fn slot_clone(slots: &[(Vec<u8>, Vec<u8>, u64, TaskWindowSlot)]) -> Vec<TaskWindowSlot> {
-    slots.iter().map(|(_, _, _, slot)| slot.clone()).collect()
-}
-fn replace_slot(slots: &mut Vec<(Vec<u8>, Vec<u8>, u64, TaskWindowSlot)>, slot: TaskWindowSlot) -> Option<(Vec<u8>, Vec<u8>)> {
-    if let Some(entry) = slots.iter_mut().find(|(_, _, _, current)| current.slot_index == slot.slot_index) {
-        let old = (entry.0.clone(), entry.1.clone());
-        entry.3 = slot;
-        Some(old)
-    } else {
-        None
-    }
+    slots.sort_by_key(|slot| slot.slot_index);
+    let snapshot = TaskWindowSnapshot { root, slots, root_revision };
+    snapshot.validate().map_err(|_| corrupt("task window root/slot closure mismatch"))?;
+    Ok(Some(LoadedWindow { root_key, root_raw, snapshot, slot_preimage }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +154,6 @@ fn plan_action(
     command: &TaskWindowCommand,
     intent: &TaskWindowIntent,
     anchor: &AnchorState,
-    budget: &ExecutionOwnerBudget,
     limits: super::ApplyLimits,
 ) -> io::Result<Result<Prepared, TaskWindowRejection>> {
     let identity = &intent.identity;
@@ -126,15 +164,14 @@ fn plan_action(
     }
     let anchor_live = command.observed_at < anchor.anchor.expires_at;
     let current_scope = TaskWindowScopeFence::from_route(&command.route).map_err(err)?;
-    let root_key = task_window_root_key(g, identity).map_err(err)?;
-    let loaded = match read_root(view, g, identity, previous)? {
-        Some((root_key, root_raw, _root_revision, root)) => {
-            let slots = load_slots(view, g, identity, previous, limits.scan_records, limits.scan_bytes)?;
-            root.validate_with_slots(&slot_clone(&slots)).map_err(err)?;
-            Some(LoadedWindow { root_key, root_raw, root, slots })
-        }
-        None => None,
+    let update_slot = match &intent.action {
+        TaskWindowAction::Dispatch { slot_index, .. }
+        | TaskWindowAction::Complete { slot_index, .. }
+        | TaskWindowAction::Cancel { slot_index, .. }
+        | TaskWindowAction::Replace { slot_index, .. } => Some(*slot_index),
+        TaskWindowAction::Open { .. } | TaskWindowAction::Reserve { .. } => None,
     };
+    let loaded = load_window(view, g, identity, previous, limits.scan_records, limits.scan_bytes, update_slot)?;
     match &intent.action {
         TaskWindowAction::Open {
             scope_fence, reserved_credits, slot_count, plan_roster_sha256, participant_set_sha256,
@@ -182,7 +219,7 @@ fn plan_action(
                 expires_at: *expires_at,
             };
             Ok(Ok(Prepared {
-                root_key,
+                root_key: task_window_root_key(g, identity).map_err(err)?,
                 root_old: None,
                 root_new: root,
                 slot_key: None,
@@ -195,37 +232,34 @@ fn plan_action(
             }))
         }
         action => {
-            let Some(loaded) = loaded else { return Ok(Err(TaskWindowRejection::StaleRoute)); };
+            let Some(window) = loaded else { return Ok(Err(TaskWindowRejection::StaleRoute)); };
+            let loaded = &window.snapshot;
             if loaded.root.owner_fence != *owner_fence { return Ok(Err(TaskWindowRejection::StaleOwnerFence)); }
             if loaded.root.quota.scope_fence != current_scope { return Ok(Err(TaskWindowRejection::StaleScopeFence)); }
             if !matches!(action, TaskWindowAction::Complete { .. } | TaskWindowAction::Cancel { .. }) {
                 if !anchor_live { return Ok(Err(TaskWindowRejection::Expired)); }
                 if command.observed_at >= loaded.root.expiry { return Ok(Err(TaskWindowRejection::Expired)); }
             }
-            plan_existing(view, g, intent, &loaded, action, budget)
+            plan_existing(g, intent, window, action)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_existing(
-    view: &ReadView<'_>,
     g: u64,
     intent: &TaskWindowIntent,
-    loaded: &LoadedWindow,
+    window: LoadedWindow,
     action: &TaskWindowAction,
-    _budget: &ExecutionOwnerBudget,
 ) -> io::Result<Result<Prepared, TaskWindowRejection>> {
     let identity = &intent.identity;
     let owner_fence = action.owner_fence();
+    let LoadedWindow { root_key, root_raw, snapshot: mut loaded, slot_preimage } = window;
     match action {
         TaskWindowAction::Reserve { slot_index, task_id, sink, roster_entry_sha256, credit_cost, attempt_id, .. } => {
             if loaded.root.state != TaskWindowState::Open { return Ok(Err(TaskWindowRejection::WindowClosed)); }
             if *slot_index >= loaded.root.roster.expected_slots { return Ok(Err(TaskWindowRejection::Conflict)); }
             let slot_key = task_window_slot_key(g, identity, *slot_index).map_err(err)?;
-            if loaded.slots.iter().any(|(_, _, _, slot)| slot.slot_index == *slot_index)
-                || view.read(Family::State, &slot_key).map_err(err)?.is_some()
-            {
+            if loaded.slots.iter().any(|slot| slot.slot_index == *slot_index) {
                 return Ok(Err(TaskWindowRejection::Conflict));
             }
             if loaded.root.slots_reserved >= loaded.root.roster.expected_slots { return Ok(Err(TaskWindowRejection::Capacity)); }
@@ -249,7 +283,7 @@ fn plan_existing(
                 }],
             };
             slot.validate().map_err(err)?;
-            let mut slots = slot_clone(&loaded.slots);
+            let mut slots = loaded.slots;
             slots.push(slot.clone());
             let mut root_new = loaded.root.clone();
             root_new.slots_reserved = root_new.slots_reserved.checked_add(1).ok_or_else(|| err("task window slot count overflow"))?;
@@ -266,8 +300,8 @@ fn plan_existing(
                 credit_cost: *credit_cost,
             };
             Ok(Ok(Prepared {
-                root_key: loaded.root_key.clone(),
-                root_old: Some(loaded.root_raw.clone()),
+                root_key,
+                root_old: Some(root_raw),
                 root_new,
                 slot_key: Some(slot_key),
                 slot_old: None,
@@ -283,7 +317,7 @@ fn plan_existing(
             plan_roster_sha256, request_checksum, ..
         } => {
             if loaded.root.state != TaskWindowState::Open { return Ok(Err(TaskWindowRejection::WindowClosed)); }
-            let Some((_, _, _, current)) = loaded.slots.iter().find(|(_, _, _, slot)| slot.slot_index == *slot_index) else {
+            let Some(current) = loaded.slots.iter_mut().find(|slot| slot.slot_index == *slot_index) else {
                 return Ok(Err(TaskWindowRejection::StaleAttempt));
             };
             if current.task_id != *task_id || *plan_roster_sha256 != loaded.root.roster.plan_roster_sha256 {
@@ -304,10 +338,10 @@ fn plan_existing(
                 request_checksum: *request_checksum,
             });
             slot.validate().map_err(err)?;
-            let mut slots = loaded.slots.clone();
-            let (slot_key, slot_old) = replace_slot(&mut slots, slot.clone()).ok_or_else(|| err("task window selected slot disappeared"))?;
+            *current = slot.clone();
+            let (slot_key, slot_old) = slot_preimage.ok_or_else(|| err("task window selected slot disappeared"))?;
             let root_new = loaded.root.clone();
-            root_new.validate_with_slots(&slot_clone(&slots)).map_err(err)?;
+            root_new.validate_with_slots(&loaded.slots).map_err(err)?;
             let outcome = TaskWindowReceiptOutcome::Dispatched {
                 owner_fence: owner_fence.clone(),
                 slot_index: *slot_index,
@@ -319,8 +353,8 @@ fn plan_existing(
                 request_checksum: *request_checksum,
             };
             Ok(Ok(Prepared {
-                root_key: loaded.root_key.clone(),
-                root_old: Some(loaded.root_raw.clone()),
+                root_key,
+                root_old: Some(root_raw),
                 root_new,
                 slot_key: Some(slot_key),
                 slot_old: Some(slot_old),
@@ -337,7 +371,7 @@ fn plan_existing(
         } => {
             if loaded.root.state != TaskWindowState::Open { return Ok(Err(TaskWindowRejection::WindowClosed)); }
             let expected_slots = loaded.root.roster.expected_slots;
-            let Some((_, _, _, current)) = loaded.slots.iter().find(|(_, _, _, slot)| slot.slot_index == *slot_index) else {
+            let Some(current) = loaded.slots.iter_mut().find(|slot| slot.slot_index == *slot_index) else {
                 return Ok(Err(TaskWindowRejection::StaleAttempt));
             };
             let Some(attempt) = current.attempts.iter().find(|a| a.attempt_number == *attempt_number) else {
@@ -402,13 +436,13 @@ fn plan_existing(
                 }
             }
             slot.validate().map_err(err)?;
-            let mut slots = loaded.slots.clone();
-            let (slot_key, slot_old) = replace_slot(&mut slots, slot.clone()).ok_or_else(|| err("task window selected slot disappeared"))?;
-            let all_custody = slot_clone(&slots).iter().all(|s| s.attempts.iter().all(|a| a.is_custody()));
+            *current = slot.clone();
+            let (slot_key, slot_old) = slot_preimage.ok_or_else(|| err("task window selected slot disappeared"))?;
+            let all_custody = loaded.slots.iter().all(|s| s.attempts.iter().all(|a| a.is_custody()));
             if root_new.state == TaskWindowState::Complete {
                 root_new.released = all_custody;
             }
-            root_new.validate_with_slots(&slot_clone(&slots)).map_err(err)?;
+            root_new.validate_with_slots(&loaded.slots).map_err(err)?;
             let released_now = root_new.released && !loaded.root.released;
             let outcome_receipt = TaskWindowReceiptOutcome::Completed {
                 owner_fence: owner_fence.clone(),
@@ -424,8 +458,8 @@ fn plan_existing(
                 report_sha256: *report_sha256,
             };
             Ok(Ok(Prepared {
-                root_key: loaded.root_key.clone(),
-                root_old: Some(loaded.root_raw.clone()),
+                root_key,
+                root_old: Some(root_raw),
                 root_new: root_new.clone(),
                 slot_key: Some(slot_key),
                 slot_old: Some(slot_old),
@@ -444,7 +478,7 @@ fn plan_existing(
             if *cancel_window && loaded.root.state == TaskWindowState::Complete {
                 return Ok(Err(TaskWindowRejection::WindowClosed));
             }
-            let Some((_, _, _, current)) = loaded.slots.iter().find(|(_, _, _, slot)| slot.slot_index == *slot_index) else {
+            let Some(current) = loaded.slots.iter_mut().find(|slot| slot.slot_index == *slot_index) else {
                 return Ok(Err(TaskWindowRejection::StaleAttempt));
             };
             let Some(attempt) = current.attempts.iter().find(|a| a.attempt_number == *attempt_number) else {
@@ -505,9 +539,9 @@ fn plan_existing(
                 TaskWindowAttemptState::Cancelled => return Ok(Err(TaskWindowRejection::Conflict)),
             }
             slot.validate().map_err(err)?;
-            let mut slots = loaded.slots.clone();
-            let (slot_key, slot_old) = replace_slot(&mut slots, slot.clone()).ok_or_else(|| err("task window selected slot disappeared"))?;
-            let all_custody = slot_clone(&slots).iter().all(|s| s.attempts.iter().all(|a| a.is_custody()));
+            *current = slot.clone();
+            let (slot_key, slot_old) = slot_preimage.ok_or_else(|| err("task window selected slot disappeared"))?;
+            let all_custody = loaded.slots.iter().all(|s| s.attempts.iter().all(|a| a.is_custody()));
             if *cancel_window {
                 if !all_custody { return Ok(Err(TaskWindowRejection::DrainUnproven)); }
                 root_new.state = TaskWindowState::Cancelled;
@@ -515,7 +549,7 @@ fn plan_existing(
             } else if root_new.state == TaskWindowState::Complete {
                 root_new.released = all_custody;
             }
-            root_new.validate_with_slots(&slot_clone(&slots)).map_err(err)?;
+            root_new.validate_with_slots(&loaded.slots).map_err(err)?;
             let released_now = root_new.released && !loaded.root.released;
             let outcome_receipt = TaskWindowReceiptOutcome::Cancelled {
                 owner_fence: owner_fence.clone(),
@@ -527,8 +561,8 @@ fn plan_existing(
                 proven_drain: *proven_drain,
             };
             Ok(Ok(Prepared {
-                root_key: loaded.root_key.clone(),
-                root_old: Some(loaded.root_raw.clone()),
+                root_key,
+                root_old: Some(root_raw),
                 root_new: root_new.clone(),
                 slot_key: Some(slot_key),
                 slot_old: Some(slot_old),
@@ -544,7 +578,7 @@ fn plan_existing(
             new_attempt_id, credit_cost, ..
         } => {
             if loaded.root.state != TaskWindowState::Open { return Ok(Err(TaskWindowRejection::WindowClosed)); }
-            let Some((_, _, _, current)) = loaded.slots.iter().find(|(_, _, _, slot)| slot.slot_index == *slot_index) else {
+            let Some(current) = loaded.slots.iter_mut().find(|slot| slot.slot_index == *slot_index) else {
                 return Ok(Err(TaskWindowRejection::StaleAttempt));
             };
             let Some(last) = current.attempts.last() else { return Ok(Err(TaskWindowRejection::StaleAttempt)); };
@@ -593,9 +627,9 @@ fn plan_existing(
             });
             root_new.credits_used = new_credits;
             slot.validate().map_err(err)?;
-            let mut slots = loaded.slots.clone();
-            let (slot_key, slot_old) = replace_slot(&mut slots, slot.clone()).ok_or_else(|| err("task window selected slot disappeared"))?;
-            root_new.validate_with_slots(&slot_clone(&slots)).map_err(err)?;
+            *current = slot.clone();
+            let (slot_key, slot_old) = slot_preimage.ok_or_else(|| err("task window selected slot disappeared"))?;
+            root_new.validate_with_slots(&loaded.slots).map_err(err)?;
             let outcome = TaskWindowReceiptOutcome::Replaced {
                 owner_fence: owner_fence.clone(),
                 slot_index: *slot_index,
@@ -606,8 +640,8 @@ fn plan_existing(
                 credit_cost: *credit_cost,
             };
             Ok(Ok(Prepared {
-                root_key: loaded.root_key.clone(),
-                root_old: Some(loaded.root_raw.clone()),
+                root_key,
+                root_old: Some(root_raw),
                 root_new,
                 slot_key: Some(slot_key),
                 slot_old: Some(slot_old),
@@ -689,7 +723,7 @@ pub fn stage(
     let (budget_revision, budget) = ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;
     prior(budget_revision, prev)?;
     super::execution_owner_apply::require_execution_policy(budget, limits, snapshot, batch.limits())?;
-    let prepared = match plan_action(view, g, prev, revision, command, &intent, &anchor, &budget, limits)? {
+    let prepared = match plan_action(view, g, prev, revision, command, &intent, &anchor, limits)? {
         Ok(value) => value,
         Err(reason) => return Ok(reject(reason)),
     };

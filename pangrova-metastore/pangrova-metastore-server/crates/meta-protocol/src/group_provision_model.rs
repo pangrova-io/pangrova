@@ -167,7 +167,7 @@ impl GroupProvisionWitness{
 }
 fn group_provision_prefix(generation:u64)->Result<Vec<u8>,CodecError>{let mut key=crate::state_model::generation_prefix(generation)?;key.extend([52,1]);framed(&mut key,ROOT_DIRECTORY_SCOPE)?;Ok(key)}
 pub fn group_provision_key(generation:u64,group:&[u8])->Result<Vec<u8>,CodecError>{opaque(group)?;let mut key=group_provision_prefix(generation)?;framed(&mut key,group)?;Ok(key)}
-pub fn group_provision_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let lo=group_provision_prefix(generation)?;let mut hi=lo.clone();let i=hi.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;hi[i]+=1;hi.truncate(i+1);Ok((lo,hi))}
+pub fn group_provision_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let lo=group_provision_prefix(generation)?;let hi=crate::state_model::prefix_upper_bound(&lo)?;Ok((lo,hi))}
 
 #[cfg(test)]mod tests{
  #[test]fn exact_group_provision_range_uses_same_key_prefix(){let(lo,hi)=super::group_provision_range(1).unwrap();for id in [b"a".as_slice(),b"zz",&[255u8][..]]{let k=super::group_provision_key(1,id).unwrap();assert!(lo<k&&k<hi)}assert!(super::group_provision_key(2,b"a").unwrap()>hi);}

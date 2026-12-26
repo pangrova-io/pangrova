@@ -1,6 +1,7 @@
 //! Actual dedicated provider reverse authorization in one fresh root
 //! ReadIndex and one selected state view. The provider's TLS leaf comes from
 //! the actual ingress; caller fields are exact claims, not grants.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{
     command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
@@ -9,10 +10,8 @@ use meta_protocol::{
     receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ProviderDispatch,ProviderIdentity,ProviderAdmission,OriginalProviderSlotKind},transfer::{ArchiveAuthority,SlotPhase,SlotKind},index_pages::{OriginalReadWitness,OriginalReadUse,WitnessProofSource},captured_roster::CapturedArchiveScope},
 };
 use meta_storage::{Family,ReadView};
-use super::{StateMachine,apply_core::Selected,root_control_read::{CurrentRootActor,load_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
-    current_anchor_read::{with_verified_view,TrustedReadClock,ReadFailure},read_deadline::ReadDeadline};
-use crate::codec::MetaConfig;
-type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{apply_core::Selected,root_control_read::{CurrentRootActor,load_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
+    read::{with_verified_view,TrustedReadClock,ReadFailure},read_deadline::ReadDeadline};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct BackupSlotClaim{

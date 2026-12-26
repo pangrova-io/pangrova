@@ -45,6 +45,18 @@ retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
 A failed response after dispatch cannot establish that a mutation did not commit.
 
+The Raft read path checks a quorum barrier and the local applied log before
+opening a domain observation. Coordinator reads bind the before and after
+checks to the same certificate, actor registration and live lease. For a
+Worker point lookup, a clock rollback after the final authorization invalidates
+the result. A permanent Worker identity is useful for fencing a revoked
+process. Its identity alone never confers access.
+
+The task-window state machine validates the root, slot identities and revision
+bounds for reads, writes and snapshot verification. Snapshot validation checks
+each window's complete slot set once. It also verifies that every stored slot
+has a corresponding root and that the total matches the expected slot count.
+
 The Rust MetaServer also owns the V17 S28 bounded TaskWindow runtime for
 execution-scoped task issuance and recovery. A TaskWindow binds one exact
 execution/window identity, the current per-scope ExecutionAnchor owner fence,

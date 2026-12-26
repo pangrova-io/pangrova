@@ -669,6 +669,96 @@ async fn window_pure(
 }
 
 #[tokio::test]
+async fn selected_window_enforces_page_limits_and_exact_root_slot_closure() {
+    use meta_protocol::task_window_model::task_window_slot_key;
+    use meta_state_machine::task_window_apply::read_window;
+    use meta_storage::{AtomicBatch, CommitOutcome};
+    use std::io::ErrorKind;
+
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture.qualified().await;
+    let anchor = acquire(&mut execution, &db, &sm, "execution-p").await;
+    let owner = owner_fence(&anchor);
+    let id = open_window(&mut execution, &db, &sm, &owner, "execution-p", "window-p", 3, 3, 4, 50, 5).await;
+    for index in [2, 0] {
+        receipt(submit(&mut execution, &db, &sm, format!("slot-{index}").as_bytes(), id.clone(),
+            reserve_action(&owner, index, TaskWindowSinkContract::ExternalWrites, [10 + index as u8; 16], 1), 6, 100,
+        ).await);
+    }
+
+    let generation = generation(&db);
+    let applied = execution.root.next_index - 1;
+    let pinned = db.read_view().unwrap();
+    let key = |index| task_window_slot_key(generation, &id, index).unwrap();
+    let zero = pinned.read(Family::State, &key(0)).unwrap().unwrap();
+    let two = pinned.read(Family::State, &key(2)).unwrap().unwrap();
+    let bytes = (zero.len() + key(0).len()).max(two.len() + key(2).len());
+    let read = |limit| read_window(&pinned, generation, &id, applied, 1, limit);
+    assert_ne!(read(bytes - 1).unwrap_err().kind(), ErrorKind::InvalidData);
+    let selected = read(bytes).unwrap().unwrap();
+    assert_eq!(selected.root_revision, applied);
+    assert_eq!(selected.slots.iter().map(|s| s.slot_index).collect::<Vec<_>>(), [0, 2]);
+    let rows = sm.qualification_records().await.unwrap();
+    assert_eq!(read_window(&pinned, generation, &id, applied - 1, 1, bytes).unwrap_err().kind(),
+        ErrorKind::InvalidData);
+    let other = task_identity("execution-p", "other-window");
+    assert!(read_window(&pinned, generation, &other, applied, 1, bytes).unwrap().is_none());
+
+    let change = |target: &[u8], value: Option<&[u8]>| {
+        let mut batch = AtomicBatch::new(fixture.batch);
+        match value {
+            Some(bytes) => batch.put(Family::State, target, bytes).unwrap(),
+            None => batch.delete(Family::State, target).unwrap(),
+        }
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    };
+    let reject = async || {
+        let current = db.read_view().unwrap();
+        // The selected applied boundary allows one more revision, but each
+        // slot must still be covered by its own window's root revision.
+        let error = read_window(&current, generation, &id, applied + 1, 1, fixture.apply.scan_bytes)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        drop(current);
+        assert!(sm.qualification_records().await.is_err());
+    };
+    change(&key(0), None);
+    reject().await;
+    let mut damaged = zero.clone();
+    damaged.push(0);
+    change(&key(0), Some(&damaged));
+    reject().await;
+    change(&key(0), Some(&two));
+    reject().await;
+    let mut foreign = selected.slots[0].clone();
+    foreign.identity = other;
+    change(&key(0), Some(&foreign.encode(applied).unwrap()));
+    reject().await;
+    change(&key(0), Some(&selected.slots[0].encode(applied + 1).unwrap()));
+    reject().await;
+    change(&key(0), Some(&zero));
+    let mut excess = selected.slots[0].clone();
+    excess.slot_index = 1;
+    change(&key(1), Some(&excess.encode(applied).unwrap()));
+    reject().await;
+    change(&key(1), None);
+    let root_key = task_window_root_key(generation, &id).unwrap();
+    change(&root_key, None);
+    reject().await;
+
+    // A valid per-window roster can still exceed the committed group capacity.
+    let mut excessive = selected.root.clone();
+    excessive.quota.slot_count = u32::try_from(budget_from_db(&db).max_task_window_slots + 1).unwrap();
+    excessive.validate_with_slots(&selected.slots).unwrap();
+    change(&root_key, Some(&excessive.encode(applied).unwrap()));
+    assert!(sm.qualification_records().await.unwrap_err().to_string()
+        .contains("task window snapshot exceeds committed execution budget"));
+    change(&root_key, Some(&selected.root.encode(applied).unwrap()));
+    assert_eq!(sm.qualification_records().await.unwrap(), rows);
+    assert_eq!(read(bytes).unwrap().unwrap(), selected);
+}
+
+#[tokio::test]
 async fn snapshot_restore_reopen_and_feature_gate() {
     let fixture = Fixture::new();
     let (db, mut sm, mut execution) = fixture.qualified().await;

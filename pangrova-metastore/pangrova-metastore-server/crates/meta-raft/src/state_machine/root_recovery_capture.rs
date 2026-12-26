@@ -1,11 +1,10 @@
 //! Existing original root ReadIndex and exact local role/grant recheck,
 //! followed by the same physical SnapshotOwner capture without selection.
-use super::{RootRecoveryCapture,StateMachine,TrustedReadClock,current_anchor_read::with_verified_view,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}};
-use crate::codec::MetaConfig;
+use crate::ActualRaft;
+use super::{RootRecoveryCapture,TrustedReadClock,read::with_verified_view,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}};
 use meta_protocol::state_model::GroupPlacementIdentity;
-use openraft::Raft;
 use std::{io,sync::Arc};
-pub(crate) async fn capture_ready_root(raft:&Raft<MetaConfig,StateMachine>,placement:&GroupPlacementIdentity,credential:[u8;32],
+pub(crate) async fn capture_ready_root(raft:&ActualRaft,placement:&GroupPlacementIdentity,credential:[u8;32],
  clock:Arc<dyn TrustedReadClock>,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
  let local=placement.clone();let observed=with_verified_view(raft,deadline,clock.clone(),move|inner,view,selected,_,_,_,now|{
     let facts=super::root_recovery_local::read_root_capture_authority(inner,view,selected,&local,credential,now,inner.entry_limits.membership)?;
@@ -31,7 +30,7 @@ pub enum RootBackupRecoveryStatus{
      group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,floor_authorization:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority},
  Released(meta_protocol::storage_model::PersistedLogId),
 }
-pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,credential:[u8;32],
+pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIdentity,credential:[u8;32],
  clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,limits:meta_protocol::snapshot_model::SnapshotLimits)->io::Result<RootBackupRecoveryStatus>{
  use meta_storage::Family;
  use meta_protocol::{root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},receipt_archive_model::root_backup::{RootBackupTransfer,root_backup_key},root_directory_model::ROOT_DIRECTORY_SCOPE,state_model};

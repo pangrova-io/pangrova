@@ -6,7 +6,7 @@ use super::{
     source_authority_read::{with_coordinator_metadata, CoordinatorMetadataRead},
     ReadFailure, TrustedReadClock,
 };
-type ActualRaft = openraft::Raft<crate::codec::MetaConfig, super::StateMachine>;
+use crate::ActualRaft;
 use meta_protocol::{
     command_model::MetaScopeRoute,
     source_file_model::{FileRegistryObservation, FileRegistryQuery},

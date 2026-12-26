@@ -39,6 +39,23 @@ fn assert_invalid<T>(r: Result<T, Status>) {
 }
 
 #[test]
+fn selected_worker_fence_roundtrips_all_identity_fields_and_requires_both_counters() {
+    let expected = WorkerFence { identity: worker(), generation: 12, token: 77 };
+    let encoded = wire_fence(expected.clone()).encode_to_vec();
+    let selected = wire::WorkerProcessFence::decode(encoded.as_slice()).unwrap();
+    assert_eq!(fence(selected.clone()).unwrap(), expected);
+    let mut missing = selected.clone();
+    missing.generation = None;
+    assert_invalid(fence(missing));
+    let mut zero = selected.clone();
+    zero.fencing_token = Some(0);
+    assert_invalid(fence(zero));
+    let mut wrong = selected;
+    wrong.identity.as_mut().unwrap().incarnation_id = "unknown".into();
+    assert_invalid(fence(wrong));
+}
+
+#[test]
 fn registration_wire_roundtrip_preserves_disabled_endpoints_and_capabilities() {
     let mut original = capabilities();
     original.stage = None;

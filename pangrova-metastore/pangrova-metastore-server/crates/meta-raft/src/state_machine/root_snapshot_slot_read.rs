@@ -1,11 +1,11 @@
 //! Exact read-only selected root administrator's role/grant slot observation.
 //! No role is minted, no missing observation proves an earlier proposal can
 //! never commit, and a pending recovery attempt must be named exactly.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},root_directory_model::{self,RootActorRole,RouteState},root_scope_model::scope_recovery_pending_key,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryAttemptIdentity,RecoveryVersionUse},snapshot_admin_role,snapshot_install_grant,state_model::GroupPlacementIdentity,storage_model::PersistedLogId};
 use meta_storage::Family;
-use super::{StateMachine,authority_read::{decode_scope,decode_group,exact_membership},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,root_control_read::load_root_actor};
-use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{authority_read::{decode_scope,decode_group,exact_membership},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline,root_control_read::load_root_actor};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum RootSnapshotPendingAttempt{Scope(RecoveryAttemptIdentity),Floor(FloorAdvanceAttempt)}
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum RootSnapshotSlot{Role,Grant(GroupPlacementIdentity)}

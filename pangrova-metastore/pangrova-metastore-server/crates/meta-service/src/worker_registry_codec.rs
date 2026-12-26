@@ -9,7 +9,13 @@ use registration::{decode_registration,encode_registration};
 pub(super) fn identity(w:wire::WorkerProcessIdentity)->WorkerIdentity{WorkerIdentity{worker_id:w.worker_id,admission_domain_id:w.admission_domain_id,incarnation_id:w.incarnation_id}}
 fn ident(w:WorkerIdentity)->wire::WorkerProcessIdentity{wire::WorkerProcessIdentity{worker_id:w.worker_id,admission_domain_id:w.admission_domain_id,incarnation_id:w.incarnation_id}}
 pub(super) fn fence(w:wire::WorkerProcessFence)->Result<WorkerFence,Status>{let v=WorkerFence{identity:identity(required(w.identity,"worker identity")?),generation:required(w.generation,"worker generation")?,token:required(w.fencing_token,"worker token")?};v.validate().map_err(|_|invalid("invalid worker fence"))?;Ok(v)}
-fn wf(v:WorkerFence)->wire::WorkerProcessFence{wire::WorkerProcessFence{identity:Some(ident(v.identity)),generation:Some(v.generation),fencing_token:Some(v.token)}}
+pub(super) fn wire_fence(v: WorkerFence) -> wire::WorkerProcessFence {
+    wire::WorkerProcessFence {
+        identity: Some(ident(v.identity)),
+        generation: Some(v.generation),
+        fencing_token: Some(v.token),
+    }
+}
 pub(super) fn mutation(w:wire::WorkerMutationRequest)->Result<(MetaScopeRoute,WorkerIntent,[u8;32]),Status>{
  use wire::worker_mutation_request::Action as A;
  let route=route(required(w.route,"worker route")?)?;let absolute_deadline=time(required(w.absolute_deadline,"worker deadline")?)?;
@@ -25,7 +31,7 @@ pub(super) fn mutation(w:wire::WorkerMutationRequest)->Result<(MetaScopeRoute,Wo
  let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:w.operation_id,identity,action,absolute_deadline};
  let digest=sha(w.intent_sha256)?;if intent.digest().map_err(|_|invalid("invalid canonical worker intent"))?!=digest{return Err(invalid("worker intent digest mismatch"))}Ok((route,intent,digest))
 }
-pub(super) fn lease(v:WorkerLeaseRecord)->wire::WorkerLease{wire::WorkerLease{fence:Some(wf(v.fence)),revision:Some(v.revision),registration_revision:Some(v.registration_revision),registration_record_sha256:v.registration_record_sha256.to_vec(),lifecycle:match v.lifecycle{WorkerLifecycle::Registered=>1,WorkerLifecycle::Ready=>2,WorkerLifecycle::Draining=>3,WorkerLifecycle::Retired=>4},committed_expires_at:Some(wire_time(v.expires_at))}}
+pub(super) fn lease(v:WorkerLeaseRecord)->wire::WorkerLease{wire::WorkerLease{fence:Some(wire_fence(v.fence)),revision:Some(v.revision),registration_revision:Some(v.registration_revision),registration_record_sha256:v.registration_record_sha256.to_vec(),lifecycle:match v.lifecycle{WorkerLifecycle::Registered=>1,WorkerLifecycle::Ready=>2,WorkerLifecycle::Draining=>3,WorkerLifecycle::Retired=>4},committed_expires_at:Some(wire_time(v.expires_at))}}
 pub(super) fn receipt(v:WorkerReceipt)->wire::WorkerMutationReceipt{
  use wire::worker_mutation_receipt::Outcome as O;use wire::worker_mutation_rejected::Reason as R;
  let outcome=match v.outcome{WorkerOutcome::NotAdmitted=>O::NotAdmitted(wire::WorkerNotAdmitted{}),WorkerOutcome::Rejected(r)=>O::Rejected(wire::WorkerMutationRejected{reason:match r{WorkerRejection::StaleRoute=>R::StaleRoute,WorkerRejection::Fenced=>R::Fenced,WorkerRejection::Absent=>R::Absent,WorkerRejection::Conflict=>R::Conflict,WorkerRejection::Capacity=>R::Capacity,WorkerRejection::QualificationMismatch=>R::QualificationMismatch,WorkerRejection::InvalidTransition=>R::InvalidTransition}as i32}),WorkerOutcome::Member{fence,lifecycle,registered_at,expires_at,registration_payload_sha256,registration_revision,registration_record_sha256,qualified_worker_pool_id}=>O::Member(wire::WorkerMemberApplied{lease:Some(lease(WorkerLeaseRecord{fence,lifecycle,expires_at,registration_revision,registration_record_sha256,revision:v.applied_revision})),registered_at:Some(wire_time(registered_at)),registration_payload_sha256:registration_payload_sha256.to_vec(),qualified_worker_pool_id})};
@@ -33,7 +39,7 @@ pub(super) fn receipt(v:WorkerReceipt)->wire::WorkerMutationReceipt{
 }
 pub(super) fn cut(v:WorkerReadRevision)->wire::WorkerReadCut{wire::WorkerReadCut{route:Some(wire_route(v.route)),generation:Some(v.generation),activation_version:Some(v.activation_version),applied:Some(wire_log(v.applied)),observed_at:Some(wire_time(v.observed_at)),expires_at:Some(wire_time(v.expires_at))}}
 pub(super) fn member(v:WorkerMember,transport_fenced:bool)->Result<wire::WorkerMemberObservation,Status>{let(r,l)=v.split_records().map_err(|_|Status::internal("invalid selected worker member"))?;Ok(wire::WorkerMemberObservation{registration:Some(encode_registration(r.registration)),lease:Some(lease(l)),registered_at:Some(wire_time(r.registered_at)),qualified_worker_pool_id:r.qualified_worker_pool_id,transport_fenced:Some(transport_fenced)})}
-pub(super) fn fenced(v:WorkerFence)->wire::WorkerFenced{wire::WorkerFenced{expected:Some(wf(v))}}
+pub(super) fn fenced(v:WorkerFence)->wire::WorkerFenced{wire::WorkerFenced{expected:Some(wire_fence(v))}}
 pub(super) fn position(v:WatchPosition)->wire::WorkerWatchPosition{wire::WorkerWatchPosition{sequence:Some(v.sequence),producing_log:Some(wire_log(v.log))}}
 pub(super) fn cursor(v:WatchCursor,activation_version:u64)->wire::WorkerWatchCursor{wire::WorkerWatchCursor{route:Some(wire_route(v.route)),generation:Some(v.generation),applied:Some(wire_log(v.applied)),after:v.after.map(position),sealed_token:Vec::new(),activation_version:Some(activation_version)}}
 pub(super) fn parse_cursor(v:&wire::WorkerWatchCursor)->Result<(WatchCursor,u64),Status>{let after=match v.after.clone(){None=>None,Some(p)=>Some(WatchPosition{sequence:required(p.sequence,"watch sequence")?,log:log(required(p.producing_log,"watch full event log")?)?})};Ok((WatchCursor{route:route(required(v.route.clone(),"watch route")?)?,generation:required(v.generation,"watch generation")?,applied:log(required(v.applied.clone(),"watch full applied log")?)?,after},required(v.activation_version,"watch activation")?))}

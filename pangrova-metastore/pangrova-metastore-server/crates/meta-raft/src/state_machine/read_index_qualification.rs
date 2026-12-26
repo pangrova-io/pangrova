@@ -2,15 +2,16 @@
 //! machine. Transport is in-process loopback between three actual Raft nodes;
 //! this is not deployed peer transport or production actor authorization.
 mod coordinator_reads;
-use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{ReadRequest,ReadFailure,ReadOutcome,read_current_anchor,TrustedReadClock}};
+use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{AnchorRequest,AnchorOutcome,read_current_anchor},read::{ReadFailure,TrustedReadClock}};
 use crate::{codec::{MetaConfig},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
 use meta_protocol::{command_model::{InstantValue,TypedCommand,TypedResponse},entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity,storage_model::{MembershipLimits}};
 use meta_storage::{BatchLimits,GroupDirectory,GroupDb};
 use meta_protocol::{execution_owner_model::{ExecutionAction,ExecutionOwnerIntent,ExecutionOwnerCommand,ExecutionOwnerOutcome},root_directory_model::{self,EXECUTION_OWNER_SCOPE,RootActorEnrollment,RootActorRole},root_actor_command::{RootActorIntent,RootActorChange,RootActorCommand},coordinator_model::{self,CoordinatorIdentity,CoordinatorRegistration,CoordinatorMembershipAction,CoordinatorMembershipIntent,CoordinatorMembershipCommand,CoordinatorLifecycle}};
-use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,impls::BasicNode,storage::{RaftLogStorage,IOFlushed},type_config::TypeConfigExt,network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},type_config::alias::{VoteOf,SnapshotOf,EntryOf}};
+use openraft::{ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,impls::BasicNode,storage::{RaftLogStorage,IOFlushed},type_config::TypeConfigExt,network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},type_config::alias::{VoteOf,SnapshotOf,EntryOf}};
 use std::{collections::{BTreeMap},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},future::Future,io,path::PathBuf,time::{Duration,SystemTime,UNIX_EPOCH}};
 use tokio::sync::Semaphore;
-type Node=Raft<MetaConfig,StateMachine>;
+use crate::ActualRaft as Node;
+use meta_protocol::root_actor_command::RootActorReceipt;
 fn error(v:impl std::fmt::Display)->io::Error{io::Error::other(v.to_string())}
 fn now()->io::Result<InstantValue>{let d=SystemTime::now().duration_since(UNIX_EPOCH).map_err(error)?;Ok(InstantValue{epoch_second:i64::try_from(d.as_secs()).map_err(error)?,nano:d.subsec_micros()*1000})}
 fn shift(t:InstantValue,secs:i64)->InstantValue{InstantValue{epoch_second:t.epoch_second.checked_add(secs).unwrap(),nano:t.nano}}
@@ -19,11 +20,11 @@ fn shift(t:InstantValue,secs:i64)->InstantValue{InstantValue{epoch_second:t.epoc
 struct FixtureGrant{scope_id:Vec<u8>}
 struct FixtureClock;
 impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{now()}}
-async fn read_current(raft:&Node,request:ReadRequest,grant:Option<&FixtureGrant>,barriers:&AtomicUsize)->ReadOutcome{
- let Some(g)=grant else{return ReadOutcome::Unavailable(ReadFailure::PermissionDenied)};
- if g.scope_id!=request.route.scope_id{return ReadOutcome::Unavailable(ReadFailure::PermissionDenied)}
- let Ok(start)=now()else{return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded)};
+async fn read_current(raft:&Node,request:AnchorRequest,grant:Option<&FixtureGrant>,barriers:&AtomicUsize)->AnchorOutcome{
+ let Some(g)=grant else{return AnchorOutcome::Unavailable(ReadFailure::PermissionDenied)};
+ if g.scope_id!=request.route.scope_id{return AnchorOutcome::Unavailable(ReadFailure::PermissionDenied)}
+ let Ok(start)=now()else{return AnchorOutcome::Unavailable(ReadFailure::Unavailable)};
+ let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return AnchorOutcome::Unavailable(ReadFailure::DeadlineExceeded)};
  barriers.fetch_add(1,Ordering::SeqCst);read_current_anchor(raft,request,deadline,Arc::new(FixtureClock)).await
 }
 type FixtureIngress=crate::node::PeerIngress<FixturePeerAuthority>;
@@ -156,11 +157,12 @@ async fn apply_fixture(sm:&StateMachine,copies:&[(GroupPlacementIdentity,&mut St
  let r=root_fixture::apply_replicated(&states,entries,next,command).await;f.root.next_index=next+1;r
 }
 #[inline(never)]
-fn terminal_and_revoked<'a,'b:'a>(db:&'a GroupDb,sm:&'a StateMachine,copies:&'a [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<EntryOf<MetaConfig>>,f:&'a mut domain::QualifiedExecutionFixture)->std::pin::Pin<Box<dyn Future<Output=()>+Send+'a>>{Box::pin(async move{
+fn terminal_and_revoked<'a,'b:'a>(db:&'a GroupDb,sm:&'a StateMachine,copies:&'a [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<EntryOf<MetaConfig>>,f:&'a mut domain::QualifiedExecutionFixture)->std::pin::Pin<Box<dyn Future<Output=(u64,RootActorReceipt)>+Send+'a>>{Box::pin(async move{
  let registry=f.root.active_scopes.iter().find(|r|r.scope_id==coordinator_model::COORDINATOR_REGISTRY_SCOPE).unwrap().clone();
  let source=f.root.active_scopes.iter().find(|r|r.scope_id==root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap().clone();
  let mut allowed=vec![registry.scope_id.clone(),source.scope_id.clone(),f.route.scope_id.clone()];allowed.sort();
  let observed=shift(f.root.base,4);let absolute_deadline=shift(f.root.base,200);
+ let mut revocation=None;
  for(cert,name,terminal)in [([11;32],"terminal-coordinator",true),([12;32],"revoked-coordinator",false)]{
   let identity=CoordinatorIdentity{coordinator_id:name.into(),incarnation:"instance".into()};
   let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:f.route.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Coordinator,logical_id:identity.coordinator_id.clone(),process_incarnation:identity.incarnation.clone(),worker_admission_domain_id:None,root_authority_epoch:f.root.route.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:allowed.clone()};
@@ -181,10 +183,58 @@ fn terminal_and_revoked<'a,'b:'a>(db:&'a GroupDb,sm:&'a StateMachine,copies:&'a 
   }else{
    let intent=RootActorIntent{operation_id:b"revoke-coordinator".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline,change:RootActorChange::Revoke{certificate:cert,expected_revision:enroll.applied_revision}};
    let cmd=RootActorCommand{route:f.root.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:observed,activation_version:1,archive_evidence:Some(f.root.evidence.clone())};
-   assert!(matches!(apply_fixture(sm,copies,entries,f,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));
+   let TypedResponse::RootActor(receipt)=apply_fixture(sm,copies,entries,f,TypedCommand::RootActor(cmd)).await else {
+    panic!("original coordinator revocation did not commit")
+   };
+   revocation=Some((enroll.applied_revision,receipt));
   }
  }
+ revocation.unwrap()
 })}
+
+async fn verify_root_status(
+    group: Arc<crate::node::RunningGroup>,
+    route: meta_protocol::command_model::MetaScopeRoute,
+    (expected_revision, receipt): (u64, RootActorReceipt),
+) {
+    use super::RootControlOperationStatus::{KnownMissing, Receipt};
+    use crate::node::{OriginalRootAdministrator, RootRecoveryControlAction, RootRecoveryControlRequest};
+    use meta_protocol::state_model::OperationReceipt;
+
+    let admin = [7; 32];
+    let original = RootRecoveryControlRequest {
+        route,
+        original_admin: Some(OriginalRootAdministrator { certificate_sha256: admin, enrollment_revision: 1 }),
+        operation_id: Some(receipt.operation_id.clone()),
+        absolute_deadline: receipt.absolute_deadline,
+        action: RootRecoveryControlAction::Revoke { certificate: [12; 32], expected_revision },
+    };
+    let resolve = |request, presented| {
+        let at = now().unwrap();
+        let deadline = ReadDeadline::start(at, shift(at, 5)).unwrap();
+        group.resolve_root_recovery_operation(request, presented, deadline, Arc::new(FixtureClock))
+    };
+    assert_eq!(
+        resolve(original.clone(), admin).await.unwrap(),
+        (Receipt(OperationReceipt::RootActor(receipt.clone())), receipt.operation_id.clone(), receipt.intent_sha256),
+    );
+    let mut wrong_admin = original.clone();
+    wrong_admin.original_admin.as_mut().unwrap().enrollment_revision += 1;
+    let mut changed = original.clone();
+    changed.absolute_deadline = shift(changed.absolute_deadline, 1);
+    for denied in [wrong_admin, changed] {
+        assert_eq!(resolve(denied, admin).await, Err(ReadFailure::PermissionDenied));
+    }
+    let mut stale = original.clone();
+    stale.route.owner_epoch += 1;
+    assert_eq!(resolve(stale, admin).await, Err(ReadFailure::StaleRoute));
+    let mut missing = original;
+    missing.operation_id = Some(b"unsubmitted-revocation".to_vec());
+    assert_eq!(resolve(missing.clone(), [12; 32]).await, Err(ReadFailure::PermissionDenied));
+    let (status, operation, _) = resolve(missing, admin).await.unwrap();
+    assert_eq!(operation, b"unsubmitted-revocation");
+    assert!(matches!(status, KnownMissing { applied } if applied.index >= receipt.applied_revision));
+}
 fn concrete_future_bytes<F:Future>(_:fn()->F)->usize{std::mem::size_of::<F>()}
 #[inline(never)]
 fn boxed_readindex_case()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(readindex_case())}
@@ -206,7 +256,7 @@ async fn readindex_case(){
  eprintln!("actual ReadIndex physical root qualified");
  let mut f=domain::qualify_execution_domain_replicated(&db1,&mut sm1,&places[0],&mut replicas,&mut entries,initial,entry.membership,snapshot,apply,&provider).await;
  eprintln!("actual ReadIndex execution domain qualified");
- terminal_and_revoked(&db1,&sm1,&replicas,&mut entries,&mut f).await;
+ let revocation=terminal_and_revoked(&db1,&sm1,&replicas,&mut entries,&mut f).await;
  let live=match f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-live","live",ExecutionAction::AcquireFresh{lease_millis:60_000},4,200).await{TypedResponse::ExecutionOwner(r)=>match r.outcome{ExecutionOwnerOutcome::Anchor{anchor,..}=>anchor,v=>panic!("live anchor: {v:?}")},v=>panic!("actual acquire live: {v:?}")};
  assert!(matches!(f.operation_replicated(&db1,&sm1,&replicas,&mut entries,b"acquire-expired","expired",ExecutionAction::AcquireFresh{lease_millis:1000},4,200).await,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
  let live_token=live.fencing_token;assert!(live_token>0);
@@ -232,20 +282,21 @@ async fn readindex_case(){
  assert!(running[1].vote(authority.voters.get(&1).unwrap(),extreme).await.unwrap_err().to_string().contains("horizon exhausted"));
  let forged=VoteRequest::new(openraft::impls::Vote::new(2,2),None);
  assert!(running[1].vote(authority.voters.get(&1).unwrap(),forged).await.is_err());
- let leader=tokio::time::timeout(Duration::from_secs(15),async{loop{for node in &copies{if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),node.ensure_linearizable(ReadPolicy::ReadIndex)).await{return node.clone()}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.expect("actual elected leader and fresh quorum");
+ let (leader_index,leader)=tokio::time::timeout(Duration::from_secs(15),async{loop{for (index,node) in copies.iter().enumerate(){if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),node.ensure_linearizable(ReadPolicy::ReadIndex)).await{return (index,node.clone())}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.expect("actual elected leader and fresh quorum");
+ Box::pin(verify_root_status(running[leader_index].qualification_group(),f.root.route.clone(),revocation)).await;
  let grant=FixtureGrant{scope_id:route.scope_id.clone()};let calls=AtomicUsize::new(0);
- let req=|id:&str|ReadRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
+ let req=|id:&str|AnchorRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
  // Actual same-co-located root, registry and target apply state. The same
  // read path performs each fresh quorum barrier, not the test-only grant.
  let auth=|id:&str,cert:[u8;32]|{let request=req(id);let deadline=super::read_deadline::ReadDeadline::start(now().unwrap(),request.absolute_deadline).unwrap();super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,request,cert,deadline,Arc::new(FixtureClock))};
- assert!(matches!(auth("live",current_cert).await,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token));
- assert!(matches!(auth("absent",current_cert).await,ReadOutcome::Observation{live:None,..}));
- for cert in [[11;32],[12;32],[14;32]]{assert_eq!(auth("live",cert).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));}
+ assert!(matches!(auth("live",current_cert).await,AnchorOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token));
+ assert!(matches!(auth("absent",current_cert).await,AnchorOutcome::Observation{live:None,..}));
+ for cert in [[11;32],[12;32],[14;32]]{assert_eq!(auth("live",cert).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));}
 
- assert_eq!(read_current(&leader,req("live"),None,&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));
- let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
- let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token&&a.execution_id=="live"));
- for id in ["expired","absent"]{let result=read_current(&leader,req(id),Some(&grant),&calls).await;assert!(matches!(result,ReadOutcome::Observation{live:None,ref execution_id,..} if execution_id==id));}
+ assert_eq!(read_current(&leader,req("live"),None,&calls).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));
+ let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,AnchorOutcome::Unavailable(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
+ let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,AnchorOutcome::Observation{live:Some(ref a),..} if a.fencing_token==live_token&&a.execution_id=="live"));
+ for id in ["expired","absent"]{let result=read_current(&leader,req(id),Some(&grant),&calls).await;assert!(matches!(result,AnchorOutcome::Observation{live:None,ref execution_id,..} if execution_id==id));}
  // Actual consensus client_write changes the same original live anchor;
  // subsequent fresh ReadIndex must observe the exact durable receipt.
  let accepted=now().unwrap();let intent=ExecutionOwnerIntent{operation_id:b"actual-readindex-renew".to_vec(),execution_id:String::new(),owner,action:ExecutionAction::RenewOwned{lease_millis:60_000},absolute_deadline:shift(accepted,5)};
@@ -282,12 +333,12 @@ async fn readindex_case(){
   assert!(accepted.try_next().await.unwrap().is_none());
  }
  let mut after=req("live");after.minimum_applied_revision=Some(written.log_id().index);
- assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,ReadOutcome::Observation{live:Some(ref a),applied_revision,..} if a==&renewed&&applied_revision>=written.log_id().index));
- let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::StaleRoute));
- let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::Unavailable));
- let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded));
- blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
- assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
+ assert!(matches!(read_current(&leader,after,Some(&grant),&calls).await,AnchorOutcome::Observation{live:Some(ref a),applied_revision,..} if a==&renewed&&applied_revision>=written.log_id().index));
+ let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::StaleRoute));
+ let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::Unavailable));
+ let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::DeadlineExceeded));
+ blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",current_cert).await,AnchorOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
+ assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,AnchorOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
  for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
 }
 

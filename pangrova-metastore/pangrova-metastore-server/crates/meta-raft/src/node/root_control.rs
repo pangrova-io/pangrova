@@ -39,7 +39,7 @@ let op=||request.operation_id.clone().ok_or(ReadFailure::PermissionDenied);
   }))
  }
  fn digest(&self)->Result<[u8;32],ReadFailure>{match self{Self::Actor(i)=>i.digest(),Self::Anchor(i)=>i.digest(),Self::Scope(i)=>i.digest()}.map_err(|_|ReadFailure::PermissionDenied)}
- fn operation_id(&self)->Vec<u8>{match self{Self::Actor(i)=>i.operation_id.clone(),Self::Anchor(i)=>i.operation_id.clone(),Self::Scope(i)=>i.operation_id.clone()}}
+ fn into_operation_id(self)->Vec<u8>{match self{Self::Actor(i)=>i.operation_id,Self::Anchor(i)=>i.operation_id,Self::Scope(i)=>i.operation_id}}
 }
 impl RunningGroup{
  pub async fn read_root_snapshot_slot(&self,root_route:MetaScopeRoute,target:MetaScopeRoute,slot:crate::state_machine::RootSnapshotSlot,attempt:Option<crate::state_machine::RootSnapshotPendingAttempt>,presented_leaf:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<crate::state_machine::RootSnapshotSlotObservation,ReadFailure>{crate::state_machine::root_snapshot_slot_read::read_slot(&self.raft,root_route,target,slot,attempt,presented_leaf,deadline,clock).await}
@@ -66,11 +66,16 @@ impl RunningGroup{
  }
  pub async fn resolve_root_recovery_operation(&self,original:RootRecoveryControlRequest,presented_leaf:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(RootControlOperationStatus,Vec<u8>,[u8;32]),ReadFailure>{
   if original.route.scope_id!=ROOT_DIRECTORY_SCOPE||original.route.group_id!=self.placement().group_id||original.route.cluster_incarnation!=self.placement().cluster_incarnation{return Err(ReadFailure::StaleRoute)}
-  let actor=crate::state_machine::root_control_read::read_current_root_actor(&self.raft,original.route.clone(),presented_leaf,RootActorRole::Administrator,deadline,clock.clone()).await?;
-  let original_intent=OriginalRootOperation::from_request(&original,&actor)?.ok_or(ReadFailure::PermissionDenied)?;let digest=original_intent.digest()?;let op=original_intent.operation_id();
-  // No mutation deadline or command observed sample is reconstructed into a
-  // proposal. Only the stable original bytes are hashed; current root actor
-  // authorization is read again under this one current status deadline.
-  let status=resolve_root_operation(&self.raft,original.route,presented_leaf,op.clone(),digest,deadline,clock).await?;Ok((status,op,digest))
+  // Bind the original intent to the administrator selected by the same
+  // ReadIndex as the receipt. Only the status deadline governs this read.
+  resolve_root_operation(
+   &self.raft, original.route.clone(), presented_leaf, deadline, clock,
+   move |actor| {
+    let intent = OriginalRootOperation::from_request(&original, actor)?
+     .ok_or(ReadFailure::PermissionDenied)?;
+    let digest = intent.digest()?;
+    Ok((intent.into_operation_id(), digest))
+   },
+  ).await
  }
 }

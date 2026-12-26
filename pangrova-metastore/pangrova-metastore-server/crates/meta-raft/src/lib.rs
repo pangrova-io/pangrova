@@ -7,3 +7,5 @@ pub mod node;
 pub mod peer;
 
 mod recovery_floor_guard;
+
+type ActualRaft = openraft::Raft<codec::MetaConfig, state_machine::StateMachine>;

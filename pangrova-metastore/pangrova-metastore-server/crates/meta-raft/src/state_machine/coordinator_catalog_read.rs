@@ -1,11 +1,11 @@
 //! Actual original Coordinator fixed catalog roster and contiguous watch
 //! qualification. One selected root/registry/catalog group and exact enrolled
 //! mTLS process; Registered may only read this bounded cache baseline.
+use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},coordinator_model::{CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,CoordinatorLifecycle,COORDINATOR_REGISTRY_SCOPE},coordinator_cache_baseline::{CoordinatorCacheBaseline,CoordinatorInvalidationProgress},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,source_domain_budget::{self,SourceDomainBudget},state_model,storage_model::PersistedLogId,watch_model::{self,WatchEvent,WatchWatermark}};
 use meta_storage::{Family,ReadView};
-use super::{StateMachine,apply_core::{Inner,Selected},authority_read::decode_scope,current_anchor_read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::{ReadDeadline,DeadlineFailure},coordinator_membership_read::selected_coordinator};
-use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+use super::{apply_core::{Inner,Selected},authority_read::decode_scope,read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::{ReadDeadline,DeadlineFailure},coordinator_membership_read::selected_coordinator};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct CatalogCacheActor{certificate:[u8;32],enrollment_revision:u64,registry:MetaScopeRoute,fence:CoordinatorFence,static_revision:u64,static_sha256:[u8;32],config_policy_sha256:[u8;32],config_qualification_sha256:[u8;32]}
@@ -57,7 +57,7 @@ pub(crate) async fn recheck_baseline(root:&ActualRaft,registry:MetaScopeRoute,ex
   Ok(Ok(Some((current.actor,current.cell.member.expires_at))))
  }).await?;
  let Some((actor,expiry))=cut.value else{return Ok(None)};
- super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
+ super::read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
  Ok(Some(actor))
 }
 #[derive(Debug)]pub struct CatalogInvalidationCapture{pub actor:CatalogCacheActor,pub progress:CoordinatorInvalidationProgress,pub observed:InstantValue,pub deadline:ReadDeadline,pub events:Vec<(WatchEvent,Vec<u8>)>,pub affected_catalogs:Vec<CatalogBaselineRecord>}
@@ -94,7 +94,7 @@ pub(crate) async fn recheck_invalidation(root:&ActualRaft,registry:MetaScopeRout
  let slice=read_slice(deadline,clock.as_ref())?;let cut=with_verified_view(root,slice,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if applied.term!=progress.applied.term||applied.node_id!=progress.applied.node_id||progress.require_current(&current.cell.member,&expected,&registry,&current.catalog_route,selected.generation,current.activation,applied,&current.watermark).is_err(){return Ok(Ok(None))}Ok(Ok(Some((current.actor,current.cell.member.expires_at))))}).await?;
  let Some((actor,expiry))=cut.value else{return Ok(None)};
- super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
+ super::read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
  Ok(Some(actor))
 }
 
@@ -103,7 +103,7 @@ pub(crate) async fn read_config_policy(root:&ActualRaft,registry:MetaScopeRoute,
   let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   Ok(Ok(current.config))
  }).await?;
- super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,cut.value.expires)?;
+ super::read::check_publication(deadline,clock.as_ref(),cut.observed,cut.value.expires)?;
  // The caller may already be bound by an earlier baseline cut. A policy
  // read must never extend that workflow, even after a Coordinator renewal.
  let mut config=cut.value;

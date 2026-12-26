@@ -5,6 +5,7 @@
 use crate::command_model::{InstantValue,MetaScopeRoute,opaque,text,framed,read_frame,read_text};
 use crate::storage_model::{CodecError,PersistedLogId,Cursor,Kind,encode,decode};
 use crate::state_model::GroupPlacementIdentity;
+use crate::worker_model::{canonical_uuid, WorkerIdentity};
 use serde::{Serialize,Deserialize};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
@@ -330,6 +331,14 @@ pub struct DirectoryBudget{
  pub groups:u64,pub scopes:u64,pub transfers:u64,pub actors:u64,pub bytes:u64,pub reserved_group_bytes:u64,
 }
 impl DirectoryBudget{
+ /// Every group has a descriptor. Every nonroot group also needs a
+ /// provisioning witness. Each actor has enrollment and process rows.
+ pub fn max_directory_records(&self) -> Option<u64> {
+     self.max_groups.checked_mul(2)?.checked_sub(1)?
+         .checked_add(self.max_scopes)?
+         .checked_add(self.max_transfers)?
+         .checked_add(self.max_actors.checked_mul(2)?)
+ }
  pub fn validate(&self)->Result<(),CodecError>{if [self.max_groups,self.max_scopes,self.max_transfers,self.max_actors,self.max_bytes].contains(&0)||self.groups>self.max_groups||self.scopes>self.max_scopes||self.transfers>self.max_transfers||self.actors>self.max_actors||self.bytes.checked_add(self.reserved_group_bytes).is_none_or(|n|n>self.max_bytes)||self.groups==0&&self.reserved_group_bytes!=0||((self.groups==0&&self.scopes==0&&self.transfers==0&&self.actors==0)!=(self.bytes==0)){return Err(CodecError::Inconsistent)}Ok(())}
  pub fn encode(&self,rev:u64)->Result<Vec<u8>,CodecError>{self.validate()?;if rev==0&&self.bytes!=0{return Err(CodecError::Inconsistent)}let mut p=Vec::with_capacity(88);for v in [self.max_groups,self.max_scopes,self.max_transfers,self.max_actors,self.max_bytes,self.groups,self.scopes,self.transfers,self.actors,self.bytes,self.reserved_group_bytes]{put_u64(&mut p,v)}encode(Kind::DirectoryBudget,rev,FEATURE_ROOT_DIRECTORY,&p,88)}
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::DirectoryBudget,bytes,FEATURE_ROOT_DIRECTORY,88)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{max_groups:c.u64()?,max_scopes:c.u64()?,max_transfers:c.u64()?,max_actors:c.u64()?,max_bytes:c.u64()?,groups:c.u64()?,scopes:c.u64()?,transfers:c.u64()?,actors:c.u64()?,bytes:c.u64()?,reserved_group_bytes:c.u64()?};c.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,v))}
@@ -345,8 +354,21 @@ pub struct RootActorEnrollment{
  pub logical_id:String,pub process_incarnation:String,pub worker_admission_domain_id:Option<String>,pub root_authority_epoch:u64,pub registry_authority_epoch:u64,
  pub active:bool,pub allowed_scopes:Vec<Vec<u8>>,pub qualified_worker_pool_id:Option<String>,
 }
-fn canonical_uuid(s:&str)->bool{s.len()==36&&s.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_digit()||(b'a'..=b'f').contains(&b)})}
 impl RootActorEnrollment{
+ /// Permanent process identity, retained after revocation for transport fencing.
+ /// Callers must separately authorize the selected enrollment and its epochs.
+ pub fn worker_identity(&self) -> Result<WorkerIdentity, CodecError> {
+     if self.role != RootActorRole::Worker {
+         return Err(CodecError::Inconsistent);
+     }
+     let identity = WorkerIdentity {
+         worker_id: self.logical_id.clone(),
+         admission_domain_id: self.worker_admission_domain_id.clone().ok_or(CodecError::Inconsistent)?,
+         incarnation_id: self.process_incarnation.clone(),
+     };
+     identity.validate()?;
+     Ok(identity)
+ }
  pub fn encode(&self,rev:u64)->Result<Vec<u8>,CodecError>{
   exact_id(&self.cluster_incarnation)?;nonzero(&self.certificate_sha256)?;text(&self.logical_id)?;text(&self.process_incarnation)?;if self.logical_id.chars().count()>128||self.process_incarnation.chars().count()>64||self.logical_id.contains('\0')||self.process_incarnation.contains('\0'){return Err(CodecError::Bounds)}
   if match (&self.role,&self.worker_admission_domain_id){(RootActorRole::Worker,Some(id))=>!canonical_uuid(id)||!canonical_uuid(&self.process_incarnation),(RootActorRole::Worker,None)|(_,Some(_))=>true,_=>false}{return Err(CodecError::Inconsistent)}
@@ -393,7 +415,7 @@ impl RootActorEnrollment{
  }
 }
 pub fn actor_enrollment_key(generation:u64,certificate:[u8;32])->Result<Vec<u8>,CodecError>{nonzero(&certificate)?;directory_key(generation,28,&certificate)}
-pub fn actor_enrollment_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let start=actor_enrollment_prefix(generation)?;let mut end=start.clone();let i=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;end[i]=end[i].checked_add(1).ok_or(CodecError::Bounds)?;end.truncate(i+1);Ok((start,end))}
+pub fn actor_enrollment_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let start=actor_enrollment_prefix(generation)?;let end=crate::state_model::prefix_upper_bound(&start)?;Ok((start,end))}
 fn actor_enrollment_prefix(generation:u64)->Result<Vec<u8>,CodecError>{let mut k=crate::state_model::generation_prefix(generation)?;k.extend([28,1]);let len=u16::try_from(ROOT_DIRECTORY_SCOPE.len()).map_err(|_|CodecError::Bounds)?;k.extend(len.to_be_bytes());k.extend(ROOT_DIRECTORY_SCOPE);Ok(k)}
 
 /// Permanent root process index. A process cannot enroll a second leaf, even
@@ -403,7 +425,7 @@ pub struct RootActorProcess{pub certificate_sha256:[u8;32],pub identity:Vec<u8>}
 impl RootActorEnrollment{
  pub fn process_identity(&self)->Result<Vec<u8>,CodecError>{
   self.encode(1)?;
-  if self.role==RootActorRole::Worker{return RootActorProcess::worker_identity(&crate::worker_model::WorkerIdentity{worker_id:self.logical_id.clone(),incarnation_id:self.process_incarnation.clone(),admission_domain_id:self.worker_admission_domain_id.clone().ok_or(CodecError::Inconsistent)?})}
+  if self.role==RootActorRole::Worker{return RootActorProcess::worker_identity(&self.worker_identity()?)}
   let mut p=Vec::new();
   p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7,RootActorRole::QueryJournalProvider=>8});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;
@@ -412,9 +434,8 @@ impl RootActorEnrollment{
  }
 }
 impl RootActorProcess{
- fn worker_identity(worker:&crate::worker_model::WorkerIdentity)->Result<Vec<u8>,CodecError>{
-  text(&worker.worker_id)?;
-  if worker.worker_id.chars().count()>128||worker.worker_id.contains('\0')||!canonical_uuid(&worker.incarnation_id)||!canonical_uuid(&worker.admission_domain_id){return Err(CodecError::Bounds)}
+ fn worker_identity(worker:&WorkerIdentity)->Result<Vec<u8>,CodecError>{
+  worker.validate()?;
   let mut identity=vec![2];framed(&mut identity,worker.worker_id.as_bytes())?;framed(&mut identity,worker.incarnation_id.as_bytes())?;identity.push(1);framed(&mut identity,worker.admission_domain_id.as_bytes())?;Ok(identity)
  }
  fn identity_key(generation:u64,identity:&[u8])->Result<Vec<u8>,CodecError>{let mut key=crate::state_model::generation_prefix(generation)?;key.extend([34,1]);framed(&mut key,ROOT_DIRECTORY_SCOPE)?;framed(&mut key,identity)?;Ok(key)}
@@ -471,7 +492,20 @@ mod tests{
   let worker=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:root.cluster_incarnation.clone(),certificate_sha256:cert,role:RootActorRole::Worker,logical_id:worker_id.into(),process_incarnation:"01234567-89ab-cdef-0123-456789abcdef".into(),worker_admission_domain_id:Some("abcdef01-2345-6789-abcd-ef0123456789".into()),root_authority_epoch:root.authority_epoch,registry_authority_epoch:target.authority_epoch,active:true,allowed_scopes:vec![target.scope_id.clone()]};
   assert!(worker.encode(3).is_ok());
   assert!(worker.permits_worker_self_read(&root,&target,cert,worker_id));
+  let identity = worker.worker_identity().unwrap();
+  assert_eq!(identity.worker_id, worker_id);
+  assert_eq!(identity.incarnation_id, worker.process_incarnation);
+  assert_eq!(Some(&identity.admission_domain_id), worker.worker_admission_domain_id.as_ref());
+  assert_eq!(RootActorProcess::worker_identity_key(7, &identity).unwrap(),
+             RootActorProcess::for_actor(&worker).unwrap().key(7).unwrap());
+  let mut wrong_role = worker.clone();
+  wrong_role.role = RootActorRole::Coordinator;
+  assert!(wrong_role.worker_identity().is_err());
+  let mut wrong_process = worker.clone();
+  wrong_process.process_incarnation.make_ascii_uppercase();
+  assert!(wrong_process.worker_identity().is_err());
   let mut inactive=worker.clone();inactive.active=false;assert!(!inactive.permits_worker_self_read(&root,&target,cert,worker_id));
+  assert_eq!(inactive.worker_identity().unwrap(), identity);
   let mut coordinator=worker.clone();coordinator.role=RootActorRole::Coordinator;coordinator.worker_admission_domain_id=None;assert!(!coordinator.permits_worker_self_read(&root,&target,cert,worker_id));
   assert!(!worker.permits_worker_self_read(&root,&target,[9;32],worker_id));
   assert!(!worker.permits_worker_self_read(&root,&target,[0;32],worker_id));
@@ -484,6 +518,7 @@ mod tests{
   let mut wrong_root_scope=root.clone();wrong_root_scope.scope_id=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec();assert!(!worker.permits_worker_self_read(&wrong_root_scope,&target,cert,worker_id));
   let mut widened=worker.clone();widened.allowed_scopes.push(ROOT_DIRECTORY_SCOPE.to_vec());widened.allowed_scopes.sort();assert!(!widened.permits_worker_self_read(&root,&target,cert,worker_id));
   let mut missing_domain=worker.clone();missing_domain.worker_admission_domain_id=None;assert!(!missing_domain.permits_worker_self_read(&root,&target,cert,worker_id));
+  assert!(missing_domain.worker_identity().is_err());
  }
  fn g(id:u8)->GroupDescriptor{let cluster=b"cluster".to_vec();let group=vec![id];GroupDescriptor{cluster_incarnation:cluster.clone(),group_id:group.clone(),replica_nodes:(0..3).map(|node|ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:group.clone(),node_id:node,storage_generation:1},voter:true,failure_domain:format!("zone-{node}"),peer_endpoint:format!("node-{node}:7443"),peer_certificate_sha256:[(node+1) as u8;32],process_incarnation:format!("inc-{node}").into_bytes()}).collect(),voter_configs:vec![vec![0,1,2]],membership_log_id:PersistedLogId{term:0,node_id:0,index:0},minimum_distinct_voter_domains:3,capability_set:7}}
  fn route()->ScopeRoute{ScopeRoute{cluster_incarnation:b"cluster".to_vec(),stable_scope_id:b"tenant-scope".to_vec(),parent_id:None,coverage:CoverageRange::Bounded{lower:b"a".to_vec(),upper:b"z".to_vec()},home_group_id:vec![1],owner_epoch:1,directory_revision:1,authority_epoch:1,state:RouteState::Active,transfer_id:None}}
@@ -547,6 +582,12 @@ mod tests{
 
  #[test]fn deterministic_directory_budget_explicit_empty_and_bounded(){
   let budget=DirectoryBudget{max_groups:32,max_scopes:1024,max_transfers:1024,max_actors:1024,max_bytes:1_000_000,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0};
+  assert_eq!(budget.max_directory_records(),Some(63+1024+1024+2048));
+  assert_eq!(DirectoryBudget{max_groups:1,..budget.clone()}.max_directory_records(),Some(1+1024+1024+2048));
+  assert_eq!(DirectoryBudget{max_groups:0,..budget.clone()}.max_directory_records(),None);
+  assert_eq!(DirectoryBudget{max_groups:u64::MAX,..budget.clone()}.max_directory_records(),None);
+  assert_eq!(DirectoryBudget{max_transfers:u64::MAX,..budget.clone()}.max_directory_records(),None);
+  assert_eq!(DirectoryBudget{max_actors:u64::MAX,..budget.clone()}.max_directory_records(),None);
   let k=directory_budget_key(1).unwrap();let bytes=budget.encode(0).unwrap();
   assert!(matches!(validate_directory_relative_record(false,&k[9..],&bytes).unwrap().value,DirectoryRelativeValue::Budget(v) if v==budget));
   let full=DirectoryBudget{groups:1,scopes:2,bytes:512,..budget.clone()};assert!(full.encode(0).is_err());assert_eq!(DirectoryBudget::decode(&full.encode(1).unwrap()).unwrap().1,full);
@@ -570,7 +611,7 @@ pub fn scope_descriptor_max_encoded_bytes()->Result<usize,CodecError>{crate::sto
 pub fn max_encoded_actor_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(16384)}
 pub fn max_encoded_actor_process_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(1024)}
 
-pub fn scope_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let mut lo=crate::state_model::generation_prefix(generation)?;lo.extend([24,1]);framed(&mut lo,ROOT_DIRECTORY_SCOPE)?;let mut hi=lo.clone();let i=hi.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;hi[i]+=1;hi.truncate(i+1);Ok((lo,hi))}
+pub fn scope_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{let mut lo=crate::state_model::generation_prefix(generation)?;lo.extend([24,1]);framed(&mut lo,ROOT_DIRECTORY_SCOPE)?;let hi=crate::state_model::prefix_upper_bound(&lo)?;Ok((lo,hi))}
 
 
 #[cfg(test)]

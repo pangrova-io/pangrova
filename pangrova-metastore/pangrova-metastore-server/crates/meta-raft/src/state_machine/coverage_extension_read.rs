@@ -1,5 +1,6 @@
 //! Current original scoped retention-extension selection. Distinct write
 //! preview and read-only reconciliation; no broad provider authority.
+use crate::ActualRaft;
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},immutable_root_ref::ImmutableObjectRef,storage_model::{CodecError,PersistedLogId},
  receipt_archive_model::{transfer::ProviderIdentity,safety::FixedRetentionEvidence,transfer::ArchiveAuthority,index_pages::coverage::extension::{CoverageExtensionKind,ExtensionAdmission}}};
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct CoverageExtensionStartClaim{
@@ -38,8 +39,7 @@ impl CoverageExtensionAuthorityClaim{
  pub admission:ExtensionAdmission,pub admitted_progress:[u8;32],pub expires_at:InstantValue,pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
 
-use super::{StateMachine,ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},current_anchor_read::with_verified_view,root_control_read::load_root_actor};
-use crate::codec::MetaConfig;
+use super::{ReadFailure,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow},read::with_verified_view,root_control_read::load_root_actor};
 use meta_protocol::{root_directory_model::{self,ScopeRoute,RootActorRole,ROOT_DIRECTORY_SCOPE},state_model,snapshot_model::SnapshotLimits,
  receipt_archive_model::control::{ArchiveControlCommand,ArchiveAction}};
 use meta_state_machine::{CoverageExtensionPurpose,SelectedCoverageExtension};
@@ -65,7 +65,7 @@ fn matches_original_admission(s:&ExtensionAdmission,v:&SelectedCoverageExtension
  s.started==v.start&&Some(s.admitted)==v.admitted&&s.deadline==v.original_deadline&&s.provider==v.original_provider&&Some(s.prior_progress_sha256)==v.admitted_preimage_sha256&&s.claim==v.claim
 }
 #[allow(clippy::too_many_arguments)]
-async fn read(raft:&openraft::Raft<MetaConfig,StateMachine>,selection:CoverageSelection,provider_certificate:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
+async fn read(raft:&ActualRaft,selection:CoverageSelection,provider_certificate:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
  let start=selection.start();start.validate().map_err(|_|ReadFailure::PermissionDenied)?;
  if original_peer!=selection.owner().credential_sha256||provider_certificate==[0;32]||deadline.absolute_deadline()!=selection.absolute(){return Err(ReadFailure::PermissionDenied)}
  if let CoverageSelection::Current(v)=&selection{v.validate().map_err(|_|ReadFailure::PermissionDenied)?;}
@@ -111,11 +111,11 @@ async fn read(raft:&openraft::Raft<MetaConfig,StateMachine>,selection:CoverageSe
    selected:picked,admission}))
  }).await?;Ok(cut.value)
 }
-pub(crate) async fn read_current_coverage_extension(raft:&openraft::Raft<MetaConfig,StateMachine>,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
+pub(crate) async fn read_current_coverage_extension(raft:&ActualRaft,claim:CoverageExtensionAuthorityClaim,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
  read(raft,CoverageSelection::Current(claim),provider,original_peer,snapshot,deadline,clock).await
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_after_known_coverage_admit(raft:&openraft::Raft<MetaConfig,StateMachine>,original:CoverageExtensionStartClaim,admitted:PersistedLogId,expected_safety:[u8;32],claim:[u8;32],provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
+pub(crate) async fn read_after_known_coverage_admit(raft:&ActualRaft,original:CoverageExtensionStartClaim,admitted:PersistedLogId,expected_safety:[u8;32],claim:[u8;32],provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedCoverageExtension,ReadFailure>{
  read(raft,CoverageSelection::AfterAdmission{original,admitted,expected_safety,claim},provider,original_peer,snapshot,deadline,clock).await
 }
 
@@ -146,7 +146,7 @@ struct CoverageWitnessCut{
  selected:SelectedCoverageRead,budget:PathReadLimits,observation:BackupAuthorityObservation,
 }
 #[allow(clippy::too_many_arguments)]
-async fn witness_cut(raft:&openraft::Raft<MetaConfig,StateMachine>,claim:CoverageWitnessClaim,provider_certificate:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CoverageWitnessCut,ReadFailure>{
+async fn witness_cut(raft:&ActualRaft,claim:CoverageWitnessClaim,provider_certificate:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CoverageWitnessCut,ReadFailure>{
  claim.validate().map_err(|_|ReadFailure::PermissionDenied)?;
  if original_peer!=claim.owner.credential_sha256||provider_certificate==[0;32]||deadline.absolute_deadline()>claim.absolute_deadline{return Err(ReadFailure::PermissionDenied)}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
@@ -171,12 +171,12 @@ fn same_witness_cut(a:&CoverageWitnessCut,b:&CoverageWitnessCut)->bool{
  let(x,y)=(&a.selected,&b.selected);
  x.route==y.route&&x.activation_version==y.activation_version&&x.root_commitment==y.root_commitment&&x.policy_sha256==y.policy_sha256&&x.archive_limits==y.archive_limits&&x.root==y.root&&x.transfer==y.transfer&&x.progress_sha256==y.progress_sha256&&x.current_provider==y.current_provider&&x.current_actor==y.current_actor&&x.selected_applied.at_or_before(y.selected_applied)&&a.observation.provider_logical_id==b.observation.provider_logical_id&&a.observation.provider_process_incarnation==b.observation.provider_process_incarnation
 }
-pub(crate) async fn current_coverage_witness_preflight(raft:&openraft::Raft<MetaConfig,StateMachine>,claim:CoverageWitnessClaim,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CapturedWitnessPreflight,ReadFailure>{
+pub(crate) async fn current_coverage_witness_preflight(raft:&ActualRaft,claim:CoverageWitnessClaim,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CapturedWitnessPreflight,ReadFailure>{
  let cut=witness_cut(raft,claim,provider,original_peer,snapshot,deadline,clock).await?;
  Ok(CapturedWitnessPreflight{maximum_bytes:OriginalReadWitness::maximum_stream_bytes(cut.budget).map_err(|_|ReadFailure::Unavailable)?,expires_at:cut.observation.expires_at,selected_provider:cut.observation.provider})
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn current_coverage_witness(raft:&openraft::Raft<MetaConfig,StateMachine>,claim:CoverageWitnessClaim,source:Arc<dyn WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
+pub(crate) async fn current_coverage_witness(raft:&ActualRaft,claim:CoverageWitnessClaim,source:Arc<dyn WitnessProofSource>,provider:[u8;32],original_peer:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
  if source.len()!=claim.witness_length||source.sha256()!=claim.witness_sha256{return Err(ReadFailure::PermissionDenied)}
  let before=witness_cut(raft,claim.clone(),provider,original_peer,snapshot,deadline,clock.clone()).await?;
  let selected=before.selected.clone();let budget=before.budget;let target=claim.original.clone();let usage=claim.usage;
@@ -204,7 +204,7 @@ impl CoverageMaintenanceWork{
   ArchiveControlCommand::new(self.route.clone(),self.activation,observed,self.root_sha256,self.policy_sha256,&self.owner,&action,self.limits)
  }
 }
-pub(crate) async fn read_coverage_maintenance_work(raft:&openraft::Raft<MetaConfig,StateMachine>,credential:[u8;32],provider_certificate:[u8;32],snapshot:SnapshotLimits,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
+pub(crate) async fn read_coverage_maintenance_work(raft:&ActualRaft,credential:[u8;32],provider_certificate:[u8;32],snapshot:SnapshotLimits,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CoverageMaintenanceWork>,ReadFailure>{
  use meta_protocol::{scope_recovery_slots::{RecoveryRoleSlots,RecoveryVersionUse},snapshot_admin_role,root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key}};
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let g=selected.generation;
