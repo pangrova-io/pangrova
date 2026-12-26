@@ -533,7 +533,22 @@ pub async fn start_pending_target(
         ));
     }
     let tasks = meta_service::task::TaskGroup::new();
-    let client = remote_directory_client(
+    // A verified denial can retire the generation that saw it. Keep the
+    // active-placement poll on its own pooled channel so its expected
+    // permission denials before activation never invalidate an in-flight
+    // pending witness or Raft endpoint resolution on the pending channel.
+    let active_client = remote_directory_client(
+        &remote,
+        &tls,
+        actual_process_incarnation,
+        clock.clone(),
+        provider.clone(),
+        validated.connect,
+        validated.peer_rpc,
+        validated.root_directory_requests,
+        tasks.clone(),
+    )?;
+    let pending_client = remote_directory_client(
         &remote,
         &tls,
         actual_process_incarnation,
@@ -545,19 +560,19 @@ pub async fn start_pending_target(
         tasks.clone(),
     )?;
     let active = Arc::new(RemoteRootAuthority::new(
-        client.clone(),
+        active_client.clone(),
         vec![spec.placement.clone()],
         validated.max_groups,
     )?);
     let pending = Arc::new(RemotePendingRootAuthority::new(
-        client.clone(),
+        pending_client.clone(),
         spec.placement.clone(),
         remote.operator_signer_sha256,
         spec.storage.entry.membership,
         root_created,
         input.manifest_sha256,
     )?);
-    let initial = timeout_at(end, pending.current_pending(client.deadline()?))
+    let initial = timeout_at(end, pending.current_pending(pending_client.deadline()?))
         .await
         .map_err(|_| fail("pending target directory startup deadline"))??;
     let verified = Arc::new(initial.verified);
@@ -673,7 +688,8 @@ pub async fn start_pending_target(
             Arc::new(Semaphore::new(validated.root_directory_requests)),
             bootstrap_authority,
         )?;
-        let service = service.with_target_readiness(client.clone(), running.monitor.remote_ready());
+        let service =
+            service.with_target_readiness(active_client.clone(), running.monitor.remote_ready());
         running
             .start_peer(
                 end,
