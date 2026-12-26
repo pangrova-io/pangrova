@@ -10,6 +10,8 @@ use std::{
     sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Mutex},
 };
 
+mod wal_manifest;
+
 #[derive(Debug)]
 pub enum GroupError {
     Identity(IdentityError),
@@ -17,6 +19,7 @@ pub enum GroupError {
     FormatMismatch,
     ColumnFamilies,
     InvalidCurrent,
+    MissingWal,
     IteratorInvariant,
     Batch(BatchError),
     Poisoned,
@@ -38,6 +41,7 @@ impl fmt::Display for GroupError {
             Self::FormatMismatch => f.write_str("durable group storage format mismatch"),
             Self::ColumnFamilies => f.write_str("unexpected group column-family roster"),
             Self::InvalidCurrent => f.write_str("missing or invalid RocksDB CURRENT"),
+            Self::MissingWal => f.write_str("existing RocksDB group is missing its active WAL"),
             Self::IteratorInvariant => f.write_str("inconsistent native ordered group iterator"),
             Self::Batch(err) => err.fmt(f),
             Self::ReadViewCapacity => f.write_str("group pinned read-view count exhausted"),
@@ -111,6 +115,26 @@ fn synchronous_write_options() -> WriteOptions {
     opts.set_sync(true);
     opts.disable_wal(false);
     opts
+}
+
+/// Every ordinary writable open creates a WAL, even before the first write.
+/// MANIFEST only tracks closed synced WALs. Without any WAL the old SSTs
+/// could still pass identity verification and silently roll back the group.
+fn newest_wal_number(directory: &Path) -> Result<u64, GroupError> {
+    let mut newest = None;
+    for entry in fs::read_dir(directory).map_err(GroupError::DirectoryIo)? {
+        let entry = entry.map_err(GroupError::DirectoryIo)?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".log")) else { continue };
+        let Ok(number) = stem.parse::<u64>() else { continue };
+        // RocksDB LogFileName uses a positive number with at least six digits.
+        if number > 0 && stem == format!("{number:06}")
+            && entry.file_type().map_err(GroupError::DirectoryIo)?.is_file()
+        {
+            newest = newest.max(Some(number));
+        }
+    }
+    newest.ok_or(GroupError::MissingWal)
 }
 
 /// Exact live RocksDB WAL files and their committed byte lengths in this one
@@ -306,6 +330,7 @@ impl GroupDb {
             return Err(GroupError::InvalidCurrent);
         }
         require_roster(directory)?;
+        let manifest = wal_manifest::Manifest::open(directory.path()).map_err(GroupError::DirectoryIo)?;
         // Validate identity through the selected library's read-only open
         // before allowing any writable recovery on a mistakenly selected
         // operator group path. This may require replaying WAL into a private
@@ -315,6 +340,11 @@ impl GroupDb {
                 &options(false), directory.path(), Family::NAMES, false,
             )?;
             verify_identity(&read_only, identity)?;
+        }
+        // Check before writable recovery can create a replacement WAL.
+        let closed = manifest.max_closed_wal(directory.path()).map_err(GroupError::DirectoryIo)?;
+        if newest_wal_number(directory.path())? <= closed {
+            return Err(GroupError::MissingWal);
         }
         // Recheck exact identity after the DB acquires its actual writer lock.
         // The trusted placement root must not be changed concurrently by an
@@ -403,11 +433,8 @@ impl GroupDb {
             }
         }
         self.require_healthy()?;
-        if before_write().is_err(){
-            self.require_healthy()?;
-            return Err(GroupError::CommitAdmissionRejected);
-        }
-        self.require_healthy()?;
+        // Directory enumeration and stat may block on a slow disk. Finish
+        // rollback preparation before sampling the selector/purge deadline.
         let wal_before = match wal_sizes(&self.0.directory.path()) {
             Ok(sizes) => sizes,
             Err(error) => {
@@ -415,7 +442,14 @@ impl GroupDb {
                 return Err(GroupError::DirectoryIo(error));
             }
         };
-        if let Err(err) = self.0.db.write_opt(native, &synchronous_write_options()) {
+        let options = synchronous_write_options();
+        self.require_healthy()?;
+        if before_write().is_err() {
+            self.require_healthy()?;
+            return Err(GroupError::CommitAdmissionRejected);
+        }
+        self.require_healthy()?;
+        if let Err(err) = self.0.db.write_opt(native, &options) {
             if let Err(rollback) = rollback_partial_wal(&self.0.directory.path(), &wal_before) {
                 self.0.failed.store(true, Ordering::Release);
                 return Err(GroupError::IoRollbackFailed { write: err, rollback });
@@ -686,6 +720,100 @@ mod tests {
     }
 
     #[test]
+    fn recovery_requires_a_regular_canonical_wal_even_when_empty() {
+        let root = TestRoot::new("recovery-wal");
+        for name in ["LOG", "0.log", "000000.log", "1.log", "0000001.log", "18446744073709551616.log"] {
+            fs::write(root.0.join(name), b"not a WAL").unwrap();
+        }
+        fs::create_dir(root.0.join("000002.log")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("LOG", root.0.join("000003.log")).unwrap();
+        assert!(matches!(newest_wal_number(&root.0), Err(GroupError::MissingWal)));
+        for (name, number) in [("000001.log", 1), ("1000000.log", 1_000_000)] {
+            let wal = root.0.join(name);
+            fs::write(&wal, b"").unwrap();
+            assert_eq!(newest_wal_number(&root.0).unwrap(), number);
+            fs::remove_file(wal).unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_rollover_preserves_closed_wal_evidence() {
+        let root = TestRoot::new("wal-manifest-rollover");
+        let dir = directory(&root, "group");
+        let owner = identity(b"group");
+        drop(GroupDb::create_new(&dir, &owner, limits()).unwrap());
+        // As in the pinned upstream DBWALTest, force frequent MANIFEST
+        // rollover without transferring a large data set.
+        let mut opts = options(false).get_options_from_string("max_manifest_space_amp_pct=0").unwrap();
+        opts.set_max_manifest_file_size(1);
+        let native = DB::open_cf(&opts, dir.path(), Family::NAMES).unwrap();
+        let db = GroupDb::from_db(native, owner.clone(), dir.clone(), limits());
+        let current = dir.path().join("CURRENT");
+        let initial = fs::read(&current).unwrap();
+        for n in 0..8 {
+            let mut batch = AtomicBatch::new(limits());
+            batch.put(Family::State, b"data", &[n]).unwrap();
+            batch.put(Family::Auxiliary, b"receipt", &[n]).unwrap();
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+            if n != 7 {
+                db.0.db.flush_cf(family(&db.0.db, Family::State).unwrap()).unwrap();
+            }
+        }
+        drop(db);
+        assert_ne!(fs::read(&current).unwrap(), initial);
+        let newest = newest_wal_number(dir.path()).unwrap();
+        let active = dir.path().join(format!("{newest:06}.log"));
+        let held = root.0.join("held-wal");
+        fs::rename(&active, &held).unwrap();
+        assert!(newest_wal_number(dir.path()).unwrap() < newest);
+        assert!(matches!(GroupDb::open_existing(&dir, &owner, limits()), Err(GroupError::MissingWal)));
+        fs::rename(held, active).unwrap();
+        let db = GroupDb::open_existing(&dir, &owner, limits()).unwrap();
+        assert_eq!(db.read(Family::State, b"data").unwrap().unwrap(), [7]);
+        assert_eq!(db.read(Family::Auxiliary, b"receipt").unwrap().unwrap(), [7]);
+    }
+
+    #[test]
+    fn changed_manifest_selection_or_length_invalidates_read_only_check() {
+        let root = TestRoot::new("manifest-selection");
+        let dir = directory(&root, "group");
+        drop(GroupDb::create_new(&dir, &identity(b"group"), limits()).unwrap());
+        let current = dir.path().join("CURRENT");
+        let original = fs::read_to_string(&current).unwrap();
+        let manifest = wal_manifest::Manifest::open(dir.path()).unwrap();
+        fs::write(&current, b"MANIFEST-18446744073709551615\n").unwrap();
+        assert!(manifest.max_closed_wal(dir.path()).is_err());
+
+        fs::write(current, &original).unwrap();
+        let manifest = wal_manifest::Manifest::open(dir.path()).unwrap();
+        let file = dir.path().join(original.trim_end());
+        let length = fs::metadata(&file).unwrap().len();
+        fs::OpenOptions::new().write(true).open(file).unwrap().set_len(length + 1).unwrap();
+        assert!(manifest.max_closed_wal(dir.path()).is_err());
+    }
+
+    #[test]
+    fn damaged_manifest_checksum_fails_before_writable_recovery() {
+        let root = TestRoot::new("manifest-checksum");
+        let dir = directory(&root, "group");
+        let owner = identity(b"group");
+        drop(GroupDb::create_new(&dir, &owner, limits()).unwrap());
+        let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+        let manifest = dir.path().join(current.trim_end());
+        let mut bytes = fs::read(&manifest).unwrap();
+        let before = wal_sizes(dir.path()).unwrap();
+        bytes[0] ^= 0x80;
+        fs::write(&manifest, &bytes).unwrap();
+        let Err(error) = GroupDb::open_existing(&dir, &owner, limits()) else {
+            panic!("accepted a corrupted MANIFEST checksum")
+        };
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        assert_eq!(wal_sizes(dir.path()).unwrap(), before);
+    }
+
+    #[test]
     fn failed_wal_prefix_rollback_restores_only_grown_numeric_wals() {
         use std::io::Write as _;
         let root = TestRoot::new("wal-rollback");
@@ -869,6 +997,43 @@ mod tests {
     }
 
     #[test]
+    fn failed_wal_preparation_precedes_final_admission_and_preserves_committed_prefix() {
+        let root = TestRoot::new("wal-admission-order");
+        let group = directory(&root, "group");
+        let owner = identity(b"group");
+        let mut db = GroupDb::create_new(&group, &owner, limits()).unwrap();
+        let mut initial = AtomicBatch::new(limits());
+        initial.put(Family::HardState, b"selector", b"old").unwrap();
+        initial.put(Family::RaftLog, b"entry", b"committed").unwrap();
+        db.commit(initial).unwrap();
+
+        let select = || {
+            let mut batch = AtomicBatch::new(limits());
+            batch.compare(Family::HardState, b"selector", Some(b"old")).unwrap();
+            batch.put(Family::HardState, b"selector", b"new").unwrap();
+            batch.delete_log_range(b"entry", b"next").unwrap();
+            batch
+        };
+        // Fail only the directory scan without moving RocksDB's open files.
+        Arc::get_mut(&mut db.0).unwrap().directory = directory(&root, "missing");
+        let result = db.commit_checked(select(), || panic!("admitted before WAL preparation"));
+        assert!(matches!(result, Err(GroupError::DirectoryIo(e)) if e.kind() == io::ErrorKind::NotFound));
+        assert!(matches!(db.check_healthy(), Err(GroupError::Poisoned)));
+        drop(db);
+
+        let reopened = GroupDb::open_existing(&group, &owner, limits()).unwrap();
+        assert!(matches!(
+            reopened.commit_checked(select(), || Err(GroupError::CommitAdmissionRejected)),
+            Err(GroupError::CommitAdmissionRejected)
+        ));
+        assert_eq!(reopened.read(Family::HardState, b"selector").unwrap().unwrap(), b"old");
+        assert_eq!(reopened.read(Family::RaftLog, b"entry").unwrap().unwrap(), b"committed");
+        assert_eq!(reopened.commit_checked(select(), || Ok(())).unwrap(), CommitOutcome::Applied);
+        assert_eq!(reopened.read(Family::HardState, b"selector").unwrap().unwrap(), b"new");
+        assert!(reopened.read(Family::RaftLog, b"entry").unwrap().is_none());
+    }
+
+    #[test]
     fn same_group_snapshot_directory_reopens_and_never_repairs_missing() {
         let root=TestRoot::new("snapshot-placement");
         let d=directory(&root,"a");let identity=identity(b"group-a");
@@ -984,9 +1149,31 @@ mod tests {
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
             let root = PathBuf::from(root);
             let mode = std::env::var(CHILD_GROUP).unwrap();
-            assert!(matches!(mode.as_str(), "intact" | "corrupt" | "missing"));
+            assert!(matches!(mode.as_str(), "intact" | "corrupt" | "missing" | "after-sst" | "rotated"));
             let dir = GroupDirectory::new(&root, std::ffi::OsStr::new(&mode)).unwrap();
-            let db = GroupDb::create_new(&dir, &identity(mode.as_bytes()), limits()).unwrap();
+            let owner = identity(mode.as_bytes());
+            let mut db = GroupDb::create_new(&dir, &owner, limits()).unwrap();
+            if matches!(mode.as_str(), "after-sst" | "rotated") {
+                let mut old = AtomicBatch::new(limits());
+                old.put(Family::State, b"data", b"old").unwrap();
+                old.put(Family::Auxiliary, b"receipt", b"old").unwrap();
+                assert_eq!(db.commit(old).unwrap(), CommitOutcome::Applied);
+                drop(db);
+                // Normal writable recovery flushes the previous WAL into SSTs.
+                db = GroupDb::open_existing(&dir, &owner, limits()).unwrap();
+                assert!(fs::read_dir(dir.path()).unwrap().any(|entry|
+                    entry.unwrap().path().extension().is_some_and(|ext| ext == "sst")));
+                assert_eq!(db.read(Family::State, b"data").unwrap().unwrap(), b"old");
+                if mode == "rotated" {
+                    // Force real rotation without a large workload. The unflushed
+                    // receipt keeps the old WAL live while State flushes to SST.
+                    let mut prior = AtomicBatch::new(limits());
+                    prior.put(Family::State, b"data", b"before-rotation").unwrap();
+                    prior.put(Family::Auxiliary, b"receipt", b"before-rotation").unwrap();
+                    assert_eq!(db.commit(prior).unwrap(), CommitOutcome::Applied);
+                    db.0.db.flush_cf(family(&db.0.db, Family::State).unwrap()).unwrap();
+                }
+            }
             let mut batch = AtomicBatch::new(limits());
             batch.put(Family::State, b"data", b"acknowledged").unwrap();
             batch.put(Family::Auxiliary, b"receipt", b"acknowledged").unwrap();
@@ -1008,7 +1195,7 @@ mod tests {
             }
         }
         let root = TestRoot::new("wal");
-        for mode in ["intact", "corrupt", "missing"] {
+        for mode in ["intact", "corrupt", "missing", "after-sst", "rotated"] {
             let marker = root.0.join(format!("{mode}-ready"));
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "group::tests::corrupt_or_missing_initial_wal_rejects_reopen_after_process_crash", "--nocapture", "--test-threads=1"])
@@ -1035,9 +1222,27 @@ mod tests {
                     && path.file_stem().and_then(|stem| stem.to_str())
                         .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|ch| ch.is_ascii_digit())))
                 .collect();
-            wals.sort_unstable();
+            wals.sort_unstable_by_key(|path| path.file_stem().unwrap().to_str().unwrap().parse::<u64>().unwrap());
             assert!(!wals.is_empty(), "fixture did not produce real WAL files");
-            if mode == "intact" {
+            if matches!(mode, "after-sst" | "rotated") {
+                assert_eq!(wals.len(), if mode == "rotated" { 2 } else { 1 });
+                let latest = wals.last().unwrap();
+                let held = root.0.join("held-wal");
+                fs::rename(latest, &held).unwrap();
+                let before = wal_sizes(dir.path()).unwrap();
+                let owner = identity(mode.as_bytes());
+                assert!(matches!(GroupDb::open_existing(&dir, &owner, limits()), Err(GroupError::MissingWal)));
+                assert_eq!(wal_sizes(dir.path()).unwrap(), before, "failed open changed a WAL");
+                // Restore the exact bytes to the isolated crash fixture. Both
+                // recovery and a subsequent restart with no writes must work.
+                fs::rename(held, latest).unwrap();
+                for _ in 0..2 {
+                    let reopened = GroupDb::open_existing(&dir, &owner, limits()).unwrap();
+                    assert_eq!(reopened.read(Family::State, b"data").unwrap().unwrap(), b"acknowledged");
+                    assert_eq!(reopened.read(Family::Auxiliary, b"receipt").unwrap().unwrap(), b"acknowledged");
+                }
+                continue;
+            } else if mode == "intact" {
                 // A genuine no-corruption process crash must recover the
                 // acknowledged values; otherwise negatives would be ambiguous.
                 let reopened = GroupDb::open_existing(&dir, &identity(mode.as_bytes()), limits()).unwrap();
@@ -1058,8 +1263,6 @@ mod tests {
             } else {
                 // This fixture has no initial identity checkpoint/SST. Removing
                 // the initial WAL must not produce a newly usable empty group.
-                // It is deliberately NOT proof against losing a later live WAL
-                // after earlier identity/state has been checkpointed.
                 for wal in wals { fs::remove_file(wal).unwrap(); }
             }
             assert!(GroupDb::open_existing(&dir, &identity(mode.as_bytes()), limits()).is_err());

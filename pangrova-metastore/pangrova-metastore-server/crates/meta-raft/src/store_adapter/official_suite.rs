@@ -262,14 +262,28 @@ mod concrete {
         assert_eq!(log.verify_startup_state(&state).await.unwrap(),StartupRelation::LocalConsistent);
         assert_eq!(state.applied_state().await.unwrap().0,Some(entries[2].log_id()));
 
-        let(_ahead_guard,mut ahead_log,mut ahead_state)=builder.build().await.unwrap();
-        ahead_log.save_vote(&Vote::new_committed(2,1)).await.unwrap();
-        append(&mut ahead_log,entries[..2].to_vec()).await;
-        apply(&mut ahead_state,entries.clone()).await;
-        assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::AppliedAheadOfLocalLog);
-        StorageHelper::new(&mut ahead_log,&mut ahead_state).with_id(2).get_initial_state().await.unwrap();
-        assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::LocalConsistent);
-        assert_eq!(ahead_state.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id,Some(entries[2].log_id()));
+        for save_cut in [false, true] {
+            let (_ahead_guard, mut ahead_log, mut ahead_state) = builder.build().await.unwrap();
+            let node_id = ahead_state.qualification_placement().node_id;
+            ahead_log.save_vote(&Vote::new_committed(2,1)).await.unwrap();
+            append(&mut ahead_log,entries[..2].to_vec()).await;
+            apply(&mut ahead_state,entries.clone()).await;
+            let applied = ahead_state.applied_state().await.unwrap().0;
+            assert_eq!(applied, Some(entries[2].log_id()));
+            if save_cut {
+                // Only the actual state owner's exact applied LogId can
+                // bridge the gap before recovery rebuilds the snapshot.
+                assert!(ahead_log.save_committed(Some(e(2,0,2).log_id())).await.is_err());
+                assert_eq!(ahead_log.read_committed().await.unwrap(), None);
+                ahead_log.save_committed(applied).await.unwrap();
+            }
+            assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::AppliedAheadOfLocalLog);
+            StorageHelper::new(&mut ahead_log,&mut ahead_state).with_id(node_id).get_initial_state().await.unwrap();
+            assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::LocalConsistent);
+            assert_eq!(ahead_log.read_committed().await.unwrap(), if save_cut { applied } else { None });
+            assert_eq!(ahead_log.get_log_state().await.unwrap().last_purged_log_id, applied);
+            assert_eq!(ahead_state.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id, applied);
+        }
 
         let(_bad_guard,mut bad_log,mut bad_state)=builder.build().await.unwrap();
         bad_log.save_vote(&Vote::new_committed(3,1)).await.unwrap();

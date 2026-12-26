@@ -211,6 +211,116 @@ mod concrete {
     }
     fn id(term:u64,node_id:u64,index:u64)->LogIdOf<MetaConfig> {LogId::new(LeaderId{term,node_id},index)}
     fn normal()->TypedCommand {TypedCommand::ExecutionOwner(crate::codec::entry_command_fixture())}
+
+    #[tokio::test]
+    async fn durable_vote_cannot_regress_across_restart() {
+        let fixture = Fixture::new();
+        let (dir, identity) = fixture.group("vote-order");
+        let codec = CanonicalLogCodec::new(entry_limits());
+        let permits = Arc::new(Semaphore::new(2));
+        let db = GroupDb::create_new(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits.clone()).await.unwrap();
+        let elected = Vote::new_committed(2, 3);
+        store.save_vote(&Vote::new(2, 3)).await.unwrap();
+        store.save_vote(&elected).await.unwrap();
+        store.save_vote(&elected).await.unwrap();
+        drop(store);
+
+        let db = GroupDb::open_existing(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits.clone()).await.unwrap();
+        for stale in [Vote::new(2, 3), Vote::new_committed(2, 2), Vote::new_committed(1, 9)] {
+            assert!(store.save_vote(&stale).await.is_err());
+            assert_eq!(store.read_vote().await.unwrap(), Some(elected));
+        }
+        // Advanced leader IDs permit a higher node ID in the same term.
+        let pending = Vote::new(2, 4);
+        store.save_vote(&pending).await.unwrap();
+        assert!(store.save_vote(&elected).await.is_err());
+        drop(store);
+
+        let db = GroupDb::open_existing(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits).await.unwrap();
+        assert_eq!(store.read_vote().await.unwrap(), Some(pending));
+        store.save_vote(&Vote::new(3, 1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_commit_protects_unapplied_replay_while_suffix_can_be_replaced() {
+        let fixture = Fixture::new();
+        let (dir, identity) = fixture.group("commit-order");
+        let codec = CanonicalLogCodec::new(entry_limits());
+        let permits = Arc::new(Semaphore::new(2));
+        let db = GroupDb::create_new(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits.clone()).await.unwrap();
+        let entries = [id(0, 0, 0), id(1, 1, 1), id(1, 2, 2), id(1, 2, 3)];
+        store.save_committed(None).await.unwrap();
+        store.save_vote(&Vote::new_committed(1, 2)).await.unwrap();
+        append(&mut store, &entries).await.unwrap();
+        assert!(store.save_committed(Some(id(1, 2, 1))).await.is_err());
+        assert_eq!(store.read_committed().await.unwrap(), None);
+        store.save_committed(Some(entries[0])).await.unwrap();
+        store.save_committed(Some(entries[2])).await.unwrap();
+        store.save_committed(Some(entries[2])).await.unwrap();
+        for bad in [None, Some(entries[1]), Some(id(2, 2, 1)), Some(id(2, 2, 2)),
+                    Some(id(1, 1, 3)), Some(id(1, 3, 3)), Some(id(1, 2, 4))] {
+            assert!(store.save_committed(bad).await.is_err(), "accepted {bad:?}");
+            assert_eq!(store.read_committed().await.unwrap(), Some(entries[2]));
+        }
+        drop(store);
+
+        // No Apply has run. The retained committed prefix must survive both
+        // restart and a leader conflict that replaces the uncommitted tail.
+        let db = GroupDb::open_existing(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits.clone()).await.unwrap();
+        store.save_vote(&Vote::new_committed(2, 1)).await.unwrap();
+        for bad in [None, Some(entries[1])] {
+            assert!(store.truncate_after(bad).await.is_err());
+            assert_ids(&mut store, &entries).await.unwrap();
+        }
+        store.truncate_after(Some(entries[2])).await.unwrap();
+        let replacement = id(2, 1, 3);
+        append(&mut store, &[replacement]).await.unwrap();
+        store.save_committed(Some(replacement)).await.unwrap();
+        drop(store);
+
+        let db = GroupDb::open_existing(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits).await.unwrap();
+        assert_eq!(store.read_committed().await.unwrap(), Some(replacement));
+        assert_ids(&mut store, &[entries[0], entries[1], entries[2], replacement]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_commit_requires_exact_applied_or_purged_identity_outside_retained_log() {
+        let fixture = Fixture::new();
+        let (dir, identity) = fixture.group("snapshot-commit");
+        let codec = CanonicalLogCodec::new(entry_limits());
+        let permits = Arc::new(Semaphore::new(2));
+        let db = GroupDb::create_new(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db.clone(), codec, limits(), permits.clone()).await.unwrap();
+        let purged = id(2, 2, 4);
+        let applied = id(3, 1, 8);
+        store.purge(purged).await.unwrap();
+        append(&mut store, &[id(2, 2, 5)]).await.unwrap();
+        assert!(store.save_committed(Some(id(2, 1, 4))).await.is_err());
+        store.save_committed(Some(purged)).await.unwrap();
+
+        // Physical marker fixture for a snapshot ahead of the local log.
+        // Startup and full snapshot authorization have separate contracts.
+        let mut batch = AtomicBatch::new(limits().batch);
+        batch.put(Family::HardState, meta_protocol::state_model::LAST_APPLIED_KEY,
+                  &codec.encode_id(&applied).unwrap()).unwrap();
+        assert_eq!(db.commit(batch).unwrap(), meta_storage::CommitOutcome::Applied);
+        assert!(store.save_committed(Some(id(3, 1, 7))).await.is_err());
+        assert!(store.save_committed(Some(id(3, 2, 8))).await.is_err());
+        store.save_committed(Some(applied)).await.unwrap();
+        drop(store);
+        drop(db);
+
+        let db = GroupDb::open_existing(&dir, &identity, limits().batch).unwrap();
+        let mut store = StoreAdapter::<MetaConfig, _>::open(db, codec, limits(), permits).await.unwrap();
+        assert_eq!(store.read_committed().await.unwrap(), Some(applied));
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_concrete_native_log_durable_stream_and_max() {
         let fixture=Fixture::new();

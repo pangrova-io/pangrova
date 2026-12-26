@@ -318,12 +318,22 @@ prerequisite is missing; do not change the profile or advertise the service as r
   already committed before its state apply failed may resolve as the exact original
   receipt after restart; never assume a timeout or error means the operation is absent.
   Resolve the original operation with its original bytes and ID.
+- **Missing WAL at restart.** The service validates the selected manifest and
+  identity before writable recovery. It requires a regular, canonically named
+  WAL with a number greater than any synced, closed WAL recorded by the pinned
+  RocksDB manifest. On a missing WAL error, preserve the entire directory and
+  recover from a verified replica. Never create an empty replacement file.
+  This check cannot detect every missing tail when no closed WAL is recorded,
+  or a live WAL truncated at a complete record boundary.
 - **Stalled or slow storage does not extend deadlines.** Ordinary reads and writes are
   bounded by the request deadline and a bounded local monotonic execution cap. A
   request that the server observes only after its deadline expired is rejected, and a
   client timeout or cancellation is never evidence that a submitted mutation was
   rejected or committed. Use the original operation ID to observe the durable result
-  once storage is responsive.
+  once storage is responsive. Snapshot selection and log purging recheck their
+  admission deadline after measuring WAL sizes for rollback and before writing.
+  The store rejects regressing votes, inconsistent commit identities and attempts
+  to truncate committed entries awaiting application.
 - **Wall-clock regression fails closed.** The production `SystemReadClock` rejects
   backward wall-time movement; while the clock regresses, time-bounded reads and writes
   report unavailable instead of accepting stale authority. Persisted scope clock floors

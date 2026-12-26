@@ -25,10 +25,29 @@ const fn gap(prior:Id,next:Id,missing:&'static [Id],retained:bool)->Step{
 }
 fn log_id((term,index):Id)->LogIdOf<MetaConfig>{LogId::new(LeaderId{term,node_id:0},index)}
 fn blank(id:Id)->EntryOf<MetaConfig>{EntryOf::<MetaConfig>::new_blank(log_id(id))}
+
+// A const slice can be materialized at different addresses in separate code
+// generation units. Only the designated transfer case may use the receiver,
+// even if another case uses exactly the same synthetic apply prefix.
+#[derive(Clone, Copy)]
+enum FixturePlan {
+    Sequential(&'static [Step]),
+    Transfer,
+}
+
+impl FixturePlan {
+    fn steps(self) -> &'static [Step] {
+        match self {
+            Self::Sequential(steps) => steps,
+            Self::Transfer => TRANSFER,
+        }
+    }
+}
+
 pub(super) struct FixtureState {
     actual:StateMachine,
     reader:StoreReader<MetaConfig,CanonicalLogCodec>,
-    steps:&'static [Step],
+    plan:FixturePlan,
     cursor:usize,
     completed:Arc<AtomicUsize>,
     retained_prefix:Option<Vec<EntryOf<MetaConfig>>>,
@@ -39,7 +58,7 @@ impl FixtureState {
     /// call applied_state while the original actual range is still retained.
     /// Capture only that declared range, verified exact, before purge.
     async fn capture_retained(&mut self,applied:Option<LogIdOf<MetaConfig>>)->io::Result<()> {
-        let Some(step)=self.steps.get(self.cursor) else{return Ok(())};
+        let Some(step)=self.plan.steps().get(self.cursor) else{return Ok(())};
         if !step.retained || self.retained_prefix.is_some() || applied!=step.prior.map(log_id){return Ok(())}
         let mut prefix=Vec::with_capacity(step.missing.len());
         for &id in step.missing {
@@ -89,7 +108,7 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
     where S:Stream<Item=Result<EntryResponder<MetaConfig>,io::Error>>+Unpin+OptionalSend {
         let result=fixture_future("apply",||async move {
         let Some(first)=entries.next().await else {return Ok(())};
-        if let (Some(step),Ok((entry,None)))=(self.steps.get(self.cursor),&first) {
+        if let (Some(step),Ok((entry,None)))=(self.plan.steps().get(self.cursor),&first) {
             let (applied,_)=self.actual.applied_state().await?;
             let expected=if step.voters.is_empty(){blank(step.next)}else{
                 EntryOf::<MetaConfig>::new_membership(log_id(step.next),Membership::from(step.voters.iter().map(|&id|(id,BasicNode::default())).collect::<BTreeMap<_,_>>()))
@@ -125,7 +144,7 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
     }
     async fn install_snapshot(&mut self,m:&SnapshotMetaOf<MetaConfig>,data:SnapshotData)->io::Result<()>{
         let result=fixture_future("install_snapshot",||async move {
-        if std::ptr::eq(self.steps,TRANSFER){
+        if matches!(self.plan, FixturePlan::Transfer) {
             // Upstream hands the leader's selected local handle directly to
             // another process. Adapt ONLY this exact zero-scope fixture into
             // the actual transport receiver with its true physical source and
@@ -170,13 +189,13 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
         result
     }
 }
-struct AdaptedBuilder<B> { actual:B, steps:&'static[Step], completed:Arc<AtomicUsize> }
+struct AdaptedBuilder<B> { actual:B, plan:FixturePlan, completed:Arc<AtomicUsize> }
 impl<B> StoreBuilder<MetaConfig,LogStore,FixtureState,SuiteDirectory> for AdaptedBuilder<B>
 where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
     async fn build(&self)->Result<(SuiteDirectory,LogStore,FixtureState),StorageError<MetaConfig>>{
         let (guard,mut logs,actual)=self.actual.build().await?;
         let reader=logs.get_log_reader().await;
-        Ok((guard,logs,FixtureState{actual,reader,steps:self.steps,cursor:0,completed:self.completed.clone(),retained_prefix:None}))
+        Ok((guard,logs,FixtureState{actual,reader,plan:self.plan,cursor:0,completed:self.completed.clone(),retained_prefix:None}))
     }
 }
 const FIRST_1:&[Step]=&[initial((1,1),&[],&[(0,0)],false)];
@@ -267,14 +286,14 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+
     async fn build(&self)->Result<(SuiteDirectory,LogStore,FixtureState),StorageError<MetaConfig>>{
         let index=self.builds.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
             .map_err(|_|storage_error(io::Error::other("official suite fixture build count exhausted")))?;
-        let steps=if let Some(steps)=UNMODIFIED_BUILD_STEPS.get(index){*steps}else if index==UNMODIFIED_BUILD_STEPS.len(){
-            self.actual.prepare_transfer_fixture();TRANSFER
-        }else if index==UNMODIFIED_BUILD_STEPS.len()+1{TRANSFER}else{
+        let plan=if let Some(steps)=UNMODIFIED_BUILD_STEPS.get(index){FixturePlan::Sequential(steps)}else if index==UNMODIFIED_BUILD_STEPS.len(){
+            self.actual.prepare_transfer_fixture();FixturePlan::Transfer
+        }else if index==UNMODIFIED_BUILD_STEPS.len()+1{FixturePlan::Transfer}else{
             return Err(storage_error(io::Error::other("unexpected unmodified official suite build")));
         };
         let(guard,mut logs,actual)=self.actual.build().await?;
         let reader=logs.get_log_reader().await;
-        Ok((guard,logs,FixtureState{actual,reader,steps,cursor:0,completed:self.completed.clone(),retained_prefix:None}))
+        Ok((guard,logs,FixtureState{actual,reader,plan,cursor:0,completed:self.completed.clone(),retained_prefix:None}))
     }
 }
 
@@ -286,9 +305,28 @@ async fn actual_explicit_fixture_openraft_storage_suite_all_47() {
     // One independently fresh actual physical group per original method, and
     // both replicas share the same logical group only in transfer_snapshot.
     let completed=Arc::new(AtomicUsize::new(0));
-    let cases=boxed_cases(AdaptedBuilder{actual,steps:&[],completed});
+    let cases=boxed_cases(AdaptedBuilder{actual,plan:FixturePlan::Sequential(&[]),completed});
     assert!(std::mem::size_of_val(&cases)<=64,"explicit case handle must remain bounded");
     cases.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_prefix_without_transfer_plan_cannot_install_another_owners_capture() {
+    let c = config();
+    let permits = Arc::new(Semaphore::new(2));
+    let factory_permits = permits.clone();
+    let actual = NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry), c.log, permits,
+        move |fresh| create(fresh, c, factory_permits.clone())).unwrap().with_transfer_voters();
+    let builder = AdaptedBuilder {
+        actual,
+        plan: FixturePlan::Sequential(TRANSFER),
+        completed: Arc::new(AtomicUsize::new(0)),
+    };
+    let error = Box::pin(Suite::<MetaConfig, LogStore, FixtureState, _, SuiteDirectory>::transfer_snapshot(&builder))
+        .await.unwrap_err();
+    assert_eq!(builder.completed.load(Ordering::Acquire), TRANSFER.len());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "local capture cannot install another owner or applied boundary");
 }
 fn concrete_future_bytes<A,F:std::future::Future>(_:fn(A)->F)->usize{std::mem::size_of::<F>()}
 fn concrete_case_bytes<A,B,F:std::future::Future>(_:fn(A,B)->F)->usize{std::mem::size_of::<F>()}
@@ -321,7 +359,7 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+
     let mut encountered=0usize;
     macro_rules! case {($name:ident,$steps:expr)=>{
         {
-            builder.steps=$steps;
+            builder.plan=FixturePlan::Sequential($steps);
             builder.completed.store(0,Ordering::Release);
             // Failure to provision the real fixture is itself a failure, but
             // must not prevent later original methods from being attempted.
@@ -349,7 +387,7 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+
                 })
             }
             let result=AssertUnwindSafe(invoke(&builder)).catch_unwind().await;
-            let passed=matches!(result,Ok(Ok(()))) && builder.completed.load(Ordering::Acquire)==builder.steps.len();
+            let passed=matches!(result,Ok(Ok(()))) && builder.completed.load(Ordering::Acquire)==builder.plan.steps().len();
             encountered+=1;
             println!("explicit fixture case {}: {} ({} exact setup steps)",stringify!($name),
                 if passed{"ok"}else{"FAILED"},builder.completed.load(Ordering::Acquire));
@@ -407,7 +445,7 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync+
     let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
     let actual=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
         move|fresh|create(fresh,c,factory_permits.clone())).unwrap().with_transfer_voters();
-    let builder=AdaptedBuilder{actual,steps:TRANSFER,completed:Arc::new(AtomicUsize::new(0))};
+    let builder=AdaptedBuilder{actual,plan:FixturePlan::Transfer,completed:Arc::new(AtomicUsize::new(0))};
     println!("explicit fixture begin transfer_snapshot");
     #[inline(never)]
     fn invoke_transfer<B>(builder:&AdaptedBuilder<B>)

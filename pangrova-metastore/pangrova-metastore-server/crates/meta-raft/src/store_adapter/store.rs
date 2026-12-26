@@ -335,6 +335,37 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
     fn vote(&self)->io::Result<Option<VoteOf<C>>> {
         self.vote_at(&self.db.read_view().map_err(ioerr)?)
     }
+    // OpenRaft saves a new commit before applying the submitted entries.
+    // The tail anchor is updated atomically with append/truncate, so the
+    // common case needs no second decode of a potentially large command.
+    fn require_commit_target(&self, view: &ReadView<'_>, id: &LogIdOf<C>) -> io::Result<()> {
+        let tail = self.read_id(view, Marker::Last)?;
+        if tail.as_ref() == Some(id) {
+            return Ok(());
+        }
+        if tail.as_ref().is_some_and(|last| id.index() <= last.index())
+            && self.read_id(view, Marker::First)?.is_some_and(|first| id.index() >= first.index())
+        {
+            if self.read_entry(view, id.index())?.log_id() != *id {
+                return Err(err("commit differs from exact retained LogId"));
+            }
+            return Ok(());
+        }
+        // Snapshot installation can cover a cut outside the local log.
+        // Never infer its leader from the index or a later snapshot.
+        let purged = self.read_id(view, Marker::Purged)?;
+        if purged.as_ref() == Some(id) {
+            return Ok(());
+        }
+        if tail.or(purged).is_none_or(|last| id.index() > last.index() && id > &last) {
+            let applied = view.read(Family::HardState, meta_protocol::state_model::LAST_APPLIED_KEY)
+                .map_err(ioerr)?;
+            if applied.as_deref() == Some(self.codec.encode_id(id)?.as_slice()) {
+                return Ok(());
+            }
+        }
+        Err(err("commit has no exact retained, purged or applied LogId"))
+    }
     fn page(&self,requested:(u64,u64),limited:bool)->io::Result<Vec<C::Entry>> {
         let v=self.db.read_view().map_err(ioerr)?;
         let m=self.meta(&v)?;
@@ -922,14 +953,39 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
         if raw.len()>self.0.codec.max_encoded_vote_bytes()? {return Err(err("canonical Vote exceeded declared bound"));}
         self.run_write(move|s,epoch|{
             let k=s.codec.marker_key(Marker::Vote);
-            s.live_vote(&s.codec.decode_vote(&raw)?)?;
-            if s.db.read(Family::HardState,k).map_err(ioerr)?.as_deref()==Some(raw.as_slice()){return Ok(());}
+            let next = s.codec.decode_vote(&raw)?;
+            s.live_vote(&next)?;
+            if let Some(previous) = s.vote()? {
+                match RaftVote::partial_cmp(&next, &previous) {
+                    Some(std::cmp::Ordering::Equal) => return Ok(()),
+                    Some(std::cmp::Ordering::Greater) => (),
+                    _ => return Err(err("Raft vote would regress or conflict with durable vote")),
+                }
+            }
             let mut b=s.batch();b.put(Family::HardState,k,&raw).map_err(ioerr)?;
             s.fencing_commit(epoch,b)
         }).await
     }
     async fn save_committed(&mut self,id:Option<LogIdOf<C>>)->io::Result<()> {
-        self.run_write(move|s,_|{if let Some(id)=&id{s.live_id(id)?;}let mut b=s.batch();s.set_id(&mut b,Marker::Committed,id.as_ref())?;s.commit(b)}).await
+        self.run_write(move |s, _| {
+            if let Some(next) = &id {
+                s.live_id(next)?;
+            }
+            let view = s.db.read_view().map_err(ioerr)?;
+            let previous = s.read_id(&view, Marker::Committed)?;
+            if previous == id {
+                return Ok(());
+            }
+            let next = id.as_ref().ok_or_else(|| err("cannot clear durable committed LogId"))?;
+            if previous.as_ref().is_some_and(|old| next.index() <= old.index() || next <= old) {
+                return Err(err("commit would regress or conflict with durable committed LogId"));
+            }
+            s.require_commit_target(&view, next)?;
+            drop(view);
+            let mut batch = s.batch();
+            s.set_id(&mut batch, Marker::Committed, Some(next))?;
+            s.commit(batch)
+        }).await
     }
     async fn read_committed(&mut self)->io::Result<Option<LogIdOf<C>>> {
         self.run(|s,_|s.read_id(&s.db.read_view().map_err(ioerr)?,Marker::Committed)).await
@@ -1017,6 +1073,11 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
             }
             let first=m.first.as_ref().expect("anchor validated").index();
             let start=last.as_ref().and_then(|l|l.index().checked_add(1)).unwrap_or(0).max(first);
+            // The state machine can lag save_committed. Until it catches
+            // up these entries are the only source of committed replay.
+            if s.read_id(&v, Marker::Committed)?.is_some_and(|id| id.index() >= start) {
+                return Err(err("truncate would remove committed Raft entries"));
+            }
             let root=s.retention_hold(&v)?;
             let remaining_root_bytes=if let Some(hold)=&root{
                 if matches!(&hold.identity,RetentionHoldIdentity::Recovery(created) if created.index>=start){return Err(err("truncate would remove committed pending scope creation"))}
