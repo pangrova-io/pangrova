@@ -41,8 +41,11 @@ sh deploy/bare-metal/pangrova-meta/probe-ready.sh <instance>
 Structured lifecycle events on stderr are bounded JSON records with `event`,
 `component`, `version`, `mode`, `group_id_hex` and `result`:
 `startup_begin`, `listener_ready`, `bootstrap_ready`, `shutdown_begin`,
-`shutdown_complete` and `startup_failed` (with `error_class`). Do not log or paste
-private keys or certificate key material into incident notes.
+`shutdown_complete`, `startup_failed` and `runtime_failed` (with `error_class`).
+`runtime_failed` reports an unexpected listener, recovery-maintenance or group
+activation task exit; inspect the failing task, then drain and restart rather than
+continuing with a partially active host. Do not log or paste private keys or
+certificate key material into incident notes.
 
 ## Validate configuration before every change
 
@@ -111,6 +114,18 @@ adding a fallback backend or editing the schema; correct the issued configuratio
 - A pending non-root target group is activated only by the root host's authenticated
   all-voter witness collector after the signed root group manifest and original target
   bootstrap commit; pending targets keep readiness closed until activation.
+
+## Non-root group provisioning and status
+
+Root-group administration uses the selected root endpoint and the current root
+administrator certificate through `meta-server submit-root-group`,
+`resolve-root-group` and `read-root-group`. These modes take the unchanged canonical
+`RootGroupIntent` file; exact arguments and intent construction are documented in
+[Provision or refresh a non-root group](../deployment/meta-server-bare-metal.md#provision-or-refresh-a-non-root-group).
+`read-root-group` reports current `absent`, `pending` or `qualified` state and never
+proves the outcome of a particular operation. If submission or receipt delivery is
+uncertain, call `resolve-root-group` with the original intent bytes and a fresh status
+timeout; never resubmit under a new operation ID.
 
 ## Storage exhaustion, stalled I/O and clock alerts
 

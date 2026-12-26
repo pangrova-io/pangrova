@@ -74,6 +74,28 @@ For example, `root/actor.rs` changes actor enrollment,
 `preimage` module checks required records and revision bounds on the
 selected view. These checks do not confer an administrator role.
 
+Committed apply uses deterministic capacity derived from the committed root
+genesis or target bootstrap body and protocol bounds (`meta_state_machine::CommittedCapacity`).
+Local apply, snapshot and entry limits are validated once at group claim or
+startup and are not passed into the committed `stage` dispatchers, so every
+voter derives the same response and state from the same committed log; a
+replica whose local limits cannot cover the committed capacity fails before it
+serves. Deterministic command-validation failures produce typed rejection
+results; only corrupted selected state or internal invariant failures are
+classified as `ApplyError::Corrupt`/`Internal` and quarantine the group.
+Managed-format and native proof-policy intents that have no wired producer yet
+are rejected deterministically as `SourceAuthorityRejection::Unsupported`.
+
+Operator configuration separates peer, user and backup-admin TLS identities by
+the SHA-256 of each parsed certificate leaf and by private key material rather
+than by raw PEM bytes, so a re-encoded copy of the same certificate cannot pass
+as a distinct identity. `meta-server` parses all fourteen operational modes
+through one typed command parser with `--help`, keeping the existing stdout
+hex and JSON contracts. `MetaBackupProviderService` is the reverse
+backup-provider SPI: the Rust server is its client and the Java
+`pangrova-server-meta-backup-provider` module holds the production provider
+implementation; the Rust server never hosts that service itself.
+
 Raft dispatches ordinary commands through `meta_state_machine::stage`.
 The state machine also owns execution lease decisions. Its private
 `execution` module checks the selected owner index, read windows and
@@ -182,19 +204,25 @@ and the timestamp range. The Raft read path samples the host's trusted clock
 at the read barrier and again before publication. A clock failure or regression
 makes the result unavailable. Expiry at the publication boundary denies access.
 
-Meta v1 checks the exact frame before handing it to a caller. In the
-recovery mutation, snapshot role, grant and slot version, and coverage
-observation, an active oneof member occupies its group's lowest tag
-position. It retains its own field number. For example, a read-only coverage
-observer (7) precedes the provider identity (5, 6). The same rule applies
-inside an original request carried by a receipt lookup. A second ordering,
-a duplicate member or an unknown field fails validation.
+Meta v1 transport uses bounded standard protobuf decoding: generated messages
+accept unknown fields and arbitrary field order, so additive schema evolution
+and Java/Prost oneof layouts interoperate without re-encoding equality. The
+shared wire-size bound still rejects oversized frames, and malformed protobuf
+frames are rejected before any handler. Canonical bytes remain enforced only
+at signed or persisted intent boundaries: the canonical intent codecs, signed
+manifests and refreshes, receipt bindings and stored canonical frames validate
+the exact bytes required by their domain contract (for example, a second
+ordering, duplicate member or unknown field inside an original canonical body
+still fails validation).
 
 Root group administration uses a single signed intent for provisioning or
 refresh and exact receipt resolution. The host owns file and TLS handling.
 The Rust group client and service map the three existing RPCs to the
-protocol model. The Raft owner verifies the current administrator and
-selected root view before admitting an operation. A single ReadIndex
+protocol model. The Java client exposes `RootGroupProvisionClient` for the same
+three RPCs, binding the canonical intent bytes to the selected root route,
+administrator certificate and receipt/status expectations. The Raft owner
+verifies the current administrator and selected root view before admitting an
+operation. A single ReadIndex
 selection retains the verified genesis marker, membership and the original
 descriptor bytes including their committed revision. The same selection
 checks that retention was released within the applied log. Refresh checks bind both
@@ -294,6 +322,21 @@ Execution ownership and Worker task proofs share an execution service while
 retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
 A failed response after dispatch cannot establish that a mutation did not commit.
+
+User-facing Meta services report business availability and rejection in-band
+through typed `oneof` results (`WorkerUnavailable`, `CurrentAnchorUnavailable`,
+`RootRecoveryUnavailable`, `SourceAuthorityUnavailable`,
+`TaskWindowUnavailable` and the per-domain rejected messages) whose reasons use
+generated proto enums. The gRPC status boundary is reserved for transport and
+protocol failures: mutual TLS chain extraction (`UNAUTHENTICATED`), malformed or
+oversized frames (`INVALID_ARGUMENT`/`RESOURCE_EXHAUSTED`), explicit per-service
+admission limits (`RESOURCE_EXHAUSTED`), reverse backup authority and the
+peer-listener surface. An in-band `unavailable` on a mutation does not prove
+that the mutation was not submitted; clients resolve the original operation
+under a fresh status deadline, and only an explicit typed rejection establishes
+a definite non-commit. Java clients validate generated reason enums with
+exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
+numeric ranges.
 
 Query journal frame reads select the accepted record and its optional
 terminal event on one pinned view. The issuer and object provider each
@@ -469,11 +512,17 @@ creation/replay/conflict, concurrent reservation capacity, cross-scope
 isolation, stale fences, leader failover with quorum loss/denial, and restart
 durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
-The Java client and the backup provider share the canonical message
-boundary in `org.pangrova.metastore.client.codec`. The codec validates
-the original frame size, field set and byte order. The client owns the
-authenticated channel and checks the remaining call budget before dispatch
-and again on return. Encoding and decoding never start another RPC.
+The Java client and the backup provider share the bounded message
+boundary in `org.pangrova.metastore.client.codec`. The transport codec
+enforces the configured frame size and decodes standard protobuf messages
+(unknown fields and arbitrary field order are tolerated); canonical byte
+equality remains enforced by the domain intent, receipt and stored-frame
+codecs. The client owns the authenticated channel and checks the remaining
+call budget before dispatch and again on return. `MetaClientConfig` accepts
+an explicit `tlsServerName` separate from the dial hostname, so a resolved
+address or NAT endpoint is dialed while TLS authority/SNI verification still
+uses the selected DNS name and the exact leaf pin remains mandatory. Encoding
+and decoding never start another RPC.
 
 In the Java client, `MetaWireCodec` encodes the exact directory route and
 converts timestamps shared by the generated RPCs. Route epochs and revisions

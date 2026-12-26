@@ -297,9 +297,11 @@ The JSON result includes the applied term, node ID and index, the full
 `group_membership` log ID and both timestamps as epoch seconds with separate
 nanosecond fields. The applied log must cover the membership and requested directory
 revision. The probe rejects an observation dated in the future, expired on receipt or
-valid beyond the request deadline. For a directory refusal, reason `4` means
-permission denied, `3` means a stale route, `2` means unavailable and `5` means the
-deadline elapsed. Check enrollment and the current route before changing credentials.
+valid beyond the request deadline. A directory refusal carries a typed
+`WorkerUnavailable.Reason` enum value; the probe maps `PERMISSION_DENIED`,
+`STALE_ROUTE`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `NO_QUORUM` and `CAPACITY` to its
+bounded failure classes. Check enrollment and the current route before changing
+credentials.
 
 The peer and user listeners share the same transport code. Each listener
 enforces its own socket limit before TLS decoding. A verified certificate
