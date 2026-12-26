@@ -178,6 +178,12 @@ final class SourceSelectedReadsTlsTest {
             var historical = assertInstanceOf(SourceIssuerAuthorityClient.HistoricalAdmission.class,
                     client.freeze(QUERY, live, workflow(live)));
             assertEquals(f.service.admitted.minusSeconds(60), historical.admission().admittedAt());
+
+            f.service.mode = 37;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.freeze(QUERY, live, workflow(live))).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readAdmission(QUERY, live, live, workflow(live))).getStatus().getCode());
         }
     }
 
@@ -240,22 +246,58 @@ final class SourceSelectedReadsTlsTest {
     @Test
     void stalledWallCannotExtendCurrentActorProofBeyondMonotonicInterval() {
         Instant observed = Instant.ofEpochSecond(100);
-        var expiry = SourceAuthorityActorClient.ActorProofExpiry.from(10, observed, observed.plusSeconds(4),
+        var expiry = ReadObservationChecks.ProofExpiry.from(10, observed, observed.plusSeconds(4),
                 observed, Duration.ofSeconds(60).toNanos());
         assertTrue(expiry.live(observed, 10 + Duration.ofSeconds(3).toNanos()));
         assertFalse(expiry.live(observed, 10 + Duration.ofSeconds(4).toNanos()));
         assertFalse(expiry.live(observed.plusSeconds(4), 10));
+        assertFalse(expiry.live(observed.minusNanos(1), 10));
+        assertFalse(expiry.live(observed, 9));
+        assertEquals(Duration.ofSeconds(1).toNanos(),
+                expiry.remainingNanos(observed.plusSeconds(3), 10 + Duration.ofSeconds(1).toNanos()));
+        var narrower = ReadObservationChecks.ProofExpiry.from(10, observed, observed.plusSeconds(4), observed, 30);
+        assertEquals(1, narrower.remainingNanos(observed, 39));
+        assertEquals(0, narrower.remainingNanos(observed, 40));
+    }
+
+    @Test
+    void shortProofMayEndExactlyAtFiveSecondsAndAtTheRequestDeadline() {
+        Instant observed = Instant.now();
+        Instant end = observed.plusSeconds(5);
+        assertEquals(end, ReadObservationChecks.requireExpiry(observed, at(end), end, "invalid"));
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> ReadObservationChecks.requireExpiry(observed, at(end.plusNanos(1)), end.plusSeconds(1), "cut"))
+                .getStatus().getCode());
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> ReadObservationChecks.requireExpiry(observed, at(end), end.minusNanos(1), "invalid"))
+                .getStatus().getCode());
     }
 
     @Test
     void malformedCurrentActorObservationCannotMintAProof() throws Exception {
         try (var f = new Fixture()) {
-            for (int mode = 9; mode <= 15; mode++) {
+            for (int mode : List.of(9, 10, 11, 12, 13, 14, 15, 34, 35)) {
                 f.service.mode = mode;
                 Instant deadline = Instant.now().plusSeconds(30);
-                assertThrows(StatusRuntimeException.class, () -> f.client.sourceCatalogAuthority(ROUTE)
-                        .currentProviderActor(deadline, workflow(deadline)));
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> f.client.sourceCatalogAuthority(ROUTE).currentProviderActor(deadline, workflow(deadline)))
+                        .getStatus().getCode(), "mode " + mode);
             }
+        }
+    }
+
+    @Test
+    void committedSessionExpiryIsARecordedTimeAndMustBeRepresentable() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            Instant deadline = Instant.now().plusSeconds(30);
+            var open = new SourceIssuerIntentCodec.OpenSession(SESSION, "02".repeat(32), List.of(), 60_000);
+            var committed = assertInstanceOf(SourceIssuerAuthorityClient.SessionCommitted.class,
+                    issuer.mutateSession(ISSUER, open, deadline, workflow(deadline)));
+            assertEquals(f.service.expires, committed.expiresAt());
+            f.service.mode = 38;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> issuer.mutateSession(ISSUER, open, deadline, workflow(deadline))).getStatus().getCode());
         }
     }
 
@@ -319,6 +361,10 @@ final class SourceSelectedReadsTlsTest {
             var receipt = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
                     issuer.readAssignmentReceipt(ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
             receipt.requireAssignmentReceipt(live);
+            f.service.mode = 36;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> issuer.readAssignmentReceipt(ISSUER.owner(), SESSION, "original-query", actor,
+                            deadline, live)).getStatus().getCode());
         }
     }
 
@@ -379,6 +425,11 @@ final class SourceSelectedReadsTlsTest {
             assertEquals(2, f.service.lastCatalogAcl.getExpectedAuthorizationRevision());
             assertTrue(observation.checked() && observation.authorized());
 
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readCatalogAcl("tenant-a", "alice", Optional.of(check), OptionalLong.of(3),
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(3, f.service.lastCatalogAcl.getExpectedAuthorizationRevision());
+
             // Full effective ACL view without a single target check.
             var view = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
                     client.readCatalogAcl("tenant-a", "alice", Optional.empty(), OptionalLong.empty(),
@@ -395,7 +446,7 @@ final class SourceSelectedReadsTlsTest {
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
                     () -> client.readCatalogAcl("tenant-a", "alice", Optional.empty(),
                             OptionalLong.empty(), deadline, workflow(deadline))).getStatus().getCode());
-            for (int mode : List.of(42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52)) {
+            for (int mode : List.of(42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54)) {
                 f.service.mode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.readCatalogAcl("tenant-a", "alice", Optional.of(check),
@@ -426,6 +477,11 @@ final class SourceSelectedReadsTlsTest {
             assertFalse(observation.authorizedFile(
                     SourceCatalogAclView.FileCheck.stage("WRITE_STAGE", "lake", "raw", "events")));
 
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readFileAcl(Optional.empty(), "alice", Optional.of(check), OptionalLong.of(1),
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(1, f.service.lastCatalogAcl.getExpectedAuthorizationRevision());
+
             var explicit = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
                     client.readFileAcl(Optional.of("tenant-a"), "alice", Optional.of(check),
                             OptionalLong.empty(), deadline, workflow(deadline)));
@@ -440,6 +496,10 @@ final class SourceSelectedReadsTlsTest {
             assertFalse(view.observation().authorized());
             assertTrue(view.observation().authorizedFile(check));
 
+            f.service.mode = 53;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readFileAcl(Optional.empty(), "alice", Optional.of(check),
+                            OptionalLong.empty(), deadline, workflow(deadline))).getStatus().getCode());
             f.service.mode = 40;
             var denied = assertInstanceOf(SourceCatalogAuthorityClient.Unavailable.class,
                     client.readFileAcl(Optional.empty(), "alice", Optional.of(check),
@@ -482,6 +542,7 @@ final class SourceSelectedReadsTlsTest {
             var fileGrant = SourceCatalogAclGrant.newBuilder().setId(12).setPrivilege("READ_STAGE")
                     .setObjectType("STAGE").setCatalog("lake").setSchema("raw").setTable("events")
                     .setGrantedAt(at(now));
+            if (mode == 54) grant.setGrantedAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             if (mode == 47) {
                 var duplicate = grant.clone();
                 var role = SourceCatalogAclRole.newBuilder().setRole("reader")
@@ -510,6 +571,7 @@ final class SourceSelectedReadsTlsTest {
                                 .addGrants(grant.setTable("other")));
             }
             if (mode == 52) observation.clearCatalogs();
+            if (mode == 53) observation.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             out.onNext(ReadSourceCatalogAclResponse.newBuilder().setObservation(observation.build()).build());
             out.onCompleted();
         }
@@ -590,6 +652,8 @@ final class SourceSelectedReadsTlsTest {
                     .setRole(mode == 9 ? RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER : request.getExpectedRole())
                     .setCertificateSha256(bytes(selfCertificate)).setEnrollmentRevision(mode == 15 ? 9 : 2)
                     .setEnrollmentSha256(bytes("a1".repeat(32))).setPermanentProcessSha256(bytes("a2".repeat(32)));
+            if (mode == 34) builder.setExpiresAt(at(now).toBuilder().setNano(1_000_000_000));
+            if (mode == 35) builder.setExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(builder).build());
             out.onCompleted();
         }
@@ -623,6 +687,7 @@ final class SourceSelectedReadsTlsTest {
                     .setRevision(mode == 18 ? 0 : request.hasActiveHead() ? 2 : 1).setRowRevision(mode == 19 ? 9 : 7)
                     .setExpiresAt(at(request.hasActiveHead() ? now.plusSeconds(60) : now.minusSeconds(1)))
                     .addProperties(SourceSqlProperty.newBuilder().setCatalog("lake"));
+            if (mode == 36) builder.setExpiresAt(at(Instant.MAX));
             if (mode == 20) builder.addProperties(SourceSqlProperty.newBuilder().setCatalog("duplicate"));
             if (mode == 23) builder.setPrincipal("foreign");
             if (mode == 24 || mode == 26) builder.setExpiresAt(at(now.plusSeconds(2)));
@@ -692,6 +757,17 @@ final class SourceSelectedReadsTlsTest {
                 out.onError((subjectMode == 25 ? Status.PERMISSION_DENIED : Status.UNAVAILABLE).asRuntimeException());
                 return;
             }
+            if (request.hasSession()) {
+                var receipt = SourceAuthorityMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                        .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
+                        .setAppliedRevision(7);
+                var session = receipt.getSqlSessionBuilder().setSessionId(SourceIssuerIntentCodec.sessionId(SESSION))
+                        .setRevision(0).setClosed(false).setExpiresAt(at(expires));
+                if (mode == 38) session.setExpiresAt(at(expires).toBuilder().setEpochSecond(Long.MAX_VALUE));
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
+                out.onCompleted();
+                return;
+            }
             Instant start = mode == 6 ? admitted.minusSeconds(1) : mode == 7 ? admitted.plusSeconds(30)
                     : mode == 8 ? admitted.minusSeconds(60) : admitted;
             Instant end = mode == 8 ? admitted.minusSeconds(30) : expires;
@@ -701,6 +777,8 @@ final class SourceSelectedReadsTlsTest {
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(7).setQueryFrozen(SourceQueryFrozenOutcome.newBuilder()
                             .setAdmissionSha256(bytes(sha)).setAdmittedAt(at(start)).setExpiresAt(at(end)));
+            if (mode == 37) receipt.getQueryFrozenBuilder().setAdmittedAt(at(start).toBuilder()
+                    .setEpochSecond(Long.MAX_VALUE));
             out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
             out.onCompleted();
         }
@@ -719,6 +797,7 @@ final class SourceSelectedReadsTlsTest {
                     .setScopedRequestFingerprint(bytes(SourceIssuerIntentCodec.scopedRequestCommitment(QUERY)))
                     .setEffectivePropertiesSha256(bytes(SourceIssuerIntentCodec.propertiesCommitment(
                             QUERY.effectiveProperties()))).setAdmissionSha256(bytes(admission));
+            if (mode == 37) value.setExpiresAt(at(expires).toBuilder().setEpochSecond(Long.MAX_VALUE));
             out.onNext(ReadSourceQueryAdmissionResponse.newBuilder().setObservation(value).build());
             out.onCompleted();
         }

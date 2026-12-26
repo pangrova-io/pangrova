@@ -425,6 +425,15 @@ time before the status deadline. Absence at that revision does not rule out
 a later commit. An invalid response, denied lookup or unavailable service
 cannot establish absence or authorize a retry.
 
+For a selected read, MetaClient checks the route, applied log position
+and observation time before delivering the result. A requested Catalog
+or FILE authorization revision must match exactly. An invalid timestamp
+or a mismatched revision in a successful reply produces `DATA_LOSS`.
+A proof with a five-second lifetime can only shorten the caller's
+remaining budget. Query journal transfers also check the original
+monotonic deadline and the remaining wall-clock lifetime. A stored SQL
+session's expiry remains separate from this short observation window.
+
 The Rust MetaServer's S29 FILE/Stage namespace slice uses the same
 `system/security-source-publication/v1` SourceAuthority scope rather than a new
 Meta service or Raft record family. It owns only the authoritative Volume/Stage

@@ -4,8 +4,6 @@ import com.google.protobuf.ByteString;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
-import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
@@ -17,7 +15,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.security.MessageDigest;
-import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 
@@ -104,41 +101,9 @@ final class SourceAuthorityChecks {
                 || !missing.hasApplied() || !missing.hasObservedAt()) {
             throw invalid("Wrong exact original source absence");
         }
-        requireObservation(original.getRoute(), missing.getApplied(), missing.getObservedAt(), statusDeadline);
+        ReadObservationChecks.requireObservation(original.getRoute(), missing.getApplied(),
+                missing.getObservedAt(), statusDeadline);
         return missing;
-    }
-
-    static Instant requireCut(ReadRoute expected, ReadRoute actual, RaftLogId applied, boolean hasCellRevision,
-            long cellRevision, AnchorInstant observedAt, Instant deadline) {
-        if (!hasCellRevision || cellRevision == 0 || Long.compareUnsigned(cellRevision, applied.getIndex()) > 0) {
-            throw invalid("Invalid selected source cell revision");
-        }
-        return requireReadCut(expected, actual, applied, observedAt, deadline);
-    }
-
-    /** Exact current selected read cut without a single cell revision. */
-    static Instant requireReadCut(ReadRoute expected, ReadRoute actual, RaftLogId applied,
-            AnchorInstant observedAt, Instant deadline) {
-        if (!actual.equals(expected)) throw invalid("Changed selected source route");
-        return requireObservation(expected, applied, observedAt, deadline);
-    }
-
-    static Instant requireObservation(ReadRoute route, RaftLogId applied, AnchorInstant observedAt, Instant deadline) {
-        if (!applied.hasTerm() || !applied.hasNodeId() || !applied.hasIndex() || applied.getIndex() == 0
-                || Long.compareUnsigned(applied.getIndex(), route.getDirectoryRevision()) < 0) {
-            throw invalid("Wrong selected current source read cut");
-        }
-        Instant observed;
-        try {
-            observed = MetaWireCodec.decodeInstant(observedAt);
-        } catch (IllegalArgumentException | DateTimeException malformed) {
-            throw Status.DATA_LOSS.withDescription("Invalid source observation timestamp")
-                    .withCause(malformed).asRuntimeException();
-        }
-        if (!observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
-            throw invalid("Source observation outside the read deadline");
-        }
-        return observed;
     }
 
     static String digest(ByteString value) {

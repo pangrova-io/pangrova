@@ -354,7 +354,7 @@ public final class FileRegistryAuthorityClient {
 
     private void requireCut(FileRegistryCut cut, Instant deadline) {
         if (!cut.hasApplied() || !cut.hasObservedAt()) throw invalid("Incomplete file registry read cut");
-        SourceAuthorityChecks.requireObservation(route, cut.getApplied(), cut.getObservedAt(), deadline);
+        ReadObservationChecks.requireObservation(route, cut.getApplied(), cut.getObservedAt(), deadline);
     }
 
     private static FileSpaceSnapshot space(FileRegistryFileSpace value) {
@@ -371,8 +371,9 @@ public final class FileRegistryAuthorityClient {
         return new FileSpaceSnapshot(uuid(id), type, value.getCatalog(), value.getSchema(),
                 value.getName(), value.getExternal(), value.getStorageProfile(), value.getLocation(),
                 value.getManagedRoot(), value.getDirectoryEnabled(), value.getComment(),
-                value.getOwner(), MetaWireCodec.decodeInstant(value.getCreatedAt()),
-                MetaWireCodec.decodeInstant(value.getUpdatedAt()));
+                value.getOwner(),
+                ReadObservationChecks.requireInstant(value.getCreatedAt(), "Invalid file space creation time"),
+                ReadObservationChecks.requireInstant(value.getUpdatedAt(), "Invalid file space update time"));
     }
 
     private static StorageProfileSnapshot profile(FileRegistryStorageProfile value) {

@@ -40,6 +40,7 @@ import org.pangrova.protocol.meta.v1.SourceSessionOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceSubjectOperationIntent;
 
 import java.nio.ByteBuffer;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -167,7 +168,8 @@ public final class SourceIssuerAuthorityClient {
             throw invalid("Wrong original close outcome");
         }
         return new SessionCommitted(session, value.getRevision(),
-                MetaWireCodec.decodeInstant(value.getExpiresAt()), properties, value.getClosed(), receipt);
+                ReadObservationChecks.requireInstant(value.getExpiresAt(), "Invalid original session expiry"),
+                properties, value.getClosed(), receipt);
     }
 
     /** Exact selected session value; neither current head nor old receipt admits a query by itself. */
@@ -179,12 +181,12 @@ public final class SourceIssuerAuthorityClient {
         private final Instant expiresAt;
         private final MetaCallDeadline workflow;
         private final ReadSourceSqlSessionRequest.PurposeCase purpose;
-        private final SourceAuthorityActorClient.ActorProofExpiry cutExpiry;
+        private final ReadObservationChecks.ProofExpiry cutExpiry;
 
         private VerifiedSessionRead(SourceIssuerIntentCodec.Owner owner, UUID session, long revision,
                 List<Property> properties, Instant expiresAt, MetaCallDeadline workflow,
                 ReadSourceSqlSessionRequest.PurposeCase purpose,
-                SourceAuthorityActorClient.ActorProofExpiry cutExpiry) {
+                ReadObservationChecks.ProofExpiry cutExpiry) {
             this.owner = owner;
             this.session = session;
             this.revision = revision;
@@ -283,7 +285,7 @@ public final class SourceIssuerAuthorityClient {
         try {
             return requireSelectedSession(original, response.getObservation(), owner, session,
                     deadline, workflow, started);
-        } catch (IllegalArgumentException malformed) {
+        } catch (IllegalArgumentException | DateTimeException malformed) {
             throw invalid("Malformed original selected SQL session response");
         }
     }
@@ -291,7 +293,7 @@ public final class SourceIssuerAuthorityClient {
     private VerifiedSessionRead requireSelectedSession(ReadSourceSqlSessionRequest original,
             SourceSqlSessionObservation value, SourceIssuerIntentCodec.Owner owner, UUID session, Instant deadline,
             MetaCallDeadline workflow, long started) {
-        Instant observed = SourceAuthorityChecks.requireCut(route, value.getRoute(), value.getApplied(),
+        Instant observed = ReadObservationChecks.requireCut(route, value.getRoute(), value.getApplied(),
                 value.hasRowRevision(), value.getRowRevision(), value.getObservedAt(), deadline);
         boolean head = original.hasActiveHead();
         boolean opened = original.hasOpenReceipt();
@@ -308,13 +310,10 @@ public final class SourceIssuerAuthorityClient {
             throw invalid("Changed original keyed OPEN receipt");
         }
         Instant expires = MetaWireCodec.decodeInstant(value.getExpiresAt());
-        Instant cutExpires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         Instant horizon = head ? expires : expires.plus(Duration.ofDays(7));
-        if (!observed.isBefore(cutExpires) || cutExpires.isAfter(deadline)
-                || cutExpires.isAfter(observed.plusSeconds(5)) || cutExpires.isAfter(horizon)) {
-            throw invalid("Invalid selected SQL session observation lifetime");
-        }
-        var expiry = SourceAuthorityActorClient.ActorProofExpiry.from(started, observed, cutExpires,
+        Instant cutExpires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                horizon.isBefore(deadline) ? horizon : deadline, "Invalid selected SQL session observation lifetime");
+        var expiry = ReadObservationChecks.ProofExpiry.from(started, observed, cutExpires,
                 Instant.now(), workflow.remainingNanos());
         var selected = new VerifiedSessionRead(owner, selectedSession, value.getRevision(),
                 selectedProperties, expires, workflow, original.getPurposeCase(), expiry);
@@ -403,7 +402,7 @@ public final class SourceIssuerAuthorityClient {
         var value = response.getObservation();
         if (!value.hasObservedAt() || !value.hasAdmittedAt() || !value.hasExpiresAt()
                 || !value.hasSessionRevision()) throw invalid("Missing original query admission identity");
-        Instant observed = SourceAuthorityChecks.requireCut(route, value.getRoute(), value.getApplied(),
+        Instant observed = ReadObservationChecks.requireCut(route, value.getRoute(), value.getApplied(),
                 value.hasCellRevision(), value.getCellRevision(), value.getObservedAt(), statusDeadline);
         if (!value.getTenant().equals(query.issuer().owner().tenant())
                 || !value.getPrincipal().equals(query.issuer().owner().principal())
@@ -498,7 +497,7 @@ public final class SourceIssuerAuthorityClient {
         try {
             return new VerifiedAdmission(new FrozenAdmission(query, MetaWireCodec.decodeInstant(admittedAt),
                     MetaWireCodec.decodeInstant(expiresAt), SourceAuthorityChecks.digest(sha256)), workflow);
-        } catch (IllegalArgumentException malformed) {
+        } catch (IllegalArgumentException | DateTimeException malformed) {
             throw invalid("Invalid exact original committed query admission");
         }
     }

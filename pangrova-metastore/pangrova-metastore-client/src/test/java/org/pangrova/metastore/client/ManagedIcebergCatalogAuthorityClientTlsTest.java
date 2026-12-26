@@ -334,7 +334,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
 
             for (int mode : List.of(FixtureService.READ_EXPIRY_TOO_LONG, FixtureService.READ_WRONG_TENANT,
                     FixtureService.READ_UNSORTED_PROPERTIES, FixtureService.READ_WRONG_INCARNATION,
-                    FixtureService.READ_WRONG_REVISION, FixtureService.READ_WRONG_SHAPE)) {
+                    FixtureService.READ_WRONG_REVISION, FixtureService.READ_WRONG_SHAPE,
+                    FixtureService.READ_BAD_TIME)) {
                 f.service.readMode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.read("tenant-a", "alice", "lake", "inc", 3,
@@ -387,6 +388,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int READ_WRONG_INCARNATION = 5;
         static final int READ_WRONG_REVISION = 6;
         static final int READ_WRONG_SHAPE = 7;
+        static final int READ_BAD_TIME = 8;
 
         volatile ManagedIcebergCatalogOutcome catalogReceipt = ManagedIcebergCatalogOutcome.newBuilder()
                 .setAction(1).setCatalog("lake").setNamespace("raw").setNamespaceRevision(1).build();
@@ -481,6 +483,9 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                     .setCatalogIncarnation(readMode == READ_WRONG_INCARNATION ? "foreign" : "inc")
                     .setCatalogRevision(readMode == READ_WRONG_REVISION ? 4 : 3)
                     .setPresent(true);
+            if (readMode == READ_BAD_TIME) {
+                observation.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
+            }
             if (readMode == READ_WRONG_SHAPE || request.hasTable() || request.hasListTables()) {
                 observation.addTables(readMode == READ_WRONG_SHAPE
                         ? ManagedIcebergTableObservation.newBuilder()

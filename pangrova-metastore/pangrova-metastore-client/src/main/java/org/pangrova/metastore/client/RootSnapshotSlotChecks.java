@@ -35,7 +35,7 @@ final class RootSnapshotSlotChecks {
             throw invalid("Changed root snapshot slot selector");
         }
         var applied = slot.getApplied();
-        SourceAuthorityChecks.requireReadCut(request.getTargetRoute(), slot.getRoute(), applied,
+        ReadObservationChecks.requireReadCut(request.getTargetRoute(), slot.getRoute(), applied,
                 slot.getObservedAt(), deadline);
         if (Long.compareUnsigned(applied.getIndex(), request.getRootRoute().getDirectoryRevision()) < 0) {
             throw invalid("Snapshot read precedes the root route");

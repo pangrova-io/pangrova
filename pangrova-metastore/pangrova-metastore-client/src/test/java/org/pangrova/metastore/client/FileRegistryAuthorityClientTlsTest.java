@@ -233,6 +233,14 @@ final class FileRegistryAuthorityClientTlsTest {
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.findStorageProfileCurrent("media", deadline, workflow(deadline)))
                     .getStatus().getCode());
+            f.service.readMode = 6;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findFileSpaceById(SPACE_ID, deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            f.service.readMode = 7;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listFileSpaces(SpaceType.STAGE, null, null, deadline, workflow(deadline)))
+                    .getStatus().getCode());
             f.service.mutationMode = 2;
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.mutateFileSpace(ACTOR, new Create(SpaceType.STAGE, "lake", "raw", "events",
@@ -327,13 +335,16 @@ final class FileRegistryAuthorityClientTlsTest {
 
         private FileRegistryFileSpace fileSpace() {
             Instant now = fixed;
-            return FileRegistryFileSpace.newBuilder()
+            var space = FileRegistryFileSpace.newBuilder()
                     .setFileSpaceId(ByteString.copyFrom(uuidBytes(SPACE_ID)))
                     .setSpaceType(2).setCatalog("lake").setSchema("raw").setName("events")
                     .setExternal(false).setStorageProfile("").setLocation("")
                     .setManagedRoot("managed/stages/" + SPACE_ID).setDirectoryEnabled(true)
                     .setComment("first").setOwner("writer")
-                    .setCreatedAt(at(now)).setUpdatedAt(at(now)).build();
+                    .setCreatedAt(at(now)).setUpdatedAt(at(now));
+            if (readMode == 6) space.setCreatedAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
+            if (readMode == 7) space.setUpdatedAt(at(now).toBuilder().setNano(1_000_000_000));
+            return space.build();
         }
 
         private static FileRegistryStorageProfile profile() {

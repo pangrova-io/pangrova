@@ -15,7 +15,6 @@ import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 
@@ -35,11 +34,11 @@ public final class SourceAuthorityActorClient {
         private final Channel channel;
         private final CurrentSourceActorObservation selected;
         private final MetaCallDeadline workflow;
-        private final ActorProofExpiry expires;
+        private final ReadObservationChecks.ProofExpiry expires;
         private final String certificate;
 
         private VerifiedCurrentActor(Channel channel, CurrentSourceActorObservation selected,
-                MetaCallDeadline workflow, ActorProofExpiry expires, String certificate) {
+                MetaCallDeadline workflow, ReadObservationChecks.ProofExpiry expires, String certificate) {
             this.channel = channel;
             this.selected = selected;
             this.workflow = workflow;
@@ -97,39 +96,23 @@ public final class SourceAuthorityActorClient {
                 || !rootMatches(route, selected.getRootRoute())) {
             throw SourceAuthorityChecks.invalid("Wrong selected source self identity");
         }
-        Instant observed = SourceAuthorityChecks.requireCut(route, selected.getRoute(), selected.getApplied(),
+        Instant observed = ReadObservationChecks.requireCut(route, selected.getRoute(), selected.getApplied(),
                 selected.hasEnrollmentRevision(), selected.getEnrollmentRevision(), selected.getObservedAt(), deadline);
-        Instant expires = MetaWireCodec.decodeInstant(selected.getExpiresAt());
+        Instant expires = ReadObservationChecks.requireExpiry(observed, selected.getExpiresAt(), deadline,
+                "Wrong selected source actor proof lifetime");
         if (Long.compareUnsigned(selected.getApplied().getIndex(), selected.getRootRoute().getDirectoryRevision()) < 0
-                || selected.getEnrollmentRevision() <= 0 || !observed.isBefore(expires)
-                || expires.isAfter(deadline) || expires.isAfter(observed.plusSeconds(5))
-                || !Instant.now().isBefore(expires)) {
+                || selected.getEnrollmentRevision() <= 0) {
             throw SourceAuthorityChecks.invalid("Wrong selected source actor proof lifetime");
         }
         String certificate = SourceAuthorityChecks.digest(selected.getCertificateSha256());
         SourceAuthorityChecks.digest(selected.getEnrollmentSha256());
         SourceAuthorityChecks.digest(selected.getPermanentProcessSha256());
-        long now = System.nanoTime();
-        var expiry = ActorProofExpiry.from(started, observed, expires, Instant.now(), workflow.remainingNanos());
-        if (!expiry.live(Instant.now(), now)) {
+        var expiry = ReadObservationChecks.ProofExpiry.from(started, observed, expires, Instant.now(),
+                workflow.remainingNanos());
+        if (!expiry.live(Instant.now(), System.nanoTime())) {
             throw SourceAuthorityChecks.invalid("Selected source actor proof expired during read");
         }
         return new VerifiedCurrentActor(channel, selected, workflow, expiry, certificate);
-    }
-
-    /** A short proof-local monotonic bound cannot extend or replace the original workflow deadline. */
-    record ActorProofExpiry(long readStarted, long budgetNanos, Instant wallExpiry) {
-        static ActorProofExpiry from(long started, Instant observed, Instant expires, Instant now,
-                long workflowRemaining) {
-            long bound = Math.min(Duration.between(observed, expires).toNanos(),
-                    Duration.between(now, expires).toNanos());
-            return new ActorProofExpiry(started, Math.min(bound, workflowRemaining), expires);
-        }
-
-        boolean live(Instant now, long monotonicNow) {
-            long elapsed = monotonicNow - readStarted;
-            return elapsed >= 0 && elapsed < budgetNanos && now.isBefore(wallExpiry);
-        }
     }
 
     private static boolean rootMatches(ReadRoute source, ReadRoute root) {

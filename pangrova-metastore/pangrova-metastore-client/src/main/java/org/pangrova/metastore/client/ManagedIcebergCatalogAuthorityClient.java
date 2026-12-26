@@ -187,13 +187,10 @@ public final class ManagedIcebergCatalogAuthorityClient {
                 || !value.hasObservationExpiresAt()) {
             throw invalid("Incomplete managed Iceberg catalog observation");
         }
-        Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
+        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
                 value.getObservedAt(), absoluteDeadline);
-        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
-        if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
-                || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
-            throw invalid("Invalid managed Iceberg catalog observation lifetime");
-        }
+        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                absoluteDeadline, "Invalid managed Iceberg catalog observation lifetime");
         try {
             if (!catalog.equals(value.getCatalog())
                     || !catalogIncarnation.equals(value.getCatalogIncarnation())

@@ -29,17 +29,20 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
 import org.pangrova.protocol.meta.v1.SourceCatalogOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceFileAclCheck;
 import org.pangrova.protocol.meta.v1.SourceFileAclObject;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
@@ -268,34 +271,8 @@ public final class SourceCatalogAuthorityClient {
             if (selected.schema() != null) builder.setSchema(selected.schema());
             if (selected.table() != null) builder.setTable(selected.table());
         }
-        if (expectedAuthorizationRevision.isPresent()) {
-            builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
-        }
-        var request = builder.build();
-        var response = MetaClient.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
-        if (response.hasUnavailable()) return unavailable(response.getUnavailable());
-        if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
-        var value = response.getObservation();
-        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
-                || !value.hasObservationExpiresAt()) {
-            throw invalid("Incomplete effective catalog ACL observation");
-        }
-        Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
-                value.getApplied(), value.getObservedAt(), absoluteDeadline);
-        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
-        if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
-                || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
-            throw invalid("Invalid effective catalog ACL observation lifetime");
-        }
-        try {
-            var observation = SourceCatalogAclView.decode(value, tenant, principal,
-                    check.orElse(null));
-            workflow.limit(expires);
-            return new VerifiedCatalogAcl(observation, workflow);
-        } catch (IllegalArgumentException malformed) {
-            throw Status.DATA_LOSS.withDescription("Malformed effective catalog ACL observation")
-                    .withCause(malformed).asRuntimeException();
-        }
+        return readAcl(builder, expectedAuthorizationRevision, absoluteDeadline, workflow,
+                value -> SourceCatalogAclView.decode(value, tenant, principal, check.orElse(null)));
     }
 
     /**
@@ -337,8 +314,15 @@ public final class SourceCatalogAuthorityClient {
             if (selected.name() != null) file.setName(selected.name());
             builder.setFileCheck(file);
         }
-        if (expectedAuthorizationRevision.isPresent()) {
-            builder.setExpectedAuthorizationRevision(expectedAuthorizationRevision.getAsLong());
+        return readAcl(builder, expectedAuthorizationRevision, absoluteDeadline, workflow,
+                value -> SourceCatalogAclView.decodeFile(value, tenant.orElse(null), principal, check.orElse(null)));
+    }
+
+    private CatalogAclResult readAcl(ReadSourceCatalogAclRequest.Builder builder, OptionalLong expectedRevision,
+            Instant absoluteDeadline, MetaCallDeadline workflow,
+            Function<SourceCatalogAclObservation, SourceCatalogAclView.Observation> decode) {
+        if (expectedRevision.isPresent()) {
+            builder.setExpectedAuthorizationRevision(expectedRevision.getAsLong());
         }
         var request = builder.build();
         var response = MetaClient.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
@@ -349,19 +333,18 @@ public final class SourceCatalogAuthorityClient {
                 || !value.hasObservationExpiresAt()) {
             throw invalid("Incomplete effective catalog ACL observation");
         }
-        Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
-                value.getApplied(), value.getObservedAt(), absoluteDeadline);
-        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
-        if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
-                || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
-            throw invalid("Invalid effective catalog ACL observation lifetime");
+        if (expectedRevision.isPresent() && value.getAuthorizationRevision() != expectedRevision.getAsLong()) {
+            throw invalid("Changed effective catalog ACL authorization revision");
         }
+        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(),
+                value.getApplied(), value.getObservedAt(), absoluteDeadline);
+        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                absoluteDeadline, "Invalid effective catalog ACL observation lifetime");
         try {
-            var observation = SourceCatalogAclView.decodeFile(value, tenant.orElse(null), principal,
-                    check.orElse(null));
+            var observation = decode.apply(value);
             workflow.limit(expires);
             return new VerifiedCatalogAcl(observation, workflow);
-        } catch (IllegalArgumentException malformed) {
+        } catch (IllegalArgumentException | DateTimeException malformed) {
             throw Status.DATA_LOSS.withDescription("Malformed effective catalog ACL observation")
                     .withCause(malformed).asRuntimeException();
         }
@@ -387,7 +370,7 @@ public final class SourceCatalogAuthorityClient {
     private VerifiedTransfer requireTransfer(DraftIntent original, CatalogAction action,
             CatalogConfigTransferObservation value, Instant statusDeadline, CatalogConfigTransferReadPurpose purpose,
             String expectedPolicy, String expectedAcceptance, MetaCallDeadline workflow) {
-        SourceAuthorityChecks.requireCut(route, value.getRoute(), value.getApplied(), value.hasCellRevision(),
+        ReadObservationChecks.requireCut(route, value.getRoute(), value.getApplied(), value.hasCellRevision(),
                 value.getCellRevision(), value.getObservedAt(), statusDeadline);
         if (value.getPurpose() != purpose || !value.hasPhase() || value.getPhase() < 1 || value.getPhase() > 4
                 || !SourceAuthorityChecks.digestMatches(expectedPolicy, value.getProviderPolicySha256())

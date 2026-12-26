@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Internal
 public final class QueryJournalAuthorityClient {
     private static final int MAX_FRAME = 16 * 1024;
+    private static final String INVALID_OBSERVATION = "Invalid original query journal observation";
     private static final int ACK_ACTION = 4;
     private static final int COMMIT_ACTION = 6;
     private static final int ACK_TERMINAL_ACTION = 9;
@@ -237,11 +238,11 @@ public final class QueryJournalAuthorityClient {
         private final ObjectTarget target;
         private final ObjectRef original;
         private final MetaCallDeadline workflow;
-        private final SourceAuthorityActorClient.ActorProofExpiry expiry;
+        private final ReadObservationChecks.ProofExpiry expiry;
 
         private VerifiedTransfer(Channel channel, ReadRoute route, QueryJournalTransferObservation observation,
                 ObjectTarget target, ObjectRef original, MetaCallDeadline workflow,
-                SourceAuthorityActorClient.ActorProofExpiry expiry) {
+                ReadObservationChecks.ProofExpiry expiry) {
             this.channel = channel;
             this.route = route;
             this.observation = observation;
@@ -263,8 +264,8 @@ public final class QueryJournalAuthorityClient {
         /** Original selected transfer proof expiry bounds each actual physical SDK read. */
         public long remainingNanos(MetaCallDeadline originalWorkflow) {
             requireLive(originalWorkflow);
-            long remaining = Math.min(expiry.budgetNanos() - (System.nanoTime() - expiry.readStarted()),
-                    workflow.remainingNanos());
+            long remaining = Math.min(workflow.remainingNanos(),
+                    expiry.remainingNanos(Instant.now(), System.nanoTime()));
             if (remaining <= 0) throw invalid();
             return remaining;
         }
@@ -325,15 +326,14 @@ public final class QueryJournalAuthorityClient {
                 || value.getPurpose() != purpose
                 || !SourceAuthorityChecks.digestMatches(selector.draftSha256(), value.getOriginalDraftSha256())
                 || !value.hasProviderPolicy()) throw invalid();
-        Instant observed = SourceAuthorityChecks.requireCut(route, value.getExecutionRoute(), value.getApplied(),
+        Instant observed = ReadObservationChecks.requireCut(route, value.getExecutionRoute(), value.getApplied(),
                 value.hasPrimaryRevision(), value.getPrimaryRevision(), value.getObservedAt(), deadline);
-        Instant expiry = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
-        if (!observed.isBefore(expiry) || expiry.isAfter(deadline) || expiry.isAfter(observed.plusSeconds(5))
-                || !Instant.now().isBefore(expiry)) throw invalid();
+        Instant expiry = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(), deadline,
+                INVALID_OBSERVATION);
         boolean live = purpose == QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER;
         if (value.hasOriginalLiveValidThrough() != live
-                || (live && expiry.isAfter(MetaWireCodec.decodeInstant(
-                        value.getOriginalLiveValidThrough())))) {
+                || (live && expiry.isAfter(ReadObservationChecks.requireInstant(
+                        value.getOriginalLiveValidThrough(), INVALID_OBSERVATION)))) {
             throw invalid();
         }
         int phase = value.getPhaseValue();
@@ -355,7 +355,8 @@ public final class QueryJournalAuthorityClient {
         if (startedPhase) {
             var actor = new ProviderActor(SourceAuthorityChecks.digest(value.getOriginalStartCertificateSha256()),
                     value.getOriginalStartEnrollmentRevision());
-            var originalDeadline = MetaWireCodec.decodeInstant(value.getOriginalStartDeadline());
+            var originalDeadline = ReadObservationChecks.requireInstant(value.getOriginalStartDeadline(),
+                    INVALID_OBSERVATION);
             if (!SourceAuthorityChecks.digestMatches(
                     QueryJournalIntentCodec.startCommitment(selector, actor, target, terminal, originalDeadline),
                     value.getOriginalStartSha256())) {
@@ -369,7 +370,7 @@ public final class QueryJournalAuthorityClient {
                 || !original.contentSha256().equals(target.contentSha256()))) {
             throw invalid();
         }
-        var cap = SourceAuthorityActorClient.ActorProofExpiry.from(started, observed, expiry, Instant.now(),
+        var cap = ReadObservationChecks.ProofExpiry.from(started, observed, expiry, Instant.now(),
                 workflow.remainingNanos());
         if (!cap.live(Instant.now(), System.nanoTime())) throw invalid();
         return new VerifiedTransfer(channel, route, value, target, original, workflow, cap);
@@ -382,11 +383,11 @@ public final class QueryJournalAuthorityClient {
         private final QueryJournalAcceptedRecordCodec.AcceptedRecord record;
         private final QueryJournalAcceptanceObservation observation;
         private final MetaCallDeadline workflow;
-        private final SourceAuthorityActorClient.ActorProofExpiry expiry;
+        private final ReadObservationChecks.ProofExpiry expiry;
 
         private VerifiedAcceptance(QueryJournalAcceptedRecordCodec.AcceptedRecord record,
                 QueryJournalAcceptanceObservation observation, MetaCallDeadline workflow,
-                SourceAuthorityActorClient.ActorProofExpiry expiry) {
+                ReadObservationChecks.ProofExpiry expiry) {
             this.record = record;
             this.observation = observation;
             this.workflow = workflow;
@@ -471,7 +472,9 @@ public final class QueryJournalAuthorityClient {
         QueryJournalAcceptedRecordCodec.requireEvents(record, value.getAccepted(), terminal,
                 value.getMaximumEventBytes());
         requireClaim(value, issuer, intendedProvider);
-        return new VerifiedAcceptance(record, value, workflow, cap);
+        var selected = new VerifiedAcceptance(record, value, workflow, cap);
+        selected.requireLive(workflow);
+        return selected;
     }
 
     private static void requireClaim(QueryJournalAcceptanceObservation value,
@@ -508,10 +511,10 @@ public final class QueryJournalAuthorityClient {
         private final VerifiedAcceptance original;
         private final QueryJournalAcceptedFrameObservation observation;
         private final MetaCallDeadline workflow;
-        private final SourceAuthorityActorClient.ActorProofExpiry expiry;
+        private final ReadObservationChecks.ProofExpiry expiry;
 
         private VerifiedAcceptedFrame(VerifiedAcceptance original, QueryJournalAcceptedFrameObservation observation,
-                MetaCallDeadline workflow, SourceAuthorityActorClient.ActorProofExpiry expiry) {
+                MetaCallDeadline workflow, ReadObservationChecks.ProofExpiry expiry) {
             this.original = original;
             this.observation = observation;
             this.workflow = workflow;
@@ -524,10 +527,11 @@ public final class QueryJournalAuthorityClient {
         /** Exact shorter of both selected proof budgets and the original workflow for provider I/O. */
         public long remainingNanos(MetaCallDeadline sameWorkflow) {
             requireLive(sameWorkflow);
+            long workflowRemaining = workflow.remainingNanos();
+            Instant wallNow = Instant.now();
             long now = System.nanoTime();
-            long originalRemaining = original.expiry.budgetNanos() - (now - original.expiry.readStarted());
-            long providerRemaining = expiry.budgetNanos() - (now - expiry.readStarted());
-            long remaining = Math.min(Math.min(originalRemaining, providerRemaining), workflow.remainingNanos());
+            long remaining = Math.min(workflowRemaining, Math.min(original.expiry.remainingNanos(wallNow, now),
+                    expiry.remainingNanos(wallNow, now)));
             if (remaining <= 0) throw invalid();
             return remaining;
         }
@@ -566,25 +570,25 @@ public final class QueryJournalAuthorityClient {
         var cap = readExpiry(value.getExecutionRoute(), value.getApplied(), value.hasPrimaryRevision(),
                 value.getPrimaryRevision(), value.getObservedAt(), value.getObservationExpiresAt(),
                 deadline, workflow, started);
-        if (cap.wallExpiry().isAfter(MetaWireCodec.decodeInstant(claim.getExpiresAt()))) throw invalid();
+        if (cap.wallExpiry().isAfter(original.expiry.wallExpiry())) throw invalid();
         requireHorizon(original.record(), value.hasOriginalReplayValidThrough(), value.getOriginalReplayValidThrough(),
                 cap);
         var policy = value.getProviderPolicy();
         requireProviderPolicy(policy);
         if (policy.getMaximumEventBytes() != expected.getMaximumEventBytes()) throw invalid();
-        original.requireLive(workflow);
-        return new VerifiedAcceptedFrame(original, value, workflow, cap);
+        var selected = new VerifiedAcceptedFrame(original, value, workflow, cap);
+        selected.requireLive(workflow);
+        return selected;
     }
 
-    private SourceAuthorityActorClient.ActorProofExpiry readExpiry(ReadRoute selectedRoute,
+    private ReadObservationChecks.ProofExpiry readExpiry(ReadRoute selectedRoute,
             RaftLogId applied, boolean hasRevision, long revision, AnchorInstant observedAt,
             AnchorInstant expiresAt, Instant deadline, MetaCallDeadline workflow, long started) {
-        Instant observed = SourceAuthorityChecks.requireCut(route, selectedRoute, applied, hasRevision, revision,
+        Instant observed = ReadObservationChecks.requireCut(route, selectedRoute, applied, hasRevision, revision,
                 observedAt, deadline);
-        Instant expiry = MetaWireCodec.decodeInstant(expiresAt);
-        if (!observed.isBefore(expiry) || expiry.isAfter(deadline) || expiry.isAfter(observed.plusSeconds(5))
-                || !Instant.now().isBefore(expiry)) throw invalid();
-        var cap = SourceAuthorityActorClient.ActorProofExpiry.from(started, observed, expiry, Instant.now(),
+        Instant expiry = ReadObservationChecks.requireExpiry(observed, expiresAt, deadline,
+                INVALID_OBSERVATION);
+        var cap = ReadObservationChecks.ProofExpiry.from(started, observed, expiry, Instant.now(),
                 workflow.remainingNanos());
         if (!cap.live(Instant.now(), System.nanoTime())) throw invalid();
         return cap;
@@ -602,10 +606,10 @@ public final class QueryJournalAuthorityClient {
     }
 
     private static void requireHorizon(QueryJournalAcceptedRecordCodec.AcceptedRecord record, boolean hasHorizon,
-            AnchorInstant horizon, SourceAuthorityActorClient.ActorProofExpiry cap) {
+            AnchorInstant horizon, ReadObservationChecks.ProofExpiry cap) {
         var expected = record.replayValidThrough();
         if (hasHorizon != expected.isPresent() || (expected.isPresent()
-                && (!MetaWireCodec.decodeInstant(horizon).equals(expected.get())
+                && (!ReadObservationChecks.requireInstant(horizon, INVALID_OBSERVATION).equals(expected.get())
                 || cap.wallExpiry().isAfter(expected.get())))) {
             throw invalid();
         }
@@ -673,6 +677,6 @@ public final class QueryJournalAuthorityClient {
     }
 
     private static RuntimeException invalid() {
-        return Status.DATA_LOSS.withDescription("Invalid original query journal observation").asRuntimeException();
+        return Status.DATA_LOSS.withDescription(INVALID_OBSERVATION).asRuntimeException();
     }
 }

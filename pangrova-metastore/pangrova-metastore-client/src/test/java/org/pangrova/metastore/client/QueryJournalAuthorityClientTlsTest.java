@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Actual generated gRPC mutual TLS client fixture; not a claim of linked Rust or cloud provider. */
 final class QueryJournalAuthorityClientTlsTest {
@@ -129,6 +130,8 @@ final class QueryJournalAuthorityClientTlsTest {
             var selector = draft.selector();
             var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedTransfer.class,
                     client.readTransfer(selector, false, LIVE, deadline, workflow));
+            long remaining = selected.remainingNanos(workflow);
+            assertTrue(remaining > 0 && remaining <= Duration.ofSeconds(4).toNanos());
             var action = QueryJournalIntentCodec.start(selector, actor, false, deadline);
             var entered = assertInstanceOf(QueryJournalAuthorityClient.Entered.class, client.mutate(action, workflow));
             assertEquals(QueryJournalIntentCodec.startCommitment(selector, actor, draft.target(), false, deadline),
@@ -153,6 +156,11 @@ final class QueryJournalAuthorityClientTlsTest {
             var client = f.client.queryJournalAuthority(ROUTE);
             var actor = client.requireProviderActor(client.currentProviderActor(deadline, workflow), workflow);
             var selector = f.service.draft.selector();
+            for (int mode : new int[] {13, 14}) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readTransfer(selector, false, LIVE, deadline, workflow)).getStatus().getCode());
+            }
             f.service.mode = 1;
             assertThrows(IllegalArgumentException.class,
                     () -> client.readTransfer(selector, false, LIVE, deadline, workflow));
@@ -208,6 +216,14 @@ final class QueryJournalAuthorityClientTlsTest {
             assertEquals(draft.owner().anchor().executionId(), verified.record().owner().queryId());
             assertEquals("original-accepted", verified.record().accepted().reference().revision().versionId());
             assertEquals(draft.idempotencySha256(), verified.record().originalKeySha256());
+            long remaining = verified.remainingNanos(workflow);
+            assertTrue(remaining > 0 && remaining <= Duration.ofSeconds(4).toNanos());
+            for (int mode : new int[] {15, 16}) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow))
+                        .getStatus().getCode());
+            }
             f.service.mode = 4;
             assertThrows(StatusRuntimeException.class,
                     () -> provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
@@ -323,6 +339,8 @@ final class QueryJournalAuthorityClientTlsTest {
                     .setCanonicalImmutableTarget(ByteString.copyFrom(ImmutableRootRefCodec.encodeTarget(
                             draft.target(), 65536))).setOriginalEventAcceptanceSha256(bytes(EVENT_ACCEPTANCE))
                     .setOriginalLiveValidThrough(at(now.plusSeconds(30)));
+            if (mode == 13) value.setObservationExpiresAt(at(now).toBuilder().setNano(1_000_000_000));
+            if (mode == 14) value.setOriginalLiveValidThrough(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             out.onNext(ReadQueryJournalTransferResponse.newBuilder().setObservation(value).build());
             out.onCompleted();
         }
@@ -374,6 +392,9 @@ final class QueryJournalAuthorityClientTlsTest {
                             .setExactKeyPrefix("journal").setSignerSha256(bytes("09".repeat(32)))
                             .setMaximumEventBytes(65536).setProviderPolicySha256(bytes("11".repeat(32)))
                             .setProviderAcceptanceSha256(bytes("12".repeat(32))));
+            if (mode == 15) value.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
+            if (mode == 16) value.setObservationExpiresAt(at(Instant.ofEpochSecond(
+                    claim.getExpiresAt().getEpochSecond(), claim.getExpiresAt().getNano() + 1L)));
             if (mode == 5) value.setApplied(log().toBuilder().setTerm(9).setNodeId(9));
             if (mode == 6) value.setApplied(log().toBuilder().setTerm(0).setIndex(21));
             if (mode == 7) value.setApplied(log().toBuilder().setNodeId(0).setIndex(21));
