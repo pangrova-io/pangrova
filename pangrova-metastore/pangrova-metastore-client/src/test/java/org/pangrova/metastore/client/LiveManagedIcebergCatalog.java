@@ -95,13 +95,30 @@ final class LiveManagedIcebergCatalog {
         var rejected = authority.mutate(rebound, MetaCallDeadline.start(deadline, LIMIT));
         assertEquals(Reason.PERMISSION_DENIED,
                 assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class, rejected).reason());
-        var conflict = client.mutate(intent, ByteString.copyFromUtf8("duplicate-namespace"),
+        requireStatusDenied(authority, rebound);
+        var other = worker.sourcePublicationAuthority(route);
+        requireStatusDenied(other, other.originalManagedIceberg(intent, operation, deadline));
+        var duplicate = ByteString.copyFromUtf8("duplicate-namespace");
+        var conflict = client.mutate(intent, duplicate,
                 deadline, MetaCallDeadline.start(deadline, LIMIT));
         assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Conflict.class, conflict, conflict::toString);
+        // A rejected CAS wrote no success receipt. Absence only describes this read cut.
+        var absent = authority.originalManagedIceberg(intent, duplicate, deadline);
+        Instant statusDeadline = Instant.now().plus(LIMIT);
+        assertInstanceOf(SourcePublicationAuthorityClient.Missing.class,
+                authority.resolve(absent, statusDeadline, MetaCallDeadline.start(statusDeadline, LIMIT)));
         requireContents(coordinator, route);
         requireDenied(client, "ungranted");
         requireDenied(worker.managedIcebergCatalogAuthority(route), PRINCIPAL);
         return new Publication(intent, operation, deadline, receipt);
+    }
+
+    private static void requireStatusDenied(SourcePublicationAuthorityClient authority,
+            SourcePublicationAuthorityClient.OriginalCall original) {
+        Instant deadline = Instant.now().plus(LIMIT);
+        var result = authority.resolve(original, deadline, MetaCallDeadline.start(deadline, LIMIT));
+        assertEquals(Reason.PERMISSION_DENIED,
+                assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class, result, result::toString).reason());
     }
 
     private static SourceAuthorityMutationReceipt resolve(MetaClient coordinator, MetaRoute route,
