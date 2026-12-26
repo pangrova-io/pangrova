@@ -235,7 +235,8 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
     if probe_kind is not None:
         require(probe_kind in ("root", "remote"), f"{path}: META_PROBE_KIND must be root or remote")
         timeout = values.get("META_PROBE_TIMEOUT_MS", "")
-        require(timeout.isdigit() and 1 <= int(timeout) <= 10000, f"{path}: invalid META_PROBE_TIMEOUT_MS")
+        require(re.fullmatch(r"[1-9][0-9]{0,4}", timeout) is not None and int(timeout) <= 10000,
+                f"{path}: invalid META_PROBE_TIMEOUT_MS")
         if probe_kind == "remote":
             if mode is not None:
                 require(mode in ("serve", "fresh-target", "resume-target"), f"{path}: remote probe requires remote mode")
@@ -276,7 +277,8 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
             for key in ("META_PROBE_CLUSTER_HEX", "META_PROBE_GROUP_HEX", "META_PROBE_SCOPE_ID_HEX"):
                 require(HEX_RE.fullmatch(values[key]) is not None, f"{path}: invalid {key}")
             for key in ("META_PROBE_OWNER_EPOCH", "META_PROBE_DIRECTORY_REVISION", "META_PROBE_AUTHORITY_EPOCH"):
-                require(POSITIVE_U64_RE.fullmatch(values[key]) is not None, f"{path}: invalid {key}")
+                require(POSITIVE_U64_RE.fullmatch(values[key]) is not None and int(values[key]) <= 2**64 - 1,
+                        f"{path}: invalid {key}")
     return {"mode": mode, "config": config_path, "group_hex": group_hex,
             "process_hex": process_hex, "extra_args": tokens}
 

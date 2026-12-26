@@ -258,6 +258,13 @@ class MetaReleaseTest(unittest.TestCase):
         tampered_archive.write_bytes(archive.read_bytes() + b"tamper")
         bad = self.verify_signed(tampered_archive, allowed, signature)
         self.assertNotEqual(bad.returncode, 0)
+        # Replacing the archive with non-gzip bytes fails closed without a traceback.
+        not_gzip = self.base / archive.name
+        not_gzip.write_bytes(b"not a gzip release archive")
+        bad = self.verify(not_gzip, signed=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("not a valid gzip stream", bad.stderr)
+        self.assertNotIn("Traceback", bad.stderr)
         # Tampered signature bytes fail verification.
         tampered_signature = self.base / "tampered.sig"
         text = signature.read_text().strip().splitlines()

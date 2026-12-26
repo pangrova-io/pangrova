@@ -663,26 +663,29 @@ def sign_archive(archive: Path, key: Path, namespace: str = SIGNATURE_NAMESPACE)
 
 
 def verify_gzip_member_exact(archive: Path) -> None:
-    """Reject truncated gzip streams or trailing bytes after the single member."""
+    """Reject invalid, truncated or trailing gzip data after the single member."""
     decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
     eof = False
-    with archive.open("rb") as source:
-        while True:
-            chunk = source.read(1024 * 1024)
-            if not chunk:
-                break
-            if eof:
-                fail("Release archive has trailing data after the gzip member")
-            pending = chunk
-            while pending:
-                decompressor.decompress(pending, 1024 * 1024)
-                if decompressor.eof:
-                    eof = True
-                    if decompressor.unused_data or decompressor.unconsumed_tail:
-                        fail("Release archive has trailing data after the gzip member")
-                    pending = b""
+    try:
+        with archive.open("rb") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
                     break
-                pending = decompressor.unconsumed_tail
+                if eof:
+                    fail("Release archive has trailing data after the gzip member")
+                pending = chunk
+                while pending:
+                    decompressor.decompress(pending, 1024 * 1024)
+                    if decompressor.eof:
+                        eof = True
+                        if decompressor.unused_data or decompressor.unconsumed_tail:
+                            fail("Release archive has trailing data after the gzip member")
+                        pending = b""
+                        break
+                    pending = decompressor.unconsumed_tail
+    except zlib.error as error:
+        fail(f"Release archive is not a valid gzip stream: {error}")
     if not eof:
         fail("Release archive gzip stream is truncated")
     if decompressor.unused_data or decompressor.unconsumed_tail:
@@ -825,6 +828,8 @@ def verify_release(
             if path.is_symlink() or not path.is_file():
                 fail(f"Release archive entry is not a regular file: {relative}")
             mode = path.stat().st_mode
+            if mode & 0o022:
+                fail(f"Release file is group/world writable: {relative}")
             if relative in EXECUTABLE_ARTIFACT_FILES and not mode & 0o111:
                 fail(f"Release executable lost its executable permission: {relative}")
             if relative not in EXECUTABLE_ARTIFACT_FILES and relative != "bin/meta-server" and mode & 0o111:

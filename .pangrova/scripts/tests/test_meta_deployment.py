@@ -186,6 +186,15 @@ class MetaDeploymentTest(unittest.TestCase):
                 "META_PROBE_ENDPOINT=https://127.0.0.1:9403\n",
                 "META_PROBE_ENDPOINT=https://127.0.0.1\n",
             ),
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_TIMEOUT_MS=2000\n", "META_PROBE_TIMEOUT_MS=0\n"
+            ),
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_TIMEOUT_MS=2000\n", "META_PROBE_TIMEOUT_MS=²\n"
+            ),
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_OWNER_EPOCH=1\n", "META_PROBE_OWNER_EPOCH=18446744073709551616\n"
+            ),
         ]
         for content in bad_probe_contents:
             with self.subTest(probe_content=content):
