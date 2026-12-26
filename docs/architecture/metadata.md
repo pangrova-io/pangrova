@@ -135,6 +135,15 @@ checks that retention was released within the applied log. Refresh checks bind b
 the original manifest and the previous authorization at admission and
 again on apply. A known receipt must match the operation, creation position
 and signed commitment. Current group status is a separate linearizable read.
+
+Before activation, a provisioning witness permits bootstrap only. An
+active non-root group needs a matching qualified witness. Its descriptor's
+record revision must be at least the activation index and no later than
+the selected root applied index. The descriptor digest alone does not
+bind that revision. Directory lookup, group status and snapshot validation
+check the record against those bounds. A bootstrap acknowledgement binds
+the original creation and membership log IDs to the selected replica and
+its process. Activation ends access to the pending placement.
 See [non-root group operations](../deployment/meta-server-bare-metal.md#provision-or-refresh-a-non-root-group).
 
 The root administrator can read a snapshot role or a specific voter's grant

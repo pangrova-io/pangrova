@@ -20,9 +20,9 @@ fn retired(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,fence:&CoordinatorFence)
  let retired=RetiredCoordinatorIdentity::decode(&raw).map_err(err)?;
  checked_rev(retired.retired_revision,m)?;if retired.fence.identity!=fence.identity{return Err(err("retired coordinator logical identity mismatch"))}Ok(Some(retired))
 }
-fn group(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,id:&[u8])->io::Result<GroupDescriptor>{
+fn group(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,id:&[u8])->io::Result<(u64,GroupDescriptor)>{
  let(rev,descriptor)=GroupDescriptor::decode(&get(view,Family::State,root_directory_model::group_key(g,id).map_err(err)?)?).map_err(err)?;
- checked_rev(rev,m)?;if descriptor.group_id!=id||descriptor.cluster_incarnation!=m.cluster_incarnation{return Err(err("directory group key mismatch"))}Ok(descriptor)
+ checked_rev(rev,m)?;if descriptor.group_id!=id||descriptor.cluster_incarnation!=m.cluster_incarnation{return Err(err("directory group key mismatch"))}Ok((rev,descriptor))
 }
 fn scope(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,id:&[u8])->io::Result<ScopeRoute>{
  let row=ScopeRoute::decode(&get(view,Family::State,root_directory_model::scope_key(g,id).map_err(err)?)?).map_err(err)?;
@@ -75,7 +75,7 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
   if root.home_group_id!=m.group_id||root.state!=root_directory_model::RouteState::Active||root.transfer_id.is_some()||root.parent_id.is_some(){return Err(err("root authority must remain in the exact root group"))}
   let(_,local_root,_)=state_model::decode_route(&get(view,Family::State,state_model::route_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
   if root.binding().map_err(err)?!=local_root{return Err(err("root directory and existing route state disagree"))}
-  let descriptor=group(view,g,m,&m.group_id)?;
+  let (_,descriptor)=group(view,g,m,&m.group_id)?;
   let nodes:Vec<_>=descriptor.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect();
   if m.membership.log_id!=Some(descriptor.membership_log_id)||m.membership.membership.configs!=descriptor.voter_configs||m.membership.membership.nodes!=nodes{return Err(err("root directory and actual snapshot membership differ"))}
  }
@@ -112,7 +112,16 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
   RelativeValue::Directory(row)=>match &row.value{
    DirectoryRelativeValue::Group(v)=>{
     if v.cluster_incarnation!=m.cluster_incarnation{return Err(err("directory group cluster mismatch"))}
-    if v.group_id!=m.group_id{let key=meta_protocol::group_provision_model::group_provision_key(g,&v.group_id).map_err(err)?;let w=meta_protocol::group_provision_model::GroupProvisionWitness::decode(&get(view,Family::State,key)?).map_err(err)?;let meta_protocol::group_provision_model::GroupProvisionWitness::Qualified(q)=w else{return Err(err("active directory group lacks exact qualified provision"))};q.require_descriptor(v,m.last_applied.ok_or_else(||err("group provision lacks root applied"))?).map_err(err)?;}
+    if v.group_id != m.group_id {
+        use meta_protocol::group_provision_model::{group_provision_key, GroupProvisionWitness};
+        let key = group_provision_key(g, &v.group_id).map_err(err)?;
+        let witness = GroupProvisionWitness::decode(&get(view, Family::State, key)?).map_err(err)?;
+        let GroupProvisionWitness::Qualified(q) = witness else {
+            return Err(err("active directory group lacks exact qualified provision"));
+        };
+        let applied = m.last_applied.ok_or_else(|| err("group provision lacks root applied"))?;
+        q.require_descriptor_record(row.revision, v, applied).map_err(err)?;
+    }
    },
    DirectoryRelativeValue::Scope(v)=>{
     group(view,g,m,&v.home_group_id)?;
@@ -207,7 +216,10 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
       if let Some((_,r))=&p.refreshed{r.verify(h.marker.operator_signer_sha256,provider).map_err(err)?;}
       if p.original.manifest.body.root_route.cluster_incarnation!=m.cluster_incarnation||p.original.manifest.body.root_route.group_id!=m.group_id{return Err(err("pending group immutable root identity mismatch"))}
      }
-     GroupProvisionWitness::Qualified(q)=>q.require_descriptor(&group(view,g,m,w.group_id())?,applied).map_err(err)?,
+     GroupProvisionWitness::Qualified(q) => {
+         let (revision, descriptor) = group(view, g, m, w.group_id())?;
+         q.require_descriptor_record(revision, &descriptor, applied).map_err(err)?;
+     }
     }
    },
    DirectoryRelativeValue::Budget(_)=>(),

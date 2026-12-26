@@ -196,11 +196,9 @@ fn validate_response(
         &out.responder_certificate_sha256,
         &out.responder_process_incarnation,
     )?;
-    let (g, target) =
+    let (revision, target) =
         GroupDescriptor::decode(&out.canonical_requester_group_descriptor).map_err(|_| denied())?;
-    if g == 0
-        || g > applied.index
-        || target.cluster_incarnation != requester.cluster_incarnation
+    if target.cluster_incarnation != requester.cluster_incarnation
         || target.group_id != requester.group_id
         || !target.replica_nodes.iter().any(|n| {
             n.placement == *requester
@@ -218,7 +216,7 @@ fn validate_response(
         return Err(denied());
     };
     qualified
-        .require_descriptor(&target, applied)
+        .require_descriptor_record(revision, &target, applied)
         .map_err(|_| denied())?;
     Ok(VerifiedActivePlacement {
         descriptor: target,

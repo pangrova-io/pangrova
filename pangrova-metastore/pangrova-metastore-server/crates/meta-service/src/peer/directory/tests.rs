@@ -111,6 +111,14 @@ fn actual_remote_directory_reply_full_identity_and_monotonic_cut() {
     old.replica_nodes[0].process_incarnation = b"revoked".to_vec();
     wrong.canonical_requester_group_descriptor = old.encode(4).unwrap();
     assert!(check(wrong).is_err());
+    // This exact descriptor cannot appear in the root directory before
+    // activation at index 4, even when its signed content hash matches.
+    let mut stale = response.clone();
+    stale.canonical_requester_group_descriptor = remote.encode(3).unwrap();
+    assert_eq!(check(stale).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let mut later = response.clone();
+    later.canonical_requester_group_descriptor = remote.encode(5).unwrap();
+    assert_eq!(check(later).unwrap(), check(response.clone()).unwrap());
     let mut wrong = response.clone();
     wrong.canonical_requester_group_descriptor = remote.encode(6).unwrap();
     assert!(check(wrong).is_err());

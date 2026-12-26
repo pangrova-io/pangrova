@@ -56,6 +56,8 @@ use crate::qualification::{
 };
 use crate::pki;
 
+mod placement;
+
 static NEXT_QUALIFICATION_PATH: AtomicI64 = AtomicI64::new(0);
 const CLUSTER: &[u8] = b"remote-host-qualification";
 const ROOT_GROUP: &[u8] = b"root";
@@ -1073,8 +1075,8 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     tampered[last] ^= 1;
     private_file(&tampered_path, &tampered);
 
-    // Negative: ordinary active remote serve cannot treat a pending witness
-    // as an active placement, and a tampered signed manifest is rejected
+    // Before provision, ordinary remote serve cannot open an absent group,
+    // and a tampered signed manifest is rejected
     // before any target DB creation.
     for storage_name in &target_storage_names {
         private(&dir.join(storage_name));
@@ -1098,7 +1100,7 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             crypto.clone(),
         )
         .await;
-        assert!(denied.is_err(), "pending placement {node} was served as active");
+        assert!(denied.is_err(), "absent placement {node} was served as active");
         assert!(!dir.join(&target_storage_names[node]).join("group-data").exists());
     }
     let tampered_result = runtime::start_pending_target(
@@ -1137,28 +1139,42 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let provision_digest = provision_intent.digest().unwrap();
     let mut groups_client =
         wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(admin_channel.clone());
-    let reply = groups_client
-        .mutate_root_group(wire::RootGroupMutationRequest {
-            root_route: Some(wire_route(&root_route)),
-            operation_id: b"provision-data".to_vec(),
-            original_admin_certificate_sha256: admin_leaf.to_vec(),
-            original_admin_enrollment_revision: Some(admin_rev),
-            absolute_deadline: Some(wire_time(provision_intent.absolute_deadline)),
-            intent_sha256: provision_digest.to_vec(),
-            action: Some(wire::root_group_mutation_request::Action::Provision(
-                wire::RootGroupProvision { signed_canonical_manifest: signed_bytes.clone() },
-            )),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let root_created = match reply.result {
-        Some(wire::root_group_mutation_response::Result::Receipt(r)) => {
-            assert_eq!(r.outcome, 1);
-            from_wire_log(r.created.as_ref().expect("created log id"))
-        }
+    let original = wire::RootGroupMutationRequest {
+        root_route: Some(wire_route(&root_route)),
+        operation_id: provision_intent.operation_id.clone(),
+        original_admin_certificate_sha256: admin_leaf.to_vec(),
+        original_admin_enrollment_revision: Some(admin_rev),
+        absolute_deadline: Some(wire_time(provision_intent.absolute_deadline)),
+        intent_sha256: provision_digest.to_vec(),
+        action: Some(wire::root_group_mutation_request::Action::Provision(
+            wire::RootGroupProvision { signed_canonical_manifest: signed_bytes.clone() },
+        )),
+    };
+    let reply = groups_client.mutate_root_group(original.clone()).await.unwrap().into_inner();
+    let receipt = match reply.result {
+        Some(wire::root_group_mutation_response::Result::Receipt(r)) => r,
         other => panic!("root group provision failed: {other:?}"),
     };
+    assert_eq!(receipt.outcome, 1);
+    assert_eq!(receipt.operation_id, original.operation_id);
+    assert_eq!(receipt.group_id, TARGET_GROUP);
+    assert_eq!(receipt.intent_sha256, provision_digest);
+    assert_eq!(receipt.original_deadline, original.absolute_deadline);
+    assert_eq!(receipt.changed, receipt.created);
+    let root_created = from_wire_log(receipt.created.as_ref().expect("created log id"));
+    let placement = placement::Placement {
+        dir,
+        clock: clock.as_ref(),
+        root_peer,
+        root: &root_descriptor.replica_nodes[0],
+        pending: meta_protocol::group_provision_model::PendingGroupProvision {
+            original: signed_bootstrap,
+            created: root_created,
+            refreshed: None,
+        },
+    };
+    assert_eq!(receipt.commitment_sha256, placement.pending.authorization_sha256().unwrap());
+    placement.check_pending(&target_cert_names[0]).await;
     // Fail-closed: before any target voter bootstraps, status stays Pending
     // and no qualified directory descriptor exists.
     let status_reply = groups_client
@@ -1242,6 +1258,7 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     for (node, target) in targets.iter().enumerate() {
         assert!(target.peer_running(), "target voter {node} peer listener inactive");
     }
+    let mut committed = None;
     if voter_count == 3 {
         let held = targets[0]
             .await_activated(Duration::from_millis(1_100))
@@ -1267,6 +1284,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             },
             other => panic!("root group status unavailable: {other:?}"),
         }
+        let first = placement.check_applied(0, target_peers[0]).await;
+        assert_eq!(first, placement.check_applied(1, target_peers[1]).await);
+        committed = Some(first);
         targets.extend(await_started(vec![spawn_pending(2)]).await);
     }
     let mut activations = Vec::with_capacity(voter_count);
@@ -1295,6 +1315,11 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         .qualified
         .clone();
     assert!(activations.iter().all(|active| active.qualified == qualified));
+    if let Some(id) = committed {
+        assert_eq!(id, qualified.bootstrap_committed);
+    }
+    placement.check_revoked(0, target_peers[0]).await;
+    placement.check_active(0, &target_cert_names[0], &qualified).await;
     let status_reply = groups_client
         .read_root_group_status(wire::ReadRootGroupStatusRequest {
             root_route: Some(wire_route(&root_route)),
@@ -1392,6 +1417,24 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     assert!(restarted.peer_running(), "restarted active target peer inactive");
     assert_eq!(restarted.group_count(), 1);
     assert_eq!(restarted.group(TARGET_GROUP).unwrap().placement().node_id, restarted_node as u64);
+    // Compare every durable marker with the cut from before shutdown, including
+    // the disk just reopened after the late bind failure.
+    for host in active_hosts.iter().chain(std::iter::once(&restarted)) {
+        let group = host.group(TARGET_GROUP).unwrap();
+        group.require_current_membership(&target_membership).await.unwrap();
+        group.require_qualified_target(&qualified).await.unwrap();
+    }
+    placement.check_revoked(restarted_node, target_peers[restarted_node]).await;
+    placement.check_active(restarted_node, &target_cert_names[restarted_node], &qualified).await;
+    let resolved = groups_client
+        .resolve_root_group(wire::ResolveRootGroupRequest {
+            original: Some(original),
+            status_deadline: Some(deadline(5)),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resolved.result, Some(wire::resolve_root_group_response::Result::Receipt(receipt)));
     let restarted_owner = Arc::downgrade(&restarted.group(TARGET_GROUP).unwrap());
     restarted.shutdown().await.unwrap();
     assert!(restarted_owner.upgrade().is_none(), "restarted active target retained physical owner");

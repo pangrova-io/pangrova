@@ -96,7 +96,16 @@ fn selected_witness(inner:&Inner,view:&ReadView<'_>,selected:&Selected,group:&[u
  (None,Some(_))=>inner.corrupt("nonroot directory descriptor without qualified original witness"),
  (Some(raw),descriptor)=>{let witness=GroupProvisionWitness::decode(&raw).map_err(err)?;
   if witness.group_id()!=group||!witness.revision().at_or_before(applied){return inner.corrupt("root group current witness mismatch")}
-  match (&witness,descriptor){(GroupProvisionWitness::Pending(_),None)=>(),(GroupProvisionWitness::Qualified(q),Some(raw))=>{let(rev,d)=GroupDescriptor::decode(&raw).map_err(err)?;if rev>applied.index||q.require_descriptor(&d,applied).is_err(){return inner.corrupt("qualified group descriptor mismatch")}},_=>return inner.corrupt("root group witness/descriptor phase mismatch")}
+  match (&witness, descriptor) {
+      (GroupProvisionWitness::Pending(_), None) => (),
+      (GroupProvisionWitness::Qualified(q), Some(raw)) => {
+          let (revision, descriptor) = GroupDescriptor::decode(&raw).map_err(err)?;
+          if q.require_descriptor_record(revision, &descriptor, applied).is_err() {
+              return inner.corrupt("qualified group descriptor mismatch");
+          }
+      }
+      _ => return inner.corrupt("root group witness/descriptor phase mismatch"),
+  }
   Ok(Some(witness))
  }}
 }

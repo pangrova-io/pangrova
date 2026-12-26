@@ -203,6 +203,16 @@ impl QualifiedGroupProvision{
   self.append(&mut Vec::new())?;let body=marker.body()?;
   if body.target_group_id!=self.group_id||marker.root_created!=self.created||marker.manifest_sha256!=self.manifest_sha256||marker.body_sha256!=self.body_sha256||marker.initial_membership!=self.initial_membership||marker.committed_at!=Some(self.bootstrap_committed){return Err(bad())}Ok(())
  }
+ /// Activation first publishes the descriptor in the root log. Its content digest
+ /// intentionally excludes the record revision and cannot establish this bound.
+ pub fn require_descriptor_record(
+     &self, revision: u64, descriptor: &GroupDescriptor, root_applied: PersistedLogId,
+ ) -> Result<(), CodecError> {
+     if revision < self.activated.index || revision > root_applied.index {
+         return Err(bad());
+     }
+     self.require_descriptor(descriptor, root_applied)
+ }
  pub fn require_descriptor(&self,descriptor:&GroupDescriptor,root_applied:PersistedLogId)->Result<(),CodecError>{self.append(&mut Vec::new())?;if self.group_id!=descriptor.group_id||!self.activated.at_or_before(root_applied)||self.initial_membership!=descriptor.membership_log_id||self.descriptor_sha256!=sha(&descriptor.encode(1)?){return Err(bad())}Ok(())}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum GroupProvisionWitness{Pending(PendingGroupProvision),Qualified(QualifiedGroupProvision)}
@@ -248,6 +258,32 @@ pub fn group_provision_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecErro
  let body=GroupBootstrapBody{root_route,target_group_id:target.group_id.clone(),descriptor_sha256:sha(&target.encode(1).unwrap()),initial_membership_sha256:sha(&initial.encode(limits()).unwrap()),capability_set:target.capability_set,max_group_records:2048,max_group_bytes:16*1024*1024,unreleased_max_log_entries:128,unreleased_max_log_bytes:32*1024*1024};let manifest=GroupBootstrapManifest{operation_id:b"provision-data".to_vec(),root_membership:root.membership_log_id,root_descriptor_sha256:sha(&root.encode(2).unwrap()),descriptor:target,initializer:7,body,not_before:t(10),expires_at:t(20)};(root,PendingGroupProvision{original:SignedGroupBootstrap{manifest,operator_key:[44;32],signature:[45;64]},created:id(3,1,17),refreshed:None})}
  fn proof(p:&PendingGroupProvision)->GroupActivationProof{let m=&p.original.manifest;let committed_at=id(1,7,2);GroupActivationProof{root_created:p.created,authorization_sha256:p.authorization_sha256().unwrap(),committed_at,acks:m.descriptor.replica_nodes.iter().map(|n|GroupBootstrapAck{placement:n.placement.clone(),process_incarnation:n.process_incarnation.clone(),certificate_sha256:n.peer_certificate_sha256,root_created:p.created,authorization_sha256:p.authorization_sha256().unwrap(),manifest_sha256:m.digest().unwrap(),body_sha256:m.body.digest().unwrap(),initial_membership:m.descriptor.membership_log_id,initial_membership_sha256:m.body.initial_membership_sha256,committed_at,applied:id(1,7,3)}).collect()}}
  #[test]fn exact_nonroot_signed_body_marker_and_all_voter_proof(){let (root,p)=fixture();let m=&p.original.manifest;let raw=m.canonical_bytes().unwrap();assert_eq!(GroupBootstrapManifest::decode(&raw).unwrap(),*m);let mut badraw=raw.clone();badraw.push(0);assert!(GroupBootstrapManifest::decode(&badraw).is_err());let body=m.body.canonical_bytes().unwrap();assert_eq!(GroupBootstrapBody::decode(&body).unwrap(),m.body);let root_raw=root.encode(2).unwrap();assert!(m.require_current_root(&m.body.root_route,root.membership_log_id,&root_raw,t(19)).is_ok());assert!(m.require_current_root(&m.body.root_route,root.membership_log_id,&root_raw,t(20)).is_err());let mut foreign=m.body.root_route.clone();foreign.group_id=b"foreign".to_vec();assert!(m.require_current_root(&foreign,root.membership_log_id,&root_raw,t(19)).is_err());let membership=m.expected_membership(limits()).unwrap();assert_eq!(membership.log_id,Some(id(0,7,0)));let marker=GroupBootstrapMarker::from_pending(&p).unwrap();assert_eq!(GroupBootstrapMarker::decode(&marker.encode().unwrap()).unwrap(),marker);let mut wrong=membership.clone();wrong.log_id=Some(id(0,8,0));assert!(marker.require_initial_membership(&wrong,limits()).is_err());let committed=marker.committed(id(1,7,2),&m.body,&membership,limits()).unwrap();assert_eq!(committed.committed_at,Some(id(1,7,2)));assert!(committed.committed(id(1,7,3),&m.body,&membership,limits()).is_err());let pr=proof(&p);assert_eq!(GroupActivationProof::decode(&pr.canonical_bytes().unwrap()).unwrap(),pr);let witness=GroupProvisionWitness::Pending(p.clone());assert!(GroupProvisionWitness::reserved_bytes(1,&p).unwrap()>0);assert_eq!(GroupProvisionWitness::decode(&witness.encode().unwrap()).unwrap(),witness);let(q,d)=GroupProvisionWitness::qualify(&p,&pr,id(3,1,22)).unwrap();assert_eq!(d,m.descriptor);assert_eq!(GroupProvisionWitness::decode(&q.encode().unwrap()).unwrap(),q);assert!(q.encode().unwrap().len()<witness.encode().unwrap().len());assert_eq!(group_provision_key(1,b"data").unwrap()[9],52);}
+ #[test]
+ fn qualified_descriptor_revision_is_bounded_by_activation_and_the_root_cut() {
+     let (_, pending) = fixture();
+     let activation = id(3, 1, 22);
+     let (witness, descriptor) =
+         GroupProvisionWitness::qualify(&pending, &proof(&pending), activation).unwrap();
+     use crate::root_directory_model::{group_key, validate_directory_relative_record, DirectoryRelativeValue};
+     // Exercise both snapshot record directions, with the same bytes as the peer read.
+     let key = group_provision_key(1, &descriptor.group_id).unwrap();
+     let row = validate_directory_relative_record(false, &key[9..], &witness.encode().unwrap()).unwrap();
+     let DirectoryRelativeValue::GroupProvision(GroupProvisionWitness::Qualified(q)) = row.value else {
+         panic!("expected activation");
+     };
+     let key = group_key(1, &descriptor.group_id).unwrap();
+     let applied = id(3, 1, 23);
+     // All four records have identical signed contents. Only the envelope differs.
+     for (revision, accepted) in [(21, false), (22, true), (23, true), (24, false)] {
+         let raw = descriptor.encode(revision).unwrap();
+         let row = validate_directory_relative_record(false, &key[9..], &raw).unwrap();
+         let DirectoryRelativeValue::Group(decoded) = row.value else { panic!("expected group") };
+         assert_eq!(row.revision, revision);
+         assert_eq!(q.require_descriptor_record(row.revision, &decoded, applied).is_ok(), accepted);
+     }
+     // The index range alone cannot replace the full activation log identity.
+     assert!(q.require_descriptor_record(22, &descriptor, id(3, 2, 22)).is_err());
+ }
  #[test]fn wrong_current_voter_or_root_pending_never_qualifies(){let(_,p)=fixture();let pr=proof(&p);for change in 0..8{let mut x=pr.clone();match change{0=>{x.acks.pop();},1=>x.acks[0].placement.storage_generation+=1,2=>x.acks[0].process_incarnation.push(0),3=>x.acks[0].certificate_sha256[0]^=1,4=>x.acks[0].initial_membership.node_id=8,5=>x.acks[0].body_sha256[0]^=1,6=>x.acks[0].root_created=id(3,1,18),_=>x.acks[0].applied=id(1,8,2)}assert!(x.require(&p).is_err(),"change {change}")}}
  #[test]
  fn refresh_preflight_and_apply_bind_original_and_previous_authorization() {

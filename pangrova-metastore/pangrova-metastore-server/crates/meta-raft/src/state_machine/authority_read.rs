@@ -354,8 +354,11 @@ pub(crate) async fn read_authorized_directory_placement(root:&ActualRaft,request
    (DirectoryPlacementMode::Current,GroupProvisionWitness::Qualified(qualified))=>{
     let Some(group_raw)=raw(&requester.group_id)?else{return inner.corrupt("qualified group descriptor absent")};
     let(revision,descriptor)=GroupDescriptor::decode(&group_raw).map_err(err)?;
-    if revision>applied.index||descriptor.cluster_incarnation!=cluster||descriptor.group_id!=requester.group_id||
-       qualified.require_descriptor(&descriptor,applied).is_err(){return inner.corrupt("actual qualified remote group descriptor provenance differs")}
+    if descriptor.cluster_incarnation != cluster || descriptor.group_id != requester.group_id
+        || qualified.require_descriptor_record(revision, &descriptor, applied).is_err()
+    {
+        return inner.corrupt("actual qualified remote group descriptor provenance differs");
+    }
     if !descriptor.replica_nodes.iter().any(|n|n.placement==requester&&n.process_incarnation==requester_process&&n.peer_certificate_sha256==requester_certificate){
       return Ok(Err(ReadFailure::PermissionDenied))}
     (group_raw,Some(witness_raw))
