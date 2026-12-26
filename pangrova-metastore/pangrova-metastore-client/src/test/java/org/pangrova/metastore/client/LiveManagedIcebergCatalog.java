@@ -9,6 +9,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observ
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 
 import java.io.IOException;
@@ -71,20 +72,54 @@ final class LiveManagedIcebergCatalog {
         assertEquals(ByteString.copyFromUtf8("managed-iceberg"), owner.namespaceId());
     }
 
-    static void verify(MetaClient coordinator, MetaClient worker, MetaRoute route) {
+    record Publication(ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline,
+            SourceAuthorityMutationReceipt receipt) {}
+
+    static Publication verify(MetaClient coordinator, MetaClient worker, MetaRoute route) {
         var client = coordinator.managedIcebergCatalogAuthority(route);
         requireNamespaces(client, List.of());
         var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
                 new ManagedIcebergCatalogIntentCodec.CreateNamespace(NAMESPACE, PROPERTIES));
         Instant deadline = Instant.now().plus(LIMIT);
-        var result = client.mutate(intent, deadline, MetaCallDeadline.start(deadline, LIMIT));
+        var operation = ByteString.copyFromUtf8("managed-namespace-operation-00001");
+        var result = client.mutate(intent, operation, deadline, MetaCallDeadline.start(deadline, LIMIT));
         assertEquals(1, assertInstanceOf(Committed.class, result, result::toString).receipt().namespaceRevision());
-        requirePersisted(coordinator, route);
+        var receipt = resolve(coordinator, route, intent, operation, deadline);
+        assertEquals(operation, receipt.getOperationId());
+        assertEquals(1, receipt.getManagedIcebergCatalog().getNamespaceRevision());
+        var changed = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+                new ManagedIcebergCatalogIntentCodec.CreateNamespace("other", PROPERTIES));
+        // Rebinding an existing operation fails identity checks before namespace CAS.
+        var authority = coordinator.sourcePublicationAuthority(route);
+        var rebound = authority.originalManagedIceberg(changed, operation, deadline);
+        var rejected = authority.mutate(rebound, MetaCallDeadline.start(deadline, LIMIT));
+        assertEquals(Reason.PERMISSION_DENIED,
+                assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class, rejected).reason());
+        var conflict = client.mutate(intent, ByteString.copyFromUtf8("duplicate-namespace"),
+                deadline, MetaCallDeadline.start(deadline, LIMIT));
+        assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Conflict.class, conflict, conflict::toString);
+        requireContents(coordinator, route);
         requireDenied(client, "ungranted");
         requireDenied(worker.managedIcebergCatalogAuthority(route), PRINCIPAL);
+        return new Publication(intent, operation, deadline, receipt);
     }
 
-    static void requirePersisted(MetaClient coordinator, MetaRoute route) {
+    private static SourceAuthorityMutationReceipt resolve(MetaClient coordinator, MetaRoute route,
+            ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline) {
+        var publication = coordinator.sourcePublicationAuthority(route);
+        var original = publication.originalManagedIceberg(intent, operation, deadline);
+        Instant statusDeadline = Instant.now().plus(LIMIT);
+        var result = publication.resolve(original, statusDeadline, MetaCallDeadline.start(statusDeadline, LIMIT));
+        return assertInstanceOf(SourcePublicationAuthorityClient.Known.class, result, result::toString).receipt();
+    }
+
+    static void requirePersisted(MetaClient coordinator, MetaRoute route, Publication original) {
+        assertEquals(original.receipt(), resolve(coordinator, route, original.intent(),
+                original.operation(), original.deadline()));
+        requireContents(coordinator, route);
+    }
+
+    private static void requireContents(MetaClient coordinator, MetaRoute route) {
         requireNamespaces(coordinator.managedIcebergCatalogAuthority(route),
                 List.of(new Namespace(NAMESPACE, PROPERTIES, 1)));
     }

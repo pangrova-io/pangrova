@@ -543,7 +543,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
             assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
             verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
-            LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute);
+            var publication = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute);
 
             // 8. Fixed-cut paged List + Watch cursor/events, multiple clients, bounded ack, denials and restart.
             ListWorkersRequest freshList = freshList(workerRoute, deadline(15), 1);
@@ -732,7 +732,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
-            LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute);
+            LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publication);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
                     watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
                 WatchWorkersResponse response = staleSeal.nextPage();
