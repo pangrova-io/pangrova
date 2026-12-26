@@ -305,7 +305,7 @@
       "phase": "R11",
       "native_partial_tests": [
         "store_adapter::retention::tests::exact_hard_cap_and_reserved_half",
-        "bounded_transport::tests::actual_socket_capacity_before_tls_decode"
+        "transport::listener::tests::actual_socket_capacity_before_tls_decode"
       ]
     }
   ]

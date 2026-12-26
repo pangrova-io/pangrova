@@ -6,7 +6,7 @@ use meta_protocol::{command_model::InstantValue, root_directory_model::ROOT_DIRE
 use meta_service::peer::directory::RemoteDirectoryClient;
 use tokio::sync::Semaphore;
 use meta_raft::state_machine::TrustedReadClock;
-use meta_service::peer_tls::PinnedPeerVerifier;
+use meta_service::transport::tls::PinnedPeerVerifier;
 use rustls::{RootCertStore, pki_types::{CertificateDer, pem::PemObject}};
 use tonic::transport::{ClientTlsConfig, Endpoint, Identity};
 use crate::{config_model::{TLS_FILE_MAX, hex, invalid, read_local}, system_clock::SystemReadClock};

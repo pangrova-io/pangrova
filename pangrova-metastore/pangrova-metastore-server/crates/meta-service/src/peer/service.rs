@@ -19,10 +19,12 @@ use meta_raft::{
     state_machine::SnapshotArchiveAuthority,
 };
 
-use crate::bounded_transport::{bounded_incoming, payload_charge, ListenerMetrics};
 use crate::{
     codec::{invalid, required},
-    peer_tls::certificate,
+    transport::{
+        listener::{bounded_incoming, payload_charge, ListenerMetrics},
+        tls::certificate,
+    },
 };
 use openraft::{raft::SnapshotResponse, type_config::alias::SnapshotMetaOf};
 use std::{

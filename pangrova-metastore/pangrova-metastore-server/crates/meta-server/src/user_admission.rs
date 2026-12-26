@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::io;
 use tokio::sync::Semaphore;
-use meta_service::bounded_transport::payload_charge;
+use meta_service::transport::listener::payload_charge;
 
 pub(crate) const ORDINARY_WIRE_BYTES:usize=16*1024;
 pub(crate) const LARGE_WIRE_BYTES:usize=8*1024*1024;
@@ -50,7 +50,7 @@ mod tests{
 
  fn limits()->UserAdmissionLimits{UserAdmissionLimits{max_connections:2,worker_list_sessions:2,worker_scan_bytes:1024,catalog_sessions:2,catalog_capture_records:128,catalog_capture_bytes:4096,catalog_total_bytes:8192,catalog_workflow_millis:60_000,source_requests:2,source_bootstrap_requests:1,group_provision_requests:1,query_journal_requests:2,task_window_requests:2}}
  #[test]fn charged_actual_predecode_and_retained_sessions(){
-  let limit=limits();assert_eq!(limit.charged_bytes(4,2,2,2).unwrap(),4*2*LARGE_WIRE_BYTES+2*meta_service::bounded_transport::CONNECTION_OVERHEAD+2*1024+8192);
+  let limit=limits();assert_eq!(limit.charged_bytes(4,2,2,2).unwrap(),4*2*LARGE_WIRE_BYTES+2*meta_service::transport::listener::CONNECTION_OVERHEAD+2*1024+8192);
   let mut bad=limit.clone();bad.max_connections=0;assert!(bad.charged_bytes(4,2,2,2).is_err());
   let mut bad=limit.clone();bad.catalog_total_bytes-=1;assert!(bad.charged_bytes(4,2,2,2).is_err());
   let mut bad=limit.clone();bad.catalog_workflow_millis=60_001;assert!(bad.charged_bytes(4,2,2,2).is_err());

@@ -1,6 +1,6 @@
 //! Bounded, secret-free structured JSON lifecycle events on stderr.
 use meta_raft::node::RunningGroup;
-use meta_service::bounded_transport::ListenerMetrics;
+use meta_service::transport::listener::ListenerMetrics;
 use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Value};
 use std::{

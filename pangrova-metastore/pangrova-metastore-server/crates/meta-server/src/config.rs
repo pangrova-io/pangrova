@@ -100,7 +100,7 @@ impl OperatorConfig{
         // Use the actual hard canonical frame cap, including snapshot/header.
         let directory_response=meta_service::peer::directory::max_directory_response_bytes()?;
         let peer_connections=[host.peer_requests,host.peer_recovery_requests,host.peer_role_requests,host.root_directory_requests].into_iter().try_fold(0usize,|n,v|n.checked_add(v).ok_or_else(||invalid("peer connection capacity overflow")))?;
-        let peer_bytes=meta_service::bounded_transport::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
+        let peer_bytes=meta_service::transport::listener::payload_charge(peer_connections,host.max_per_connection,meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)?
             .checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024).ok_or_else(||invalid("provider I/O payload quota overflow"))?).ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
         buffered=buffered.checked_add(peer_bytes).ok_or_else(||invalid("host buffered payload bound overflow"))?;
         let tls=PeerTlsMaterial{ca:read_local(&self.tls.ca_pem,TLS_FILE_MAX,false)?,

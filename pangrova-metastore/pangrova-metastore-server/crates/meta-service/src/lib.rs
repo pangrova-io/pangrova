@@ -1,5 +1,5 @@
 pub mod peer;
-pub mod peer_tls;
+pub mod transport;
 mod codec;
 pub mod execution;
 pub mod root_recovery_service;
@@ -20,9 +20,6 @@ pub mod source_bootstrap_service;
 pub mod source_authority_service;
 pub mod query_journal_service;
 pub mod task_window_service;
-
-pub mod bounded_transport;
-
 pub mod worker_registry_transport;
 
 pub mod directory_route_service;

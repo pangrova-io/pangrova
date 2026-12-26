@@ -6,7 +6,7 @@ use sha2::{Digest,Sha256};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty,source_file_model::{FileRegistryObservation,FileRegistryQuery,FileSpaceState,FileSpaceType,StorageProfileState}};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::ReadDeadline}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{codec::{invalid,required,route,time,wire_time,wire_route},peer_tls::certificate};
+use super::{codec::{invalid,required,route,time,wire_time,wire_route},transport::tls::certificate};
 fn digest(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source intent SHA"))?;if h==[0;32]{return Err(invalid("zero source intent SHA"))}Ok(h)}
 pub const MAX_CATALOG_ACL_RESPONSE_BYTES:usize=4*1024*1024;
 fn catalog_type_name(v:meta_protocol::source_catalog_model::CatalogType)->&'static str{match v{

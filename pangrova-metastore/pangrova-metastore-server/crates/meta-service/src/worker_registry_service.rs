@@ -32,7 +32,7 @@ fn watch_error(e:ReadFailure)->wire::WatchWorkersResponse{use wire::watch_worker
 impl WorkerRegistryService{
  async fn mutate_exact(&self,request:Request<wire::WorkerMutationRequest>,registration:bool)->Result<Response<wire::WorkerMutationResponse>,Status>{
   use wire::worker_mutation_response::Result as R;
-  let cert=super::peer_tls::certificate(&request)?;let(r,intent,digest)=c::mutation(request.into_inner())?;
+  let cert=crate::transport::tls::certificate(&request)?;let(r,intent,digest)=c::mutation(request.into_inner())?;
   if matches!(&intent.action,meta_protocol::worker_model::WorkerAction::Register{..})!=registration{return Err(invalid("wrong exact Worker mutation transport action"))}
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), intent.absolute_deadline)?;let target=self.target(&r)?;if !Arc::ptr_eq(&target,&self.root){return Err(ReadFailure::StaleRoute)}
    match target.mutate_worker(r,intent,digest,cert,d,self.clock.clone()).await?{TypedResponse::Worker(receipt)=>Ok(R::Receipt(c::receipt(receipt))),TypedResponse::ArchiveUnavailable{..}=>Err(ReadFailure::Unavailable),_=>Err(ReadFailure::Unavailable)}
@@ -44,20 +44,20 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  async fn mutate_worker(&self,request:Request<wire::WorkerMutationRequest>)->Result<Response<wire::WorkerMutationResponse>,Status>{self.mutate_exact(request,false).await}
  async fn mutate_worker_registration(&self,request:Request<wire::WorkerMutationRequest>)->Result<Response<wire::WorkerMutationResponse>,Status>{self.mutate_exact(request,true).await}
  async fn resolve_worker_operation(&self,request:Request<wire::ResolveWorkerOperationRequest>)->Result<Response<wire::ResolveWorkerOperationResponse>,Status>{
-  use wire::resolve_worker_operation_response::Result as R;let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let digest=crate::codec::sha(w.intent_sha256)?;
+  use wire::resolve_worker_operation_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let digest=crate::codec::sha(w.intent_sha256)?;
   let op=w.operation_id;let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;if !Arc::ptr_eq(&target,&self.root){return Err(ReadFailure::StaleRoute)}
    match target.resolve_worker_operation(r,op.clone(),digest,cert,d,self.clock.clone()).await?{WorkerOperationStatus::Receipt(receipt)=>Ok(R::Receipt(c::receipt(receipt))),WorkerOperationStatus::KnownMissing{revision}=>Ok(R::Absent(wire::WorkerReceiptAbsent{cut:Some(c::cut(revision)),operation_id:op,intent_sha256:digest.to_vec()})),WorkerOperationStatus::Unavailable=>Err(ReadFailure::Unavailable)}
   }.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));Ok(Response::new(wire::ResolveWorkerOperationResponse{result:Some(result)}))
  }
  async fn get_worker(&self,request:Request<wire::GetWorkerRequest>)->Result<Response<wire::GetWorkerResponse>,Status>{
-  use wire::{get_worker_response::Result as R,worker_point_observation::Value as V};let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let worker_id=w.worker_id;let expected=w.expected.map(c::fence).transpose()?;let minimum=w.minimum_applied.map(crate::codec::log).transpose()?;
+  use wire::{get_worker_response::Result as R,worker_point_observation::Value as V};let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let worker_id=w.worker_id;let expected=w.expected.map(c::fence).transpose()?;let minimum=w.minimum_applied.map(crate::codec::log).transpose()?;
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;let request=WorkerPointRequest{route:r,worker_id:worker_id.clone(),expected,minimum};let v=target.read_worker_point(&self.root,&coordinator,request,cert,d,self.clock.clone()).await?;
    let value=match v.point{WorkerPoint::KnownAbsent=>V::Absent(wire::WorkerKnownAbsent{}),WorkerPoint::Fenced{expected}=>V::Fenced(c::fenced(expected)),WorkerPoint::Member(o)=>V::Member(c::member(o.member,o.transport_fenced).map_err(|_|ReadFailure::Unavailable)?)};Ok(R::Observation(wire::WorkerPointObservation{cut:Some(c::cut(v.revision)),worker_id,value:Some(value)}))
   }.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));Ok(Response::new(wire::GetWorkerResponse{result:Some(result)}))
  }
  async fn report_worker_soft_telemetry(&self,request:Request<wire::ReportWorkerSoftTelemetryRequest>)->Result<Response<wire::ReportWorkerSoftTelemetryResponse>,Status>{
   use wire::report_worker_soft_telemetry_response::Result as R;
-  let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();
+  let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();
   let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
   let expected=c::fence(required(w.expected,"expected Worker fence")?)?;
   let sample=c::decode_soft_telemetry(required(w.sample,"worker soft telemetry")?)?;
@@ -78,7 +78,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  }
  async fn read_worker_soft_telemetry(&self,request:Request<wire::ReadWorkerSoftTelemetryRequest>)->Result<Response<wire::ReadWorkerSoftTelemetryResponse>,Status>{
   use wire::read_worker_soft_telemetry_response::Result as R;
-  let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();
+  let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();
   let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
   let worker_id=w.worker_id;
   if worker_id.is_empty()||meta_protocol::worker_model::registration_key_by_id(1,WORKER_REGISTRY_SCOPE,&worker_id).is_err(){return Err(invalid("invalid Worker identity"))}
@@ -111,13 +111,13 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
   Ok(Response::new(wire::ReadWorkerSoftTelemetryResponse{result:Some(result)}))
  }
  async fn verify_worker_telemetry_peer(&self,request:Request<wire::VerifyWorkerTelemetryPeerRequest>)->Result<Response<wire::VerifyWorkerTelemetryPeerResponse>,Status>{
-  use wire::verify_worker_telemetry_peer_response::Result as R;let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
+  use wire::verify_worker_telemetry_peer_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;
   let original_leaf_sha256=crate::codec::sha(w.original_leaf_sha256)?;let expected=c::identity(required(w.expected,"expected original worker")?);
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;let coordinator=self.coordinator(d).await?;let v=target.verify_worker_telemetry(&self.root,&coordinator,WorkerTelemetryRequest{route:r,original_leaf_sha256,expected,absolute_deadline:absolute},cert,d,self.clock.clone()).await?;let cut=c::peer_identity_cut(&v);Ok(R::Grant(wire::WorkerTelemetryPeerGrant{cut:Some(cut),lease:Some(c::lease(v.lease)),original_leaf_sha256:v.original_leaf_sha256.to_vec(),root_authority_epoch:Some(v.root_authority_epoch),root_applied:Some(crate::codec::wire_log(v.root_applied)),root_enrollment_revision:Some(v.root_enrollment_revision)}))}.await.unwrap_or_else(|e|R::Unavailable(crate::codec::worker_unavailable(e)));Ok(Response::new(wire::VerifyWorkerTelemetryPeerResponse{result:Some(result)}))
  }
  async fn verify_worker_private_peer(&self,request:Request<wire::VerifyWorkerPrivatePeerRequest>)->Result<Response<wire::VerifyWorkerPrivatePeerResponse>,Status>{
   use wire::verify_worker_private_peer_response::Result as R;
-  let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();
+  let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();
   let r=route(required(w.route,"private Worker registry route")?)?;let absolute=time(required(w.absolute_deadline,"private peer deadline")?)?;
   let original_leaf_sha256=crate::codec::sha(w.original_leaf_sha256)?;let expected=w.expected.map(c::identity);
   if !matches!(w.purpose,1|2){return Err(invalid("explicit private existing operation purpose"))}
@@ -132,7 +132,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  }
  async fn list_workers(&self,request:Request<wire::ListWorkersRequest>)->Result<Response<wire::ListWorkersResponse>,Status>{
   use wire::{list_workers_request::Start as S,list_workers_response::Result as R,worker_list_page::Continuation as C};
-  let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let max_members=page_limit(w.max_members,128)?;let max_bytes=bytes_limit(w.max_response_bytes)?;let minimum=w.minimum_applied.map(crate::codec::log).transpose()?;let start=required(w.start,"list start")?;
+  let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let max_members=page_limit(w.max_members,128)?;let max_bytes=bytes_limit(w.max_response_bytes)?;let minimum=w.minimum_applied.map(crate::codec::log).transpose()?;let start=required(w.start,"list start")?;
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let target=self.target(&r)?;
    let(mut saved,coordinator)=match start{S::Fresh(_)=>{let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;{let mut lists=self.lists.lock().map_err(|_|ReadFailure::Unavailable)?;self.clean_lists(&mut lists);}let pin=self.list_slots.clone().try_acquire_owned().map_err(|_|ReadFailure::Unavailable)?;let coordinator=self.coordinator(d).await?;
     let session=target.open_worker_list(&self.root,&coordinator,WorkerListRequest{route:r,minimum,limits:WorkerListLimits{max_members,max_response_bytes:max_bytes-WIRE_OVERHEAD,scan_bytes:self.scan_bytes}},cert,d,self.clock.clone(),pin).await?;(SavedList{session,certificate:cert,requested_deadline:absolute,max_members,max_bytes},coordinator)
@@ -146,7 +146,7 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
  }
  type WatchWorkersStream=tokio_stream::wrappers::ReceiverStream<Result<wire::WatchWorkersResponse,Status>>;
  async fn watch_workers(&self,request:Request<wire::WatchWorkersRequest>)->Result<Response<Self::WatchWorkersStream>,Status>{
-  use wire::watch_workers_response::Result as R;let cert=super::peer_tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let original=required(w.cursor,"watch cursor")?;let(cursor,activation_version)=c::parse_cursor(&original)?;let max_events=page_limit(w.max_events,128)?;let max_bytes=bytes_limit(w.max_response_bytes)?;
+  use wire::watch_workers_response::Result as R;let cert=crate::transport::tls::certificate(&request)?;let w=request.into_inner();let r=route(required(w.route,"route")?)?;let absolute=time(required(w.absolute_deadline,"deadline")?)?;let original=required(w.cursor,"watch cursor")?;let(cursor,activation_version)=c::parse_cursor(&original)?;let max_events=page_limit(w.max_events,128)?;let max_bytes=bytes_limit(w.max_response_bytes)?;
   let(tx,rx)=mpsc::channel(1);
   let prepared=async{let permit=self.admission.clone().try_acquire_owned().map_err(|_|ReadFailure::Unavailable)?;let d=ReadDeadline::for_request(self.clock.as_ref(), absolute)?;let target=self.target(&r)?;Ok((permit,d,target))}.await;
   let(permit,d,target)=match prepared{Ok(v)=>v,Err(e)=>{tx.try_send(Ok(watch_error(e))).map_err(|_|Status::unavailable("watch response capacity"))?;return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(rx)))}};

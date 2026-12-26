@@ -1,6 +1,6 @@
 //! Root-to-target bootstrap proof request and signed pending authorization.
 use super::{remaining, required, Client};
-use crate::peer_tls::PinnedPeerVerifier;
+use crate::transport::tls::PinnedPeerVerifier;
 use meta_protocol::{
     rpc as wire, state_model::GroupPlacementIdentity, storage_model::PersistedLogId,
 };

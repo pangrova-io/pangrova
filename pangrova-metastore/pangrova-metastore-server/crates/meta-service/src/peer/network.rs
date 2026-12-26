@@ -10,7 +10,7 @@ use super::{
     codec::{encode_id, encode_vote, id, optional_id, reverse_route, vote, wire_route},
     remaining, required, unavailable, Client,
 };
-use crate::peer_tls::PinnedPeerVerifier;
+use crate::transport::tls::PinnedPeerVerifier;
 use meta_protocol::{
     receipt_archive_model::{backup_proof::VerifiedBackupCoverage, transfer::ProviderIdentity},
     root_directory_model::ReplicaNode,

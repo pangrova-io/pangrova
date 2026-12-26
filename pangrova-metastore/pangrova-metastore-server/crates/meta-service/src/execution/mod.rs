@@ -111,7 +111,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         &self,
         request: Request<wire::ReadCurrentExecutionAnchorRequest>,
     ) -> Result<Response<wire::ReadCurrentExecutionAnchorResponse>, Status> {
-        let cert = super::peer_tls::certificate(&request)?;
+        let cert = crate::transport::tls::certificate(&request)?;
         let w = request.into_inner();
         let route = route(required(w.route, "route presence")?)?;
         let request = AnchorRequest {
@@ -179,7 +179,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         };
 
         use wire::execution_owner_mutation_response::Result as W;
-        let certificate = super::peer_tls::certificate(&request)?;
+        let certificate = crate::transport::tls::certificate(&request)?;
         let (route, intent, digest) = owner::mutation(request.into_inner())?;
         let result = async {
             let _permit = self
@@ -215,7 +215,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         use meta_raft::state_machine::ExecutionOperationStatus;
 
         use wire::resolve_execution_owner_response::Result as W;
-        let certificate = super::peer_tls::certificate(&request)?;
+        let certificate = crate::transport::tls::certificate(&request)?;
         let w = request.into_inner();
         let absolute = time(required(w.status_deadline, "status deadline")?)?;
         let (route, intent, digest) =
@@ -258,7 +258,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         use wire::{
             execution_ownership_observation::Value, read_execution_ownership_response::Result as W,
         };
-        let certificate = super::peer_tls::certificate(&request)?;
+        let certificate = crate::transport::tls::certificate(&request)?;
         let w = request.into_inner();
         let r = route(required(w.route, "execution owner route")?)?;
         let execution_id = w.execution_id;

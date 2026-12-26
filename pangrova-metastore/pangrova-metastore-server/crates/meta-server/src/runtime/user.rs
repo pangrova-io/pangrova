@@ -15,7 +15,7 @@ use meta_protocol::rpc::{
 use meta_raft::state_machine::read_deadline::ReadDeadline;
 use meta_service::root_backup_supervisor::RootBackupRunResult;
 use meta_service::{
-    bounded_transport::bounded_incoming, worker_registry_transport::WorkerRegistryTransport,
+    transport::listener::bounded_incoming, worker_registry_transport::WorkerRegistryTransport,
 };
 use rustls::crypto::CryptoProvider;
 use std::{future::Future, io, sync::Arc, time::Duration};

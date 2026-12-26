@@ -4,7 +4,7 @@ use std::sync::Arc;
 use meta_protocol::{rpc as wire,command_model::{TypedResponse,MetaScopeRoute},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportPage,MAX_SOURCE_BOOTSTRAP_COMMAND_BYTES},source_bootstrap_receipt::SourceBootstrapEvidence,source_publication_model::{SourceAuthorityReceipt,SourceOutcome},source_qualification_model::{InstallCatalogConfigQualification,SignedOriginalReleaseRole},root_actor_command::RootActorRejection};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceBootstrapStatus,CatalogConfigQualificationOriginal,read_deadline::ReadDeadline}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{codec::{required,invalid,route,time,wire_time},peer_tls::certificate};
+use super::{codec::{required,invalid,route,time,wire_time},transport::tls::certificate};
 fn hash(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source bootstrap digest"))?;if h==[0;32]{return Err(invalid("zero source bootstrap digest"))}Ok(h)}
 fn decode(w:wire::SourceBootstrapMutationRequest)->Result<(MetaScopeRoute,SourceBootstrapIntent),Status>{
  use wire::source_bootstrap_mutation_request::Action;

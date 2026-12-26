@@ -4,7 +4,7 @@ use std::sync::Arc;
 use meta_protocol::{rpc as wire,command_model::{MetaScopeRoute,TypedResponse},group_provision_model::{RootGroupAction,RootGroupIntent,RootGroupReceipt,RootGroupOutcome,GroupProvisionWitness,SignedGroupBootstrap,GroupBootstrapRefresh,MAX_ROOT_GROUP_RPC_BYTES},root_actor_command::RootActorRejection};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,RootGroupStatus,TrustedReadClock,read_deadline::ReadDeadline}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{codec::{wire_log,invalid,required,route,time,wire_time},peer_tls::certificate};
+use super::{codec::{wire_log,invalid,required,route,time,wire_time},transport::tls::certificate};
 fn hash(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact root group hash"))?;if h==[0;32]{return Err(invalid("zero root group hash"))}Ok(h)}
 fn decode(w:wire::RootGroupMutationRequest)->Result<(MetaScopeRoute,RootGroupIntent),Status>{
  use wire::root_group_mutation_request::Action;

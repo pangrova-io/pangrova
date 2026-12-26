@@ -10,7 +10,7 @@ use sha2::{Digest,Sha256};
 use super::witness_spool::{WitnessSpoolPool,WITNESS_CHUNK_BYTES,MAX_CANONICAL_WITNESS_BYTES};
 use tokio::sync::Semaphore;
 use tonic::{Request,Response,Status};
-use super::{peer_tls::certificate,codec::{wire_log,required,route,time,wire_time}};
+use super::{transport::tls::certificate,codec::{wire_log,required,route,time,wire_time}};
 const LIMIT:usize=16*1024;
 pub(super) const CAPTURED_CONTROL:usize=WITNESS_CHUNK_BYTES+4096;
 use meta_protocol::{receipt_archive_model::{index_pages::{WitnessProofSource,OriginalReadUse},transfer::SlotKind},immutable_index_pages::PathReadLimits};

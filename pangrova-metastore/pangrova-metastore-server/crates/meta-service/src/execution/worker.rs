@@ -17,7 +17,7 @@ impl ExecutionOwnerService {
         request: Request<wire::ReadWorkerExecutionAuthorityRequest>,
     ) -> Result<Response<wire::ReadWorkerExecutionAuthorityResponse>, Status> {
         use wire::read_worker_execution_authority_response::Result as W;
-        let certificate = super::super::peer_tls::certificate(&request)?;
+        let certificate = crate::transport::tls::certificate(&request)?;
         let w = request.into_inner();
         if w.encoded_len() > 4096 {
             return Err(invalid("original Worker task proof request bound"));

@@ -1,7 +1,7 @@
 //! One reusable HTTP/2 channel per immutable local seed. Each use still
 //! performs its own mTLS identity checks and root RPC with a fresh deadline.
 use super::{denied, endpoint, unavailable, Client, RemoteDirectoryClient, RootDirectorySeed};
-use crate::peer_tls::PinnedPeerVerifier;
+use crate::transport::tls::PinnedPeerVerifier;
 use meta_raft::state_machine::read_deadline::ReadDeadline;
 use rustls::pki_types::UnixTime;
 use std::{

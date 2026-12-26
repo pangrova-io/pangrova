@@ -8,7 +8,7 @@ use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use sha2::{Digest,Sha256};
 use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
-use super::{peer_tls::PinnedPeerVerifier,codec::time};
+use super::{transport::tls::PinnedPeerVerifier,codec::time};
 const CONTROL:usize=16*1024;
 const CHUNK:usize=1024*1024;
 const WIRE:usize=CHUNK+CONTROL;

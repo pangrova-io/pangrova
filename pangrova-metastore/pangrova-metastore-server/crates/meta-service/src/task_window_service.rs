@@ -30,7 +30,7 @@ use tonic::{Request, Response, Status, body::Body as TonicBody, codegen::{Body, 
 use super::{
     codec::{wire_log,invalid, required, route, time, wire_route, wire_time},
     coordinator_membership_service::{fence, wf},
-    peer_tls::certificate,
+    transport::tls::certificate,
 };
 
 const MUTATE_PATH: &str = "/pangrova.protocol.meta.v1.TaskWindowService/MutateTaskWindow";

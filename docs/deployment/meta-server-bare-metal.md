@@ -290,6 +290,11 @@ valid beyond the request deadline. For a directory refusal, reason `4` means
 permission denied, `3` means a stale route, `2` means unavailable and `5` means the
 deadline elapsed. Check enrollment and the current route before changing credentials.
 
+The peer and user listeners share the same transport code. Each listener
+enforces its own socket limit before TLS decoding. A verified certificate
+identifies the caller for the service, which checks the relevant role,
+scope and operation independently.
+
 The private peer endpoint serves Raft replication, snapshot transfers, placement
 reads and recovery. Each outbound recovery call resolves the current voter,
 checks the target generation and certificate, then verifies the assignment
